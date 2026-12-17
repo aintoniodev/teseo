@@ -49,6 +49,233 @@ fn main() {
     if wanted("poly") {
         bench_large_polygon();
     }
+    if wanted("scale") {
+        bench_scale();
+    }
+    if wanted("circle") {
+        bench_circles();
+    }
+    if wanted("glyph12") {
+        bench_glyphs12();
+    }
+    if wanted("stroke") {
+        bench_strokes();
+    }
+}
+
+fn scale_lines(count: usize, rng: &mut XorShift) -> Vec<Line> {
+    let mut lines = Vec::with_capacity(count);
+    let pairs = count / 2;
+    for i in 0..pairs {
+        let x0 = 4.0 + (i % 990) as f64 + rng.range(0.0, 0.8);
+        let x1 = x0 + rng.range(0.02, 2.0);
+        let top = rng.range(2.0, 998.0);
+        let bottom = rng.range(2.0, 998.0);
+        // Dos lados de una figura fina que cruza la fila entera.
+        lines.push(Line {
+            x0: x0 as f32,
+            y0: 0.0,
+            x1: top as f32,
+            y1: 1.0,
+        });
+        lines.push(Line {
+            x0: x1 as f32,
+            y0: 1.0,
+            x1: (bottom + 0.01) as f32,
+            y1: 0.0,
+        });
+    }
+    while lines.len() < count {
+        let x = rng.range(1.0, 999.0);
+        lines.push(Line {
+            x0: x as f32,
+            y0: 0.0,
+            x1: (x + 0.5) as f32,
+            y1: 1.0,
+        });
+    }
+    lines
+}
+
+fn bench_scale() {
+    let region = Region {
+        x0: 0,
+        y0: 0,
+        x1: 1000,
+        y1: 1,
+    };
+    println!("Escala en la misma fila (región 1000x1):");
+    for &count in &[10usize, 100, 1_000, 10_000, 100_000] {
+        let mut rng = XorShift(0x2468_ace0_1357_9bdf ^ count as u64);
+        let lines = scale_lines(count, &mut rng);
+        let mut rasterizer = Rasterizer::new();
+        let mut cov = Coverage::new();
+        let mut best = f64::INFINITY;
+        let reps = if count <= 1_000 { 5 } else { 3 };
+        for _ in 0..reps {
+            let start = Instant::now();
+            rasterizer.fill(&lines, FillRule::NonZero, &region, &mut cov);
+            let elapsed = start.elapsed().as_secs_f64() * 1e6;
+            if elapsed < best {
+                best = elapsed;
+            }
+            black_box(&cov);
+        }
+        println!(
+            "  {:>6} bordes: {:>8.1} µs, {:>6.1} ns por borde-fila",
+            count,
+            best,
+            best * 1000.0 / count as f64
+        );
+    }
+}
+
+fn bench_circles() {
+    const COUNT: usize = 200_000;
+    let region = Region {
+        x0: 0,
+        y0: 0,
+        x1: 1000,
+        y1: 1000,
+    };
+    let mut rng = XorShift(0x7777_8888_9999_aaaa);
+    let mut all: Vec<Vec<Line>> = Vec::with_capacity(COUNT);
+    for _ in 0..COUNT {
+        let cx = rng.range(2.0, 998.0);
+        let cy = rng.range(2.0, 998.0);
+        let radius = rng.range(1.5, 4.0);
+        let sides = 16usize;
+        let mut points = [(0.0f64, 0.0f64); 16];
+        for (k, slot) in points.iter_mut().enumerate() {
+            let angle = k as f64 * std::f64::consts::TAU / sides as f64;
+            *slot = (cx + radius * angle.cos(), cy + radius * angle.sin());
+        }
+        let mut lines = Vec::with_capacity(sides);
+        for k in 0..sides {
+            let a = points[k];
+            let b = points[(k + 1) % sides];
+            lines.push(Line {
+                x0: a.0 as f32,
+                y0: a.1 as f32,
+                x1: b.0 as f32,
+                y1: b.1 as f32,
+            });
+        }
+        all.push(lines);
+    }
+    let mut rasterizer = Rasterizer::new();
+    let mut cov = Coverage::new();
+    let start = Instant::now();
+    for lines in &all {
+        rasterizer.fill(lines, FillRule::NonZero, &region, &mut cov);
+        black_box(&cov);
+    }
+    println!(
+        "200 mil círculos de 16 lados (radio 1.5-4 px): {:.2} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+}
+
+fn bench_glyphs12() {
+    let region = Region {
+        x0: 0,
+        y0: 0,
+        x1: 1000,
+        y1: 1000,
+    };
+    let text: Vec<u8> = (32u8..=126).chain([0xe1, 0xe9, 0xf1]).collect();
+    let mut store = PathStore::new();
+    let mut entries = Vec::new();
+    for &code in &text {
+        let glyph = glyph_for_code(code);
+        let Ok(data) = outline(glyph) else {
+            continue;
+        };
+        let id = store.add(data);
+        let adv = advance(glyph) / 1000.0 * 12.0;
+        entries.push((id, adv));
+    }
+    let mut rasterizer = Rasterizer::new();
+    let mut cov = Coverage::new();
+    let mut lines = Vec::new();
+    let count = 100_000usize;
+    let mut pen_x = 4.0f64;
+    let mut pen_y = 20.0f64;
+    let mut fill_time = std::time::Duration::ZERO;
+    for i in 0..count {
+        let (id, adv) = entries[i % entries.len()];
+        let path = store.get(id).expect("glifo");
+        let matrix = Matrix::new(12.0, 0.0, 0.0, -12.0, pen_x, pen_y);
+        flatten(path, &matrix, &region, &mut lines);
+        let t0 = Instant::now();
+        rasterizer.fill(&lines, FillRule::NonZero, &region, &mut cov);
+        fill_time += t0.elapsed();
+        black_box(&cov);
+        pen_x += adv;
+        if i % 60 == 59 {
+            pen_x = 4.0;
+            pen_y += 14.0;
+            if pen_y > 990.0 {
+                pen_y = 20.0;
+            }
+        }
+    }
+    println!(
+        "100 mil letras de Liberation Sans a 12 px: rellenar {:.2} ms",
+        fill_time.as_secs_f64() * 1000.0
+    );
+}
+
+fn bench_strokes() {
+    use teseo::render::fast::stroke::stroke;
+    use teseo::scene::StrokeStyle;
+    let region = Region {
+        x0: 0,
+        y0: 0,
+        x1: 1000,
+        y1: 1000,
+    };
+    let mut rng = XorShift(0x1234_9876_5432_10fe);
+    let mut store = PathStore::new();
+    let mut ids = Vec::new();
+    for _ in 0..256 {
+        let x0 = rng.range(1.0, 999.0);
+        let y0 = rng.range(1.0, 999.0);
+        let x1 = x0 + rng.range(-8.0, 8.0);
+        let y1 = y0 + rng.range(-8.0, 8.0);
+        let x2 = x1 + rng.range(-8.0, 8.0);
+        let y2 = y1 + rng.range(-8.0, 8.0);
+        let mut b = PathBuilder::new();
+        b.move_to(Point::new(x0, y0));
+        b.line_to(Point::new(x1, y1));
+        b.line_to(Point::new(x2, y2));
+        ids.push(store.add(b.finish()));
+    }
+    let style = StrokeStyle {
+        width: 1.5,
+        cap: teseo::scene::LineCap::Round,
+        join: teseo::scene::LineJoin::Round,
+        miter_limit: 4.0,
+        dash: Vec::new(),
+        dash_phase: 0.0,
+    };
+    let matrix = Matrix::identity();
+    let mut rasterizer = Rasterizer::new();
+    let mut cov = Coverage::new();
+    let mut lines = Vec::new();
+    let count = 20_000usize;
+    let start = Instant::now();
+    for i in 0..count {
+        let id = ids[i % ids.len()];
+        let path = store.get(id).expect("trazado");
+        let _ = stroke(path, &style, &matrix, &region, &mut lines);
+        rasterizer.fill(&lines, FillRule::NonZero, &region, &mut cov);
+        black_box(&cov);
+    }
+    println!(
+        "20 mil trazos de 2 segmentos (ancho 1.5, extremos redondos), trazar+rellenar: {:.2} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
 }
 
 fn rect_lines(x0: f32, y0: f32, x1: f32, y1: f32) -> [Line; 4] {
