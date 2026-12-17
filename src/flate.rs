@@ -8,6 +8,9 @@
 use crate::error::Error;
 use std::io::Read;
 
+mod parallel;
+pub use parallel::{inflate_chunks, inflate_parallel};
+
 /// Ventana de historia que exige DEFLATE.
 const HISTORY_SIZE: usize = 1 << 15;
 /// Tamaño total del búfer de trabajo: 32 KiB de historia y 96 KiB de salida.
@@ -25,21 +28,21 @@ const MAX_LITERAL_RUN: usize = 49;
 /// Holgura de salida del camino Huffman: una vuelta completa puede escribir la
 /// racha máxima de literales y, si le sigue, una copia de `MAX_MATCH` con su
 /// exceso.
-const HUFFMAN_SLACK: usize = MAX_LITERAL_RUN + MAX_MATCH + COPY_OVERRUN;
+pub(crate) const HUFFMAN_SLACK: usize = MAX_LITERAL_RUN + MAX_MATCH + COPY_OVERRUN;
 /// La holgura debe caber en el búfer de trabajo para que `inflate` y `Decoder`
 /// avancen siempre en cada vuelta.
 const _: () = assert!(HUFFMAN_SLACK < BUF_SIZE);
 
-const LITLEN_PRIMARY_BITS: u32 = 11;
-const LITLEN_PRIMARY_SIZE: usize = 1 << LITLEN_PRIMARY_BITS;
-const LITLEN_SUB_BITS: u32 = 4;
-const LITLEN_SUB_SIZE: usize = 1 << 13;
-const DIST_PRIMARY_BITS: u32 = 8;
-const DIST_PRIMARY_SIZE: usize = 1 << DIST_PRIMARY_BITS;
-const DIST_SUB_BITS: u32 = 7;
-const DIST_SUB_SIZE: usize = 1 << 12;
-const CODE_LEN_BITS: u32 = 7;
-const CODE_LEN_SIZE: usize = 1 << CODE_LEN_BITS;
+pub(crate) const LITLEN_PRIMARY_BITS: u32 = 11;
+pub(crate) const LITLEN_PRIMARY_SIZE: usize = 1 << LITLEN_PRIMARY_BITS;
+pub(crate) const LITLEN_SUB_BITS: u32 = 4;
+pub(crate) const LITLEN_SUB_SIZE: usize = 1 << 13;
+pub(crate) const DIST_PRIMARY_BITS: u32 = 8;
+pub(crate) const DIST_PRIMARY_SIZE: usize = 1 << DIST_PRIMARY_BITS;
+pub(crate) const DIST_SUB_BITS: u32 = 7;
+pub(crate) const DIST_SUB_SIZE: usize = 1 << 12;
+pub(crate) const CODE_LEN_BITS: u32 = 7;
+pub(crate) const CODE_LEN_SIZE: usize = 1 << CODE_LEN_BITS;
 
 // Entrada de tabla de literal/longitud y de distancia:
 // - bits 0..7: bits totales que hay que consumir del flujo, código más extra.
@@ -49,14 +52,14 @@ const CODE_LEN_SIZE: usize = 1 << CODE_LEN_BITS;
 // - bit28: longitud (solo literal/longitud); si no, literal en bits 8..15.
 // - longitud: base en bits 8..16, número de bits extra en bits 17..20.
 // - distancia: base en bits 8..22, número de bits extra en bits 23..26.
-const INVALID: u32 = 1 << 31;
-const SUBTABLE: u32 = 1 << 30;
-const EOB: u32 = 1 << 29;
-const LENGTH: u32 = 1 << 28;
-const ENTRY_SHIFT: u32 = 8;
-const CODE_LEN_MASK: u32 = 0xF;
-const LENGTH_EXTRA_SHIFT: u32 = 17;
-const DIST_EXTRA_SHIFT: u32 = 23;
+pub(crate) const INVALID: u32 = 1 << 31;
+pub(crate) const SUBTABLE: u32 = 1 << 30;
+pub(crate) const EOB: u32 = 1 << 29;
+pub(crate) const LENGTH: u32 = 1 << 28;
+pub(crate) const ENTRY_SHIFT: u32 = 8;
+pub(crate) const CODE_LEN_MASK: u32 = 0xF;
+pub(crate) const LENGTH_EXTRA_SHIFT: u32 = 17;
+pub(crate) const DIST_EXTRA_SHIFT: u32 = 23;
 
 const LEN_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -73,7 +76,7 @@ const DIST_EXTRA: [u8; 30] = [
     0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
     13,
 ];
-const CODE_LEN_ORDER: [usize; 19] = [
+pub(crate) const CODE_LEN_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
@@ -84,17 +87,17 @@ fn invalid(what: &'static str) -> Error {
 /// Lector de bits LSB primero con posición lógica en bits.
 #[derive(Clone)]
 pub(crate) struct BitReader<'a> {
-    input: &'a [u8],
+    pub(crate) input: &'a [u8],
     /// Siguiente byte sin cargar en `bitbuf`.
-    pos: usize,
+    pub(crate) pos: usize,
     /// Bits pendientes; los válidos son los `bitcount` de menor peso.
     ///
     /// Invariante: todo bit por encima de `bitcount` vale cero
     /// (`bitbuf >> bitcount == 0`). Así, recargar con `|=` y desplazar al
     /// consumir nunca mezcla bits viejos con bits nuevos. Todas las funciones
     /// que tocan `bitbuf` (incluido el camino rápido) lo mantienen.
-    bitbuf: u64,
-    bitcount: u32,
+    pub(crate) bitbuf: u64,
+    pub(crate) bitcount: u32,
 }
 
 impl<'a> BitReader<'a> {
@@ -113,7 +116,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Carga bytes hasta tener al menos `n` bits. La entrada acaba en `Err`.
-    fn ensure_bits(&mut self, n: u32) -> Result<(), Error> {
+    pub(crate) fn ensure_bits(&mut self, n: u32) -> Result<(), Error> {
         while self.bitcount < n {
             if self.pos >= self.input.len() {
                 return Err(invalid("flate: entrada truncada"));
@@ -137,7 +140,7 @@ impl<'a> BitReader<'a> {
         Ok(value)
     }
 
-    fn consume(&mut self, n: u32) {
+    pub(crate) fn consume(&mut self, n: u32) {
         self.bitbuf >>= n;
         self.bitcount -= n;
     }
@@ -150,7 +153,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Copia bytes ya alineados. Falla si la entrada se acaba antes.
-    fn read_aligned_exact(&mut self, out: &mut [u8]) -> Result<(), Error> {
+    pub(crate) fn read_aligned_exact(&mut self, out: &mut [u8]) -> Result<(), Error> {
         let mut n = 0;
         while self.bitcount >= 8 && n < out.len() {
             out[n] = self.bitbuf as u8;
@@ -171,7 +174,7 @@ impl<'a> BitReader<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TableKind {
+pub(crate) enum TableKind {
     LitLen,
     Dist,
     CodeLen,
@@ -180,11 +183,11 @@ enum TableKind {
 /// Tablas de decodificación de un bloque. Todo en arrays de potencia de dos
 /// para que las máscaras quiten las comprobaciones de límites.
 pub(crate) struct DecodeTables {
-    cl: [u32; CODE_LEN_SIZE],
-    litlen: [u32; LITLEN_PRIMARY_SIZE],
-    litlen_sub: [u32; LITLEN_SUB_SIZE],
-    dist: [u32; DIST_PRIMARY_SIZE],
-    dist_sub: [u32; DIST_SUB_SIZE],
+    pub(crate) cl: [u32; CODE_LEN_SIZE],
+    pub(crate) litlen: [u32; LITLEN_PRIMARY_SIZE],
+    pub(crate) litlen_sub: [u32; LITLEN_SUB_SIZE],
+    pub(crate) dist: [u32; DIST_PRIMARY_SIZE],
+    pub(crate) dist_sub: [u32; DIST_SUB_SIZE],
 }
 
 impl Default for DecodeTables {
@@ -254,7 +257,7 @@ fn make_entry(kind: TableKind, sym: usize, code_len: u8) -> u32 {
 
 /// Construye una tabla de Huffman con tabla primaria de `primary_bits` y
 /// subtablas para los códigos más largos.
-fn build_table(
+pub(crate) fn build_table(
     table: &mut [u32],
     sub: &mut [u32],
     kind: TableKind,
@@ -364,7 +367,7 @@ fn build_table(
 }
 
 impl DecodeTables {
-    fn build_fixed(&mut self) {
+    pub(crate) fn build_fixed(&mut self) {
         let mut litlens = [0u8; 288];
         litlens[0..144].fill(8);
         litlens[144..256].fill(9);
@@ -850,7 +853,7 @@ pub(crate) fn decode_huffman_block(
     }
 }
 
-fn adler32_update(adler: u32, data: &[u8]) -> u32 {
+pub(crate) fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     const BASE: u32 = 65521;
     // 32 carriles y 22 vueltas: con bytes 255, w[j] cabe en u16 (64515).
     const LANES: usize = 32;
@@ -902,7 +905,7 @@ fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     ((s2 as u32) << 16) | s1 as u32
 }
 
-fn parse_zlib_header(input: &[u8]) -> Result<&[u8], Error> {
+pub(crate) fn parse_zlib_header(input: &[u8]) -> Result<&[u8], Error> {
     if input.len() < 2 {
         return Err(invalid("flate: entrada truncada"));
     }
