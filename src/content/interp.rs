@@ -12,7 +12,9 @@ use crate::content::text;
 use crate::error::Error;
 use crate::font;
 use crate::geom::{Matrix, Point};
-use crate::scene::{Blend, FillRule, Op, Paint, PathBuilder, ShadingId, State, StateId};
+use crate::scene::{
+    Blend, FillRule, GlyphId, GlyphRun, Op, Paint, PathBuilder, RunGlyph, ShadingId, State, Tiling,
+};
 use std::sync::Arc;
 
 struct PathState {
@@ -48,6 +50,52 @@ impl PathState {
             self.pending_nonzero = false;
             self.pending_evenodd = false;
         }
+    }
+}
+
+/// Acumulador de una serie de glifos dentro de un operador de texto.
+///
+/// `local_x` mide el avance en el espacio de texto (el de la matriz de texto
+/// antes de `to_node`), desde el origen de la serie; al guardar cada glifo se
+/// pasa a unidades de em del contorno dividiendo por la escala horizontal.
+struct RunBuilder {
+    origin_text_matrix: Matrix,
+    font_size: f64,
+    hscale: f64,
+    rise: f64,
+    ctm: Matrix,
+    local_x: f64,
+    glyphs: Vec<RunGlyph>,
+}
+
+impl RunBuilder {
+    fn new(exec: &Exec<'_>) -> Self {
+        Self {
+            origin_text_matrix: exec.state.text_matrix,
+            font_size: exec.state.font_size,
+            hscale: exec.state.horizontal_scale / 100.0,
+            rise: exec.state.rise,
+            ctm: exec.state.ctm,
+            local_x: 0.0,
+            glyphs: Vec::new(),
+        }
+    }
+
+    fn push_glyph(&mut self, glyph: GlyphId) {
+        let scale_x = self.font_size * self.hscale;
+        let x = if scale_x == 0.0 {
+            0.0
+        } else {
+            self.local_x / scale_x
+        };
+        self.glyphs.push(RunGlyph { glyph, x: x as f32 });
+    }
+
+    fn to_node(&self) -> Matrix {
+        Matrix::scale(self.font_size * self.hscale, self.font_size)
+            .then(Matrix::translate(0.0, self.rise))
+            .then(self.origin_text_matrix)
+            .then(self.ctm)
     }
 }
 
@@ -371,11 +419,14 @@ impl<'d> Builder<'d> {
             b"Tj" => {
                 exec.operands.require(1, "Tj")?;
                 let (raw, kind) = exec.operands.string(0, "Tj")?;
-                self.show_string(exec, raw, kind)?;
+                let mut run = RunBuilder::new(exec);
+                self.show_string(exec, raw, kind, &mut run)?;
+                self.finish_text_run(exec, run)?;
             }
             b"TJ" => {
                 exec.operands.require(1, "TJ")?;
                 let (start, len) = exec.operands.array(0, "TJ")?;
+                let mut run = RunBuilder::new(exec);
                 let mut pos = start;
                 let end = start + len;
                 while pos < end {
@@ -384,12 +435,15 @@ impl<'d> Builder<'d> {
                     buffer[..take].copy_from_slice(&exec.arena[pos..pos + take]);
                     for item in &buffer[..take] {
                         match *item {
-                            ArrayItem::Str(raw, kind) => self.show_string(exec, raw, kind)?,
+                            ArrayItem::Str(raw, kind) => {
+                                self.show_string(exec, raw, kind, &mut run)?
+                            }
                             ArrayItem::Number(n) => {
                                 let hscale = exec.state.horizontal_scale / 100.0;
                                 let tx = (-n / 1000.0) * exec.state.font_size * hscale;
                                 exec.state.text_matrix =
                                     Matrix::translate(tx, 0.0).then(exec.state.text_matrix);
+                                run.local_x += tx;
                             }
                             _ => {
                                 return Err(Error::Invalid("TJ espera cadenas y números".into()));
@@ -398,12 +452,15 @@ impl<'d> Builder<'d> {
                     }
                     pos += take;
                 }
+                self.finish_text_run(exec, run)?;
             }
             b"'" => {
                 exec.operands.require(1, "'")?;
                 let (raw, kind) = exec.operands.string(0, "'")?;
                 self.next_text_line(exec);
-                self.show_string(exec, raw, kind)?;
+                let mut run = RunBuilder::new(exec);
+                self.show_string(exec, raw, kind, &mut run)?;
+                self.finish_text_run(exec, run)?;
             }
             b"\"" => {
                 exec.operands.require(3, "\"")?;
@@ -413,7 +470,9 @@ impl<'d> Builder<'d> {
                 exec.state.word_spacing = aw;
                 exec.state.char_spacing = ac;
                 self.next_text_line(exec);
-                self.show_string(exec, raw, kind)?;
+                let mut run = RunBuilder::new(exec);
+                self.show_string(exec, raw, kind, &mut run)?;
+                self.finish_text_run(exec, run)?;
             }
             b"sh" => {
                 exec.operands.require(1, "sh")?;
@@ -421,9 +480,10 @@ impl<'d> Builder<'d> {
                 let name = decode_name(raw)?;
                 let shading = self.get_shading(exec.scope, name.as_ref())?;
                 let state = self.intern_state(exec.state.scene_state());
+                let to_node = self.intern_matrix(exec.state.ctm);
                 exec.ops.push(Op::Shade {
                     shading,
-                    to_node: exec.state.ctm,
+                    to_node,
                     state,
                 });
             }
@@ -743,28 +803,32 @@ impl<'d> Builder<'d> {
         exec: &mut Exec<'_>,
         raw: &[u8],
         kind: StringKind,
+        run: &mut RunBuilder,
     ) -> Result<(), Error> {
         if kind == StringKind::Literal
             && !raw.contains(&b'\\')
             && !raw.contains(&b'\r')
             && !raw.contains(&b'\n')
         {
-            return self.show_bytes(exec, raw);
+            return self.show_bytes(exec, raw, run);
         }
         let mut decoded = Vec::new();
         decode_string(raw, kind, &mut decoded);
-        self.show_bytes(exec, &decoded)
+        self.show_bytes(exec, &decoded, run)
     }
 
-    fn show_bytes(&mut self, exec: &mut Exec<'_>, bytes: &[u8]) -> Result<(), Error> {
+    fn show_bytes(
+        &mut self,
+        exec: &mut Exec<'_>,
+        bytes: &[u8],
+        run: &mut RunBuilder,
+    ) -> Result<(), Error> {
         let font_id = exec
             .state
             .font
             .ok_or_else(|| Error::Invalid("texto sin fuente seleccionada".into()))?;
         let font_size = exec.state.font_size;
         let hscale = exec.state.horizontal_scale / 100.0;
-        let mut cached_state: Option<StateId> = None;
-        let mut cached_paint: Option<Paint> = None;
         for &code in bytes {
             let glyph = font::glyph_for_code(code);
             let width = {
@@ -772,34 +836,7 @@ impl<'d> Builder<'d> {
                 text::width_units(def, code, glyph)
             };
             if exec.state.render_mode == 0 && text::code_has_outline(code) {
-                if cached_paint.is_none() {
-                    let paint = match self.resolve_paint(exec.state.fill_color, exec.depth)? {
-                        ResolvedPaint::Paint(p) => p,
-                        ResolvedPaint::Shading { .. } => {
-                            return Err(Error::Unsupported("patrón de sombreado con texto".into()));
-                        }
-                    };
-                    cached_paint = Some(paint);
-                }
-                let paint = cached_paint.clone().expect("pintura resuelta");
-                let to_node = Matrix::scale(font_size * hscale, font_size)
-                    .then(Matrix::translate(0.0, exec.state.rise))
-                    .then(exec.state.text_matrix)
-                    .then(exec.state.ctm);
-                let state = match cached_state {
-                    Some(id) => id,
-                    None => {
-                        let id = self.intern_state(exec.state.scene_state());
-                        cached_state = Some(id);
-                        id
-                    }
-                };
-                exec.ops.push(Op::Glyph {
-                    glyph,
-                    to_node,
-                    paint,
-                    state,
-                });
+                run.push_glyph(glyph);
             }
             let word_spacing = if code == 32 {
                 exec.state.word_spacing
@@ -808,7 +845,32 @@ impl<'d> Builder<'d> {
             };
             let tx = (width / 1000.0 * font_size + exec.state.char_spacing + word_spacing) * hscale;
             exec.state.text_matrix = Matrix::translate(tx, 0.0).then(exec.state.text_matrix);
+            run.local_x += tx;
         }
+        Ok(())
+    }
+
+    fn finish_text_run(&mut self, exec: &mut Exec<'_>, run: RunBuilder) -> Result<(), Error> {
+        if run.glyphs.is_empty() {
+            return Ok(());
+        }
+        let paint = match self.resolve_paint(exec.state.fill_color, exec.depth)? {
+            ResolvedPaint::Paint(p) => p,
+            ResolvedPaint::Shading { .. } => {
+                return Err(Error::Unsupported("patrón de sombreado con texto".into()));
+            }
+        };
+        let paint = self.intern_paint(paint);
+        let state = self.intern_state(exec.state.scene_state());
+        let start = self.scene.glyphs.len() as u32;
+        self.scene.glyphs.extend_from_slice(&run.glyphs);
+        let end = self.scene.glyphs.len() as u32;
+        let run_id = self.scene.add_run(GlyphRun {
+            to_node: run.to_node(),
+            paint,
+            glyphs: start..end,
+        });
+        exec.ops.push(Op::Glyphs { run: run_id, state });
         Ok(())
     }
 
@@ -855,9 +917,10 @@ impl<'d> Builder<'d> {
                     }
                 };
                 let state = self.intern_state(child_state);
+                let to_node = self.intern_matrix(placement);
                 exec.ops.push(Op::Child {
                     node: child,
-                    to_node: placement,
+                    to_node,
                     state,
                 });
             }
@@ -866,9 +929,10 @@ impl<'d> Builder<'d> {
                     .ok_or_else(|| Error::Invalid("Image sin referencia indirecta".into()))?;
                 let image = self.get_image_id(reference)?;
                 let state = self.intern_state(exec.state.scene_state());
+                let to_node = self.intern_matrix(exec.state.ctm);
                 exec.ops.push(Op::Image {
                     image,
-                    to_node: exec.state.ctm,
+                    to_node,
                     state,
                 });
             }
@@ -897,13 +961,14 @@ impl<'d> Builder<'d> {
                     ..
                 } => {
                     let cell = self.build_pattern_cell(def, color, depth + 1)?;
-                    Ok(ResolvedPaint::Paint(Paint::Tiling {
+                    let tiling = self.intern_tiling(Tiling {
                         cell,
                         to_node: matrix,
                         bbox,
                         x_step,
                         y_step,
-                    }))
+                    });
+                    Ok(ResolvedPaint::Paint(Paint::Tiling(tiling)))
                 }
                 PatternInfo::Shading { shading, matrix } => Ok(ResolvedPaint::Shading {
                     shading,
@@ -946,9 +1011,11 @@ impl<'d> Builder<'d> {
                     match resolved {
                         ResolvedPaint::Paint(paint) => {
                             let state = self.intern_state(exec.state.scene_state());
+                            let paint = self.intern_paint(paint);
+                            let to_node = self.intern_matrix(path.path_ctm);
                             exec.ops.push(Op::Fill {
                                 path: path_id,
-                                to_node: path.path_ctm,
+                                to_node,
                                 rule,
                                 paint,
                                 state,
@@ -960,6 +1027,7 @@ impl<'d> Builder<'d> {
                             let mut temp = exec.state.scene_state();
                             temp.clip = Some(clip);
                             let state = self.intern_state(temp);
+                            let to_node = self.intern_matrix(to_node);
                             exec.ops.push(Op::Shade {
                                 shading,
                                 to_node,
@@ -977,9 +1045,11 @@ impl<'d> Builder<'d> {
                     };
                     let style = self.intern_stroke(exec.state.stroke_style());
                     let state = self.intern_state(exec.state.scene_state());
+                    let paint = self.intern_paint(paint);
+                    let to_node = self.intern_matrix(path.path_ctm);
                     exec.ops.push(Op::Stroke {
                         path: path_id.expect("ruta con contenido"),
-                        to_node: path.path_ctm,
+                        to_node,
                         style,
                         paint,
                         state,
@@ -1013,16 +1083,19 @@ impl<'d> Builder<'d> {
                     let path_id = path_id.expect("ruta con contenido");
                     let style = self.intern_stroke(exec.state.stroke_style());
                     let state = self.intern_state(exec.state.scene_state());
+                    let fill_paint = self.intern_paint(fill_paint);
+                    let stroke_paint = self.intern_paint(stroke_paint);
+                    let to_node = self.intern_matrix(path.path_ctm);
                     exec.ops.push(Op::Fill {
                         path: path_id,
-                        to_node: path.path_ctm,
+                        to_node,
                         rule,
                         paint: fill_paint,
                         state,
                     });
                     exec.ops.push(Op::Stroke {
                         path: path_id,
-                        to_node: path.path_ctm,
+                        to_node,
                         style,
                         paint: stroke_paint,
                         state,
