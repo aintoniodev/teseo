@@ -35,6 +35,10 @@ id_type!(ShadingId);
 id_type!(ImageId);
 id_type!(StrokeId);
 id_type!(GlyphId);
+id_type!(MatrixId);
+id_type!(PaintId);
+id_type!(TilingId);
+id_type!(RunId);
 
 const VERB_MOVE: u8 = 0;
 const VERB_LINE: u8 = 1;
@@ -323,39 +327,67 @@ pub struct Group {
     pub knockout: bool,
 }
 
+/// Patrón de mosaico en la tabla de la escena.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tiling {
+    pub cell: NodeId,
+    pub to_node: Matrix,
+    pub bbox: Rect,
+    pub x_step: f64,
+    pub y_step: f64,
+}
+
 /// Forma de pintar.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Paint {
     Rgb([f32; 3]),
-    Tiling {
-        cell: NodeId,
-        to_node: Matrix,
-        bbox: Rect,
-        x_step: f64,
-        y_step: f64,
-    },
+    Tiling(TilingId),
 }
 
-/// Operación de un nodo.
+/// Serie de glifos: una por cada `Tj`, `TJ`, `'` o `"`.
+///
+/// `to_node` lleva del espacio del contorno del glifo al nodo. Ese espacio de
+/// entrada está en unidades de em, con el eje x a lo largo de la línea de base
+/// del texto. Cada `RunGlyph.x` es la coordenada horizontal en ese mismo
+/// espacio (unidades de em, desde el origen de la serie), de modo que el glifo
+/// se dibuja aplicando `to_node` al contorno desplazado a `(gx + x, gy)`.
 #[derive(Debug, Clone, PartialEq)]
+pub struct GlyphRun {
+    pub to_node: Matrix,
+    pub paint: PaintId,
+    pub glyphs: Range<u32>,
+}
+
+/// Glifo dentro de una serie.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunGlyph {
+    pub glyph: GlyphId,
+    pub x: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<Op>() <= 24);
+const _: () = assert!(std::mem::size_of::<RunGlyph>() == 8);
+
+/// Operación de un nodo.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Op {
     Fill {
         path: PathId,
-        to_node: Matrix,
+        to_node: MatrixId,
         rule: FillRule,
-        paint: Paint,
+        paint: PaintId,
         state: StateId,
     },
     Stroke {
         path: PathId,
-        to_node: Matrix,
+        to_node: MatrixId,
         style: StrokeId,
-        paint: Paint,
+        paint: PaintId,
         state: StateId,
     },
     Shade {
         shading: ShadingId,
-        to_node: Matrix,
+        to_node: MatrixId,
         state: StateId,
     },
     /// Pinta una imagen sobre el cuadrado unidad en coordenadas de la imagen.
@@ -365,18 +397,16 @@ pub enum Op {
     /// `floor((1 - y) * alto)` y la columna `floor(x * ancho)`.
     Image {
         image: ImageId,
-        to_node: Matrix,
+        to_node: MatrixId,
         state: StateId,
     },
-    Glyph {
-        glyph: GlyphId,
-        to_node: Matrix,
-        paint: Paint,
+    Glyphs {
+        run: RunId,
         state: StateId,
     },
     Child {
         node: NodeId,
-        to_node: Matrix,
+        to_node: MatrixId,
         state: StateId,
     },
 }
@@ -454,6 +484,11 @@ pub struct Scene {
     pub shadings: Vec<Shading>,
     pub images: Vec<ImageSource>,
     pub strokes: Vec<StrokeStyle>,
+    pub matrices: Vec<Matrix>,
+    pub paints: Vec<Paint>,
+    pub tilings: Vec<Tiling>,
+    pub runs: Vec<GlyphRun>,
+    pub glyphs: Vec<RunGlyph>,
 }
 
 impl Default for Scene {
@@ -474,6 +509,11 @@ impl Scene {
             shadings: Vec::new(),
             images: Vec::new(),
             strokes: Vec::new(),
+            matrices: vec![Matrix::identity()],
+            paints: Vec::new(),
+            tilings: Vec::new(),
+            runs: Vec::new(),
+            glyphs: Vec::new(),
         }
     }
 
@@ -517,13 +557,61 @@ impl Scene {
         id
     }
 
-    /// Comprueba que todos los identificadores existen y que no hay ciclos en
-    /// el grafo de nodos ni en la cadena de recortes. No usa recursión.
+    pub fn add_matrix(&mut self, matrix: Matrix) -> MatrixId {
+        let id = MatrixId(self.matrices.len() as u32);
+        self.matrices.push(matrix);
+        id
+    }
+
+    pub fn add_paint(&mut self, paint: Paint) -> PaintId {
+        let id = PaintId(self.paints.len() as u32);
+        self.paints.push(paint);
+        id
+    }
+
+    pub fn add_tiling(&mut self, tiling: Tiling) -> TilingId {
+        let id = TilingId(self.tilings.len() as u32);
+        self.tilings.push(tiling);
+        id
+    }
+
+    pub fn add_run(&mut self, run: GlyphRun) -> RunId {
+        let id = RunId(self.runs.len() as u32);
+        self.runs.push(run);
+        id
+    }
+
+    /// Comprueba que todos los identificadores existen, que los rangos de las
+    /// series y las tablas nuevas son válidos, y que no hay ciclos en el grafo
+    /// de nodos ni en la cadena de recortes. No usa recursión.
     pub fn validate(&self) -> Result<(), Error> {
         if self.nodes.is_empty() {
             return Err(Error::Invalid("la escena no tiene nodo raíz".into()));
         }
         self.check_id(self.root, self.nodes.len(), "raíz")?;
+        if self.matrices.first() != Some(&Matrix::identity()) {
+            return Err(Error::Invalid(
+                "la tabla de matrices no empieza por la identidad".into(),
+            ));
+        }
+        for paint in &self.paints {
+            if let Paint::Tiling(tiling) = paint {
+                self.check_id(*tiling, self.tilings.len(), "mosaico")?;
+            }
+        }
+        for tiling in &self.tilings {
+            self.check_id(tiling.cell, self.nodes.len(), "celda de patrón")?;
+        }
+        for (ri, run) in self.runs.iter().enumerate() {
+            self.check_id(run.paint, self.paints.len(), "pintura de serie")?;
+            let start = run.glyphs.start as usize;
+            let end = run.glyphs.end as usize;
+            if start > end || end > self.glyphs.len() {
+                return Err(Error::Invalid(format!(
+                    "rango de glifos de la serie {ri} fuera de la tabla"
+                )));
+            }
+        }
         for state in &self.states {
             if let Some(clip) = state.clip {
                 self.check_id(clip, self.clips.len(), "recorte")?;
@@ -538,43 +626,67 @@ impl Scene {
             for op in &node.ops {
                 match op {
                     Op::Fill {
-                        path, paint, state, ..
+                        path,
+                        to_node,
+                        paint,
+                        state,
+                        ..
                     } => {
                         self.check_id(*path, self.paths.len(), "trazado")?;
+                        self.check_id(*to_node, self.matrices.len(), "matriz")?;
                         self.check_id(*state, self.states.len(), "estado")?;
-                        self.collect_paint_edges(paint, ni, &mut edges)?;
+                        self.collect_paint_edges(*paint, ni, &mut edges)?;
                         self.collect_state_edges(*state, ni, &mut edges)?;
                     }
                     Op::Stroke {
                         path,
+                        to_node,
                         style,
                         paint,
                         state,
                         ..
                     } => {
                         self.check_id(*path, self.paths.len(), "trazado")?;
+                        self.check_id(*to_node, self.matrices.len(), "matriz")?;
                         self.check_id(*style, self.strokes.len(), "estilo de trazo")?;
                         self.check_id(*state, self.states.len(), "estado")?;
-                        self.collect_paint_edges(paint, ni, &mut edges)?;
+                        self.collect_paint_edges(*paint, ni, &mut edges)?;
                         self.collect_state_edges(*state, ni, &mut edges)?;
                     }
-                    Op::Shade { shading, state, .. } => {
+                    Op::Shade {
+                        shading,
+                        to_node,
+                        state,
+                    } => {
                         self.check_id(*shading, self.shadings.len(), "sombreado")?;
+                        self.check_id(*to_node, self.matrices.len(), "matriz")?;
                         self.check_id(*state, self.states.len(), "estado")?;
                         self.collect_state_edges(*state, ni, &mut edges)?;
                     }
-                    Op::Image { image, state, .. } => {
+                    Op::Image {
+                        image,
+                        to_node,
+                        state,
+                    } => {
                         self.check_id(*image, self.images.len(), "imagen")?;
+                        self.check_id(*to_node, self.matrices.len(), "matriz")?;
                         self.check_id(*state, self.states.len(), "estado")?;
                         self.collect_state_edges(*state, ni, &mut edges)?;
                     }
-                    Op::Glyph { paint, state, .. } => {
+                    Op::Glyphs { run, state } => {
+                        self.check_id(*run, self.runs.len(), "serie de glifos")?;
                         self.check_id(*state, self.states.len(), "estado")?;
+                        let paint = self.runs[run.index()].paint;
                         self.collect_paint_edges(paint, ni, &mut edges)?;
                         self.collect_state_edges(*state, ni, &mut edges)?;
                     }
-                    Op::Child { node, state, .. } => {
+                    Op::Child {
+                        node,
+                        to_node,
+                        state,
+                    } => {
                         self.check_id(*node, self.nodes.len(), "nodo hijo")?;
+                        self.check_id(*to_node, self.matrices.len(), "matriz")?;
                         self.check_id(*state, self.states.len(), "estado")?;
                         edges[ni].push(node.index());
                         self.collect_state_edges(*state, ni, &mut edges)?;
@@ -609,12 +721,15 @@ impl Scene {
 
     fn collect_paint_edges(
         &self,
-        paint: &Paint,
+        paint: PaintId,
         from: usize,
         edges: &mut [Vec<usize>],
     ) -> Result<(), Error> {
-        if let Paint::Tiling { cell, .. } = paint {
-            self.check_id(*cell, self.nodes.len(), "celda de patrón")?;
+        self.check_id(paint, self.paints.len(), "pintura")?;
+        if let Paint::Tiling(tiling) = &self.paints[paint.index()] {
+            self.check_id(*tiling, self.tilings.len(), "mosaico")?;
+            let cell = self.tilings[tiling.index()].cell;
+            self.check_id(cell, self.nodes.len(), "celda de patrón")?;
             edges[from].push(cell.index());
         }
         Ok(())
@@ -649,7 +764,8 @@ macro_rules! impl_id_index {
 }
 
 impl_id_index!(
-    NodeId, PathId, StateId, ClipId, ShadingId, ImageId, StrokeId, GlyphId
+    NodeId, PathId, StateId, ClipId, ShadingId, ImageId, StrokeId, GlyphId, MatrixId, PaintId,
+    TilingId, RunId
 );
 
 fn check_cycles(edges: &[Vec<usize>], message: &str) -> Result<(), Error> {
@@ -758,12 +874,13 @@ mod tests {
         b.rect(Rect::new(0.0, 0.0, 1.0, 1.0));
         let path = scene.add_path(b.finish());
         let state = scene.add_state(State::default());
+        let paint = scene.add_paint(Paint::Rgb([1.0, 0.0, 0.0]));
         let filled = scene.root;
         scene.nodes[filled.index()].ops.push(Op::Fill {
             path,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             rule: FillRule::NonZero,
-            paint: Paint::Rgb([1.0, 0.0, 0.0]),
+            paint,
             state,
         });
         scene
@@ -780,7 +897,7 @@ mod tests {
         let mut scene = scene_with_fill();
         scene.nodes[0].ops.push(Op::Child {
             node: NodeId(77),
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state: StateId(0),
         });
         assert!(scene.validate().is_err());
@@ -793,9 +910,9 @@ mod tests {
         scene.strokes.clear();
         scene.nodes[0].ops.push(Op::Stroke {
             path: PathId(0),
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             style: StrokeId(4),
-            paint: Paint::Rgb([0.0; 3]),
+            paint: PaintId(0),
             state: StateId(0),
         });
         assert!(scene.validate().is_err());
@@ -809,12 +926,12 @@ mod tests {
         let b = scene.add_node(Node::default());
         scene.nodes[a.index()].ops.push(Op::Child {
             node: b,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state,
         });
         scene.nodes[b.index()].ops.push(Op::Child {
             node: a,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state,
         });
         assert!(scene.validate().is_err());
@@ -826,7 +943,7 @@ mod tests {
             let n = large.add_node(Node::default());
             large.nodes[previous.index()].ops.push(Op::Child {
                 node: n,
-                to_node: Matrix::identity(),
+                to_node: MatrixId(0),
                 state,
             });
             previous = n;
@@ -834,7 +951,7 @@ mod tests {
         assert!(large.validate().is_ok());
         large.nodes[previous.index()].ops.push(Op::Child {
             node: large.root,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state,
         });
         assert!(large.validate().is_err());
@@ -845,18 +962,20 @@ mod tests {
         let mut scene = Scene::new();
         let state = scene.add_state(State::default());
         let a = scene.add_node(Node::default());
-        scene.nodes[a.index()].ops.push(Op::Glyph {
-            glyph: GlyphId(0),
+        let tiling = scene.add_tiling(Tiling {
+            cell: a,
             to_node: Matrix::identity(),
-            paint: Paint::Tiling {
-                cell: a,
-                to_node: Matrix::identity(),
-                bbox: Rect::new(0.0, 0.0, 10.0, 10.0),
-                x_step: 10.0,
-                y_step: 10.0,
-            },
-            state,
+            bbox: Rect::new(0.0, 0.0, 10.0, 10.0),
+            x_step: 10.0,
+            y_step: 10.0,
         });
+        let paint = scene.add_paint(Paint::Tiling(tiling));
+        let run = scene.add_run(GlyphRun {
+            to_node: Matrix::identity(),
+            paint,
+            glyphs: 0..0,
+        });
+        scene.nodes[a.index()].ops.push(Op::Glyphs { run, state });
         assert!(scene.validate().is_err());
 
         let mut scene = Scene::new();
@@ -919,7 +1038,7 @@ mod tests {
         });
         scene.nodes[a.index()].ops.push(Op::Shade {
             shading: ShadingId(0),
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state: StateId(1),
         });
         assert!(scene.validate().is_err());
@@ -930,14 +1049,107 @@ mod tests {
         });
         scene.nodes[mask_node.index()].ops.push(Op::Shade {
             shading: ShadingId(0),
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state: base,
         });
         scene.nodes[a.index()].ops.push(Op::Child {
             node: mask_node,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state: base,
         });
         assert!(scene.validate().is_ok());
+    }
+
+    #[test]
+    fn compact_type_sizes() {
+        assert!(std::mem::size_of::<Op>() <= 24);
+        assert_eq!(std::mem::size_of::<RunGlyph>(), 8);
+        assert_eq!(std::mem::size_of::<GlyphRun>(), 64);
+        assert_eq!(std::mem::size_of::<Paint>(), 16);
+    }
+
+    fn scene_with_glyph_run() -> Scene {
+        let mut scene = Scene::new();
+        let state = scene.add_state(State::default());
+        let paint = scene.add_paint(Paint::Rgb([0.0, 0.0, 0.0]));
+        scene.glyphs.push(RunGlyph {
+            glyph: GlyphId(0),
+            x: 0.0,
+        });
+        let run = scene.add_run(GlyphRun {
+            to_node: Matrix::identity(),
+            paint,
+            glyphs: 0..1,
+        });
+        let root = scene.root;
+        scene.nodes[root.index()]
+            .ops
+            .push(Op::Glyphs { run, state });
+        scene
+    }
+
+    #[test]
+    fn validates_new_tables_and_ranges() {
+        assert!(scene_with_glyph_run().validate().is_ok());
+
+        let mut missing_matrix = scene_with_fill();
+        let Op::Fill { to_node, .. } = &mut missing_matrix.nodes[0].ops[0] else {
+            panic!();
+        };
+        *to_node = MatrixId(9);
+        assert!(missing_matrix.validate().is_err());
+
+        let mut missing_paint = scene_with_fill();
+        let Op::Fill { paint, .. } = &mut missing_paint.nodes[0].ops[0] else {
+            panic!();
+        };
+        *paint = PaintId(9);
+        assert!(missing_paint.validate().is_err());
+
+        let mut missing_identity = scene_with_fill();
+        missing_identity.matrices[0] = Matrix::scale(2.0, 2.0);
+        assert!(missing_identity.validate().is_err());
+
+        let mut missing_tiling = scene_with_fill();
+        let bad_paint = missing_tiling.add_paint(Paint::Tiling(TilingId(4)));
+        let Op::Fill { paint, .. } = &mut missing_tiling.nodes[0].ops[0] else {
+            panic!();
+        };
+        *paint = bad_paint;
+        assert!(missing_tiling.validate().is_err());
+
+        let mut missing_cell = scene_with_fill();
+        let tiling = missing_cell.add_tiling(Tiling {
+            cell: NodeId(9),
+            to_node: Matrix::identity(),
+            bbox: Rect::new(0.0, 0.0, 1.0, 1.0),
+            x_step: 1.0,
+            y_step: 1.0,
+        });
+        let bad_paint = missing_cell.add_paint(Paint::Tiling(tiling));
+        let Op::Fill { paint, .. } = &mut missing_cell.nodes[0].ops[0] else {
+            panic!();
+        };
+        *paint = bad_paint;
+        assert!(missing_cell.validate().is_err());
+
+        let mut bad_range = scene_with_glyph_run();
+        bad_range.glyphs.clear();
+        assert!(bad_range.validate().is_err());
+
+        let mut reversed_range = scene_with_glyph_run();
+        reversed_range.runs[0].glyphs = std::ops::Range { start: 1, end: 0 };
+        assert!(reversed_range.validate().is_err());
+
+        let mut missing_run = scene_with_glyph_run();
+        let Op::Glyphs { run, .. } = &mut missing_run.nodes[0].ops[0] else {
+            panic!();
+        };
+        *run = RunId(9);
+        assert!(missing_run.validate().is_err());
+
+        let mut missing_run_paint = scene_with_glyph_run();
+        missing_run_paint.runs[0].paint = PaintId(9);
+        assert!(missing_run_paint.validate().is_err());
     }
 }

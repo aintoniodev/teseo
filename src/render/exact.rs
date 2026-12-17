@@ -11,8 +11,8 @@ use crate::image::Image;
 use crate::pool;
 use crate::render::Options;
 use crate::scene::{
-    Blend, ClipId, FillRule, GlyphId, ImageData, ImageId, Node, NodeId, Op, Paint, PathId, Scene,
-    ShadingId, StateId, StrokeId,
+    Blend, ClipId, FillRule, GlyphId, ImageData, ImageId, Node, NodeId, Op, Paint, PaintId, PathId,
+    RunId, Scene, ShadingId, StateId, StrokeId,
 };
 use crate::shading::{MeshVertex, ShadingKind};
 use crate::view::View;
@@ -315,23 +315,30 @@ struct PaintSpec {
     tiling: Option<(NodeId, Matrix, Rect, f64, f64)>,
 }
 
-fn paint_spec(paint: &Paint) -> PaintSpec {
-    match paint {
+fn paint_spec(scene: &Scene, paint: PaintId) -> PaintSpec {
+    match &scene.paints[paint.index()] {
         Paint::Rgb(rgb) => PaintSpec {
             rgb: Some(*rgb),
             tiling: None,
         },
-        Paint::Tiling {
-            cell,
-            to_node,
-            bbox,
-            x_step,
-            y_step,
-        } => PaintSpec {
-            rgb: None,
-            tiling: Some((*cell, *to_node, *bbox, *x_step, *y_step)),
-        },
+        Paint::Tiling(tiling) => {
+            let tiling = &scene.tilings[tiling.index()];
+            PaintSpec {
+                rgb: None,
+                tiling: Some((
+                    tiling.cell,
+                    tiling.to_node,
+                    tiling.bbox,
+                    tiling.x_step,
+                    tiling.y_step,
+                )),
+            }
+        }
     }
+}
+
+fn glyph_matrix(run_to_node: &Matrix, x: f32) -> Matrix {
+    Matrix::translate(f64::from(x), 0.0).then(*run_to_node)
 }
 
 #[derive(Clone, Copy)]
@@ -360,10 +367,8 @@ enum OpSpec {
         to_node: Matrix,
         state: StateId,
     },
-    Glyph {
-        glyph: GlyphId,
-        to_node: Matrix,
-        paint: PaintSpec,
+    Glyphs {
+        run: RunId,
         state: StateId,
     },
     Child {
@@ -373,8 +378,8 @@ enum OpSpec {
     },
 }
 
-fn op_spec(op: &Op) -> OpSpec {
-    match op {
+fn op_spec(scene: &Scene, op: &Op) -> OpSpec {
+    match *op {
         Op::Fill {
             path,
             to_node,
@@ -382,11 +387,11 @@ fn op_spec(op: &Op) -> OpSpec {
             paint,
             state,
         } => OpSpec::Fill {
-            path: *path,
-            to_node: *to_node,
-            rule: *rule,
-            paint: paint_spec(paint),
-            state: *state,
+            path,
+            to_node: scene.matrices[to_node.index()],
+            rule,
+            paint: paint_spec(scene, paint),
+            state,
         },
         Op::Stroke {
             path,
@@ -395,49 +400,39 @@ fn op_spec(op: &Op) -> OpSpec {
             paint,
             state,
         } => OpSpec::Stroke {
-            path: *path,
-            to_node: *to_node,
-            style: *style,
-            paint: paint_spec(paint),
-            state: *state,
+            path,
+            to_node: scene.matrices[to_node.index()],
+            style,
+            paint: paint_spec(scene, paint),
+            state,
         },
         Op::Shade {
             shading,
             to_node,
             state,
         } => OpSpec::Shade {
-            shading: *shading,
-            to_node: *to_node,
-            state: *state,
+            shading,
+            to_node: scene.matrices[to_node.index()],
+            state,
         },
         Op::Image {
             image,
             to_node,
             state,
         } => OpSpec::Image {
-            image: *image,
-            to_node: *to_node,
-            state: *state,
-        },
-        Op::Glyph {
-            glyph,
-            to_node,
-            paint,
+            image,
+            to_node: scene.matrices[to_node.index()],
             state,
-        } => OpSpec::Glyph {
-            glyph: *glyph,
-            to_node: *to_node,
-            paint: paint_spec(paint),
-            state: *state,
         },
+        Op::Glyphs { run, state } => OpSpec::Glyphs { run, state },
         Op::Child {
             node,
             to_node,
             state,
         } => OpSpec::Child {
-            node: *node,
-            to_node: *to_node,
-            state: *state,
+            node,
+            to_node: scene.matrices[to_node.index()],
+            state,
         },
     }
 }
@@ -512,13 +507,20 @@ fn prepare(scene: &Scene) -> Result<Prepared, Error> {
     let mut glyphs: HashMap<GlyphId, PreparedGlyph> = HashMap::new();
     for node in &scene.nodes {
         for op in &node.ops {
-            if let Op::Glyph { glyph, .. } = op
-                && !glyphs.contains_key(glyph)
-            {
-                let path = font::outline(*glyph)?;
-                let bbox = path.bbox();
-                let shape = FillShape::new(path.segments())?;
-                glyphs.insert(*glyph, PreparedGlyph { shape, bbox });
+            if let Op::Glyphs { run, .. } = op {
+                let run = &scene.runs[run.index()];
+                let start = run.glyphs.start as usize;
+                let end = run.glyphs.end as usize;
+                for item in &scene.glyphs[start..end] {
+                    let glyph = item.glyph;
+                    if glyphs.contains_key(&glyph) {
+                        continue;
+                    }
+                    let path = font::outline(glyph)?;
+                    let bbox = path.bbox();
+                    let shape = FillShape::new(path.segments())?;
+                    glyphs.insert(glyph, PreparedGlyph { shape, bbox });
+                }
             }
         }
     }
@@ -610,6 +612,7 @@ fn op_bbox(scene: &Scene, prepared: &Prepared, op: &Op) -> Result<Option<Rect>, 
                 .paths
                 .get(*path)
                 .ok_or_else(|| Error::Invalid("trazado inexistente".into()))?;
+            let to_node = &scene.matrices[to_node.index()];
             Ok(data.bbox().map(|r| r.transform_bbox(to_node)))
         }
         Op::Stroke {
@@ -625,6 +628,7 @@ fn op_bbox(scene: &Scene, prepared: &Prepared, op: &Op) -> Result<Option<Rect>, 
             let Some(rect) = data.bbox() else {
                 return Ok(None);
             };
+            let to_node = &scene.matrices[to_node.index()];
             let stroke = scene
                 .strokes
                 .get(style.index())
@@ -641,6 +645,7 @@ fn op_bbox(scene: &Scene, prepared: &Prepared, op: &Op) -> Result<Option<Rect>, 
         Op::Shade {
             shading, to_node, ..
         } => {
+            let to_node = &scene.matrices[to_node.index()];
             let shade = scene
                 .shadings
                 .get(shading.index())
@@ -656,20 +661,36 @@ fn op_bbox(scene: &Scene, prepared: &Prepared, op: &Op) -> Result<Option<Rect>, 
         }
         Op::Image { to_node, .. } => {
             let unit = Rect::new(0.0, 0.0, 1.0, 1.0);
+            let to_node = &scene.matrices[to_node.index()];
             Ok(Some(unit.transform_bbox(to_node)))
         }
-        Op::Glyph { glyph, to_node, .. } => {
-            let info = prepared
-                .glyphs
-                .get(glyph)
-                .ok_or_else(|| Error::Invalid("glifo no preparado".into()))?;
-            Ok(info.bbox.map(|r| r.transform_bbox(to_node)))
+        Op::Glyphs { run, .. } => {
+            let run = &scene.runs[run.index()];
+            let start = run.glyphs.start as usize;
+            let end = run.glyphs.end as usize;
+            let mut bbox: Option<Rect> = None;
+            for item in &scene.glyphs[start..end] {
+                let info = prepared
+                    .glyphs
+                    .get(&item.glyph)
+                    .ok_or_else(|| Error::Invalid("glifo no preparado".into()))?;
+                if let Some(rect) = info.bbox {
+                    let matrix = glyph_matrix(&run.to_node, item.x);
+                    let transformed = rect.transform_bbox(&matrix);
+                    bbox = Some(match bbox {
+                        Some(current) => current.union(&transformed),
+                        None => transformed,
+                    });
+                }
+            }
+            Ok(bbox)
         }
         Op::Child { node, to_node, .. } => {
             let child = scene
                 .nodes
                 .get(node.index())
                 .ok_or_else(|| Error::Invalid("nodo hijo inexistente".into()))?;
+            let to_node = &scene.matrices[to_node.index()];
             Ok(child.bbox.map(|r| r.transform_bbox(to_node)))
         }
     }
@@ -925,69 +946,97 @@ impl<'a> Renderer<'a> {
         run: &Run<'_>,
         remaining: &mut usize,
     ) -> Result<bool, Error> {
-        let spec = op_spec(&self.scene.nodes[node_id.index()].ops[op_index]);
-        let state_id = match spec {
-            OpSpec::Fill { state, .. }
-            | OpSpec::Stroke { state, .. }
-            | OpSpec::Glyph { state, .. } => state,
-            _ => return Ok(false),
-        };
-        let covered = self.fill_shape_cover(depth, spec, run)?;
-        if !covered {
-            return Ok(false);
-        }
-        let clip = self.state_info(state_id)?.clip;
-        self.ensure_clip(depth, clip, run)?;
-        let mut all_done = false;
-        {
-            let frame = &mut self.worker.frames[depth];
-            let Frame {
-                cover,
-                clip,
-                work,
-                start_op,
-                ..
-            } = frame;
-            work.clear();
-            intersect_ranges(cover, clip, work);
-            for r in work.iter() {
-                for idx in r.clone() {
-                    if start_op[idx] == usize::MAX {
-                        start_op[idx] = op_index;
-                        *remaining = remaining.saturating_sub(1);
+        let spec = op_spec(self.scene, &self.scene.nodes[node_id.index()].ops[op_index]);
+        match spec {
+            OpSpec::Fill { state, .. } | OpSpec::Stroke { state, .. } => {
+                let covered = self.fill_shape_cover(depth, spec, run)?;
+                if !covered {
+                    return Ok(false);
+                }
+                let clip = self.state_info(state)?.clip;
+                self.ensure_clip(depth, clip, run)?;
+                Ok(self.mark_covered(depth, op_index, remaining))
+            }
+            OpSpec::Glyphs { run: run_id, state } => {
+                let (run_to_node, start, end) = {
+                    let glyph_run = &self.scene.runs[run_id.index()];
+                    (
+                        glyph_run.to_node,
+                        glyph_run.glyphs.start as usize,
+                        glyph_run.glyphs.end as usize,
+                    )
+                };
+                let clip = self.state_info(state)?.clip;
+                for gi in start..end {
+                    let item = self.scene.glyphs[gi];
+                    let matrix = glyph_matrix(&run_to_node, item.x);
+                    if !self.glyph_cover(depth, item.glyph, &matrix, run)? {
+                        continue;
+                    }
+                    self.ensure_clip(depth, clip, run)?;
+                    if self.mark_covered(depth, op_index, remaining) {
+                        return Ok(true);
                     }
                 }
+                Ok(false)
             }
-            if *remaining == 0 {
-                all_done = true;
+            _ => Ok(false),
+        }
+    }
+
+    fn mark_covered(&mut self, depth: usize, op_index: usize, remaining: &mut usize) -> bool {
+        let frame = &mut self.worker.frames[depth];
+        let Frame {
+            cover,
+            clip,
+            work,
+            start_op,
+            ..
+        } = frame;
+        work.clear();
+        intersect_ranges(cover, clip, work);
+        for r in work.iter() {
+            for idx in r.clone() {
+                if start_op[idx] == usize::MAX {
+                    start_op[idx] = op_index;
+                    *remaining = remaining.saturating_sub(1);
+                }
             }
         }
-        Ok(all_done)
+        *remaining == 0
     }
 
     fn op_is_opaque(&self, node_id: NodeId, op_index: usize) -> bool {
         let op = &self.scene.nodes[node_id.index()].ops[op_index];
         match op {
-            Op::Fill {
-                paint: Paint::Rgb(_),
-                state,
-                ..
-            }
-            | Op::Glyph {
-                paint: Paint::Rgb(_),
-                state,
-                ..
-            } => {
+            Op::Fill { paint, state, .. } => {
+                if !matches!(self.scene.paints.get(paint.index()), Some(Paint::Rgb(_))) {
+                    return false;
+                }
                 let Some(st) = self.scene.states.get(state.index()) else {
                     return false;
                 };
                 st.blend == Blend::Normal && st.fill_alpha == 1.0 && st.soft_mask.is_none()
             }
-            Op::Stroke {
-                paint: Paint::Rgb(_),
-                state,
-                ..
-            } => {
+            Op::Glyphs { run, state } => {
+                let Some(run) = self.scene.runs.get(run.index()) else {
+                    return false;
+                };
+                if !matches!(
+                    self.scene.paints.get(run.paint.index()),
+                    Some(Paint::Rgb(_))
+                ) {
+                    return false;
+                }
+                let Some(st) = self.scene.states.get(state.index()) else {
+                    return false;
+                };
+                st.blend == Blend::Normal && st.fill_alpha == 1.0 && st.soft_mask.is_none()
+            }
+            Op::Stroke { paint, state, .. } => {
+                if !matches!(self.scene.paints.get(paint.index()), Some(Paint::Rgb(_))) {
+                    return false;
+                }
                 let Some(st) = self.scene.states.get(state.index()) else {
                     return false;
                 };
@@ -1016,7 +1065,6 @@ impl<'a> Renderer<'a> {
                 style,
                 ..
             } => self.stroke_cover(depth, path, style, &to_node, run),
-            OpSpec::Glyph { glyph, to_node, .. } => self.glyph_cover(depth, glyph, &to_node, run),
             _ => Ok(false),
         }
     }
@@ -1211,7 +1259,10 @@ impl<'a> Renderer<'a> {
     }
 
     fn eval_op(&mut self, ctx: OpCtx<'_, '_>, node_id: NodeId) -> Result<(), Error> {
-        let spec = op_spec(&self.scene.nodes[node_id.index()].ops[ctx.op_index]);
+        let spec = op_spec(
+            self.scene,
+            &self.scene.nodes[node_id.index()].ops[ctx.op_index],
+        );
         self.eval_op_in_node(ctx, spec)
     }
 
@@ -1237,12 +1288,7 @@ impl<'a> Renderer<'a> {
                 paint,
                 state,
             ),
-            OpSpec::Glyph {
-                glyph,
-                to_node,
-                paint,
-                state,
-            } => self.eval_shape(ctx, ShapeKind::Glyph(glyph), to_node, paint, state),
+            OpSpec::Glyphs { run, state } => self.eval_glyphs(ctx, run, state),
             OpSpec::Shade {
                 shading,
                 to_node,
@@ -1259,6 +1305,89 @@ impl<'a> Renderer<'a> {
                 state,
             } => self.eval_child(ctx, node, to_node, state),
         }
+    }
+
+    fn eval_glyphs(
+        &mut self,
+        ctx: OpCtx<'_, '_>,
+        run_id: RunId,
+        state_id: StateId,
+    ) -> Result<(), Error> {
+        let state = self.state_info(state_id)?;
+        if ctx.in_cell && state.blend != Blend::Normal {
+            return Err(Error::Unsupported(
+                "mezcla dentro de celda de patrón".into(),
+            ));
+        }
+        let (run_to_node, paint_id, start, end) = {
+            let glyph_run = &self.scene.runs[run_id.index()];
+            (
+                glyph_run.to_node,
+                glyph_run.paint,
+                glyph_run.glyphs.start as usize,
+                glyph_run.glyphs.end as usize,
+            )
+        };
+        if start >= end {
+            return Ok(());
+        }
+        let paint = paint_spec(self.scene, paint_id);
+        let base_alpha = state.alpha_for(false);
+        if let Some((_, paint_to_node, _, _, _)) = paint.tiling
+            && paint_to_node.invert().is_none()
+        {
+            return Ok(());
+        }
+        let has_mask = state.mask.is_some();
+        let mut mask_ready = false;
+        for gi in start..end {
+            let item = self.scene.glyphs[gi];
+            let matrix = glyph_matrix(&run_to_node, item.x);
+            if !self.glyph_cover(ctx.depth, item.glyph, &matrix, ctx.run)? {
+                continue;
+            }
+            self.ensure_clip(ctx.depth, state.clip, ctx.run)?;
+            if self.worker.frames[ctx.depth].clip.is_empty() {
+                continue;
+            }
+            if base_alpha <= 0.0 {
+                return Ok(());
+            }
+            if has_mask
+                && !mask_ready
+                && let Some(mask) = state.mask
+            {
+                self.compute_mask_values(ctx.depth, ctx.canvas_depth, mask, ctx.run, ctx.in_cell)?;
+                mask_ready = true;
+            }
+            if let Some(rgb) = paint.rgb {
+                self.paint_solid(
+                    ctx.depth,
+                    ctx.canvas_depth,
+                    ctx.offset,
+                    ctx.op_index,
+                    SolidPaint {
+                        color: rgb,
+                        alpha: base_alpha,
+                        blend: state.blend,
+                        has_mask,
+                    },
+                );
+            } else if let Some((cell, paint_to_node, bbox, x_step, y_step)) = paint.tiling {
+                let tiling = TilingPaint {
+                    cell,
+                    to_node: paint_to_node,
+                    bbox,
+                    x_step,
+                    y_step,
+                    alpha: base_alpha,
+                    blend: state.blend,
+                    has_mask,
+                };
+                self.paint_tiling(ctx, &tiling)?;
+            }
+        }
+        Ok(())
     }
 
     fn eval_shape(
@@ -1284,7 +1413,6 @@ impl<'a> Renderer<'a> {
             ShapeKind::Stroke { path, style } => {
                 self.stroke_cover(ctx.depth, path, style, &to_node, ctx.run)?
             }
-            ShapeKind::Glyph(glyph) => self.glyph_cover(ctx.depth, glyph, &to_node, ctx.run)?,
         };
         if !covered {
             return Ok(());
@@ -2084,7 +2212,6 @@ struct OpCtx<'r, 't> {
 enum ShapeKind {
     Fill { path: PathId, rule: FillRule },
     Stroke { path: PathId, style: StrokeId },
-    Glyph(GlyphId),
 }
 
 struct SolidPaint {
@@ -2235,7 +2362,8 @@ mod tests {
     use crate::image::Image;
     use crate::render::Mode;
     use crate::scene::{
-        Clip, FillRule, Group, Node, Op, Paint, PathBuilder, PathId, SoftMask, State, StrokeStyle,
+        Clip, FillRule, GlyphRun, Group, MatrixId, Node, Op, Paint, PathBuilder, PathId, RunGlyph,
+        SoftMask, State, StrokeStyle, Tiling,
     };
     use crate::shading::{MeshVertex, Shading, ShadingKind};
     use crate::view::View;
@@ -2279,6 +2407,8 @@ mod tests {
         state: StateId,
     ) {
         let index = node.index();
+        let to_node = scene.add_matrix(to_node);
+        let paint = scene.add_paint(paint);
         scene.nodes[index].ops.push(Op::Fill {
             path,
             to_node,
@@ -2590,6 +2720,8 @@ mod tests {
                 bg,
             );
             if with_group {
+                let red_paint = scene.add_paint(Paint::Rgb(red));
+                let green_paint = scene.add_paint(Paint::Rgb(green));
                 let child = scene.add_node(Node {
                     group: Some(Group {
                         isolated: false,
@@ -2599,16 +2731,16 @@ mod tests {
                     ops: vec![
                         Op::Fill {
                             path: p1,
-                            to_node: Matrix::identity(),
+                            to_node: MatrixId(0),
                             rule: FillRule::NonZero,
-                            paint: Paint::Rgb(red),
+                            paint: red_paint,
                             state: normal,
                         },
                         Op::Fill {
                             path: p2,
-                            to_node: Matrix::identity(),
+                            to_node: MatrixId(0),
                             rule: FillRule::NonZero,
-                            paint: Paint::Rgb(green),
+                            paint: green_paint,
                             state: multiply,
                         },
                     ],
@@ -2616,7 +2748,7 @@ mod tests {
                 let state = scene.add_state(State::default());
                 scene.nodes[root.index()].ops.push(Op::Child {
                     node: child,
-                    to_node: Matrix::identity(),
+                    to_node: MatrixId(0),
                     state,
                 });
             } else {
@@ -2658,6 +2790,7 @@ mod tests {
                 blend: Blend::Multiply,
                 ..State::default()
             });
+            let source_paint = scene.add_paint(Paint::Rgb(source));
             let child = scene.add_node(Node {
                 group: Some(Group {
                     isolated,
@@ -2666,9 +2799,9 @@ mod tests {
                 bbox: None,
                 ops: vec![Op::Fill {
                     path: full,
-                    to_node: Matrix::identity(),
+                    to_node: MatrixId(0),
                     rule: FillRule::NonZero,
-                    paint: Paint::Rgb(source),
+                    paint: source_paint,
                     state: multiply,
                 }],
             });
@@ -2685,7 +2818,7 @@ mod tests {
             );
             scene.nodes[root.index()].ops.push(Op::Child {
                 node: child,
-                to_node: Matrix::identity(),
+                to_node: MatrixId(0),
                 state,
             });
             render_identity(&scene, 1, 1, 1, 0)
@@ -2706,14 +2839,15 @@ mod tests {
             let mut scene = Scene::new();
             let full = rect_path(&mut scene, Rect::new(0.0, 0.0, 1.0, 1.0));
             let mask_state = scene.add_state(State::default());
+            let mask_paint = scene.add_paint(Paint::Rgb(mask_color));
             let mask_node = scene.add_node(Node {
                 group: None,
                 bbox: None,
                 ops: vec![Op::Fill {
                     path: full,
-                    to_node: Matrix::identity(),
+                    to_node: MatrixId(0),
                     rule: FillRule::NonZero,
-                    paint: Paint::Rgb(mask_color),
+                    paint: mask_paint,
                     state: mask_state,
                 }],
             });
@@ -2856,32 +2990,34 @@ mod tests {
             fill_alpha: cell_alpha,
             ..State::default()
         });
+        let cell_paint = scene.add_paint(Paint::Rgb([1.0, 0.0, 0.0]));
         let cell = scene.add_node(Node {
             group: None,
             bbox: None,
             ops: vec![Op::Fill {
                 path: cell_path,
-                to_node: Matrix::identity(),
+                to_node: MatrixId(0),
                 rule: FillRule::NonZero,
-                paint: Paint::Rgb([1.0, 0.0, 0.0]),
+                paint: cell_paint,
                 state: cell_state,
             }],
         });
         let state = scene.add_state(State::default());
         let root = scene.root;
+        let tiling = scene.add_tiling(Tiling {
+            cell,
+            to_node,
+            bbox,
+            x_step,
+            y_step,
+        });
         push_fill(
             &mut scene,
             root,
             page_path,
             Matrix::identity(),
             FillRule::NonZero,
-            Paint::Tiling {
-                cell,
-                to_node,
-                bbox,
-                x_step,
-                y_step,
-            },
+            Paint::Tiling(tiling),
             state,
         );
         scene
@@ -3020,7 +3156,7 @@ mod tests {
         let cover_path = rect_path(&mut zoomed, Rect::new(0.0, 0.0, 1.0, 1.0));
         let state = zoomed.add_state(State::default());
         let bbox = Rect::new(0.0, 0.0, 1.0, 1.0);
-        let red = Paint::Rgb([1.0, 0.0, 0.0]);
+        let red = zoomed.add_paint(Paint::Rgb([1.0, 0.0, 0.0]));
         let mut cells = Vec::new();
         for _ in 0..20 {
             cells.push(zoomed.add_node(Node::default()));
@@ -3030,40 +3166,44 @@ mod tests {
             if i == 19 {
                 zoomed.nodes[node].ops.push(Op::Fill {
                     path: cell_path,
-                    to_node: Matrix::identity(),
+                    to_node: MatrixId(0),
                     rule: FillRule::NonZero,
-                    paint: red.clone(),
+                    paint: red,
                     state,
                 });
             } else {
                 let next = cells[i + 1];
+                let tiling = zoomed.add_tiling(Tiling {
+                    cell: next,
+                    to_node: Matrix::scale(0.1, 0.1),
+                    bbox,
+                    x_step: 2.0,
+                    y_step: 2.0,
+                });
+                let paint = zoomed.add_paint(Paint::Tiling(tiling));
                 zoomed.nodes[node].ops.push(Op::Fill {
                     path: cover_path,
-                    to_node: Matrix::identity(),
+                    to_node: MatrixId(0),
                     rule: FillRule::NonZero,
-                    paint: Paint::Tiling {
-                        cell: next,
-                        to_node: Matrix::scale(0.1, 0.1),
-                        bbox,
-                        x_step: 2.0,
-                        y_step: 2.0,
-                    },
+                    paint,
                     state,
                 });
             }
         }
         let root = zoomed.root.index();
+        let tiling = zoomed.add_tiling(Tiling {
+            cell: cells[0],
+            to_node: Matrix::scale(0.1, 0.1),
+            bbox,
+            x_step: 2.0,
+            y_step: 2.0,
+        });
+        let paint = zoomed.add_paint(Paint::Tiling(tiling));
         zoomed.nodes[root].ops.push(Op::Fill {
             path: cover_path,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             rule: FillRule::NonZero,
-            paint: Paint::Tiling {
-                cell: cells[0],
-                to_node: Matrix::scale(0.1, 0.1),
-                bbox,
-                x_step: 2.0,
-                y_step: 2.0,
-            },
+            paint,
             state,
         });
         let zoom_view = View {
@@ -3116,11 +3256,12 @@ mod tests {
             ..State::default()
         });
         let root = scene.root;
+        let red = scene.add_paint(Paint::Rgb([1.0, 0.0, 0.0]));
         scene.nodes[root.index()].ops.push(Op::Stroke {
             path: stroke_path,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             style,
-            paint: Paint::Rgb([1.0, 0.0, 0.0]),
+            paint: red,
             state: plain,
         });
         push_fill(
@@ -3341,7 +3482,7 @@ mod tests {
                 let node = nodes[i].index();
                 scene.nodes[node].ops.push(Op::Child {
                     node: nodes[i + 1],
-                    to_node: Matrix::identity(),
+                    to_node: MatrixId(0),
                     state,
                 });
             }
@@ -3349,7 +3490,7 @@ mod tests {
         let root = scene.root.index();
         scene.nodes[root].ops.push(Op::Child {
             node: nodes[0],
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state,
         });
         let err = render(&scene, &identity_view(1, 1), &exact_options(1, 0)).unwrap_err();
@@ -3366,14 +3507,15 @@ mod tests {
             isolated: false,
             knockout: false,
         };
+        let red = scene.add_paint(Paint::Rgb([1.0, 0.0, 0.0]));
         let mut previous = scene.add_node(Node {
             group: Some(group),
             bbox: None,
             ops: vec![Op::Fill {
                 path: rect,
-                to_node: Matrix::identity(),
+                to_node: MatrixId(0),
                 rule: FillRule::NonZero,
-                paint: Paint::Rgb([1.0, 0.0, 0.0]),
+                paint: red,
                 state,
             }],
         });
@@ -3383,7 +3525,7 @@ mod tests {
                 bbox: None,
                 ops: vec![Op::Child {
                     node: previous,
-                    to_node: Matrix::identity(),
+                    to_node: MatrixId(0),
                     state,
                 }],
             });
@@ -3391,7 +3533,7 @@ mod tests {
         let root = scene.root;
         scene.nodes[root.index()].ops.push(Op::Child {
             node: previous,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state,
         });
         let image = render_identity(&scene, 4, 4, 1, 0);
@@ -3406,52 +3548,56 @@ mod tests {
         let cell_cover = rect_path(&mut scene, Rect::new(0.0, 0.0, 1.0, 1.0));
         let state = scene.add_state(State::default());
         let bbox = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let red = scene.add_paint(Paint::Rgb([1.0, 0.0, 0.0]));
         let mut cell = scene.add_node(Node {
             group: None,
             bbox: None,
             ops: vec![Op::Fill {
                 path: cell_cover,
-                to_node: Matrix::identity(),
+                to_node: MatrixId(0),
                 rule: FillRule::NonZero,
-                paint: Paint::Rgb([1.0, 0.0, 0.0]),
+                paint: red,
                 state,
             }],
         });
         for _ in 1..300 {
             let next = cell;
+            let tiling = scene.add_tiling(Tiling {
+                cell: next,
+                to_node: Matrix::identity(),
+                bbox,
+                x_step: 1.0,
+                y_step: 1.0,
+            });
+            let paint = scene.add_paint(Paint::Tiling(tiling));
             cell = scene.add_node(Node {
                 group: None,
                 bbox: None,
                 ops: vec![Op::Fill {
                     path: cell_cover,
-                    to_node: Matrix::identity(),
+                    to_node: MatrixId(0),
                     rule: FillRule::NonZero,
-                    paint: Paint::Tiling {
-                        cell: next,
-                        to_node: Matrix::identity(),
-                        bbox,
-                        x_step: 1.0,
-                        y_step: 1.0,
-                    },
+                    paint,
                     state,
                 }],
             });
         }
         let first = cell;
         let root = scene.root;
+        let tiling = scene.add_tiling(Tiling {
+            cell: first,
+            to_node: Matrix::identity(),
+            bbox,
+            x_step: 1.0,
+            y_step: 1.0,
+        });
         push_fill(
             &mut scene,
             root,
             page,
             Matrix::identity(),
             FillRule::NonZero,
-            Paint::Tiling {
-                cell: first,
-                to_node: Matrix::identity(),
-                bbox,
-                x_step: 1.0,
-                y_step: 1.0,
-            },
+            Paint::Tiling(tiling),
             state,
         );
         let image = render_identity(&scene, 4, 4, 1, 0);
@@ -3506,11 +3652,12 @@ mod tests {
             ..State::default()
         });
         let root = scene.root;
+        let paint = scene.add_paint(Paint::Rgb([1.0, 0.0, 0.0]));
         scene.nodes[root.index()].ops.push(Op::Stroke {
             path,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             style,
-            paint: Paint::Rgb([1.0, 0.0, 0.0]),
+            paint,
             state,
         });
         let image = render_identity(&scene, 1, 1, 1, 0);
@@ -3557,7 +3704,7 @@ mod tests {
         let root = scene.root;
         scene.nodes[root.index()].ops.push(Op::Shade {
             shading,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state,
         });
         let _ = path;
@@ -3595,7 +3742,7 @@ mod tests {
         let root = scene.root;
         scene.nodes[root.index()].ops.push(Op::Shade {
             shading,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state,
         });
         let image = render_identity(&scene, 4, 4, 1, 0);
@@ -3645,7 +3792,7 @@ mod tests {
         let root = singular.root;
         singular.nodes[root.index()].ops.push(Op::Shade {
             shading,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state,
         });
         let image = render_identity(&singular, 4, 4, 1, 0);
@@ -3678,7 +3825,7 @@ mod tests {
         let root = scene.root;
         scene.nodes[root.index()].ops.push(Op::Shade {
             shading,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state,
         });
         let image = render_identity(&scene, 2, 2, 1, 0);
@@ -3701,9 +3848,10 @@ mod tests {
         });
         let state = scene.add_state(State::default());
         let root = scene.root;
+        let to_node = scene.add_matrix(Matrix::scale(2.0, 2.0));
         scene.nodes[root.index()].ops.push(Op::Image {
             image: image_id,
-            to_node: Matrix::scale(2.0, 2.0),
+            to_node,
             state,
         });
         let image = render_identity(&scene, 2, 2, 1, 0);
@@ -3727,7 +3875,7 @@ mod tests {
         let root = flate.root;
         flate.nodes[root.index()].ops.push(Op::Image {
             image: image_id,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state,
         });
         let err = render(&flate, &identity_view(1, 1), &exact_options(1, 0)).unwrap_err();
@@ -3752,7 +3900,7 @@ mod tests {
         let root = scene.root;
         scene.nodes[root.index()].ops.push(Op::Image {
             image: image_id,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state,
         });
         let page = PageInfo {
@@ -3781,6 +3929,7 @@ mod tests {
             fill_alpha: 0.5,
             ..State::default()
         });
+        let inner_paint = scene.add_paint(Paint::Rgb([0.2, 0.8, 0.4]));
         let child = scene.add_node(Node {
             group: Some(Group {
                 isolated: false,
@@ -3789,9 +3938,9 @@ mod tests {
             bbox: None,
             ops: vec![Op::Fill {
                 path: full,
-                to_node: Matrix::identity(),
+                to_node: MatrixId(0),
                 rule: FillRule::NonZero,
-                paint: Paint::Rgb([0.2, 0.8, 0.4]),
+                paint: inner_paint,
                 state: inner,
             }],
         });
@@ -3811,7 +3960,7 @@ mod tests {
         );
         scene.nodes[root.index()].ops.push(Op::Child {
             node: child,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state: outer,
         });
         let got = pixel(&render_identity(&scene, 1, 1, 1, 0), 0, 0);
@@ -3827,21 +3976,22 @@ mod tests {
             blend: Blend::Multiply,
             ..State::default()
         });
+        let red = scene.add_paint(Paint::Rgb([1.0, 0.0, 0.0]));
         let child = scene.add_node(Node {
             group: None,
             bbox: None,
             ops: vec![Op::Fill {
                 path: full,
-                to_node: Matrix::identity(),
+                to_node: MatrixId(0),
                 rule: FillRule::NonZero,
-                paint: Paint::Rgb([1.0, 0.0, 0.0]),
+                paint: red,
                 state: normal,
             }],
         });
         let root = scene.root;
         scene.nodes[root.index()].ops.push(Op::Child {
             node: child,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state,
         });
         let err = render(&scene, &identity_view(1, 1), &exact_options(1, 0)).unwrap_err();
@@ -3854,13 +4004,18 @@ mod tests {
         let glyph = crate::font::glyph_for_code(b'o');
         let to_node = Matrix::scale(80.0, -80.0).then(Matrix::translate(10.0, 50.0));
         let state = scene.add_state(State::default());
-        let root = scene.root;
-        scene.nodes[root.index()].ops.push(Op::Glyph {
-            glyph,
+        let paint = scene.add_paint(Paint::Rgb([1.0, 0.0, 0.0]));
+        let start = scene.glyphs.len() as u32;
+        scene.glyphs.push(RunGlyph { glyph, x: 0.0 });
+        let run = scene.add_run(GlyphRun {
             to_node,
-            paint: Paint::Rgb([1.0, 0.0, 0.0]),
-            state,
+            paint,
+            glyphs: start..start + 1,
         });
+        let root = scene.root;
+        scene.nodes[root.index()]
+            .ops
+            .push(Op::Glyphs { run, state });
         let image = render_identity(&scene, 80, 80, 1, 0);
         let red = image
             .rgb
@@ -3892,9 +4047,10 @@ mod tests {
         });
         let state = scene.add_state(State::default());
         let root = scene.root;
+        let to_node = scene.add_matrix(Matrix::scale(4.0, 4.0));
         scene.nodes[root.index()].ops.push(Op::Image {
             image: image_id,
-            to_node: Matrix::scale(4.0, 4.0),
+            to_node,
             state,
         });
         let err = render(&scene, &identity_view(4, 4), &exact_options(1, 0)).unwrap_err();
@@ -3907,31 +4063,33 @@ mod tests {
         let cover = rect_path(&mut scene, Rect::new(0.0, 0.0, 1.0, 1.0));
         let cell_shape = rect_path(&mut scene, Rect::new(0.5, 0.0, 2.0, 1.0));
         let state = scene.add_state(State::default());
+        let red = scene.add_paint(Paint::Rgb([1.0, 0.0, 0.0]));
         let cell = scene.add_node(Node {
             group: None,
             bbox: None,
             ops: vec![Op::Fill {
                 path: cell_shape,
-                to_node: Matrix::identity(),
+                to_node: MatrixId(0),
                 rule: FillRule::NonZero,
-                paint: Paint::Rgb([1.0, 0.0, 0.0]),
+                paint: red,
                 state,
             }],
         });
         let root = scene.root;
+        let tiling = scene.add_tiling(Tiling {
+            cell,
+            to_node: Matrix::identity(),
+            bbox: Rect::new(0.0, 0.0, 1.0, 1.0),
+            x_step: 1.0,
+            y_step: 1.0,
+        });
         push_fill(
             &mut scene,
             root,
             cover,
             Matrix::identity(),
             FillRule::NonZero,
-            Paint::Tiling {
-                cell,
-                to_node: Matrix::identity(),
-                bbox: Rect::new(0.0, 0.0, 1.0, 1.0),
-                x_step: 1.0,
-                y_step: 1.0,
-            },
+            Paint::Tiling(tiling),
             state,
         );
         let view = View {
@@ -3996,14 +4154,15 @@ mod tests {
         let page_path = rect_path(&mut scene, Rect::new(0.0, 0.0, 64.0, 64.0));
         let cell_path = rect_path(&mut scene, Rect::new(0.0, 0.0, 5e-7, 1e-6));
         let state = scene.add_state(State::default());
+        let black = scene.add_paint(Paint::Rgb([0.0, 0.0, 0.0]));
         let cell = scene.add_node(Node {
             group: None,
             bbox: None,
             ops: vec![Op::Fill {
                 path: cell_path,
-                to_node: Matrix::identity(),
+                to_node: MatrixId(0),
                 rule: FillRule::NonZero,
-                paint: Paint::Rgb([0.0, 0.0, 0.0]),
+                paint: black,
                 state,
             }],
         });
@@ -4012,19 +4171,20 @@ mod tests {
         let s = angle.sin();
         let to_node = Matrix::new(c, s, -s, c, 0.0, 0.0);
         let root = scene.root;
+        let tiling = scene.add_tiling(Tiling {
+            cell,
+            to_node,
+            bbox: Rect::new(0.0, 0.0, 1e-6, 1e-6),
+            x_step: 1e-6,
+            y_step: 1e-6,
+        });
         push_fill(
             &mut scene,
             root,
             page_path,
             Matrix::identity(),
             FillRule::NonZero,
-            Paint::Tiling {
-                cell,
-                to_node,
-                bbox: Rect::new(0.0, 0.0, 1e-6, 1e-6),
-                x_step: 1e-6,
-                y_step: 1e-6,
-            },
+            Paint::Tiling(tiling),
             state,
         );
         let view = identity_view(64, 64);
@@ -4060,6 +4220,7 @@ mod tests {
             fill_alpha: 0.8,
             ..State::default()
         });
+        let tint_paint = scene.add_paint(Paint::Rgb([0.8, 0.1, 0.1]));
         let mut previous = scene.add_node(Node {
             group: Some(Group {
                 isolated: true,
@@ -4068,9 +4229,9 @@ mod tests {
             bbox: Some(Rect::new(0.0, 0.0, 1.0, 1.0)),
             ops: vec![Op::Fill {
                 path: base_path,
-                to_node: Matrix::identity(),
+                to_node: MatrixId(0),
                 rule: FillRule::NonZero,
-                paint: Paint::Rgb([0.8, 0.1, 0.1]),
+                paint: tint_paint,
                 state: tint_state,
             }],
         });
@@ -4078,7 +4239,8 @@ mod tests {
         for level in 1..=11usize {
             let mut ops = Vec::new();
             for (i, &(tx, ty)) in positions.iter().enumerate() {
-                let to_node = Matrix::scale(0.5, 0.5).then(Matrix::translate(tx, ty));
+                let to_node =
+                    scene.add_matrix(Matrix::scale(0.5, 0.5).then(Matrix::translate(tx, ty)));
                 let state = if i % 3 == 0 {
                     multiply_state
                 } else {
@@ -4102,7 +4264,7 @@ mod tests {
         let root = scene.root.index();
         scene.nodes[root].ops.push(Op::Child {
             node: previous,
-            to_node: Matrix::identity(),
+            to_node: MatrixId(0),
             state: normal_state,
         });
         let view = View {
