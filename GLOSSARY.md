@@ -54,3 +54,10 @@ El dibujo de Teseo sin aceleraciones ni aproximaciones, tan lento como haga falt
 
 **Tolerancia** (`tolerance`):
 La diferencia máxima admitida entre un dibujo y su referencia.
+
+**Escena** (`scene`):
+La página ya entendida y todavía sin dibujar. Es lo que reciben los dos dibujantes.
+_Evita_: display list, árbol de dibujo
+
+**Nodo** (`node`):
+Un formulario, una celda de patrón o una máscara dentro de la escena. Se guarda una vez aunque se use muchas.
