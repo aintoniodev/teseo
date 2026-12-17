@@ -77,6 +77,11 @@ pub(crate) struct BitReader<'a> {
     /// Siguiente byte sin cargar en `bitbuf`.
     pos: usize,
     /// Bits pendientes; los válidos son los `bitcount` de menor peso.
+    ///
+    /// Invariante: todo bit por encima de `bitcount` vale cero
+    /// (`bitbuf >> bitcount == 0`). Así, recargar con `|=` y desplazar al
+    /// consumir nunca mezcla bits viejos con bits nuevos. Todas las funciones
+    /// que tocan `bitbuf` (incluido el camino rápido) lo mantienen.
     bitbuf: u64,
     bitcount: u32,
 }
@@ -610,10 +615,11 @@ fn decode_fast(
     while inp.len() >= 8 && out_pos <= out_limit {
         if bitcount < 15 {
             let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
-            bitbuf |= word << bitcount;
             let advance = ((63 - bitcount) >> 3) as usize;
+            let loaded = (advance * 8) as u32;
+            bitbuf |= (word & ((1u64 << loaded) - 1)) << bitcount;
             inp = &inp[advance..];
-            bitcount |= 56;
+            bitcount += loaded;
         }
 
         let idx = (bitbuf & (LITLEN_PRIMARY_SIZE as u64 - 1)) as usize;
@@ -633,10 +639,11 @@ fn decode_fast(
                     return Ok((out_pos, new_pos, bitbuf, bitcount, None));
                 }
                 let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
-                bitbuf |= word << bitcount;
                 let advance = ((63 - bitcount) >> 3) as usize;
+                let loaded = (advance * 8) as u32;
+                bitbuf |= (word & ((1u64 << loaded) - 1)) << bitcount;
                 inp = &inp[advance..];
-                bitcount |= 56;
+                bitcount += loaded;
             }
             bitbuf >>= nbits;
             bitcount -= nbits;
@@ -653,10 +660,11 @@ fn decode_fast(
                     return Ok((out_pos, new_pos, bitbuf, bitcount, None));
                 }
                 let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
-                bitbuf |= word << bitcount;
                 let advance = ((63 - bitcount) >> 3) as usize;
+                let loaded = (advance * 8) as u32;
+                bitbuf |= (word & ((1u64 << loaded) - 1)) << bitcount;
                 inp = &inp[advance..];
-                bitcount |= 56;
+                bitcount += loaded;
             }
             if entry & BIT30 != 0 {
                 if entry & SUB_BIT != 0 {
@@ -1442,6 +1450,32 @@ mod tests {
         let mut buf = [0u8; 64];
         assert!(dec.read(&mut buf).is_err());
         assert!(dec.read(&mut buf).is_err());
+    }
+
+    fn expected_mixed() -> Vec<u8> {
+        let mut out = b"El veloz murcielago hindu comia feliz cardillo y kiwi. ".repeat(40);
+        out.extend((0..137).map(|i: u32| ((i * 73 + 19) % 251) as u8));
+        out.extend_from_slice(b"abcabcabcabcabcfin del flujo");
+        out
+    }
+
+    #[test]
+    fn mixed_blocks_decode_in_both_inflaters() {
+        // Flujo con Huffman dinámico, bloque almacenado de 137 bytes, Huffman fijo,
+        // almacenado vacío (Z_SYNC_FLUSH) y un bloque fijo final.
+        let mixed = from_hex(
+            "789ceccbc10d80201004c056b602bba01072806e3cbc84048d546f133e77fe931c77f558e87318abe73d70f02a13169d\
+             19ad3a172c8f42f7c08b930f372435353535353535b5bfdb07890076ff135ca5ee3c85ce1c65aef7458ed7256eb7054e\
+             97e02e77c00e57a0e93780c91760a9f24089d22069b2004992db2972bb09529be4327bc4125ba4ed3b84cd1b64adf644\
+             8dd6246db6044d96df2d76bf0d569fe8367fc8165fa8f13f88d11f68b1fa4891da2871ba08519ae3317ac3115aa3ec3a\
+             83cc1a63acf5438cd5236cb5034c95de2c75be0c559e4a4c4a4e444200000000ffff4bcbcc534849cd5148cb29cdca07\
+             000d516ea1",
+        );
+        let expected = expected_mixed();
+        assert_eq!(inflate(&mixed, None).unwrap(), expected);
+        for chunk in [1usize, 7, 65_536] {
+            assert_eq!(decode_chunks(&mixed, chunk).unwrap(), expected);
+        }
     }
 
     #[test]
