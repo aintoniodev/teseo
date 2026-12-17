@@ -11,7 +11,7 @@ use std::ops::Range;
 #[derive(Debug, Clone, Copy)]
 struct Edge {
     a: Point,
-    delta: Point,
+    b: Point,
 }
 
 /// Relleno de un trazado.
@@ -42,7 +42,7 @@ impl FillShape {
             {
                 edges.push(Edge {
                     a: current,
-                    delta: Point::new(start.x - current.x, start.y - current.y),
+                    b: start,
                 });
             }
         };
@@ -64,7 +64,7 @@ impl FillShape {
                     {
                         edges.push(Edge {
                             a: *current,
-                            delta: Point::new(p.x - current.x, p.y - current.y),
+                            b: p,
                         });
                         *current = p;
                     }
@@ -82,7 +82,7 @@ impl FillShape {
                         if q != *current {
                             edges.push(Edge {
                                 a: *current,
-                                delta: Point::new(q.x - current.x, q.y - current.y),
+                                b: q,
                             });
                             *current = q;
                         }
@@ -93,7 +93,7 @@ impl FillShape {
                         if current != start {
                             edges.push(Edge {
                                 a: current,
-                                delta: Point::new(start.x - current.x, start.y - current.y),
+                                b: start,
                             });
                         }
                         pending = Some(start);
@@ -105,7 +105,7 @@ impl FillShape {
 
         let boxes: Vec<Rect> = edges
             .iter()
-            .map(|e| Rect::from_points(e.a, Point::new(e.a.x + e.delta.x, e.a.y + e.delta.y)))
+            .map(|e| Rect::from_points(e.a, e.b))
             .collect();
         let index = BoxIndex::new(&boxes);
         Ok(Self { edges, index })
@@ -136,6 +136,7 @@ impl FillShape {
         let t = run.t;
         {
             let diffs = &mut scratch.diffs;
+            let side = |p: Point| dx * (p.y - oy) - dy * (p.x - ox);
             self.index.query(
                 run.origin,
                 run.dir,
@@ -143,19 +144,19 @@ impl FillShape {
                 last_t,
                 |edge_index| {
                     let edge = edges[edge_index];
-                    let ax = edge.a.x - ox;
-                    let ay = edge.a.y - oy;
-                    let ex = edge.delta.x;
-                    let ey = edge.delta.y;
-                    let sa = dx * ay - dy * ax;
-                    let denominator = dx * ey - dy * ex;
-                    let sb = sa + denominator;
+                    let sa = side(edge.a);
+                    let sb = side(edge.b);
                     let sa_positive = sa >= 0.0;
                     let sb_positive = sb >= 0.0;
                     if sa_positive == sb_positive {
                         return;
                     }
                     let sign: i32 = if sa_positive { 1 } else { -1 };
+                    let ax = edge.a.x - ox;
+                    let ay = edge.a.y - oy;
+                    let ex = edge.b.x - edge.a.x;
+                    let ey = edge.b.y - edge.a.y;
+                    let denominator = dx * ey - dy * ex;
                     let numerator = ax * ey - ay * ex;
                     let crossing_t = numerator / denominator;
                     let index = first_greater(t, crossing_t);

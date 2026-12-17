@@ -221,6 +221,78 @@ fn fill_matches_brute_force_random_polygons() {
 }
 
 #[test]
+fn fill_line_through_vertex_has_zero_winding_outside_bbox() {
+    let polygons: [Vec<Point>; 3] = [
+        vec![
+            Point::new(0.0, 0.0),
+            Point::new(0.7, 0.2),
+            Point::new(0.9, 0.8),
+            Point::new(0.3, 0.9),
+            Point::new(0.1, 0.5),
+        ],
+        vec![
+            Point::new(1.0 / 3.0, 0.0),
+            Point::new(4.0 / 3.0, 1.0 / 3.0),
+            Point::new(1.0, 4.0 / 3.0),
+            Point::new(1.0 / 3.0, 1.0),
+            Point::new(0.0, 1.0 / 3.0),
+        ],
+        vec![
+            Point::new(1e6 + 0.1, 1e6 + 0.2),
+            Point::new(1e6 + 0.8, 1e6 + 0.1),
+            Point::new(1e6 + 0.9, 1e6 + 0.7),
+            Point::new(1e6 + 0.4, 1e6 + 0.9),
+            Point::new(1e6 + 0.1, 1e6 + 0.5),
+        ],
+    ];
+    let directions = [
+        Point::new(1.0, 0.0),
+        Point::new(0.0, 1.0),
+        Point::new(0.6, 0.8),
+    ];
+    for (case, points) in polygons.iter().enumerate() {
+        let mut builder = crate::scene::PathBuilder::new();
+        builder.move_to(points[0]);
+        for &p in &points[1..] {
+            builder.line_to(p);
+        }
+        builder.close();
+        let shape = FillShape::new(builder.finish().segments()).expect("forma");
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for p in points {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        let reach = 2.0 * ((max_x - min_x).hypot(max_y - min_y) + 1.0);
+        let t = [-reach, -reach / 2.0, reach / 2.0, reach];
+        for &vertex in points {
+            for &dir in &directions {
+                let run = Run {
+                    origin: vertex,
+                    dir,
+                    t: &t,
+                };
+                let flags = covered_flags(&shape, &run, FillRule::NonZero);
+                assert!(
+                    flags.iter().all(|&covered| !covered),
+                    "caso {case}, vértice {vertex:?}, dirección {dir:?}: {flags:?}"
+                );
+                let flags = covered_flags(&shape, &run, FillRule::EvenOdd);
+                assert!(
+                    flags.iter().all(|&covered| !covered),
+                    "par caso {case}, vértice {vertex:?}, dirección {dir:?}: {flags:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn fill_curves_are_covered_inside() {
     let mut builder = crate::scene::PathBuilder::new();
     builder.move_to(Point::new(0.0, 0.0));
