@@ -13,6 +13,7 @@ use teseo::view::{self, View};
 struct Args {
     exact: bool,
     samples: u32,
+    seed: u32,
     file: PathBuf,
     side: u32,
     prefix: String,
@@ -27,6 +28,8 @@ fn parse_args() -> Result<Args, String> {
     let mut exact = env_exact;
     let mut samples = 256u32;
     let mut samples_flag = false;
+    let mut seed = 0u32;
+    let mut seed_flag = false;
     let mut i = 0usize;
     while i < raw.len() && raw[i].starts_with("--") {
         let arg = &raw[i];
@@ -44,16 +47,30 @@ fn parse_args() -> Result<Args, String> {
             samples = parse_samples(value)?;
             samples_flag = true;
             i += 1;
+        } else if arg == "--seed" {
+            let value = raw
+                .get(i + 1)
+                .ok_or_else(|| "falta la semilla".to_string())?;
+            seed = parse_seed(value)?;
+            seed_flag = true;
+            i += 2;
+        } else if let Some(value) = arg.strip_prefix("--seed=") {
+            seed = parse_seed(value)?;
+            seed_flag = true;
+            i += 1;
         } else {
             return Err(format!("opción desconocida: {arg}"));
         }
     }
-    if samples_flag {
+    if samples_flag || seed_flag {
         exact = true;
     }
     let rest = &raw[i..];
     if rest.len() < 4 {
-        return Err("uso: teseo [--exact] [--samples N] FICHERO LADO_PX PREFIJO PAGINA...".into());
+        return Err(
+            "uso: teseo [--exact] [--samples N] [--seed N] FICHERO LADO_PX PREFIJO PAGINA..."
+                .into(),
+        );
     }
     let file = PathBuf::from(&rest[0]);
     let side: u32 = rest[1]
@@ -70,6 +87,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         exact,
         samples,
+        seed,
         file,
         side,
         prefix,
@@ -85,6 +103,11 @@ fn parse_samples(text: &str) -> Result<u32, String> {
         return Err("las muestras deben ser mayores que cero".into());
     }
     Ok(n)
+}
+
+fn parse_seed(text: &str) -> Result<u32, String> {
+    text.parse::<u32>()
+        .map_err(|_| format!("semilla no válida: {text}"))
 }
 
 fn json_str(text: &str) -> String {
@@ -199,6 +222,7 @@ fn run() -> i32 {
         mode: if args.exact {
             Mode::Exact {
                 samples: args.samples,
+                seed: args.seed,
             }
         } else {
             Mode::Fast
