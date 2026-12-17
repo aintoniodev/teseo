@@ -19,7 +19,18 @@ struct Poly {
 #[derive(Debug, Clone, Copy)]
 enum Primitive {
     Poly(Poly),
-    Circle { center: Point, radius: f64 },
+    Circle {
+        center: Point,
+        radius: f64,
+    },
+    /// Disco cortado por dos semiplanos que pasan por el centro:
+    /// `dot(p - center, normal) >= 0` para los dos normales.
+    Sector {
+        center: Point,
+        radius: f64,
+        normal1: Point,
+        normal2: Point,
+    },
 }
 
 impl Poly {
@@ -77,12 +88,14 @@ impl Primitive {
                 }
                 Rect::new(min_x, min_y, max_x, max_y)
             }
-            Primitive::Circle { center, radius } => Rect::new(
-                center.x - radius,
-                center.y - radius,
-                center.x + radius,
-                center.y + radius,
-            ),
+            Primitive::Circle { center, radius } | Primitive::Sector { center, radius, .. } => {
+                Rect::new(
+                    center.x - radius,
+                    center.y - radius,
+                    center.x + radius,
+                    center.y + radius,
+                )
+            }
         }
     }
 
@@ -99,37 +112,76 @@ impl Primitive {
         match *self {
             Primitive::Poly(poly) => clip_polygon(&poly, ox, oy, dx, dy, t_min, t_max),
             Primitive::Circle { center, radius } => {
-                let mx = ox - center.x;
-                let my = oy - center.y;
-                let a = dx * dx + dy * dy;
-                if a == 0.0 {
-                    if mx * mx + my * my <= radius * radius {
-                        return Some((t_min, t_max));
+                clip_disk(center, radius, ox, oy, dx, dy, t_min, t_max)
+            }
+            Primitive::Sector {
+                center,
+                radius,
+                normal1,
+                normal2,
+            } => {
+                let (mut lo, mut hi) = clip_disk(center, radius, ox, oy, dx, dy, t_min, t_max)?;
+                for normal in [normal1, normal2] {
+                    let rel_x = ox - center.x;
+                    let rel_y = oy - center.y;
+                    let c0 = rel_x * normal.x + rel_y * normal.y;
+                    let c1 = dx * normal.x + dy * normal.y;
+                    if c1 > 0.0 {
+                        lo = lo.max(-c0 / c1);
+                    } else if c1 < 0.0 {
+                        hi = hi.min(-c0 / c1);
+                    } else if c0 < 0.0 {
+                        return None;
                     }
-                    return None;
+                    if lo > hi {
+                        return None;
+                    }
                 }
-                let b = 2.0 * (mx * dx + my * dy);
-                let c = mx * mx + my * my - radius * radius;
-                let disc = b * b - 4.0 * a * c;
-                if disc < 0.0 {
-                    return None;
-                }
-                let sqrt = disc.sqrt();
-                let (t1, t2) = if sqrt == 0.0 {
-                    let t = -b / (2.0 * a);
-                    (t, t)
-                } else {
-                    let q = -0.5 * (b + if b >= 0.0 { sqrt } else { -sqrt });
-                    let r1 = q / a;
-                    let r2 = c / q;
-                    if r1 <= r2 { (r1, r2) } else { (r2, r1) }
-                };
-                let lo = t1.max(t_min);
-                let hi = t2.min(t_max);
-                if lo <= hi { Some((lo, hi)) } else { None }
+                Some((lo, hi))
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clip_disk(
+    center: Point,
+    radius: f64,
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    t_min: f64,
+    t_max: f64,
+) -> Option<(f64, f64)> {
+    let mx = ox - center.x;
+    let my = oy - center.y;
+    let a = dx * dx + dy * dy;
+    if a == 0.0 {
+        if mx * mx + my * my <= radius * radius {
+            return Some((t_min, t_max));
+        }
+        return None;
+    }
+    let b = 2.0 * (mx * dx + my * dy);
+    let c = mx * mx + my * my - radius * radius;
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let sqrt = disc.sqrt();
+    let (t1, t2) = if sqrt == 0.0 {
+        let t = -b / (2.0 * a);
+        (t, t)
+    } else {
+        let q = -0.5 * (b + if b >= 0.0 { sqrt } else { -sqrt });
+        let r1 = q / a;
+        let r2 = c / q;
+        if r1 <= r2 { (r1, r2) } else { (r2, r1) }
+    };
+    let lo = t1.max(t_min);
+    let hi = t2.min(t_max);
+    if lo <= hi { Some((lo, hi)) } else { None }
 }
 
 fn clip_polygon(
@@ -370,12 +422,14 @@ fn add_join(
         if cos_turn > 0.0 {
             return;
         }
-        // Giro de 180 grados: el redondo añade el disco; el bisel y el inglete
-        // no tienen zona exterior que rellenar.
+        // Giro de 180 grados: el redondo añade medio disco hacia el lado de
+        // `d1`; el bisel y el inglete no tienen zona exterior que rellenar.
         if join == LineJoin::Round {
-            primitives.push(Primitive::Circle {
+            primitives.push(Primitive::Sector {
                 center: vertex,
                 radius: r,
+                normal1: d1,
+                normal2: d1,
             });
         }
         return;
@@ -386,9 +440,14 @@ fn add_join(
     let outer1 = Point::new(vertex.x + n1.x * r * side, vertex.y + n1.y * r * side);
     let outer2 = Point::new(vertex.x + n2.x * r * side, vertex.y + n2.y * r * side);
     match join {
-        LineJoin::Round => primitives.push(Primitive::Circle {
+        // Solo el sector exterior entre los dos bordes. El resto del disco ya
+        // lo cubren los rectángulos de los dos tramos cuando son largos, y no
+        // debe asomar por detrás de un extremo ni en un hueco de guion.
+        LineJoin::Round => primitives.push(Primitive::Sector {
             center: vertex,
             radius: r,
+            normal1: d1,
+            normal2: Point::new(-d2.x, -d2.y),
         }),
         LineJoin::Bevel => {
             if let Some(prim) = Primitive::poly(&[vertex, outer1, outer2]) {
@@ -789,7 +848,10 @@ impl StrokeShape {
         let pattern_build = build_pattern(style)?;
         let segments: Vec<Segment> = segments.collect();
         let bbox = path_bbox(&segments);
-        let tolerance = flatten_tolerance(bbox);
+        // El trazo necesita algo más de precisión que el relleno: la dirección
+        // de un tramo aplanado fija la orientación de extremos y uniones, y su
+        // error angular va como la raíz de la tolerancia, no como la tolerancia.
+        let tolerance = flatten_tolerance(bbox) * 0.04;
         let subpaths = build_subpaths(&segments, tolerance);
         let r = style.width * 0.5;
         let geometry = match pattern_build {
@@ -1133,9 +1195,12 @@ fn build_dashed(
         let total_len: f64 = pieces.iter().map(|piece| piece.len).sum();
         let mut arc = 0.0;
         for (index, piece) in pieces.iter().enumerate() {
-            let open_start_on = !subpath.closed && index == 0 && pattern.on_arc(0.0);
-            let open_end_on =
-                !subpath.closed && index + 1 == pieces.len() && pattern.state_left_arc(total_len);
+            let open_start_on = index == 0
+                && pattern.on_arc(0.0)
+                && !(subpath.closed && pattern.state_left_arc(total_len));
+            let open_end_on = index + 1 == pieces.len()
+                && pattern.state_left_arc(total_len)
+                && !(subpath.closed && pattern.on_arc(0.0));
             let base_mod = pattern.base_at_arc(arc);
             let seg = DashSegment {
                 a: piece.a,
@@ -1215,3 +1280,4 @@ fn build_dashed(
         index,
     }
 }
+
