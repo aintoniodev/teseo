@@ -609,6 +609,21 @@ fn integer_period_matches_general_render() {
     assert_eq!(periodic.rgb, general.rgb);
 }
 
+#[test]
+fn raster_matches_pixel_area() {
+    let (mut scene, _, root_tiling, _) = base_scene();
+    scene.tilings[root_tiling.index()].to_node = Matrix::identity();
+    let view = view48();
+    let mut nest = recognize(&scene, &view).expect("reconoce");
+    nest.period = None;
+    assert!(nest.simple);
+    let raster = nest.render();
+    nest.simple = false;
+    let pixel = nest.render();
+    let (mean, p99) = mean_abs_and_p99(&raster.rgb, &pixel.rgb);
+    assert!(mean <= 0.05 && p99 <= 1, "media {mean:.4} p99 {p99}");
+}
+
 fn base_scene() -> (Scene, StateId, TilingId, NodeId) {
     let mut scene = Scene::new();
     let kit = Kit::new(&mut scene);

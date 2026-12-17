@@ -1,9 +1,8 @@
 //! Reconocimiento y compilación de las celdas de un mosaico anidado.
 
 use super::{
-    ACCURATE_SAMPLE_SIDE, Cell, ChildRef, Coverage, DeviceMap, MAX_DEPTH, MEAN_CELL_AREA, Nest,
-    OrientedRect, Period, Root, RootLayer, RootTiling, SAMPLE_SIDE, SHALLOW_DEPTH, Slot,
-    StackEntry, TilingGeom,
+    Cell, ChildRef, Coverage, DeviceMap, MAX_DEPTH, MEAN_CELL_AREA, Nest, OrientedRect, Period,
+    Root, RootLayer, RootTiling, SHALLOW_DEPTH, Slot, StackEntry, TilingGeom,
 };
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{
@@ -15,6 +14,7 @@ use std::collections::HashMap;
 
 struct RawLayer {
     coverage: Coverage,
+    rects: Option<Vec<Rect>>,
     solid: Option<[f32; 3]>,
     child: Option<u32>,
 }
@@ -77,20 +77,20 @@ pub(super) fn build_nest(scene: &Scene, view: &View) -> Option<Nest> {
         fast,
     };
     let shallow = max_depth <= SHALLOW_DEPTH;
-    let sample_side = if shallow {
-        ACCURATE_SAMPLE_SIDE
-    } else {
-        SAMPLE_SIDE
-    };
     let mean_area = if shallow { 0.0 } else { MEAN_CELL_AREA };
+    let simple = cells.iter().all(|cell| {
+        cell.rects
+            .iter()
+            .all(|rect| !matches!(rect.slot, Slot::Stack(_)))
+    });
     let mut nest = Nest {
         width: view.width,
         height: view.height,
         cells,
         root,
         period: None,
-        sample_side,
         mean_area,
+        simple,
     };
     if fast {
         nest.period = detect_period(&nest);
@@ -621,15 +621,21 @@ impl Compiler<'_> {
     ) -> Option<RawLayer> {
         let paint_ref = self.scene.paints.get(paint.index())?;
         match paint_ref {
-            Paint::Rgb(rgb) => Some(RawLayer {
-                coverage,
-                solid: Some(parse_color(rgb)?),
-                child: None,
-            }),
-            Paint::Tiling(tid) => {
-                let index = self.make_child(*tid, depth + 1, children)?;
+            Paint::Rgb(rgb) => {
+                let rects = simple_rects(&coverage);
                 Some(RawLayer {
                     coverage,
+                    rects,
+                    solid: Some(parse_color(rgb)?),
+                    child: None,
+                })
+            }
+            Paint::Tiling(tid) => {
+                let index = self.make_child(*tid, depth + 1, children)?;
+                let rects = simple_rects(&coverage);
+                Some(RawLayer {
+                    coverage,
+                    rects,
                     solid: None,
                     child: Some(index),
                 })
@@ -653,6 +659,7 @@ impl Compiler<'_> {
         let child_cell = self.compile_node(tiling.cell, geom, depth)?;
         children.push(ChildRef {
             cell: child_cell,
+            forward: tiling.to_node,
             inv,
             det_abs,
             geom,
@@ -756,6 +763,8 @@ fn build_cell(
     } else {
         [0.0; 3]
     };
+    let rects = build_visible_rects(&xs, &ys, &slots);
+    let compact = build_compact(layers, children, compiled, &geom.bbox);
     let x_lut = super::build_lut(&xs);
     let y_lut = super::build_lut(&ys);
     let x_inv_span = super::span_inverse(&xs);
@@ -768,6 +777,8 @@ fn build_cell(
         x_inv_span,
         y_inv_span,
         slots,
+        rects,
+        compact,
         children: children.to_vec(),
         stacks,
         mean,
@@ -775,6 +786,266 @@ fn build_cell(
         opaque,
         area: total_area,
     })
+}
+
+fn simple_rects(coverage: &Coverage) -> Option<Vec<Rect>> {
+    let rects: Vec<Rect> = coverage.rects.iter().map(|item| item.rect).collect();
+    for (i, a) in rects.iter().enumerate() {
+        for b in rects.iter().skip(i + 1) {
+            if a.x0().max(b.x0()) < a.x1().min(b.x1()) - 1e-12
+                && a.y0().max(b.y0()) < a.y1().min(b.y1()) - 1e-12
+            {
+                return None;
+            }
+        }
+    }
+    Some(rects)
+}
+
+fn rects_partition_box(rects: &[Rect], bbox: &Rect) -> bool {
+    let mut area = 0.0;
+    for (i, a) in rects.iter().enumerate() {
+        if a.x0() < bbox.x0() - 1e-9
+            || a.x1() > bbox.x1() + 1e-9
+            || a.y0() < bbox.y0() - 1e-9
+            || a.y1() > bbox.y1() + 1e-9
+        {
+            return false;
+        }
+        area += a.width() * a.height();
+        for b in rects.iter().skip(i + 1) {
+            let overlap = a.x0().max(b.x0()) < a.x1().min(b.x1()) - 1e-12
+                && a.y0().max(b.y0()) < a.y1().min(b.y1()) - 1e-12;
+            if overlap {
+                return false;
+            }
+        }
+    }
+    (area - bbox.width() * bbox.height()).abs() <= 1e-9 * bbox.width() * bbox.height().max(1.0)
+}
+
+fn build_compact(
+    layers: &[RawLayer],
+    children: &[ChildRef],
+    compiled: &[Cell],
+    bbox: &Rect,
+) -> Option<super::Compact> {
+    let mut background_layers = 0usize;
+    let mut rects_all: Vec<Rect> = Vec::new();
+    let mut children_used: Vec<(u32, u32)> = Vec::new();
+    for (index, layer) in layers.iter().enumerate() {
+        let rects = layer.rects.as_ref()?;
+        if layer.child.is_some_and(|child| {
+            let child_ref = &children[child as usize];
+            let child_cell = &compiled[child_ref.cell as usize];
+            !(child_ref.geom.tiles_fully() && child_cell.opaque)
+        }) {
+            break;
+        }
+        rects_all.extend_from_slice(rects);
+        if let Some(child) = layer.child {
+            let child_ref = &children[child as usize];
+            if !children_used.iter().any(|(c, _)| *c == child) {
+                children_used.push((child, child_ref.cell));
+            }
+        }
+        if rects_partition_box(&rects_all, bbox) {
+            background_layers = index + 1;
+            break;
+        }
+    }
+    if background_layers == 0 {
+        return None;
+    }
+    let mut base: Vec<(Rect, [f32; 3])> = Vec::new();
+    for layer in &layers[..background_layers] {
+        let color = match (layer.solid, layer.child) {
+            (Some(color), _) => color,
+            (None, Some(child)) => {
+                let child_ref = &children[child as usize];
+                compiled[child_ref.cell as usize].mean
+            }
+            _ => return None,
+        };
+        for rect in layer.rects.as_ref()? {
+            base.push((*rect, color));
+        }
+    }
+    let mut overlay_layers = Vec::new();
+    for layer in &layers[background_layers..] {
+        if layer.child.is_some() {
+            return None;
+        }
+        let color = layer.solid?;
+        let rects = layer.rects.clone()?;
+        overlay_layers.push((rects, color));
+    }
+    let overlays = resolve_overlays(&overlay_layers, &base, bbox);
+    Some(super::Compact {
+        base,
+        overlays,
+        children: children_used,
+    })
+}
+
+fn resolve_overlays(
+    layers: &[(Vec<Rect>, [f32; 3])],
+    base: &[(Rect, [f32; 3])],
+    bbox: &Rect,
+) -> Vec<(Rect, [f32; 3])> {
+    if layers.is_empty() {
+        return Vec::new();
+    }
+    let mut pieces: Vec<(Rect, [f32; 3])> = Vec::new();
+    for (rects, color) in layers {
+        for rect in rects {
+            pieces.push((*rect, *color));
+        }
+    }
+    let mut disjoint = true;
+    'outer: for (i, a) in pieces.iter().enumerate() {
+        for b in pieces.iter().skip(i + 1) {
+            if a.0.x0().max(b.0.x0()) < a.0.x1().min(b.0.x1()) - 1e-12
+                && a.0.y0().max(b.0.y0()) < a.0.y1().min(b.0.y1()) - 1e-12
+            {
+                disjoint = false;
+                break 'outer;
+            }
+        }
+    }
+    let mut out: Vec<(Rect, [f32; 3])> = Vec::new();
+    if disjoint {
+        for (rect, color) in pieces {
+            let mut xs = vec![rect.x0(), rect.x1()];
+            let mut ys = vec![rect.y0(), rect.y1()];
+            for (base_rect, _) in base {
+                for x in [base_rect.x0(), base_rect.x1()] {
+                    if x > rect.x0() && x < rect.x1() {
+                        xs.push(x);
+                    }
+                }
+                for y in [base_rect.y0(), base_rect.y1()] {
+                    if y > rect.y0() && y < rect.y1() {
+                        ys.push(y);
+                    }
+                }
+            }
+            xs.sort_by(f64::total_cmp);
+            ys.sort_by(f64::total_cmp);
+            xs.dedup();
+            ys.dedup();
+            for iy in 0..ys.len() - 1 {
+                for ix in 0..xs.len() - 1 {
+                    let sub = Rect::new(xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]);
+                    let cx = 0.5 * (sub.x0() + sub.x1());
+                    let cy = 0.5 * (sub.y0() + sub.y1());
+                    let base_color = base
+                        .iter()
+                        .find(|(r, _)| cx >= r.x0() && cx <= r.x1() && cy >= r.y0() && cy <= r.y1())
+                        .map(|(_, c)| *c)
+                        .unwrap_or([0.0; 3]);
+                    let delta = [
+                        color[0] - base_color[0],
+                        color[1] - base_color[1],
+                        color[2] - base_color[2],
+                    ];
+                    out.push((sub, delta));
+                }
+            }
+        }
+        return out;
+    }
+    let mut xs = vec![bbox.x0(), bbox.x1()];
+    let mut ys = vec![bbox.y0(), bbox.y1()];
+    for (rects, _) in layers {
+        for rect in rects {
+            xs.push(rect.x0());
+            xs.push(rect.x1());
+            ys.push(rect.y0());
+            ys.push(rect.y1());
+        }
+    }
+    for (rect, _) in base {
+        xs.push(rect.x0());
+        xs.push(rect.x1());
+        ys.push(rect.y0());
+        ys.push(rect.y1());
+    }
+    xs.retain(|x| *x >= bbox.x0() - 1e-9 && *x <= bbox.x1() + 1e-9);
+    ys.retain(|y| *y >= bbox.y0() - 1e-9 && *y <= bbox.y1() + 1e-9);
+    xs.sort_by(f64::total_cmp);
+    ys.sort_by(f64::total_cmp);
+    xs.dedup();
+    ys.dedup();
+    for iy in 0..ys.len().saturating_sub(1) {
+        let cy = 0.5 * (ys[iy] + ys[iy + 1]);
+        for ix in 0..xs.len().saturating_sub(1) {
+            let cx = 0.5 * (xs[ix] + xs[ix + 1]);
+            let mut top: Option<[f32; 3]> = None;
+            for (rects, color) in layers {
+                if rects
+                    .iter()
+                    .any(|r| cx >= r.x0() && cx <= r.x1() && cy >= r.y0() && cy <= r.y1())
+                {
+                    top = Some(*color);
+                }
+            }
+            let Some(color) = top else {
+                continue;
+            };
+            let base_color = base
+                .iter()
+                .find(|(r, _)| cx >= r.x0() && cx <= r.x1() && cy >= r.y0() && cy <= r.y1())
+                .map(|(_, c)| *c)
+                .unwrap_or([0.0; 3]);
+            let delta = [
+                color[0] - base_color[0],
+                color[1] - base_color[1],
+                color[2] - base_color[2],
+            ];
+            let rect = Rect::new(xs[ix], ys[iy], xs[ix + 1], ys[iy + 1]);
+            out.push((rect, delta));
+        }
+    }
+    out
+}
+
+fn build_visible_rects(xs: &[f64], ys: &[f64], slots: &[Slot]) -> Vec<super::VisRect> {
+    let nx = xs.len() - 1;
+    let ny = ys.len() - 1;
+    let mut out: Vec<super::VisRect> = Vec::new();
+    for iy in 0..ny {
+        let mut ix = 0usize;
+        while ix < nx {
+            let slot = slots[iy * nx + ix];
+            let start = ix;
+            while ix + 1 < nx && slots[iy * nx + ix + 1] == slot {
+                ix += 1;
+            }
+            out.push(super::VisRect {
+                x0: xs[start],
+                y0: ys[iy],
+                x1: xs[ix + 1],
+                y1: ys[iy + 1],
+                slot,
+            });
+            ix += 1;
+        }
+    }
+    // Fusiona verticalmente rectángulos con el mismo borde x y casilla.
+    let mut merged: Vec<super::VisRect> = Vec::with_capacity(out.len());
+    for rect in out {
+        if let Some(last) = merged
+            .iter_mut()
+            .rev()
+            .find(|r| r.x0 == rect.x0 && r.x1 == rect.x1 && r.slot == rect.slot && r.y1 == rect.y0)
+        {
+            last.y1 = rect.y1;
+        } else {
+            merged.push(rect);
+        }
+    }
+    merged
 }
 
 fn collect_entries(

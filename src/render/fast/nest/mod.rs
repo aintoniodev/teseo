@@ -7,7 +7,9 @@
 //! niveles con el origen flotante. Si el periodo exterior es entero en
 //! píxeles, se calcula una sola celda y se copia.
 
+mod area;
 mod compile;
+mod raster;
 #[cfg(test)]
 mod tests;
 
@@ -18,15 +20,13 @@ use crate::scene::{FillRule, Scene};
 use crate::view::View;
 
 /// Lado equivalente de celda por debajo del cual vale el color medio.
-const MEAN_CELL_SIDE: f64 = 100.0 / 60.0;
+const MEAN_CELL_SIDE: f64 = 0.12;
 const MEAN_CELL_AREA: f64 = MEAN_CELL_SIDE * MEAN_CELL_SIDE;
 const LUT_BINS: usize = 128;
 const SAMPLE_SIDE: usize = 4;
 const SAMPLE_OFFSETS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
 const SHALLOW_DEPTH: usize = 16;
-const ACCURATE_SAMPLE_SIDE: usize = 32;
 const MAX_DEPTH: usize = 256;
-const PIXEL_INSET: f64 = 1e-6;
 const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
 
 /// Rectángulo alineado con los ejes con el signo de su bobinado.
@@ -147,9 +147,17 @@ fn tile_local(point: f64, b0: f64, b1: f64, step: f64, inv_step: f64) -> Option<
 #[derive(Clone, Copy)]
 pub(super) struct ChildRef {
     pub cell: u32,
+    pub forward: Matrix,
     pub inv: Matrix,
     pub det_abs: f64,
     pub geom: TilingGeom,
+}
+
+/// Descomposición compacta de una celda en fondo y correcciones superpuestas.
+pub(super) struct Compact {
+    pub base: Vec<(Rect, [f32; 3])>,
+    pub overlays: Vec<(Rect, [f32; 3])>,
+    pub children: Vec<(u32, u32)>,
 }
 
 /// Entrada de una pila de capas dentro de una casilla.
@@ -157,6 +165,16 @@ pub(super) struct ChildRef {
 pub(super) enum StackEntry {
     Solid([f32; 3]),
     Child(u32),
+}
+
+/// Rectángulo de la partición visible de una celda con su casilla.
+#[derive(Clone, Copy)]
+pub(super) struct VisRect {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+    pub slot: Slot,
 }
 
 /// Contenido resuelto de una casilla de la cuadrícula.
@@ -177,6 +195,8 @@ pub(super) struct Cell {
     pub x_inv_span: f64,
     pub y_inv_span: f64,
     pub slots: Vec<Slot>,
+    pub rects: Vec<VisRect>,
+    pub compact: Option<Compact>,
     pub children: Vec<ChildRef>,
     pub stacks: Vec<Vec<StackEntry>>,
     pub mean: [f32; 3],
@@ -277,8 +297,8 @@ pub struct Nest {
     cells: Vec<Cell>,
     root: Root,
     period: Option<Period>,
-    sample_side: usize,
     mean_area: f64,
+    simple: bool,
 }
 
 /// Estado de partida tras saltar el túnel de hijos únicos.
@@ -288,19 +308,6 @@ struct Start {
     geom: TilingGeom,
     area: f64,
     map: DeviceMap,
-}
-
-struct SampleContext<'a> {
-    state: &'a Start,
-    offset: Option<Point>,
-}
-
-type LocalQuad = [(f64, f64); 4];
-
-enum QuadClass {
-    Solid([f32; 3]),
-    Child { index: u32, offset: Point },
-    Ambiguous { offset: Option<Point> },
 }
 
 /// Reconoce un mosaico anidado en la escena. Devuelve `None` si algo no encaja.
@@ -319,6 +326,9 @@ impl Nest {
                 height: self.height,
                 rgb: Vec::new(),
             };
+        }
+        if self.simple && self.root.fast && std::env::var_os("TESEO_NO_RASTER").is_none() {
+            return self.render_raster();
         }
         if let Some(period) = self.period {
             return self.render_periodic(period);
@@ -384,7 +394,7 @@ impl Nest {
             for row in rows.clone() {
                 for col in 0..width {
                     let rgb = if self.root.fast {
-                        self.pixel_fast(start, col as u32, row as u32)
+                        self.pixel_area(start, col as u32, row as u32)
                     } else {
                         self.pixel_general(col as u32, row as u32)
                     };
@@ -414,7 +424,7 @@ impl Nest {
             let mut local = Vec::with_capacity((rows.end - rows.start) * bx * 3);
             for row in rows.clone() {
                 for col in 0..bx {
-                    let rgb = self.pixel_fast(&start, col as u32, row as u32);
+                    let rgb = self.pixel_area(&start, col as u32, row as u32);
                     local.extend_from_slice(&rgb);
                 }
             }
@@ -433,99 +443,6 @@ impl Nest {
             height: self.height,
             rgb,
         }
-    }
-
-    fn pixel_fast(&self, start: &Start, col: u32, row: u32) -> [u8; 3] {
-        let x0 = f64::from(col) + PIXEL_INSET;
-        let x1 = f64::from(col) + 1.0 - PIXEL_INSET;
-        let y0 = f64::from(row) + PIXEL_INSET;
-        let y1 = f64::from(row) + 1.0 - PIXEL_INSET;
-        let mut state = *start;
-        let limit = self.cells.len() + 1;
-        for _ in 0..limit {
-            let cell = &self.cells[state.cell as usize];
-            if cell.opaque && state.area * cell.area < self.mean_area {
-                return color_to_rgb(cell.mean);
-            }
-            let mapped = [
-                state.map.apply(x0, y0),
-                state.map.apply(x1, y0),
-                state.map.apply(x1, y1),
-                state.map.apply(x0, y1),
-            ];
-            match classify_quad(cell, state.geom, &mapped) {
-                QuadClass::Solid(color) => return color_to_rgb(color),
-                QuadClass::Child { index, offset } => {
-                    let child = &cell.children[index as usize];
-                    let child_area = state.area * child.det_abs;
-                    let child_cell = &self.cells[child.cell as usize];
-                    if child_cell.opaque && child_area * child_cell.area < self.mean_area {
-                        return color_to_rgb(child_cell.mean);
-                    }
-                    let Some(map) = state.map.descend(child, offset) else {
-                        break;
-                    };
-                    state = Start {
-                        cell: child.cell,
-                        geom: child.geom,
-                        area: child_area,
-                        map,
-                    };
-                }
-                QuadClass::Ambiguous { offset } => {
-                    return self.pixel_fallback(&state, col, row, offset);
-                }
-            }
-        }
-        self.pixel_fallback(&state, col, row, None)
-    }
-
-    fn pixel_fallback(&self, state: &Start, col: u32, row: u32, offset: Option<Point>) -> [u8; 3] {
-        let context = SampleContext { state, offset };
-        let base_x = f64::from(col);
-        let base_y = f64::from(row);
-        if self.sample_side == SAMPLE_SIDE {
-            let mut sums = [0.0f64; 3];
-            for &oy in &SAMPLE_OFFSETS {
-                for &ox in &SAMPLE_OFFSETS {
-                    let color = self.sample_color(&context, base_x + ox, base_y + oy);
-                    sums[0] += f64::from(color[0]);
-                    sums[1] += f64::from(color[1]);
-                    sums[2] += f64::from(color[2]);
-                }
-            }
-            let scale = 1.0 / (SAMPLE_SIDE * SAMPLE_SIDE) as f64;
-            return average_to_rgb([sums[0] * scale, sums[1] * scale, sums[2] * scale]);
-        }
-        let side = self.sample_side;
-        let mut sums = [0.0f64; 3];
-        for iy in 0..side {
-            let oy = (iy as f64 + 0.5) / side as f64;
-            for ix in 0..side {
-                let ox = (ix as f64 + 0.5) / side as f64;
-                let color = self.sample_color(&context, base_x + ox, base_y + oy);
-                sums[0] += f64::from(color[0]);
-                sums[1] += f64::from(color[1]);
-                sums[2] += f64::from(color[2]);
-            }
-        }
-        let scale = 1.0 / (side * side) as f64;
-        average_to_rgb([sums[0] * scale, sums[1] * scale, sums[2] * scale])
-    }
-
-    #[inline(always)]
-    fn sample_color(&self, context: &SampleContext<'_>, x: f64, y: f64) -> [f32; 3] {
-        let state = context.state;
-        let (px, py) = state.map.apply(x, y);
-        let color = match context.offset {
-            Some(off) => {
-                let qx = if off.x == 0.0 { px } else { px - off.x };
-                let qy = if off.y == 0.0 { py } else { py - off.y };
-                self.eval_local(state.cell, state.geom, qx, qy, state.area)
-            }
-            None => self.eval_cell(state.cell, state.geom, px, py, state.area),
-        };
-        color.unwrap_or(WHITE)
     }
 
     fn pixel_general(&self, col: u32, row: u32) -> [u8; 3] {
@@ -575,17 +492,6 @@ impl Nest {
         area_scale: f64,
     ) -> Option<[f32; 3]> {
         self.eval_from(cell_id, geom, None, px, py, area_scale)
-    }
-
-    fn eval_local(
-        &self,
-        cell_id: u32,
-        geom: TilingGeom,
-        qx: f64,
-        qy: f64,
-        area_scale: f64,
-    ) -> Option<[f32; 3]> {
-        self.eval_from(cell_id, geom, Some((qx, qy)), 0.0, 0.0, area_scale)
     }
 
     #[inline(always)]
@@ -659,6 +565,8 @@ impl Nest {
         }
     }
 }
+
+type LocalQuad = [(f64, f64); 4];
 
 /// Comprueba que las cuatro esquinas caen en la misma baldosa y devuelve su desplazamiento y región local.
 fn tile_region(mapped: &LocalQuad, geom: &TilingGeom) -> Option<(f64, f64, LocalQuad)> {
@@ -749,52 +657,6 @@ fn uniform_child(cell: &Cell, min_x: f64, max_x: f64, min_y: f64, max_y: f64) ->
     Some(index)
 }
 
-#[inline(always)]
-fn classify_quad(cell: &Cell, geom: TilingGeom, mapped: &LocalQuad) -> QuadClass {
-    let Some((ox, oy, local)) = tile_region(mapped, &geom) else {
-        return QuadClass::Ambiguous { offset: None };
-    };
-    let min_x = local.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
-    let max_x = local.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
-    let min_y = local.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-    let max_y = local.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-    let Some(ix0) = cell.x_index(min_x) else {
-        return QuadClass::Ambiguous { offset: None };
-    };
-    let Some(ix1) = cell.x_index(max_x) else {
-        return QuadClass::Ambiguous { offset: None };
-    };
-    let Some(iy0) = cell.y_index(min_y) else {
-        return QuadClass::Ambiguous { offset: None };
-    };
-    let Some(iy1) = cell.y_index(max_y) else {
-        return QuadClass::Ambiguous { offset: None };
-    };
-    let nx = cell.xs.len() - 1;
-    let Some(&first) = cell.slots.get(iy0 * nx + ix0) else {
-        return QuadClass::Ambiguous { offset: None };
-    };
-    for iy in iy0..=iy1 {
-        for ix in ix0..=ix1 {
-            if cell.slots.get(iy * nx + ix) != Some(&first) {
-                return QuadClass::Ambiguous {
-                    offset: Some(Point::new(ox, oy)),
-                };
-            }
-        }
-    }
-    match first {
-        Slot::Solid(color) => QuadClass::Solid(color),
-        Slot::Child(index) => QuadClass::Child {
-            index,
-            offset: Point::new(ox, oy),
-        },
-        _ => QuadClass::Ambiguous {
-            offset: Some(Point::new(ox, oy)),
-        },
-    }
-}
-
 fn fill_periodic_row(dst: &mut [u8], src: &[u8]) {
     if src.is_empty() || dst.len() < src.len() {
         return;
@@ -806,14 +668,6 @@ fn fill_periodic_row(dst: &mut [u8], src: &[u8]) {
         dst.copy_within(0..take, filled);
         filled += take;
     }
-}
-
-fn color_to_rgb(color: [f32; 3]) -> [u8; 3] {
-    [
-        to_byte(f64::from(color[0])),
-        to_byte(f64::from(color[1])),
-        to_byte(f64::from(color[2])),
-    ]
 }
 
 fn average_to_rgb(color: [f64; 3]) -> [u8; 3] {
