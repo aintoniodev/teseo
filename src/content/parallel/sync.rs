@@ -6,9 +6,9 @@ use crate::content::interp::is_known_operator;
 use crate::content::lexer::{Lexer, TokenKind};
 
 /// Ventana que se examina desde el principio de la línea de la frontera.
-const LOOKAHEAD: u64 = 4 * 1024;
+const LOOKAHEAD: u64 = 2 * 1024;
 /// Contexto previo para conocer el anidamiento real de `BT/ET`.
-const CONTEXT_BACK: u64 = 8 * 1024;
+const CONTEXT_BACK: u64 = 4 * 1024;
 /// Intentos máximos de recolocar el inicio si el contexto empieza dentro de
 /// una cadena o comentario que el léxico no puede recorrer.
 const MAX_ATTEMPTS: usize = 8;

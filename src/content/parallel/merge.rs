@@ -93,27 +93,12 @@ fn remap_op(op: &mut Op, bases: TableBases) {
     }
 }
 
-fn remap_ids_in_parallel(store: &Mutex<Vec<Option<OutputChunk>>>, len: usize, threads: usize) {
-    if threads <= 1 {
-        let mut guard = store.lock().unwrap();
-        for chunk in guard.iter_mut().flatten() {
-            if chunk.kind.is_spec() {
-                for op in &mut chunk.ops {
-                    remap_op(op, chunk.bases);
-                }
-                for run in &mut chunk.scene.runs {
-                    let start = run.glyphs.start as usize + chunk.bases.glyph;
-                    let end = run.glyphs.end as usize + chunk.bases.glyph;
-                    run.glyphs = start as u32..end as u32;
-                    run.paint = PaintId(chunk.bases.paint as u32 + run.paint.0);
-                }
-            }
-        }
-        return;
-    }
-    super::run_tasks(threads, len, |i| {
-        let mut guard = store.lock().unwrap();
-        let chunk = guard[i].as_mut().expect("trozo ya retirado");
+fn remap_ids_in_parallel(store: &[Mutex<Option<OutputChunk>>], len: usize, threads: usize) {
+    let work = |i: usize| {
+        let mut guard = store[i].lock().unwrap();
+        let Some(chunk) = guard.as_mut() else {
+            return;
+        };
         if chunk.kind.is_spec() {
             let bases = chunk.bases;
             for op in &mut chunk.ops {
@@ -126,20 +111,27 @@ fn remap_ids_in_parallel(store: &Mutex<Vec<Option<OutputChunk>>>, len: usize, th
                 run.paint = PaintId(bases.paint as u32 + run.paint.0);
             }
         }
-    });
+    };
+    if threads <= 1 {
+        for i in 0..len {
+            work(i);
+        }
+    } else {
+        super::run_tasks(threads, len, work);
+    }
 }
 
 fn take_chunk<T>(
-    store: &Mutex<Vec<Option<OutputChunk>>>,
+    store: &[Mutex<Option<OutputChunk>>],
     i: usize,
     f: impl FnOnce(&mut OutputChunk) -> T,
 ) -> (ChunkKind, TableBases, T) {
-    let mut guard = store.lock().unwrap();
-    let chunk = guard[i].as_mut().expect("trozo ya retirado");
+    let mut guard = store[i].lock().unwrap();
+    let chunk = guard.as_mut().expect("trozo ya retirado");
     (chunk.kind, chunk.bases, f(chunk))
 }
 
-fn build_ops(store: &Mutex<Vec<Option<OutputChunk>>>, len: usize, total_ops: usize) -> Vec<Op> {
+fn build_ops(store: &[Mutex<Option<OutputChunk>>], len: usize, total_ops: usize) -> Vec<Op> {
     if len == 0 {
         return Vec::new();
     }
@@ -153,7 +145,7 @@ fn build_ops(store: &Mutex<Vec<Option<OutputChunk>>>, len: usize, total_ops: usi
 }
 
 fn build_paths(
-    store: &Mutex<Vec<Option<OutputChunk>>>,
+    store: &[Mutex<Option<OutputChunk>>],
     len: usize,
     counts: TableCounts,
     total_verbs: usize,
@@ -260,7 +252,7 @@ fn append_paths_redo_or_spec(
 }
 
 fn build_glyphs(
-    store: &Mutex<Vec<Option<OutputChunk>>>,
+    store: &[Mutex<Option<OutputChunk>>],
     len: usize,
     counts: TableCounts,
 ) -> (Vec<crate::scene::GlyphRun>, Vec<RunGlyph>) {
@@ -296,7 +288,7 @@ fn build_glyphs(
 }
 
 fn build_paints(
-    store: &Mutex<Vec<Option<OutputChunk>>>,
+    store: &[Mutex<Option<OutputChunk>>],
     len: usize,
     counts: TableCounts,
 ) -> Vec<Paint> {
@@ -332,7 +324,7 @@ struct SmallTables {
 }
 
 fn build_small_tables(
-    store: &Mutex<Vec<Option<OutputChunk>>>,
+    store: &[Mutex<Option<OutputChunk>>],
     len: usize,
     counts: TableCounts,
 ) -> SmallTables {
@@ -373,7 +365,7 @@ struct OtherTables {
 }
 
 fn build_other_tables(
-    store: &Mutex<Vec<Option<OutputChunk>>>,
+    store: &[Mutex<Option<OutputChunk>>],
     len: usize,
     counts: TableCounts,
 ) -> OtherTables {
@@ -404,7 +396,7 @@ fn build_other_tables(
 }
 
 fn build_child_nodes(
-    store: &Mutex<Vec<Option<OutputChunk>>>,
+    store: &[Mutex<Option<OutputChunk>>],
     len: usize,
     counts: TableCounts,
 ) -> Vec<Node> {
@@ -427,14 +419,17 @@ pub(crate) fn merge_outputs(
     threads: usize,
 ) -> Scene {
     let len = outputs.len();
-    let store: Mutex<Vec<Option<OutputChunk>>> =
-        Mutex::new(outputs.into_iter().map(Some).collect());
+    let store: Vec<Mutex<Option<OutputChunk>>> =
+        outputs.into_iter().map(|o| Mutex::new(Some(o))).collect();
     let (total_ops, total_verbs, total_points) = {
-        let guard = store.lock().unwrap();
         let mut ops = 0usize;
         let mut verbs = 0usize;
         let mut points = 0usize;
-        for chunk in guard.iter().flatten() {
+        for slot in &store {
+            let guard = slot.lock().unwrap();
+            let Some(chunk) = guard.as_ref() else {
+                continue;
+            };
             ops += chunk.ops.len();
             if chunk.kind.is_spec() {
                 verbs += chunk.scene.paths.verbs.len();
