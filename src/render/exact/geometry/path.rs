@@ -9,8 +9,8 @@ use crate::scene::Segment;
 /// como mucho `tolerance` del segmento que une los extremos. Como la cúbica
 /// está en la envolvente convexa de sus cuatro puntos de control y la distancia
 /// a un segmento es una función convexa, la curva entera queda a esa misma
-/// distancia o menos de la cuerda. La fracción máxima es `2e-5`.
-pub(crate) const FLATTEN_FRACTION: f64 = 2e-5;
+/// distancia o menos de la cuerda. La fracción máxima es `2e-6`.
+pub(crate) const FLATTEN_FRACTION: f64 = 2e-6;
 
 /// Profundidad máxima de subdivisión de una cúbica; evita bucles con curvas degeneradas.
 const MAX_FLATTEN_DEPTH: u32 = 40;
@@ -47,7 +47,7 @@ pub(crate) fn path_bbox(segments: &[Segment]) -> Option<Rect> {
     }
 }
 
-/// Tolerancia de aplanado del trazado: `2e-5` veces la diagonal de su caja.
+/// Tolerancia de aplanado del trazado: `2e-6` veces la diagonal de su caja.
 pub(crate) fn flatten_tolerance(bbox: Option<Rect>) -> f64 {
     match bbox {
         Some(r) => FLATTEN_FRACTION * r.width().hypot(r.height()),

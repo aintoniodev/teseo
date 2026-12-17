@@ -25,7 +25,7 @@ impl FillShape {
     /// Construye la forma de relleno.
     ///
     /// Las cúbicas se aplanan en el espacio del trazado con un error máximo de
-    /// `2e-5` veces la diagonal de la caja del trazado. Los subtrazados abiertos
+    /// `2e-6` veces la diagonal de la caja del trazado. Los subtrazados abiertos
     /// se cierran para rellenar.
     pub fn new(segments: impl Iterator<Item = Segment>) -> Result<Self, Error> {
         let segments: Vec<Segment> = segments.collect();

@@ -785,7 +785,7 @@ impl StrokeShape {
     /// Construye la forma del trazo.
     ///
     /// Las cúbicas se aplanan en el espacio del trazado con el mismo límite de
-    /// error que el relleno: `2e-5` veces la diagonal de la caja del trazado.
+    /// error que el relleno: `2e-6` veces la diagonal de la caja del trazado.
     pub fn new(
         segments: impl Iterator<Item = Segment>,
         style: &StrokeStyle,
