@@ -458,13 +458,32 @@ struct NodePlan {
 }
 
 fn prepare(scene: &Scene) -> Result<Prepared, Error> {
+    let mut needed_fill = vec![false; scene.paths.len()];
+    for node in &scene.nodes {
+        for op in &node.ops {
+            if let Op::Fill { path, .. } = op {
+                *needed_fill
+                    .get_mut(path.index())
+                    .ok_or_else(|| Error::Invalid("trazado inexistente".into()))? = true;
+            }
+        }
+    }
+    for clip in &scene.clips {
+        *needed_fill
+            .get_mut(clip.path.index())
+            .ok_or_else(|| Error::Invalid("trazado de recorte inexistente".into()))? = true;
+    }
     let mut fill_shapes = Vec::with_capacity(scene.paths.len());
-    for i in 0..scene.paths.len() {
-        let path = scene
-            .paths
-            .get(PathId(i as u32))
-            .ok_or_else(|| Error::Invalid("trazado inexistente".into()))?;
-        fill_shapes.push(Some(FillShape::new(path.segments())?));
+    for (i, needed) in needed_fill.into_iter().enumerate() {
+        if needed {
+            let path = scene
+                .paths
+                .get(PathId(i as u32))
+                .ok_or_else(|| Error::Invalid("trazado inexistente".into()))?;
+            fill_shapes.push(Some(FillShape::new(path.segments())?));
+        } else {
+            fill_shapes.push(None);
+        }
     }
     let mut glyphs: HashMap<GlyphId, PreparedGlyph> = HashMap::new();
     for node in &scene.nodes {
@@ -2924,6 +2943,56 @@ mod tests {
         );
         let plain_image = render_identity(&plain, 4, 4, 1, 0);
         assert_eq!(zoomed_image, plain_image);
+    }
+
+    #[test]
+    fn prepare_skips_fill_shapes_for_stroke_only_and_unused_paths() {
+        let mut scene = Scene::new();
+        let stroke_path = rect_path(&mut scene, Rect::new(0.0, 0.0, 1.0, 1.0));
+        let unused_path = rect_path(&mut scene, Rect::new(2.0, 0.0, 3.0, 1.0));
+        let fill_path = rect_path(&mut scene, Rect::new(4.0, 0.0, 5.0, 1.0));
+        let clip_path = rect_path(&mut scene, Rect::new(4.5, 0.0, 5.0, 1.0));
+        let style = scene.add_stroke(StrokeStyle {
+            width: 0.2,
+            cap: crate::scene::LineCap::Butt,
+            join: crate::scene::LineJoin::Miter,
+            miter_limit: 10.0,
+            dash: Vec::new(),
+            dash_phase: 0.0,
+        });
+        let plain = scene.add_state(State::default());
+        let clip = scene.add_clip(Clip {
+            parent: None,
+            path: clip_path,
+            to_node: Matrix::identity(),
+            rule: FillRule::NonZero,
+        });
+        let clipped = scene.add_state(State {
+            clip: Some(clip),
+            ..State::default()
+        });
+        let root = scene.root;
+        scene.nodes[root.index()].ops.push(Op::Stroke {
+            path: stroke_path,
+            to_node: Matrix::identity(),
+            style,
+            paint: Paint::Rgb([1.0, 0.0, 0.0]),
+            state: plain,
+        });
+        push_fill(
+            &mut scene,
+            root,
+            fill_path,
+            Matrix::identity(),
+            FillRule::NonZero,
+            Paint::Rgb([0.0, 0.0, 0.0]),
+            clipped,
+        );
+        let prepared = prepare(&scene).unwrap();
+        assert!(prepared.fill_shapes[stroke_path.index()].is_none());
+        assert!(prepared.fill_shapes[unused_path.index()].is_none());
+        assert!(prepared.fill_shapes[fill_path.index()].is_some());
+        assert!(prepared.fill_shapes[clip_path.index()].is_some());
     }
 
     #[test]
