@@ -2,6 +2,10 @@
 //!
 //! Solo firmas. La implementación llegará en otra tarea.
 
+pub mod coverage;
+pub mod flatten;
+pub mod stroke;
+
 use crate::error::Error;
 use crate::image::Image;
 use crate::render::Options;
