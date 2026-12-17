@@ -1305,7 +1305,7 @@ mod tests {
     }
 
     #[test]
-    fn vectores_pequenos() {
+    fn small_vectors() {
         assert_eq!(inflate(EMPTY_ZLIB, None).unwrap(), b"");
         assert_eq!(inflate(STORED_ZLIB, None).unwrap(), b"hola mundo");
         assert_eq!(
@@ -1320,7 +1320,7 @@ mod tests {
     }
 
     #[test]
-    fn decoder_por_trozos_coincide() {
+    fn chunked_decoder_matches() {
         let cases: &[(&[u8], &[u8])] = &[
             (EMPTY_ZLIB, b""),
             (STORED_ZLIB, b"hola mundo"),
@@ -1350,7 +1350,7 @@ mod tests {
     }
 
     #[test]
-    fn datos_sobrantes_se_ignoran() {
+    fn trailing_data_is_ignored() {
         let mut data = FIXED_ZLIB.to_vec();
         data.extend_from_slice(b"\r\nbasura que sobra");
         assert_eq!(inflate(&data, None).unwrap(), b"abcabcabcabcabcabcabcabc");
@@ -1361,7 +1361,7 @@ mod tests {
     }
 
     #[test]
-    fn size_hint_enorme_no_reserva_una_barbaridad() {
+    fn huge_size_hint_does_not_reserve_absurdly() {
         let out = inflate(DYN_ZLIB, Some(usize::MAX)).unwrap();
         assert_eq!(out, TXT);
         assert!(out.capacity() <= MAX_INITIAL_RESERVE);
@@ -1371,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn errores_conocidos() {
+    fn known_errors() {
         let oversub = from_hex(
             "789c05c0010800000040a0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0300000001",
         );
@@ -1492,7 +1492,7 @@ mod tests {
     }
 
     #[test]
-    fn lector_de_bits_con_posicion() {
+    fn bit_reader_position() {
         let mut br = BitReader::new(&[0xb2, 0x01, 0xff]);
         assert_eq!(br.bit_position(), 0);
         assert_eq!(br.read_bits(3).unwrap(), 0b010);
@@ -1525,7 +1525,7 @@ mod tests {
     }
 
     #[test]
-    fn entradas_hostiles_sin_panico_ni_bucle() {
+    fn hostile_inputs_no_panic_or_loop() {
         let bases: &[&[u8]] = &[
             EMPTY_ZLIB,
             STORED_ZLIB,
