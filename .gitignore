@@ -3,3 +3,5 @@
 *.pdf
 *.ppm
 .DS_Store
+/.arena
+/CLAUDE.local.md
