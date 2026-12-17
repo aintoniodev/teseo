@@ -68,17 +68,91 @@ struct ActiveSubpath {
     start: Point,
     current: Point,
     pieces: Vec<Piece>,
+    line_mode: bool,
     drawn: bool,
 }
 
-fn finish_active(active: &mut Option<ActiveSubpath>, out: &mut Vec<Subpath>) {
-    if let Some(builder) = active.take() {
+fn materialize_lines(builder: &mut ActiveSubpath, line_buf: &mut Vec<Point>) {
+    if !builder.line_mode {
+        return;
+    }
+    for pair in line_buf.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a != b
+            && let Some(piece) = Piece::new(a, b, false)
+        {
+            builder.pieces.push(piece);
+        }
+    }
+    line_buf.clear();
+    builder.line_mode = false;
+}
+
+fn push_subpath(
+    mut builder: ActiveSubpath,
+    closed: bool,
+    out: &mut Vec<Subpath>,
+    to_device: &Matrix,
+    region: &Region,
+    margin: f64,
+    line_buf: &mut Vec<Point>,
+) {
+    let mut min_x = builder.start.x.min(builder.current.x);
+    let mut max_x = builder.start.x.max(builder.current.x);
+    let mut min_y = builder.start.y.min(builder.current.y);
+    let mut max_y = builder.start.y.max(builder.current.y);
+    if builder.line_mode {
+        for &p in line_buf.iter() {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+        }
+    }
+    for piece in &builder.pieces {
+        for p in [piece.a, piece.b] {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+        }
+    }
+    let rect = crate::geom::Rect::new(
+        min_x - margin,
+        min_y - margin,
+        max_x + margin,
+        max_y + margin,
+    );
+    let dev = rect.transform_bbox(to_device);
+    let finite = dev.x0().is_finite()
+        && dev.y0().is_finite()
+        && dev.x1().is_finite()
+        && dev.y1().is_finite();
+    let intersects = !(dev.x1() < region.x0 as f64
+        || dev.x0() > region.x1 as f64
+        || dev.y1() < region.y0 as f64
+        || dev.y0() > region.y1 as f64);
+    if !finite || intersects {
+        materialize_lines(&mut builder, line_buf);
         out.push(Subpath {
             start: builder.start,
             pieces: builder.pieces,
-            closed: false,
+            closed,
             drawn: builder.drawn,
         });
+    }
+}
+
+fn finish_active(
+    active: &mut Option<ActiveSubpath>,
+    out: &mut Vec<Subpath>,
+    to_device: &Matrix,
+    region: &Region,
+    margin: f64,
+    line_buf: &mut Vec<Point>,
+) {
+    if let Some(builder) = active.take() {
+        push_subpath(builder, false, out, to_device, region, margin, line_buf);
     }
 }
 
@@ -175,7 +249,7 @@ fn stroke_cubic_points(
     let tol_sq = tol_path * tol_path;
     let radius = half_width * max_scale;
     let max_turn = if radius > 0.0 && radius.is_finite() {
-        (2.0 * STROKE_TOLERANCE / radius).min(MAX_CURVE_TURN)
+        (2.0 * STROKE_TOLERANCE / radius).min(0.5)
     } else {
         MAX_CURVE_TURN
     };
@@ -259,10 +333,18 @@ fn cubic_leaf_length(p0: Point, c1: Point, c2: Point, p3: Point) -> f64 {
     length
 }
 
-fn build_subpaths(path: PathRef<'_>, half_width: f64, max_scale: f64) -> Vec<Subpath> {
+fn build_subpaths(
+    path: PathRef<'_>,
+    half_width: f64,
+    max_scale: f64,
+    to_device: &Matrix,
+    region: &Region,
+    margin: f64,
+) -> Vec<Subpath> {
     let mut out = Vec::new();
     let mut active: Option<ActiveSubpath> = None;
     let mut pending: Option<Point> = None;
+    let mut line_buf: Vec<Point> = Vec::new();
     let mut cubic_points: Vec<Point> = Vec::new();
     let mut cubic_tangents: Vec<Point> = Vec::new();
     let mut cubic_lengths: Vec<f64> = Vec::new();
@@ -270,46 +352,66 @@ fn build_subpaths(path: PathRef<'_>, half_width: f64, max_scale: f64) -> Vec<Sub
     for segment in path.segments() {
         match segment {
             Segment::Move(p) => {
-                finish_active(&mut active, &mut out);
+                finish_active(
+                    &mut active,
+                    &mut out,
+                    to_device,
+                    region,
+                    margin,
+                    &mut line_buf,
+                );
                 pending = None;
+                line_buf.clear();
+                line_buf.push(p);
                 active = Some(ActiveSubpath {
                     start: p,
                     current: p,
                     pieces: Vec::new(),
+                    line_mode: true,
                     drawn: false,
                 });
             }
             Segment::Line(p) => {
                 if active.is_none() {
                     let start = pending.take().unwrap_or(p);
+                    line_buf.clear();
+                    line_buf.push(start);
                     active = Some(ActiveSubpath {
                         start,
                         current: start,
                         pieces: Vec::new(),
+                        line_mode: true,
                         drawn: false,
                     });
                 }
                 let builder = active.as_mut().expect("subtrazado activo");
                 builder.drawn = true;
-                if p != builder.current
-                    && let Some(piece) = Piece::new(builder.current, p, false)
-                {
-                    builder.pieces.push(piece);
-                    builder.current = p;
+                if p != builder.current {
+                    if builder.line_mode {
+                        line_buf.push(p);
+                        builder.current = p;
+                    } else if let Some(piece) = Piece::new(builder.current, p, false) {
+                        builder.pieces.push(piece);
+                        builder.current = p;
+                    }
                 }
             }
             Segment::Cubic(c1, c2, p) => {
                 if active.is_none() {
                     let start = pending.take().unwrap_or(p);
+                    line_buf.clear();
+                    line_buf.push(start);
                     active = Some(ActiveSubpath {
                         start,
                         current: start,
                         pieces: Vec::new(),
+                        line_mode: true,
                         drawn: false,
                     });
                 }
                 let builder = active.as_mut().expect("subtrazado activo");
                 builder.drawn = true;
+                materialize_lines(builder, &mut line_buf);
                 let from = builder.current;
                 stroke_cubic_points(
                     from,
@@ -353,25 +455,44 @@ fn build_subpaths(path: PathRef<'_>, half_width: f64, max_scale: f64) -> Vec<Sub
             }
             Segment::Close => {
                 if let Some(mut builder) = active.take() {
-                    if builder.current != builder.start
+                    if builder.line_mode {
+                        if line_buf.last() != Some(&builder.start) {
+                            line_buf.push(builder.start);
+                        }
+                        builder.current = builder.start;
+                        builder.drawn = true;
+                    } else if builder.current != builder.start
                         && let Some(piece) = Piece::new(builder.current, builder.start, false)
                     {
                         builder.pieces.push(piece);
                         builder.current = builder.start;
+                        builder.drawn = true;
+                    } else {
+                        builder.drawn = true;
                     }
                     let start = builder.start;
-                    out.push(Subpath {
-                        start,
-                        pieces: builder.pieces,
-                        closed: true,
-                        drawn: true,
-                    });
+                    push_subpath(
+                        builder,
+                        true,
+                        &mut out,
+                        to_device,
+                        region,
+                        margin,
+                        &mut line_buf,
+                    );
                     pending = Some(start);
                 }
             }
         }
     }
-    finish_active(&mut active, &mut out);
+    finish_active(
+        &mut active,
+        &mut out,
+        to_device,
+        region,
+        margin,
+        &mut line_buf,
+    );
     out
 }
 
@@ -1234,7 +1355,10 @@ pub fn stroke(
         r,
         tol: ARC_TOLERANCE / max_scale,
     };
-    let subpaths = build_subpaths(path, r, max_scale);
+    let local_margin = r * style.miter_limit.abs().max(2.0)
+        + STROKE_TOLERANCE / max_scale.max(f64::MIN_POSITIVE)
+        + 1e-9;
+    let subpaths = build_subpaths(path, r, max_scale, to_device, region, local_margin);
     let mut ctx = StrokeContext {
         style,
         to_device,
@@ -1352,9 +1476,16 @@ pub fn stroke(
                 dash_ranges.clear();
                 let phase = pattern.phase;
                 let period = pattern.period;
+                let mut upper_total: u128 = 0;
                 for &(lo, hi) in &merged_candidates {
                     let k_min = ((lo + phase - period) / period).floor() as i64 - 1;
                     let k_max = ((hi + phase) / period).ceil() as i64 + 1;
+                    let periods = (k_max - k_min + 1).max(0) as u128;
+                    upper_total = upper_total
+                        .saturating_add(periods.saturating_mul(pattern.on.len() as u128));
+                    if upper_total > MAX_DASHES as u128 * 2 {
+                        return Err(Error::Unsupported("guiones más finos que el píxel".into()));
+                    }
                     for k in k_min..=k_max {
                         let offset = k as f64 * period;
                         for &(a, b) in &pattern.on {
