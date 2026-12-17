@@ -843,52 +843,54 @@ pub(crate) fn decode_huffman_block(
 
 fn adler32_update(adler: u32, data: &[u8]) -> u32 {
     const BASE: u32 = 65521;
-    const NMAX: usize = 5552;
-    let mut s1 = adler & 0xFFFF;
-    let mut s2 = adler >> 16;
+    // 32 carriles y 22 vueltas: con bytes 255, w[j] cabe en u16 (64515).
+    const LANES: usize = 32;
+    const BLOCK: usize = LANES * 22;
+    let mut s1 = (adler & 0xFFFF) as u64;
+    let mut s2 = (adler >> 16) as u64;
     let mut rest = data;
 
-    let block_acc = |block: &[u8], s1: &mut u32, s2: &mut u32| {
-        let mut a = [0u32; 16];
-        let mut w = [0u32; 16];
-        let (chunks, _) = block.as_chunks::<16>();
+    let block_acc = |block: &[u8], s1: &mut u64, s2: &mut u64| {
+        let mut a = [0u16; LANES];
+        let mut w = [0u16; LANES];
+        let (chunks, _) = block.as_chunks::<LANES>();
         for bytes in chunks {
-            for j in 0..16 {
-                a[j] += bytes[j] as u32;
+            for j in 0..LANES {
+                a[j] += bytes[j] as u16;
                 w[j] += a[j];
             }
         }
-        let mut sum = 0u32;
-        let mut wsum = 0u32;
-        let mut jsum = 0u32;
-        for j in 0..16 {
-            sum += a[j];
-            wsum += w[j];
-            jsum += (j as u32) * a[j];
+        let mut sum = 0u64;
+        let mut wsum = 0u64;
+        let mut jsum = 0u64;
+        for j in 0..LANES {
+            sum += a[j] as u64;
+            wsum += w[j] as u64;
+            jsum += (j as u64) * a[j] as u64;
         }
-        let len = (block.len() / 16 * 16) as u32;
-        let gw = 16 * wsum - jsum;
+        let len = (chunks.len() * LANES) as u64;
+        let gw = (LANES as u64) * wsum - jsum;
         *s2 += len * *s1 + gw;
         *s1 += sum;
     };
 
-    while rest.len() >= NMAX {
-        block_acc(&rest[..NMAX], &mut s1, &mut s2);
-        s1 %= BASE;
-        s2 %= BASE;
-        rest = &rest[NMAX..];
+    while rest.len() >= BLOCK {
+        block_acc(&rest[..BLOCK], &mut s1, &mut s2);
+        s1 %= BASE as u64;
+        s2 %= BASE as u64;
+        rest = &rest[BLOCK..];
     }
-    let full = rest.len() & !15;
+    let full = rest.len() / LANES * LANES;
     if full > 0 {
         block_acc(&rest[..full], &mut s1, &mut s2);
     }
     for &b in &rest[full..] {
-        s1 += b as u32;
+        s1 += b as u64;
         s2 += s1;
     }
-    s1 %= BASE;
-    s2 %= BASE;
-    (s2 << 16) | s1
+    s1 %= BASE as u64;
+    s2 %= BASE as u64;
+    ((s2 as u32) << 16) | s1 as u32
 }
 
 fn parse_zlib_header(input: &[u8]) -> Result<&[u8], Error> {
@@ -1463,6 +1465,30 @@ mod tests {
         assert_eq!(inflate(&long, None).unwrap(), expected);
         assert_eq!(inflate(&long, Some(7)).unwrap(), expected);
         assert_eq!(decode_chunks(&long, 65_536).unwrap(), expected);
+    }
+
+    #[test]
+    fn adler32_matches_scalar_reference() {
+        fn reference(adler: u32, data: &[u8]) -> u32 {
+            let mut s1 = adler & 0xFFFF;
+            let mut s2 = adler >> 16;
+            for &b in data {
+                s1 = (s1 + b as u32) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            (s2 << 16) | s1
+        }
+        let data: Vec<u8> = (0..10_000).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+        for len in [0usize, 1, 31, 32, 33, 703, 704, 705, 9_999, 10_000] {
+            assert_eq!(adler32_update(1, &data[..len]), reference(1, &data[..len]));
+        }
+        let worst = vec![0xFFu8; 10_000];
+        assert_eq!(adler32_update(1, &worst), reference(1, &worst));
+        assert_eq!(adler32_update(1, b"Wikipedia"), 0x11E6_0398);
+        assert_eq!(
+            adler32_update(0x1234_5678, b"Wikipedia"),
+            reference(0x1234_5678, b"Wikipedia")
+        );
     }
 
     #[test]
