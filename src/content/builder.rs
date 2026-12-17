@@ -169,9 +169,22 @@ pub struct Builder<'d> {
 
 impl<'d> Builder<'d> {
     pub fn new(doc: &'d Document) -> Self {
+        Self::new_seeded(doc, Vec::new(), Vec::new(), Scene::new())
+    }
+
+    /// Constructor para trozos aislados: reutiliza las tablas de recursos ya
+    /// conocidas (fuentes y patrones con identificadores globales) y una escena
+    /// sembrada con las entradas previas para que los identificadores nuevos
+    /// continúen la numeración global.
+    pub(crate) fn new_seeded(
+        doc: &'d Document,
+        fonts: Vec<FontDef>,
+        patterns: Vec<PatternInfo>,
+        scene: Scene,
+    ) -> Self {
         Self {
             doc,
-            scene: Scene::new(),
+            scene,
             resource_tables: HashMap::new(),
             node_cache: HashMap::new(),
             state_cache: HashMap::new(),
@@ -183,12 +196,16 @@ impl<'d> Builder<'d> {
             stroke_cache: HashMap::new(),
             active: Vec::new(),
             forms: HashMap::new(),
-            fonts: Vec::new(),
+            fonts,
             font_refs: HashMap::new(),
-            patterns: Vec::new(),
+            patterns,
             shading_refs: HashMap::new(),
             image_refs: HashMap::new(),
         }
+    }
+
+    pub(crate) fn into_parts(self) -> (Scene, Vec<FontDef>, Vec<PatternInfo>) {
+        (self.scene, self.fonts, self.patterns)
     }
 
     pub fn ensure_scope(&mut self, scope: ResourceScopeId, dict: Arc<Dict>) {
@@ -650,7 +667,7 @@ impl<'d> Builder<'d> {
         });
         self.active.push(def.object);
         let result = (|| -> Result<Vec<Op>, Error> {
-            let bytes = self.doc.stream_data(&def.stream)?;
+            let bytes = self.doc.stream_data_vec(&def.stream)?;
             let chunks = [bytes];
             self.execute_content(&chunks, effective_scope, initial, depth)
         })();
@@ -724,7 +741,7 @@ impl<'d> Builder<'d> {
         }
         self.active.push(object);
         let result = (|| -> Result<Vec<Op>, Error> {
-            let bytes = self.doc.stream_data(&stream)?;
+            let bytes = self.doc.stream_data_vec(&stream)?;
             let chunks = [bytes];
             self.execute_content(&chunks, effective_scope, initial, depth)
         })();
@@ -735,15 +752,48 @@ impl<'d> Builder<'d> {
         Ok(node_id)
     }
 
-    pub fn build_page_scene(mut self, page: &PageInfo) -> Result<Scene, Error> {
-        self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
+    fn load_content_chunks(&self, page: &PageInfo) -> Result<Vec<Vec<u8>>, Error> {
         let mut chunks = Vec::with_capacity(page.contents.len());
         for reference in &page.contents {
             let resolved = self.doc.resolve(*reference)?;
             let stream = resolved
                 .as_stream()
                 .ok_or_else(|| Error::Invalid("Contents no es un flujo".into()))?;
-            chunks.push(self.doc.stream_data(stream)?);
+            chunks.push(self.doc.stream_data_vec(stream)?);
+        }
+        Ok(chunks)
+    }
+
+    pub fn build_page_scene_with_options(
+        mut self,
+        page: &PageInfo,
+        options: crate::content::ParallelOptions,
+    ) -> Result<Scene, Error> {
+        self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
+        let chunks = self.load_content_chunks(page)?;
+        crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options)
+    }
+
+    pub fn build_page_scene_with_options_stats(
+        mut self,
+        page: &PageInfo,
+        options: crate::content::ParallelOptions,
+    ) -> Result<(Scene, crate::content::ParallelStats), Error> {
+        self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
+        let chunks = self.load_content_chunks(page)?;
+        crate::content::parallel::build_scene_parallel_stats(self.doc, page, chunks, options)
+    }
+
+    pub fn build_page_scene(mut self, page: &PageInfo) -> Result<Scene, Error> {
+        self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
+        let chunks = self.load_content_chunks(page)?;
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        if total >= 8 << 20 {
+            let source = self.doc.source();
+            let _ = source.advise(crate::sys::Advice::DontNeed, 0..source.len());
+        }
+        if let Some(options) = crate::content::parallel::options_for_total(total) {
+            return crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options);
         }
         self.scene.nodes[0].bbox = None;
         self.scene.nodes[0].group = page.group;

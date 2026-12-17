@@ -40,10 +40,10 @@ id_type!(PaintId);
 id_type!(TilingId);
 id_type!(RunId);
 
-const VERB_MOVE: u8 = 0;
-const VERB_LINE: u8 = 1;
-const VERB_CUBIC: u8 = 2;
-const VERB_CLOSE: u8 = 3;
+pub(crate) const VERB_MOVE: u8 = 0;
+pub(crate) const VERB_LINE: u8 = 1;
+pub(crate) const VERB_CUBIC: u8 = 2;
+pub(crate) const VERB_CLOSE: u8 = 3;
 
 const POINTS_CUBIC: usize = 3;
 
@@ -59,8 +59,8 @@ pub enum Segment {
 /// Trazado único en dos vectores compactos: verbos y puntos.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PathData {
-    verbs: Vec<u8>,
-    points: Vec<Point>,
+    pub(crate) verbs: Vec<u8>,
+    pub(crate) points: Vec<Point>,
 }
 
 impl PathData {
@@ -87,8 +87,8 @@ impl PathData {
 /// Constructor de un trazado.
 #[derive(Debug, Clone, Default)]
 pub struct PathBuilder {
-    verbs: Vec<u8>,
-    points: Vec<Point>,
+    pub(crate) verbs: Vec<u8>,
+    pub(crate) points: Vec<Point>,
 }
 
 impl PathBuilder {
@@ -137,15 +137,15 @@ impl PathBuilder {
 /// Todos los trazados de una escena en dos vectores compactos.
 #[derive(Debug, Clone, Default)]
 pub struct PathStore {
-    verbs: Vec<u8>,
-    points: Vec<Point>,
-    spans: Vec<PathSpan>,
+    pub(crate) verbs: Vec<u8>,
+    pub(crate) points: Vec<Point>,
+    pub(crate) spans: Vec<PathSpan>,
 }
 
 #[derive(Debug, Clone)]
-struct PathSpan {
-    verbs: Range<usize>,
-    points: Range<usize>,
+pub(crate) struct PathSpan {
+    pub(crate) verbs: Range<usize>,
+    pub(crate) points: Range<usize>,
 }
 
 impl PathStore {
@@ -155,10 +155,15 @@ impl PathStore {
 
     /// Añade un trazado y devuelve su identificador.
     pub fn add(&mut self, path: PathData) -> PathId {
+        self.add_slice(&path.verbs, &path.points)
+    }
+
+    /// Añade un trazado copiando sus vectores, que quedan libres para reusar.
+    pub(crate) fn add_slice(&mut self, verbs: &[u8], points: &[Point]) -> PathId {
         let verb_start = self.verbs.len();
         let point_start = self.points.len();
-        self.verbs.extend_from_slice(&path.verbs);
-        self.points.extend_from_slice(&path.points);
+        self.verbs.extend_from_slice(verbs);
+        self.points.extend_from_slice(points);
         let span = PathSpan {
             verbs: verb_start..self.verbs.len(),
             points: point_start..self.points.len(),
@@ -527,6 +532,10 @@ impl Scene {
         self.paths.add(path)
     }
 
+    pub(crate) fn add_path_slice(&mut self, verbs: &[u8], points: &[Point]) -> PathId {
+        self.paths.add_slice(verbs, points)
+    }
+
     pub fn add_state(&mut self, state: State) -> StateId {
         let id = StateId(self.states.len() as u32);
         self.states.push(state);
@@ -621,77 +630,29 @@ impl Scene {
             }
         }
 
+        let threads = validation_threads();
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
         for (ni, node) in self.nodes.iter().enumerate() {
-            for op in &node.ops {
-                match op {
-                    Op::Fill {
-                        path,
-                        to_node,
-                        paint,
-                        state,
-                        ..
-                    } => {
-                        self.check_id(*path, self.paths.len(), "trazado")?;
-                        self.check_id(*to_node, self.matrices.len(), "matriz")?;
-                        self.check_id(*state, self.states.len(), "estado")?;
-                        self.collect_paint_edges(*paint, ni, &mut edges)?;
-                        self.collect_state_edges(*state, ni, &mut edges)?;
+            if threads > 1 && node.ops.len() >= 50_000 {
+                let mut collected: Vec<Result<Vec<usize>, Error>> = Vec::new();
+                let chunk_len = node.ops.len().div_ceil(threads);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for slice in node.ops.chunks(chunk_len) {
+                        handles.push(scope.spawn(move || self.validate_ops_slice(slice, ni)));
                     }
-                    Op::Stroke {
-                        path,
-                        to_node,
-                        style,
-                        paint,
-                        state,
-                        ..
-                    } => {
-                        self.check_id(*path, self.paths.len(), "trazado")?;
-                        self.check_id(*to_node, self.matrices.len(), "matriz")?;
-                        self.check_id(*style, self.strokes.len(), "estilo de trazo")?;
-                        self.check_id(*state, self.states.len(), "estado")?;
-                        self.collect_paint_edges(*paint, ni, &mut edges)?;
-                        self.collect_state_edges(*state, ni, &mut edges)?;
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(result) => collected.push(result),
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        }
                     }
-                    Op::Shade {
-                        shading,
-                        to_node,
-                        state,
-                    } => {
-                        self.check_id(*shading, self.shadings.len(), "sombreado")?;
-                        self.check_id(*to_node, self.matrices.len(), "matriz")?;
-                        self.check_id(*state, self.states.len(), "estado")?;
-                        self.collect_state_edges(*state, ni, &mut edges)?;
-                    }
-                    Op::Image {
-                        image,
-                        to_node,
-                        state,
-                    } => {
-                        self.check_id(*image, self.images.len(), "imagen")?;
-                        self.check_id(*to_node, self.matrices.len(), "matriz")?;
-                        self.check_id(*state, self.states.len(), "estado")?;
-                        self.collect_state_edges(*state, ni, &mut edges)?;
-                    }
-                    Op::Glyphs { run, state } => {
-                        self.check_id(*run, self.runs.len(), "serie de glifos")?;
-                        self.check_id(*state, self.states.len(), "estado")?;
-                        let paint = self.runs[run.index()].paint;
-                        self.collect_paint_edges(paint, ni, &mut edges)?;
-                        self.collect_state_edges(*state, ni, &mut edges)?;
-                    }
-                    Op::Child {
-                        node,
-                        to_node,
-                        state,
-                    } => {
-                        self.check_id(*node, self.nodes.len(), "nodo hijo")?;
-                        self.check_id(*to_node, self.matrices.len(), "matriz")?;
-                        self.check_id(*state, self.states.len(), "estado")?;
-                        edges[ni].push(node.index());
-                        self.collect_state_edges(*state, ni, &mut edges)?;
-                    }
+                });
+                for result in collected {
+                    edges[ni].extend(result?);
                 }
+            } else {
+                edges[ni].extend(self.validate_ops_slice(&node.ops, ni)?);
             }
         }
         check_cycles(&edges, "ciclo en el grafo de nodos")?;
@@ -719,32 +680,109 @@ impl Scene {
         Ok(())
     }
 
-    fn collect_paint_edges(
+    fn validate_ops_slice(&self, ops: &[Op], ni: usize) -> Result<Vec<usize>, Error> {
+        let mut edges = Vec::new();
+        for op in ops {
+            match op {
+                Op::Fill {
+                    path,
+                    to_node,
+                    paint,
+                    state,
+                    ..
+                } => {
+                    self.check_id(*path, self.paths.len(), "trazado")?;
+                    self.check_id(*to_node, self.matrices.len(), "matriz")?;
+                    self.check_id(*state, self.states.len(), "estado")?;
+                    self.collect_paint_edge(*paint, ni, &mut edges)?;
+                    self.collect_state_edge(*state, ni, &mut edges)?;
+                }
+                Op::Stroke {
+                    path,
+                    to_node,
+                    style,
+                    paint,
+                    state,
+                    ..
+                } => {
+                    self.check_id(*path, self.paths.len(), "trazado")?;
+                    self.check_id(*to_node, self.matrices.len(), "matriz")?;
+                    self.check_id(*style, self.strokes.len(), "estilo de trazo")?;
+                    self.check_id(*state, self.states.len(), "estado")?;
+                    self.collect_paint_edge(*paint, ni, &mut edges)?;
+                    self.collect_state_edge(*state, ni, &mut edges)?;
+                }
+                Op::Shade {
+                    shading,
+                    to_node,
+                    state,
+                } => {
+                    self.check_id(*shading, self.shadings.len(), "sombreado")?;
+                    self.check_id(*to_node, self.matrices.len(), "matriz")?;
+                    self.check_id(*state, self.states.len(), "estado")?;
+                    self.collect_state_edge(*state, ni, &mut edges)?;
+                }
+                Op::Image {
+                    image,
+                    to_node,
+                    state,
+                } => {
+                    self.check_id(*image, self.images.len(), "imagen")?;
+                    self.check_id(*to_node, self.matrices.len(), "matriz")?;
+                    self.check_id(*state, self.states.len(), "estado")?;
+                    self.collect_state_edge(*state, ni, &mut edges)?;
+                }
+                Op::Glyphs { run, state } => {
+                    self.check_id(*run, self.runs.len(), "serie de glifos")?;
+                    self.check_id(*state, self.states.len(), "estado")?;
+                    let paint = self.runs[run.index()].paint;
+                    self.collect_paint_edge(paint, ni, &mut edges)?;
+                    self.collect_state_edge(*state, ni, &mut edges)?;
+                }
+                Op::Child {
+                    node,
+                    to_node,
+                    state,
+                } => {
+                    self.check_id(*node, self.nodes.len(), "nodo hijo")?;
+                    self.check_id(*to_node, self.matrices.len(), "matriz")?;
+                    self.check_id(*state, self.states.len(), "estado")?;
+                    edges.push(node.index());
+                    self.collect_state_edge(*state, ni, &mut edges)?;
+                }
+            }
+        }
+        Ok(edges)
+    }
+
+    fn collect_paint_edge(
         &self,
         paint: PaintId,
         from: usize,
-        edges: &mut [Vec<usize>],
+        edges: &mut Vec<usize>,
     ) -> Result<(), Error> {
         self.check_id(paint, self.paints.len(), "pintura")?;
         if let Paint::Tiling(tiling) = &self.paints[paint.index()] {
             self.check_id(*tiling, self.tilings.len(), "mosaico")?;
             let cell = self.tilings[tiling.index()].cell;
             self.check_id(cell, self.nodes.len(), "celda de patrón")?;
-            edges[from].push(cell.index());
+            edges.push(cell.index());
         }
+        let _ = from;
         Ok(())
     }
 
-    fn collect_state_edges(
+    fn collect_state_edge(
         &self,
         state: StateId,
         from: usize,
-        edges: &mut [Vec<usize>],
+        edges: &mut Vec<usize>,
     ) -> Result<(), Error> {
         if let Some(mask) = &self.states[state.index()].soft_mask {
             self.check_id(mask.node, self.nodes.len(), "nodo de máscara")?;
-            edges[from].push(mask.node.index());
+            edges.push(mask.node.index());
         }
+        let _ = from;
         Ok(())
     }
 }
@@ -767,6 +805,18 @@ impl_id_index!(
     NodeId, PathId, StateId, ClipId, ShadingId, ImageId, StrokeId, GlyphId, MatrixId, PaintId,
     TilingId, RunId
 );
+
+fn validation_threads() -> usize {
+    if let Ok(text) = std::env::var("TESEO_THREADS")
+        && let Ok(n) = text.trim().parse::<usize>()
+        && n > 0
+    {
+        return n;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
 
 fn check_cycles(edges: &[Vec<usize>], message: &str) -> Result<(), Error> {
     let mut color = vec![0u8; edges.len()];

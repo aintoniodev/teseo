@@ -129,14 +129,17 @@ impl<'a> OperandStack<'a> {
 }
 
 /// Analiza un array que empieza en el token `[` ya consumido.
-pub fn parse_array<'a>(
-    lex: &mut Lexer<'a>,
+pub fn parse_array<'a, const B: bool>(
+    lex: &mut Lexer<'a, B>,
     arena: &mut Vec<ArrayItem<'a>>,
     offset: u64,
 ) -> Result<(usize, usize), Error> {
     let start = arena.len();
     loop {
         let Some(tok) = lex.next()? else {
+            if lex.at_limit() {
+                lex.mark_limit_bad();
+            }
             return Err(Error::Syntax {
                 offset,
                 what: "array sin cerrar",
@@ -179,10 +182,13 @@ pub fn parse_array<'a>(
 }
 
 /// Descarta un array anidado cuyo `[` ya se consumió.
-pub fn skip_array<'a>(lex: &mut Lexer<'a>) -> Result<(), Error> {
+pub fn skip_array<'a, const B: bool>(lex: &mut Lexer<'a, B>) -> Result<(), Error> {
     let mut depth = 1usize;
     loop {
         let Some(tok) = lex.next()? else {
+            if lex.at_limit() {
+                lex.mark_limit_bad();
+            }
             return Err(Error::Syntax {
                 offset: lex.offset(),
                 what: "array sin cerrar",
@@ -202,10 +208,13 @@ pub fn skip_array<'a>(lex: &mut Lexer<'a>) -> Result<(), Error> {
 }
 
 /// Descarta un diccionario cuyo `<<` ya se consumió.
-pub fn skip_dict<'a>(lex: &mut Lexer<'a>) -> Result<(), Error> {
+pub fn skip_dict<'a, const B: bool>(lex: &mut Lexer<'a, B>) -> Result<(), Error> {
     let mut depth = 1usize;
     loop {
         let Some(tok) = lex.next()? else {
+            if lex.at_limit() {
+                lex.mark_limit_bad();
+            }
             return Err(Error::Syntax {
                 offset: lex.offset(),
                 what: "diccionario sin cerrar",

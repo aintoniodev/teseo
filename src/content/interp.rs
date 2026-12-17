@@ -5,30 +5,31 @@ use crate::content::lexer::{Lexer, StringKind, TokenKind, decode_name, decode_st
 use crate::content::operands::{ArrayItem, Operand, OperandStack, parse_array, skip_dict};
 use crate::content::resources::{ExtGStateDef, PaintType, ResourceScopeId};
 use crate::content::state::{
-    ColorSpace, ColorValue, DeviceSpace, GraphicsState, PatternColor, clamp_unit, parse_line_cap,
-    parse_line_join,
+    ColorSpace, ColorValue, DeviceSpace, GraphicsState, PatternColor, StateKey, StrokeKey,
+    clamp_unit, parse_line_cap, parse_line_join, state_key, stroke_key,
 };
 use crate::content::text;
 use crate::error::Error;
 use crate::font;
 use crate::geom::{Matrix, Point};
 use crate::scene::{
-    Blend, FillRule, GlyphId, GlyphRun, Op, Paint, PathBuilder, RunGlyph, ShadingId, State, Tiling,
+    Blend, Clip, ClipId, FillRule, GlyphId, GlyphRun, MatrixId, Op, Paint, PaintId, PathBuilder,
+    PathId, RunGlyph, ShadingId, State, StateId, StrokeId, StrokeStyle, Tiling,
 };
-use std::sync::Arc;
+use std::collections::HashMap;
 
-struct PathState {
-    builder: PathBuilder,
-    has_path: bool,
-    path_ctm: Matrix,
-    current: Option<Point>,
-    subpath_start: Option<Point>,
-    pending_nonzero: bool,
-    pending_evenodd: bool,
+pub(crate) struct PathState {
+    pub(crate) builder: PathBuilder,
+    pub(crate) has_path: bool,
+    pub(crate) path_ctm: Matrix,
+    pub(crate) current: Option<Point>,
+    pub(crate) subpath_start: Option<Point>,
+    pub(crate) pending_nonzero: bool,
+    pub(crate) pending_evenodd: bool,
 }
 
 impl PathState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             builder: PathBuilder::new(),
             has_path: false,
@@ -44,11 +45,251 @@ impl PathState {
         if !self.has_path {
             self.has_path = true;
             self.path_ctm = ctm;
-            self.builder = PathBuilder::new();
+            self.builder.verbs.clear();
+            self.builder.points.clear();
             self.current = None;
             self.subpath_start = None;
             self.pending_nonzero = false;
             self.pending_evenodd = false;
+        }
+    }
+}
+
+// Campos de `GraphicsState` que un trozo especulativo no conoce al empezar.
+// Un bit a uno significa «heredado»: el valor real se toma del estado inicial
+// al unir. Un bit a cero significa que el trozo lo fijó con un operador.
+pub(crate) const INH_LINE_WIDTH: u32 = 1 << 0;
+pub(crate) const INH_LINE_CAP: u32 = 1 << 1;
+pub(crate) const INH_LINE_JOIN: u32 = 1 << 2;
+pub(crate) const INH_MITER_LIMIT: u32 = 1 << 3;
+pub(crate) const INH_DASH: u32 = 1 << 4;
+pub(crate) const INH_FILL_SPACE: u32 = 1 << 5;
+pub(crate) const INH_FILL_COLOR: u32 = 1 << 6;
+pub(crate) const INH_STROKE_SPACE: u32 = 1 << 7;
+pub(crate) const INH_STROKE_COLOR: u32 = 1 << 8;
+pub(crate) const INH_CHAR_SPACING: u32 = 1 << 9;
+pub(crate) const INH_WORD_SPACING: u32 = 1 << 10;
+pub(crate) const INH_HORIZONTAL_SCALE: u32 = 1 << 11;
+pub(crate) const INH_LEADING: u32 = 1 << 12;
+pub(crate) const INH_FONT: u32 = 1 << 13;
+pub(crate) const INH_FONT_SIZE: u32 = 1 << 14;
+pub(crate) const INH_RENDER_MODE: u32 = 1 << 15;
+pub(crate) const INH_RISE: u32 = 1 << 16;
+pub(crate) const INH_TEXT_MATRIX: u32 = 1 << 17;
+pub(crate) const INH_TEXT_LINE_MATRIX: u32 = 1 << 18;
+pub(crate) const INH_BLEND: u32 = 1 << 19;
+pub(crate) const INH_FILL_ALPHA: u32 = 1 << 20;
+pub(crate) const INH_STROKE_ALPHA: u32 = 1 << 21;
+pub(crate) const INH_SOFT_MASK: u32 = 1 << 22;
+pub(crate) const INH_CLIP: u32 = 1 << 23;
+pub(crate) const INH_ALL: u32 = (1 << 24) - 1;
+pub(crate) const STATE_INH_MASK: u32 =
+    INH_BLEND | INH_FILL_ALPHA | INH_STROKE_ALPHA | INH_SOFT_MASK | INH_CLIP;
+pub(crate) const STROKE_INH_MASK: u32 =
+    INH_LINE_WIDTH | INH_LINE_CAP | INH_LINE_JOIN | INH_MITER_LIMIT | INH_DASH;
+pub(crate) const DEFAULT_CHECK_MASK: u32 = INH_FILL_SPACE
+    | INH_STROKE_SPACE
+    | INH_CHAR_SPACING
+    | INH_WORD_SPACING
+    | INH_HORIZONTAL_SCALE
+    | INH_LEADING
+    | INH_FONT
+    | INH_FONT_SIZE
+    | INH_RENDER_MODE
+    | INH_RISE
+    | INH_TEXT_MATRIX
+    | INH_TEXT_LINE_MATRIX
+    | INH_BLEND
+    | INH_FILL_ALPHA
+    | INH_STROKE_ALPHA
+    | INH_SOFT_MASK;
+
+/// Punto simbólico que hace referencia al estado del trazado anterior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PriorPoint {
+    Current,
+    Subpath,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PathFixup {
+    pub point_index: usize,
+    pub source: PriorPoint,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InheritedStroke {
+    pub flags: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ClipParent {
+    Local(Option<ClipId>),
+    Inherited,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClipMeta {
+    pub parent: ClipParent,
+    /// Matriz local de `path_ctm` si el clip es del primer trazado y su
+    /// `path_ctm` depende de si el trozo anterior dejó un trazado abierto.
+    pub path_ctm_local: Option<Matrix>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PathEntryMeta {
+    pub continues_prior: bool,
+    pub fixups: Vec<PathFixup>,
+    pub leading_virtual_close: bool,
+}
+
+/// Estado auxiliar de un trozo especulativo. Vivia con su `Exec`.
+pub(crate) struct SpecControl {
+    pub flags: u32,
+    pub saved_flags: Vec<u32>,
+    pub used_ctm: bool,
+    pub used_default: u32,
+    // Trazado mientras el primer reset del trozo aún no ha ocurrido.
+    pub prior_possible: bool,
+    pub current_sym: Option<PriorPoint>,
+    pub subpath_sym: Option<PriorPoint>,
+    pub fixups: Vec<PathFixup>,
+    pub leading_virtual_close: bool,
+    pub path_has_data: bool,
+    pub local_ctm_captured: bool,
+    pub local_path_ctm: Matrix,
+    pub resets: usize,
+    pub pending_nz_inherited: bool,
+    pub pending_eo_inherited: bool,
+    pub used_inherited_nz: bool,
+    pub used_inherited_eo: bool,
+    pub pending_nz_override: Option<bool>,
+    pub pending_eo_override: Option<bool>,
+    pub requires_prior_open: bool,
+    pub bt_depth: i64,
+    pub renounced: bool,
+    // Entradas locales con valores por completar al unir.
+    pub inherited_paint_fill: Option<PaintId>,
+    pub inherited_paint_stroke: Option<PaintId>,
+    pub stroke_meta: HashMap<StrokeId, InheritedStroke>,
+    pub stroke_ids: HashMap<(StrokeKey, u32), StrokeId>,
+    pub state_meta: HashMap<StateId, u32>,
+    pub state_ids: HashMap<(StateKey, u32), StateId>,
+    pub last_state: Option<(State, u32, StateId)>,
+    pub clip_meta: HashMap<ClipId, ClipMeta>,
+    pub path_meta: Option<(PathId, PathEntryMeta)>,
+    pub dual_matrices: HashMap<MatrixId, Matrix>,
+}
+
+impl SpecControl {
+    pub(crate) fn new() -> Self {
+        Self {
+            flags: INH_ALL,
+            saved_flags: Vec::new(),
+            used_ctm: false,
+            used_default: 0,
+            prior_possible: true,
+            current_sym: Some(PriorPoint::Current),
+            subpath_sym: Some(PriorPoint::Subpath),
+            fixups: Vec::new(),
+            leading_virtual_close: false,
+            path_has_data: false,
+            local_ctm_captured: false,
+            local_path_ctm: Matrix::identity(),
+            resets: 0,
+            pending_nz_inherited: true,
+            pending_eo_inherited: true,
+            used_inherited_nz: false,
+            used_inherited_eo: false,
+            pending_nz_override: None,
+            pending_eo_override: None,
+            requires_prior_open: false,
+            bt_depth: 0,
+            renounced: false,
+            inherited_paint_fill: None,
+            inherited_paint_stroke: None,
+            stroke_meta: HashMap::new(),
+            stroke_ids: HashMap::new(),
+            state_meta: HashMap::new(),
+            state_ids: HashMap::new(),
+            last_state: None,
+            clip_meta: HashMap::new(),
+            path_meta: None,
+            dual_matrices: HashMap::new(),
+        }
+    }
+
+    /// Deja limpios los datos del trazado en curso tras el primer reset.
+    pub(crate) fn reset_path_state(&mut self) {
+        self.prior_possible = false;
+        self.current_sym = None;
+        self.subpath_sym = None;
+        self.fixups.clear();
+        self.leading_virtual_close = false;
+        self.path_has_data = false;
+        self.pending_nz_inherited = false;
+        self.pending_eo_inherited = false;
+        self.pending_nz_override = None;
+        self.pending_eo_override = None;
+        self.resets += 1;
+    }
+}
+
+/// Entrada de un trozo concreto (rehecho o serie) que puede continuar el
+/// estado gráfico, la pila `q/Q`, el trazado abierto y la compatibilidad BX.
+pub(crate) struct ExecStart {
+    pub state: GraphicsState,
+    pub saved: Vec<GraphicsState>,
+    pub path: PathState,
+    pub bx_depth: u32,
+    pub spec: Option<Box<SpecControl>>,
+}
+
+/// Estado devuelto por una ejecución acotada a un rango global.
+pub(crate) struct ExecOutcome {
+    pub ops: Vec<Op>,
+    pub state: GraphicsState,
+    pub saved: Vec<GraphicsState>,
+    pub path: PathState,
+    pub bx_depth: u32,
+    pub operands_len: usize,
+    pub boundary_bad: bool,
+    pub spec: Option<Box<SpecControl>>,
+}
+
+// Marcador de «sin estado inicial» para el camino en serie.
+impl ExecStart {
+    pub(crate) fn serial(initial: GraphicsState) -> Self {
+        Self {
+            state: initial,
+            saved: Vec::new(),
+            path: PathState::new(),
+            bx_depth: 0,
+            spec: None,
+        }
+    }
+
+    pub(crate) fn speculative(
+        ctm: Matrix,
+        fill_space: ColorSpace,
+        stroke_space: ColorSpace,
+    ) -> Self {
+        let mut path = PathState::new();
+        path.has_path = true;
+        path.current = Some(Point::new(0.0, 0.0));
+        path.subpath_start = Some(Point::new(0.0, 0.0));
+        let state = GraphicsState {
+            ctm,
+            fill_space,
+            stroke_space,
+            ..GraphicsState::default()
+        };
+        Self {
+            state,
+            saved: Vec::new(),
+            path,
+            bx_depth: 0,
+            spec: Some(Box::new(SpecControl::new())),
         }
     }
 }
@@ -69,15 +310,17 @@ struct RunBuilder {
 }
 
 impl RunBuilder {
-    fn new(exec: &Exec<'_>) -> Self {
+    fn new(exec: &mut Exec<'_>) -> Self {
+        let state = &exec.state;
+        let glyphs = std::mem::take(&mut exec.run_glyphs);
         Self {
-            origin_text_matrix: exec.state.text_matrix,
-            font_size: exec.state.font_size,
-            hscale: exec.state.horizontal_scale / 100.0,
-            rise: exec.state.rise,
-            ctm: exec.state.ctm,
+            origin_text_matrix: state.text_matrix,
+            font_size: state.font_size,
+            hscale: state.horizontal_scale / 100.0,
+            rise: state.rise,
+            ctm: state.ctm,
             local_x: 0.0,
-            glyphs: Vec::new(),
+            glyphs,
         }
     }
 
@@ -109,6 +352,8 @@ pub struct Exec<'a> {
     arena: Vec<ArrayItem<'a>>,
     path: PathState,
     bx_depth: u32,
+    spec: Option<Box<SpecControl>>,
+    run_glyphs: Vec<RunGlyph>,
 }
 
 enum ResolvedPaint {
@@ -126,7 +371,7 @@ enum PaintMode {
 impl<'d> Builder<'d> {
     pub fn execute_content(
         &mut self,
-        chunks: &[Arc<[u8]>],
+        chunks: &[Vec<u8>],
         scope: ResourceScopeId,
         initial: GraphicsState,
         depth: usize,
@@ -141,6 +386,8 @@ impl<'d> Builder<'d> {
             arena: Vec::new(),
             path: PathState::new(),
             bx_depth: 0,
+            spec: None,
+            run_glyphs: Vec::new(),
         };
         let mut lex = Lexer::new(chunks);
         while let Some(tok) = lex.next()? {
@@ -176,7 +423,7 @@ impl<'d> Builder<'d> {
                     b"true" | b"false" => exec.operands.push(Operand::Bool),
                     b"null" => exec.operands.push(Operand::Null),
                     _ => {
-                        self.handle_operator(&mut exec, word, tok.offset)?;
+                        self.handle_operator::<false>(&mut exec, word, tok.offset)?;
                         exec.operands.reset();
                         exec.arena.clear();
                     }
@@ -186,7 +433,135 @@ impl<'d> Builder<'d> {
         Ok(exec.ops)
     }
 
-    fn handle_operator(
+    /// Ejecuta el rango global `[start, end)` de los flujos. Con `SPEC = true`
+    /// es el modo especulativo de un trozo: el estado inicial es desconocido y
+    /// las operaciones que crearían nodos renuncian. Con `SPEC = false` se usa
+    /// para rehacer un trozo con el estado real ya conocido.
+    pub(crate) fn execute_range<const SPEC: bool>(
+        &mut self,
+        chunks: &[Vec<u8>],
+        start: u64,
+        end: u64,
+        scope: ResourceScopeId,
+        depth: usize,
+        init: ExecStart,
+    ) -> Result<ExecOutcome, Error> {
+        let ExecStart {
+            state,
+            saved,
+            path,
+            bx_depth,
+            spec,
+        } = init;
+        let mut exec = Exec {
+            scope,
+            depth,
+            state,
+            saved,
+            ops: Vec::new(),
+            operands: OperandStack::new(),
+            arena: Vec::new(),
+            path,
+            bx_depth,
+            spec,
+            run_glyphs: Vec::new(),
+        };
+        let mut lex = Lexer::<true>::new_range(chunks, start, end);
+        let finish = |exec: Exec<'_>, boundary_bad: bool| -> ExecOutcome {
+            let Exec {
+                ops,
+                state,
+                saved,
+                path,
+                bx_depth,
+                spec,
+                operands,
+                ..
+            } = exec;
+            ExecOutcome {
+                ops,
+                state,
+                saved,
+                path,
+                bx_depth,
+                operands_len: operands.len(),
+                boundary_bad,
+                spec,
+            }
+        };
+        loop {
+            let tok = match lex.next() {
+                Ok(Some(tok)) => tok,
+                Ok(None) => break,
+                Err(e) => {
+                    if lex.boundary_bad() {
+                        return Ok(finish(exec, true));
+                    }
+                    return Err(e);
+                }
+            };
+            match tok.kind {
+                TokenKind::Number(v) => exec.operands.push(Operand::Number(v)),
+                TokenKind::Name(n) => exec.operands.push(Operand::Name(n)),
+                TokenKind::Literal(s) => exec.operands.push(Operand::Str(s, StringKind::Literal)),
+                TokenKind::Hex(s) => exec.operands.push(Operand::Str(s, StringKind::Hex)),
+                TokenKind::ArrayStart => match parse_array(&mut lex, &mut exec.arena, tok.offset) {
+                    Ok((start, len)) => exec.operands.push(Operand::Array {
+                        start: start as u32,
+                        len: len as u32,
+                    }),
+                    Err(e) => {
+                        if lex.boundary_bad() {
+                            return Ok(finish(exec, true));
+                        }
+                        return Err(e);
+                    }
+                },
+                TokenKind::DictStart => match skip_dict(&mut lex) {
+                    Ok(()) => exec.operands.push(Operand::Dict),
+                    Err(e) => {
+                        if lex.boundary_bad() {
+                            return Ok(finish(exec, true));
+                        }
+                        return Err(e);
+                    }
+                },
+                TokenKind::ArrayEnd => {
+                    return Err(Error::Syntax {
+                        offset: tok.offset,
+                        what: "cierre de array inesperado",
+                    });
+                }
+                TokenKind::DictEnd => {
+                    return Err(Error::Syntax {
+                        offset: tok.offset,
+                        what: "cierre de diccionario inesperado",
+                    });
+                }
+                TokenKind::Keyword(word) => match word {
+                    b"true" | b"false" => exec.operands.push(Operand::Bool),
+                    b"null" => exec.operands.push(Operand::Null),
+                    _ => {
+                        self.handle_operator::<SPEC>(&mut exec, word, tok.offset)?;
+                        exec.operands.reset();
+                        exec.arena.clear();
+                        if SPEC && exec.spec.as_ref().is_some_and(|s| s.renounced) {
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+        let boundary_bad = lex.boundary_bad();
+        Ok(finish(exec, boundary_bad))
+    }
+
+    #[inline]
+    fn spec<'e>(exec: &'e mut Exec<'_>) -> &'e mut SpecControl {
+        exec.spec.as_mut().expect("modo especulativo sin control")
+    }
+
+    fn handle_operator<const SPEC: bool>(
         &mut self,
         exec: &mut Exec<'_>,
         word: &[u8],
@@ -209,9 +584,23 @@ impl<'d> Builder<'d> {
         match word {
             b"q" => {
                 exec.saved.push(exec.state.clone());
+                if SPEC {
+                    let flags = Self::spec(exec).flags;
+                    Self::spec(exec).saved_flags.push(flags);
+                }
             }
             b"Q" => {
-                if let Some(saved) = exec.saved.pop() {
+                if SPEC {
+                    if exec.saved.is_empty() {
+                        Self::spec(exec).renounced = true;
+                        return Ok(());
+                    }
+                    if let Some(saved) = exec.saved.pop() {
+                        exec.state = saved;
+                    }
+                    let flags = Self::spec(exec).saved_flags.pop().unwrap_or(INH_ALL);
+                    Self::spec(exec).flags = flags;
+                } else if let Some(saved) = exec.saved.pop() {
                     exec.state = saved;
                 }
             }
@@ -226,24 +615,39 @@ impl<'d> Builder<'d> {
                     exec.operands.number(0, "cm")?,
                 );
                 exec.state.ctm = m.then(exec.state.ctm);
+                if SPEC {
+                    Self::spec(exec).used_ctm = true;
+                }
             }
             b"w" => {
                 exec.operands.require(1, "w")?;
                 exec.state.line_width = exec.operands.number(0, "w")?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_LINE_WIDTH;
+                }
             }
             b"J" => {
                 exec.operands.require(1, "J")?;
                 let n = exec.operands.integer(0, "J")?;
                 exec.state.line_cap = parse_line_cap(n)?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_LINE_CAP;
+                }
             }
             b"j" => {
                 exec.operands.require(1, "j")?;
                 let n = exec.operands.integer(0, "j")?;
                 exec.state.line_join = parse_line_join(n)?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_LINE_JOIN;
+                }
             }
             b"M" => {
                 exec.operands.require(1, "M")?;
                 exec.state.miter_limit = exec.operands.number(0, "M")?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_MITER_LIMIT;
+                }
             }
             b"d" => {
                 exec.operands.require(2, "d")?;
@@ -258,6 +662,9 @@ impl<'d> Builder<'d> {
                 }
                 exec.state.dash = dash;
                 exec.state.dash_phase = phase;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_DASH;
+                }
             }
             b"i" => {
                 exec.operands.require(1, "i")?;
@@ -268,6 +675,10 @@ impl<'d> Builder<'d> {
                 let _ = exec.operands.name(0, "ri")?;
             }
             b"gs" => {
+                if SPEC {
+                    Self::spec(exec).renounced = true;
+                    return Ok(());
+                }
                 exec.operands.require(1, "gs")?;
                 let raw = exec.operands.name(0, "gs")?;
                 let name = decode_name(raw)?;
@@ -284,12 +695,18 @@ impl<'d> Builder<'d> {
                         Some(rgb) => ColorValue::Rgb(rgb),
                         None => ColorValue::UnsetPattern,
                     };
+                    if SPEC {
+                        Self::spec(exec).flags &= !(INH_FILL_SPACE | INH_FILL_COLOR);
+                    }
                 } else {
                     exec.state.stroke_space = space;
                     exec.state.stroke_color = match space.initial_rgb() {
                         Some(rgb) => ColorValue::Rgb(rgb),
                         None => ColorValue::UnsetPattern,
                     };
+                    if SPEC {
+                        Self::spec(exec).flags &= !(INH_STROKE_SPACE | INH_STROKE_COLOR);
+                    }
                 }
             }
             b"g" | b"G" => {
@@ -300,9 +717,15 @@ impl<'d> Builder<'d> {
                 if word == b"g" {
                     exec.state.fill_space = ColorSpace::Device(DeviceSpace::Gray);
                     exec.state.fill_color = ColorValue::Rgb(rgb);
+                    if SPEC {
+                        Self::spec(exec).flags &= !(INH_FILL_SPACE | INH_FILL_COLOR);
+                    }
                 } else {
                     exec.state.stroke_space = ColorSpace::Device(DeviceSpace::Gray);
                     exec.state.stroke_color = ColorValue::Rgb(rgb);
+                    if SPEC {
+                        Self::spec(exec).flags &= !(INH_STROKE_SPACE | INH_STROKE_COLOR);
+                    }
                 }
             }
             b"rg" | b"RG" => {
@@ -316,9 +739,15 @@ impl<'d> Builder<'d> {
                 if word == b"rg" {
                     exec.state.fill_space = ColorSpace::Device(DeviceSpace::Rgb);
                     exec.state.fill_color = ColorValue::Rgb(rgb);
+                    if SPEC {
+                        Self::spec(exec).flags &= !(INH_FILL_SPACE | INH_FILL_COLOR);
+                    }
                 } else {
                     exec.state.stroke_space = ColorSpace::Device(DeviceSpace::Rgb);
                     exec.state.stroke_color = ColorValue::Rgb(rgb);
+                    if SPEC {
+                        Self::spec(exec).flags &= !(INH_STROKE_SPACE | INH_STROKE_COLOR);
+                    }
                 }
             }
             b"k" | b"K" => {
@@ -334,35 +763,63 @@ impl<'d> Builder<'d> {
                 if word == b"k" {
                     exec.state.fill_space = ColorSpace::Device(DeviceSpace::Cmyk);
                     exec.state.fill_color = ColorValue::Rgb(rgb);
+                    if SPEC {
+                        Self::spec(exec).flags &= !(INH_FILL_SPACE | INH_FILL_COLOR);
+                    }
                 } else {
                     exec.state.stroke_space = ColorSpace::Device(DeviceSpace::Cmyk);
                     exec.state.stroke_color = ColorValue::Rgb(rgb);
+                    if SPEC {
+                        Self::spec(exec).flags &= !(INH_STROKE_SPACE | INH_STROKE_COLOR);
+                    }
                 }
             }
             b"sc" | b"SC" | b"scn" | b"SCN" => {
                 let fill = word == b"sc" || word == b"scn";
-                self.set_color_operand(exec, fill, word_name(word))?;
+                self.set_color_operand::<SPEC>(exec, fill, word_name(word))?;
             }
             b"BT" => {
                 exec.state.text_matrix = Matrix::identity();
                 exec.state.text_line_matrix = Matrix::identity();
+                if SPEC {
+                    let s = Self::spec(exec);
+                    s.flags &= !(INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX);
+                    s.bt_depth += 1;
+                }
             }
-            b"ET" => {}
+            b"ET" => {
+                if SPEC {
+                    let s = Self::spec(exec);
+                    s.bt_depth = (s.bt_depth - 1).max(0);
+                }
+            }
             b"Tc" => {
                 exec.operands.require(1, "Tc")?;
                 exec.state.char_spacing = exec.operands.number(0, "Tc")?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_CHAR_SPACING;
+                }
             }
             b"Tw" => {
                 exec.operands.require(1, "Tw")?;
                 exec.state.word_spacing = exec.operands.number(0, "Tw")?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_WORD_SPACING;
+                }
             }
             b"Tz" => {
                 exec.operands.require(1, "Tz")?;
                 exec.state.horizontal_scale = exec.operands.number(0, "Tz")?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_HORIZONTAL_SCALE;
+                }
             }
             b"TL" => {
                 exec.operands.require(1, "TL")?;
                 exec.state.leading = exec.operands.number(0, "TL")?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_LEADING;
+                }
             }
             b"Tf" => {
                 exec.operands.require(2, "Tf")?;
@@ -372,6 +829,9 @@ impl<'d> Builder<'d> {
                 let font = self.get_font(exec.scope, name.as_ref())?;
                 exec.state.font = Some(font);
                 exec.state.font_size = size;
+                if SPEC {
+                    Self::spec(exec).flags &= !(INH_FONT | INH_FONT_SIZE);
+                }
             }
             b"Tr" => {
                 exec.operands.require(1, "Tr")?;
@@ -380,20 +840,41 @@ impl<'d> Builder<'d> {
                     return Err(Error::Unsupported(format!("Tr {mode}")));
                 }
                 exec.state.render_mode = mode;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_RENDER_MODE;
+                }
             }
             b"Ts" => {
                 exec.operands.require(1, "Ts")?;
                 exec.state.rise = exec.operands.number(0, "Ts")?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_RISE;
+                }
             }
             b"Td" => {
+                if SPEC {
+                    let s = Self::spec(exec);
+                    if s.flags & INH_TEXT_LINE_MATRIX != 0 {
+                        s.used_default |= INH_TEXT_LINE_MATRIX;
+                    }
+                }
                 exec.operands.require(2, "Td")?;
                 let tx = exec.operands.number(1, "Td")?;
                 let ty = exec.operands.number(0, "Td")?;
                 let tlm = Matrix::translate(tx, ty).then(exec.state.text_line_matrix);
                 exec.state.text_line_matrix = tlm;
                 exec.state.text_matrix = tlm;
+                if SPEC {
+                    Self::spec(exec).flags &= !(INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX);
+                }
             }
             b"TD" => {
+                if SPEC {
+                    let s = Self::spec(exec);
+                    if s.flags & INH_TEXT_LINE_MATRIX != 0 {
+                        s.used_default |= INH_TEXT_LINE_MATRIX;
+                    }
+                }
                 exec.operands.require(2, "TD")?;
                 let tx = exec.operands.number(1, "TD")?;
                 let ty = exec.operands.number(0, "TD")?;
@@ -401,6 +882,10 @@ impl<'d> Builder<'d> {
                 exec.state.text_line_matrix = tlm;
                 exec.state.text_matrix = tlm;
                 exec.state.leading = -ty;
+                if SPEC {
+                    let s = Self::spec(exec);
+                    s.flags &= !(INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX | INH_LEADING);
+                }
             }
             b"Tm" => {
                 exec.operands.require(6, "Tm")?;
@@ -414,18 +899,44 @@ impl<'d> Builder<'d> {
                 );
                 exec.state.text_matrix = m;
                 exec.state.text_line_matrix = m;
+                if SPEC {
+                    Self::spec(exec).flags &= !(INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX);
+                }
             }
-            b"T*" => self.next_text_line(exec),
+            b"T*" => {
+                if SPEC {
+                    let s = Self::spec(exec);
+                    if s.flags & INH_LEADING != 0 {
+                        s.used_default |= INH_LEADING;
+                    }
+                    if s.flags & INH_TEXT_LINE_MATRIX != 0 {
+                        s.used_default |= INH_TEXT_LINE_MATRIX;
+                    }
+                }
+                self.next_text_line(exec);
+                if SPEC {
+                    Self::spec(exec).flags &= !(INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX);
+                }
+            }
             b"Tj" => {
                 exec.operands.require(1, "Tj")?;
                 let (raw, kind) = exec.operands.string(0, "Tj")?;
+                if SPEC {
+                    Self::spec_note_show(exec);
+                }
                 let mut run = RunBuilder::new(exec);
                 self.show_string(exec, raw, kind, &mut run)?;
-                self.finish_text_run(exec, run)?;
+                self.finish_text_run::<SPEC>(exec, run)?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_TEXT_MATRIX;
+                }
             }
             b"TJ" => {
                 exec.operands.require(1, "TJ")?;
                 let (start, len) = exec.operands.array(0, "TJ")?;
+                if SPEC {
+                    Self::spec_note_show(exec);
+                }
                 let mut run = RunBuilder::new(exec);
                 let mut pos = start;
                 let end = start + len;
@@ -452,15 +963,28 @@ impl<'d> Builder<'d> {
                     }
                     pos += take;
                 }
-                self.finish_text_run(exec, run)?;
+                self.finish_text_run::<SPEC>(exec, run)?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_TEXT_MATRIX;
+                }
             }
             b"'" => {
                 exec.operands.require(1, "'")?;
                 let (raw, kind) = exec.operands.string(0, "'")?;
+                if SPEC {
+                    Self::spec_note_next_line(exec);
+                }
                 self.next_text_line(exec);
+                if SPEC {
+                    Self::spec(exec).flags &= !(INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX);
+                    Self::spec_note_show(exec);
+                }
                 let mut run = RunBuilder::new(exec);
                 self.show_string(exec, raw, kind, &mut run)?;
-                self.finish_text_run(exec, run)?;
+                self.finish_text_run::<SPEC>(exec, run)?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_TEXT_MATRIX;
+                }
             }
             b"\"" => {
                 exec.operands.require(3, "\"")?;
@@ -469,12 +993,27 @@ impl<'d> Builder<'d> {
                 let (raw, kind) = exec.operands.string(0, "\"")?;
                 exec.state.word_spacing = aw;
                 exec.state.char_spacing = ac;
+                if SPEC {
+                    Self::spec(exec).flags &= !(INH_WORD_SPACING | INH_CHAR_SPACING);
+                    Self::spec_note_next_line(exec);
+                }
                 self.next_text_line(exec);
+                if SPEC {
+                    Self::spec(exec).flags &= !(INH_TEXT_MATRIX | INH_TEXT_LINE_MATRIX);
+                    Self::spec_note_show(exec);
+                }
                 let mut run = RunBuilder::new(exec);
                 self.show_string(exec, raw, kind, &mut run)?;
-                self.finish_text_run(exec, run)?;
+                self.finish_text_run::<SPEC>(exec, run)?;
+                if SPEC {
+                    Self::spec(exec).flags &= !INH_TEXT_MATRIX;
+                }
             }
             b"sh" => {
+                if SPEC {
+                    Self::spec(exec).renounced = true;
+                    return Ok(());
+                }
                 exec.operands.require(1, "sh")?;
                 let raw = exec.operands.name(0, "sh")?;
                 let name = decode_name(raw)?;
@@ -488,6 +1027,10 @@ impl<'d> Builder<'d> {
                 });
             }
             b"Do" => {
+                if SPEC {
+                    Self::spec(exec).renounced = true;
+                    return Ok(());
+                }
                 exec.operands.require(1, "Do")?;
                 let raw = exec.operands.name(0, "Do")?;
                 let name = decode_name(raw)?;
@@ -497,6 +1040,20 @@ impl<'d> Builder<'d> {
                 exec.operands.require(2, "m")?;
                 let x = exec.operands.number(1, "m")?;
                 let y = exec.operands.number(0, "m")?;
+                if SPEC {
+                    let ctm = exec.state.ctm;
+                    let s = Self::spec(exec);
+                    if s.prior_possible {
+                        if !s.local_ctm_captured {
+                            s.local_path_ctm = ctm;
+                            s.local_ctm_captured = true;
+                        }
+                        s.path_has_data = true;
+                        s.current_sym = None;
+                        s.subpath_sym = None;
+                    }
+                    s.used_ctm = true;
+                }
                 exec.path.ensure_started(exec.state.ctm);
                 let p = Point::new(x, y);
                 exec.path.builder.move_to(p);
@@ -509,6 +1066,22 @@ impl<'d> Builder<'d> {
                 let y = exec.operands.number(0, "l")?;
                 if exec.path.current.is_none() {
                     return Err(Error::Invalid("l sin punto actual".into()));
+                }
+                if SPEC {
+                    let ctm = exec.state.ctm;
+                    let s = Self::spec(exec);
+                    if s.prior_possible {
+                        if s.current_sym.is_some() {
+                            s.requires_prior_open = true;
+                        }
+                        if !s.local_ctm_captured {
+                            s.local_path_ctm = ctm;
+                            s.local_ctm_captured = true;
+                        }
+                        s.path_has_data = true;
+                        s.current_sym = None;
+                    }
+                    s.used_ctm = true;
                 }
                 exec.path.ensure_started(exec.state.ctm);
                 let p = Point::new(x, y);
@@ -523,6 +1096,22 @@ impl<'d> Builder<'d> {
                 if exec.path.current.is_none() {
                     return Err(Error::Invalid("c sin punto actual".into()));
                 }
+                if SPEC {
+                    let ctm = exec.state.ctm;
+                    let s = Self::spec(exec);
+                    if s.prior_possible {
+                        if s.current_sym.is_some() {
+                            s.requires_prior_open = true;
+                        }
+                        if !s.local_ctm_captured {
+                            s.local_path_ctm = ctm;
+                            s.local_ctm_captured = true;
+                        }
+                        s.path_has_data = true;
+                        s.current_sym = None;
+                    }
+                    s.used_ctm = true;
+                }
                 exec.path.ensure_started(exec.state.ctm);
                 exec.path.builder.cubic_to(c1, c2, p);
                 exec.path.current = Some(p);
@@ -534,6 +1123,27 @@ impl<'d> Builder<'d> {
                 let Some(cur) = exec.path.current else {
                     return Err(Error::Invalid("v sin punto actual".into()));
                 };
+                if SPEC {
+                    let ctm = exec.state.ctm;
+                    let point_index = exec.path.builder.points.len();
+                    let s = Self::spec(exec);
+                    if s.prior_possible {
+                        if let Some(source) = s.current_sym {
+                            s.requires_prior_open = true;
+                            s.fixups.push(PathFixup {
+                                point_index,
+                                source,
+                            });
+                        }
+                        if !s.local_ctm_captured {
+                            s.local_path_ctm = ctm;
+                            s.local_ctm_captured = true;
+                        }
+                        s.path_has_data = true;
+                        s.current_sym = None;
+                    }
+                    s.used_ctm = true;
+                }
                 exec.path.ensure_started(exec.state.ctm);
                 exec.path.builder.cubic_to(cur, c2, p);
                 exec.path.current = Some(p);
@@ -545,12 +1155,47 @@ impl<'d> Builder<'d> {
                 if exec.path.current.is_none() {
                     return Err(Error::Invalid("y sin punto actual".into()));
                 }
+                if SPEC {
+                    let ctm = exec.state.ctm;
+                    let s = Self::spec(exec);
+                    if s.prior_possible {
+                        if s.current_sym.is_some() {
+                            s.requires_prior_open = true;
+                        }
+                        if !s.local_ctm_captured {
+                            s.local_path_ctm = ctm;
+                            s.local_ctm_captured = true;
+                        }
+                        s.path_has_data = true;
+                        s.current_sym = None;
+                    }
+                    s.used_ctm = true;
+                }
                 exec.path.ensure_started(exec.state.ctm);
                 exec.path.builder.cubic_to(c1, p, p);
                 exec.path.current = Some(p);
             }
             b"h" => {
-                if exec.path.has_path {
+                let mut handled = false;
+                if SPEC
+                    && let Some(s) = exec.spec.as_mut()
+                    && s.prior_possible
+                {
+                    if !s.path_has_data {
+                        s.leading_virtual_close = true;
+                    } else {
+                        exec.path.builder.close();
+                    }
+                    if let Some(sym) = s.subpath_sym {
+                        s.current_sym = Some(sym);
+                        exec.path.current = Some(Point::new(0.0, 0.0));
+                    } else {
+                        s.current_sym = None;
+                        exec.path.current = exec.path.subpath_start;
+                    }
+                    handled = true;
+                }
+                if !handled && exec.path.has_path {
                     exec.path.builder.close();
                     if let Some(start) = exec.path.subpath_start {
                         exec.path.current = Some(start);
@@ -563,6 +1208,20 @@ impl<'d> Builder<'d> {
                 let y = exec.operands.number(2, "re")?;
                 let w = exec.operands.number(1, "re")?;
                 let h = exec.operands.number(0, "re")?;
+                if SPEC {
+                    let ctm = exec.state.ctm;
+                    let s = Self::spec(exec);
+                    if s.prior_possible {
+                        if !s.local_ctm_captured {
+                            s.local_path_ctm = ctm;
+                            s.local_ctm_captured = true;
+                        }
+                        s.path_has_data = true;
+                        s.current_sym = None;
+                        s.subpath_sym = None;
+                    }
+                    s.used_ctm = true;
+                }
                 exec.path.ensure_started(exec.state.ctm);
                 let p0 = Point::new(x, y);
                 let p1 = Point::new(x + w, y);
@@ -576,26 +1235,44 @@ impl<'d> Builder<'d> {
                 exec.path.current = Some(p0);
                 exec.path.subpath_start = Some(p0);
             }
-            b"W" => exec.path.pending_nonzero = true,
-            b"W*" => exec.path.pending_evenodd = true,
-            b"S" => self.finish_paint(exec, PaintMode::Stroke, FillRule::NonZero)?,
-            b"s" => {
-                self.close_current_path(exec);
-                self.finish_paint(exec, PaintMode::Stroke, FillRule::NonZero)?;
+            b"W" => {
+                exec.path.pending_nonzero = true;
+                if SPEC {
+                    let s = Self::spec(exec);
+                    s.pending_nz_inherited = false;
+                    if s.prior_possible {
+                        s.pending_nz_override = Some(true);
+                    }
+                }
             }
-            b"f" | b"F" => self.finish_paint(exec, PaintMode::Fill, FillRule::NonZero)?,
-            b"f*" => self.finish_paint(exec, PaintMode::Fill, FillRule::EvenOdd)?,
-            b"B" => self.finish_paint(exec, PaintMode::Both, FillRule::NonZero)?,
-            b"B*" => self.finish_paint(exec, PaintMode::Both, FillRule::EvenOdd)?,
+            b"W*" => {
+                exec.path.pending_evenodd = true;
+                if SPEC {
+                    let s = Self::spec(exec);
+                    s.pending_eo_inherited = false;
+                    if s.prior_possible {
+                        s.pending_eo_override = Some(true);
+                    }
+                }
+            }
+            b"S" => self.finish_paint::<SPEC>(exec, PaintMode::Stroke, FillRule::NonZero)?,
+            b"s" => {
+                self.close_current_path::<SPEC>(exec);
+                self.finish_paint::<SPEC>(exec, PaintMode::Stroke, FillRule::NonZero)?;
+            }
+            b"f" | b"F" => self.finish_paint::<SPEC>(exec, PaintMode::Fill, FillRule::NonZero)?,
+            b"f*" => self.finish_paint::<SPEC>(exec, PaintMode::Fill, FillRule::EvenOdd)?,
+            b"B" => self.finish_paint::<SPEC>(exec, PaintMode::Both, FillRule::NonZero)?,
+            b"B*" => self.finish_paint::<SPEC>(exec, PaintMode::Both, FillRule::EvenOdd)?,
             b"b" => {
-                self.close_current_path(exec);
-                self.finish_paint(exec, PaintMode::Both, FillRule::NonZero)?;
+                self.close_current_path::<SPEC>(exec);
+                self.finish_paint::<SPEC>(exec, PaintMode::Both, FillRule::NonZero)?;
             }
             b"b*" => {
-                self.close_current_path(exec);
-                self.finish_paint(exec, PaintMode::Both, FillRule::EvenOdd)?;
+                self.close_current_path::<SPEC>(exec);
+                self.finish_paint::<SPEC>(exec, PaintMode::Both, FillRule::EvenOdd)?;
             }
-            b"n" => self.finish_no_paint(exec)?,
+            b"n" => self.finish_no_paint::<SPEC>(exec)?,
             b"BMC" | b"MP" => {
                 let name = word_name(word);
                 exec.operands.require(1, name)?;
@@ -673,7 +1350,7 @@ impl<'d> Builder<'d> {
         Ok(ColorSpace::Pattern(base))
     }
 
-    fn set_color_operand(
+    fn set_color_operand<const SPEC: bool>(
         &mut self,
         exec: &mut Exec<'_>,
         fill: bool,
@@ -685,6 +1362,17 @@ impl<'d> Builder<'d> {
         } else {
             exec.state.stroke_space
         };
+        if SPEC {
+            let space_flag = if fill {
+                INH_FILL_SPACE
+            } else {
+                INH_STROKE_SPACE
+            };
+            let s = Self::spec(exec);
+            if s.flags & space_flag != 0 {
+                s.used_default |= space_flag;
+            }
+        }
         let color = match space {
             ColorSpace::Device(dev) => {
                 let n = dev.components();
@@ -696,6 +1384,10 @@ impl<'d> Builder<'d> {
                 ColorValue::Rgb(dev.to_rgb(&comps[..n]))
             }
             ColorSpace::Pattern(base) => {
+                if SPEC {
+                    Self::spec(exec).renounced = true;
+                    return Ok(());
+                }
                 let raw_name = exec.operands.name(0, name)?;
                 let decoded = decode_name(raw_name)?;
                 let def = self.get_pattern_def(exec.scope, decoded.as_ref())?;
@@ -743,8 +1435,14 @@ impl<'d> Builder<'d> {
         };
         if fill {
             exec.state.fill_color = color;
+            if SPEC {
+                Self::spec(exec).flags &= !INH_FILL_COLOR;
+            }
         } else {
             exec.state.stroke_color = color;
+            if SPEC {
+                Self::spec(exec).flags &= !INH_STROKE_COLOR;
+            }
         }
         Ok(())
     }
@@ -850,27 +1548,225 @@ impl<'d> Builder<'d> {
         Ok(())
     }
 
-    fn finish_text_run(&mut self, exec: &mut Exec<'_>, run: RunBuilder) -> Result<(), Error> {
-        if run.glyphs.is_empty() {
+    fn spec_note_show(exec: &mut Exec<'_>) {
+        let s = Self::spec(exec);
+        let used = s.flags
+            & (INH_CHAR_SPACING
+                | INH_WORD_SPACING
+                | INH_HORIZONTAL_SCALE
+                | INH_RISE
+                | INH_RENDER_MODE
+                | INH_TEXT_MATRIX
+                | INH_FONT
+                | INH_FONT_SIZE);
+        s.used_default |= used;
+        s.used_ctm = true;
+    }
+
+    fn spec_note_next_line(exec: &mut Exec<'_>) {
+        let s = Self::spec(exec);
+        let used = s.flags & (INH_LEADING | INH_TEXT_LINE_MATRIX);
+        s.used_default |= used;
+    }
+
+    fn intern_spec_state(&mut self, exec: &mut Exec<'_>, mut state: State) -> StateId {
+        let flags = Self::spec(exec).flags & STATE_INH_MASK;
+        if flags & INH_CLIP != 0 {
+            state.clip = None;
+        }
+        if flags & INH_BLEND != 0 {
+            state.blend = Blend::Normal;
+        }
+        if flags & INH_FILL_ALPHA != 0 {
+            state.fill_alpha = 1.0;
+        }
+        if flags & INH_STROKE_ALPHA != 0 {
+            state.stroke_alpha = 1.0;
+        }
+        if flags & INH_SOFT_MASK != 0 {
+            state.soft_mask = None;
+        }
+        self.insert_spec_state(exec, state, flags)
+    }
+
+    fn insert_spec_state(&mut self, exec: &mut Exec<'_>, state: State, flags: u32) -> StateId {
+        if let Some((last_state, last_flags, id)) = &Self::spec(exec).last_state
+            && *last_flags == flags
+            && *last_state == state
+        {
+            return *id;
+        }
+        let key = (state_key(&state), flags);
+        if let Some(&id) = Self::spec(exec).state_ids.get(&key) {
+            Self::spec(exec).last_state = Some((state, flags, id));
+            return id;
+        }
+        let id = self.scene.add_state(state.clone());
+        let s = Self::spec(exec);
+        s.state_ids.insert(key, id);
+        s.state_meta.insert(id, flags);
+        s.last_state = Some((state, flags, id));
+        id
+    }
+
+    fn spec_inherited_paint(&mut self, exec: &mut Exec<'_>, fill: bool) -> PaintId {
+        let existing = if fill {
+            Self::spec(exec).inherited_paint_fill
+        } else {
+            Self::spec(exec).inherited_paint_stroke
+        };
+        if let Some(id) = existing {
+            return id;
+        }
+        let id = self.scene.add_paint(Paint::Rgb([0.0, 0.0, 0.0]));
+        let s = Self::spec(exec);
+        if fill {
+            s.inherited_paint_fill = Some(id);
+        } else {
+            s.inherited_paint_stroke = Some(id);
+        }
+        id
+    }
+
+    /// Pintura concreta o heredada de un trozo especulativo. `None` significa
+    /// que el trozo renuncia (uso de un patrón).
+    fn spec_paint(&mut self, exec: &mut Exec<'_>, fill: bool) -> Result<Option<PaintId>, Error> {
+        let color_flag = if fill {
+            INH_FILL_COLOR
+        } else {
+            INH_STROKE_COLOR
+        };
+        if Self::spec(exec).flags & color_flag != 0 {
+            return Ok(Some(self.spec_inherited_paint(exec, fill)));
+        }
+        let color = if fill {
+            exec.state.fill_color
+        } else {
+            exec.state.stroke_color
+        };
+        match color {
+            ColorValue::Rgb(rgb) => Ok(Some(self.intern_paint(Paint::Rgb(rgb)))),
+            ColorValue::UnsetPattern => {
+                Err(Error::Invalid("color de patrón sin seleccionar".into()))
+            }
+            ColorValue::Pattern { .. } => {
+                Self::spec(exec).renounced = true;
+                Ok(None)
+            }
+        }
+    }
+
+    fn intern_spec_stroke(&mut self, exec: &mut Exec<'_>, style: StrokeStyle) -> StrokeId {
+        let flags = Self::spec(exec).flags & STROKE_INH_MASK;
+        if flags == 0 {
+            return self.intern_stroke(style);
+        }
+        let key = (stroke_key(&style), flags);
+        if let Some(&id) = Self::spec(exec).stroke_ids.get(&key) {
+            return id;
+        }
+        let id = self.scene.add_stroke(style);
+        let s = Self::spec(exec);
+        s.stroke_ids.insert(key, id);
+        s.stroke_meta.insert(id, InheritedStroke { flags });
+        id
+    }
+
+    fn intern_spec_path_matrix(
+        &mut self,
+        exec: &mut Exec<'_>,
+        dual: bool,
+        local_ctm: Matrix,
+        concrete_ctm: Matrix,
+    ) -> MatrixId {
+        if !dual {
+            return self.intern_matrix(concrete_ctm);
+        }
+        let id = self.scene.add_matrix(local_ctm);
+        Self::spec(exec).dual_matrices.insert(id, local_ctm);
+        id
+    }
+
+    fn intern_spec_clip(
+        &mut self,
+        exec: &mut Exec<'_>,
+        path_id: PathId,
+        stored_ctm: Matrix,
+        dual: bool,
+        rule: FillRule,
+    ) -> ClipId {
+        let flags = Self::spec(exec).flags & STATE_INH_MASK;
+        let parent = if flags & INH_CLIP != 0 {
+            ClipParent::Inherited
+        } else {
+            ClipParent::Local(exec.state.clip)
+        };
+        let clip = Clip {
+            parent: match parent {
+                ClipParent::Local(p) => p,
+                ClipParent::Inherited => None,
+            },
+            path: path_id,
+            to_node: stored_ctm,
+            rule,
+        };
+        let id = self.scene.add_clip(clip);
+        Self::spec(exec).clip_meta.insert(
+            id,
+            ClipMeta {
+                parent,
+                path_ctm_local: if dual { Some(stored_ctm) } else { None },
+            },
+        );
+        id
+    }
+
+    fn finish_text_run<const SPEC: bool>(
+        &mut self,
+        exec: &mut Exec<'_>,
+        run: RunBuilder,
+    ) -> Result<(), Error> {
+        let to_node = run.to_node();
+        let mut glyphs = run.glyphs;
+        if glyphs.is_empty() {
+            exec.run_glyphs = glyphs;
             return Ok(());
         }
-        let paint = match self.resolve_paint(exec.state.fill_color, exec.depth)? {
-            ResolvedPaint::Paint(p) => p,
-            ResolvedPaint::Shading { .. } => {
-                return Err(Error::Unsupported("patrón de sombreado con texto".into()));
+        let paint = if SPEC {
+            match self.spec_paint(exec, true)? {
+                Some(p) => p,
+                None => {
+                    glyphs.clear();
+                    exec.run_glyphs = glyphs;
+                    return Ok(());
+                }
             }
+        } else {
+            let paint = match self.resolve_paint(exec.state.fill_color, exec.depth)? {
+                ResolvedPaint::Paint(p) => p,
+                ResolvedPaint::Shading { .. } => {
+                    return Err(Error::Unsupported("patrón de sombreado con texto".into()));
+                }
+            };
+            self.intern_paint(paint)
         };
-        let paint = self.intern_paint(paint);
-        let state = self.intern_state(exec.state.scene_state());
+        let state = if SPEC {
+            let state_value = exec.state.scene_state();
+            self.intern_spec_state(exec, state_value)
+        } else {
+            self.intern_state(exec.state.scene_state())
+        };
         let start = self.scene.glyphs.len() as u32;
-        self.scene.glyphs.extend_from_slice(&run.glyphs);
+        self.scene.glyphs.extend_from_slice(&glyphs);
         let end = self.scene.glyphs.len() as u32;
         let run_id = self.scene.add_run(GlyphRun {
-            to_node: run.to_node(),
+            to_node,
             paint,
             glyphs: start..end,
         });
         exec.ops.push(Op::Glyphs { run: run_id, state });
+        glyphs.clear();
+        exec.run_glyphs = glyphs;
         Ok(())
     }
 
@@ -978,7 +1874,25 @@ impl<'d> Builder<'d> {
         }
     }
 
-    fn close_current_path(&self, exec: &mut Exec<'_>) {
+    fn close_current_path<const SPEC: bool>(&self, exec: &mut Exec<'_>) {
+        if SPEC
+            && let Some(s) = exec.spec.as_mut()
+            && s.prior_possible
+        {
+            if !s.path_has_data {
+                s.leading_virtual_close = true;
+            } else {
+                exec.path.builder.close();
+            }
+            if let Some(sym) = s.subpath_sym {
+                s.current_sym = Some(sym);
+                exec.path.current = Some(Point::new(0.0, 0.0));
+            } else {
+                s.current_sym = None;
+                exec.path.current = exec.path.subpath_start;
+            }
+            return;
+        }
         if exec.path.has_path {
             exec.path.builder.close();
             if let Some(start) = exec.path.subpath_start {
@@ -987,7 +1901,7 @@ impl<'d> Builder<'d> {
         }
     }
 
-    fn finish_paint(
+    fn finish_paint<const SPEC: bool>(
         &mut self,
         exec: &mut Exec<'_>,
         mode: PaintMode,
@@ -995,67 +1909,155 @@ impl<'d> Builder<'d> {
     ) -> Result<(), Error> {
         let path = std::mem::replace(&mut exec.path, PathState::new());
         let mut builder = path.builder;
-        let data = std::mem::take(&mut builder).finish();
-        let nonempty = !data.is_empty();
+        let (spec_prior, spec_local_ctm) = if SPEC {
+            let s = Self::spec(exec);
+            (s.prior_possible, s.local_path_ctm)
+        } else {
+            (false, path.path_ctm)
+        };
+        let nonempty = if SPEC && spec_prior {
+            if !Self::spec(exec).path_has_data {
+                Self::spec(exec).requires_prior_open = true;
+            }
+            true
+        } else {
+            !builder.verbs.is_empty()
+        };
+        if SPEC && spec_prior {
+            let s = Self::spec(exec);
+            if s.pending_nz_inherited {
+                s.used_inherited_nz = true;
+            }
+            if s.pending_eo_inherited {
+                s.used_inherited_eo = true;
+            }
+        }
         let need_path = nonempty || path.pending_nonzero || path.pending_evenodd;
         let path_id = if need_path {
-            Some(self.scene.add_path(data))
+            Some(self.scene.add_path_slice(&builder.verbs, &builder.points))
         } else {
             None
         };
+        if SPEC
+            && spec_prior
+            && let Some(pid) = path_id
+        {
+            let s = Self::spec(exec);
+            if s.path_meta.is_none() {
+                let fixups = s.fixups.clone();
+                let leading_virtual_close = s.leading_virtual_close;
+                s.path_meta = Some((
+                    pid,
+                    PathEntryMeta {
+                        continues_prior: true,
+                        fixups,
+                        leading_virtual_close,
+                    },
+                ));
+            }
+        }
+        let dual = SPEC && spec_prior;
+        let stored_ctm = if dual { spec_local_ctm } else { path.path_ctm };
         if nonempty {
             match mode {
                 PaintMode::Fill => {
-                    let resolved = self.resolve_paint(exec.state.fill_color, exec.depth)?;
-                    let path_id = path_id.expect("ruta con contenido");
-                    match resolved {
-                        ResolvedPaint::Paint(paint) => {
-                            let state = self.intern_state(exec.state.scene_state());
-                            let paint = self.intern_paint(paint);
-                            let to_node = self.intern_matrix(path.path_ctm);
-                            exec.ops.push(Op::Fill {
-                                path: path_id,
-                                to_node,
-                                rule,
-                                paint,
-                                state,
-                            });
-                        }
-                        ResolvedPaint::Shading { shading, to_node } => {
-                            let clip =
-                                self.intern_clip(exec.state.clip, path_id, path.path_ctm, rule);
-                            let mut temp = exec.state.scene_state();
-                            temp.clip = Some(clip);
-                            let state = self.intern_state(temp);
-                            let to_node = self.intern_matrix(to_node);
-                            exec.ops.push(Op::Shade {
-                                shading,
-                                to_node,
-                                state,
-                            });
+                    if SPEC {
+                        let paint = match self.spec_paint(exec, true)? {
+                            Some(p) => p,
+                            None => return Ok(()),
+                        };
+                        let state_value = exec.state.scene_state();
+                        let state = self.intern_spec_state(exec, state_value);
+                        let to_node =
+                            self.intern_spec_path_matrix(exec, dual, spec_local_ctm, path.path_ctm);
+                        exec.ops.push(Op::Fill {
+                            path: path_id.expect("ruta con contenido"),
+                            to_node,
+                            rule,
+                            paint,
+                            state,
+                        });
+                    } else {
+                        let resolved = self.resolve_paint(exec.state.fill_color, exec.depth)?;
+                        let path_id = path_id.expect("ruta con contenido");
+                        match resolved {
+                            ResolvedPaint::Paint(paint) => {
+                                let state = self.intern_state(exec.state.scene_state());
+                                let paint = self.intern_paint(paint);
+                                let to_node = self.intern_matrix(path.path_ctm);
+                                exec.ops.push(Op::Fill {
+                                    path: path_id,
+                                    to_node,
+                                    rule,
+                                    paint,
+                                    state,
+                                });
+                            }
+                            ResolvedPaint::Shading { shading, to_node } => {
+                                let clip =
+                                    self.intern_clip(exec.state.clip, path_id, path.path_ctm, rule);
+                                let mut temp = exec.state.scene_state();
+                                temp.clip = Some(clip);
+                                let state = self.intern_state(temp);
+                                let to_node = self.intern_matrix(to_node);
+                                exec.ops.push(Op::Shade {
+                                    shading,
+                                    to_node,
+                                    state,
+                                });
+                            }
                         }
                     }
                 }
                 PaintMode::Stroke => {
-                    let paint = match self.resolve_paint(exec.state.stroke_color, exec.depth)? {
-                        ResolvedPaint::Paint(p) => p,
-                        ResolvedPaint::Shading { .. } => {
-                            return Err(Error::Unsupported("patrón de sombreado con trazo".into()));
-                        }
-                    };
-                    let style = self.intern_stroke(exec.state.stroke_style());
-                    let state = self.intern_state(exec.state.scene_state());
-                    let paint = self.intern_paint(paint);
-                    let to_node = self.intern_matrix(path.path_ctm);
-                    exec.ops.push(Op::Stroke {
-                        path: path_id.expect("ruta con contenido"),
-                        to_node,
-                        style,
-                        paint,
-                        state,
-                    });
+                    if SPEC {
+                        let paint = match self.spec_paint(exec, false)? {
+                            Some(p) => p,
+                            None => return Ok(()),
+                        };
+                        let style = self.intern_spec_stroke(exec, exec.state.stroke_style());
+                        let state_value = exec.state.scene_state();
+                        let state = self.intern_spec_state(exec, state_value);
+                        let to_node =
+                            self.intern_spec_path_matrix(exec, dual, spec_local_ctm, path.path_ctm);
+                        exec.ops.push(Op::Stroke {
+                            path: path_id.expect("ruta con contenido"),
+                            to_node,
+                            style,
+                            paint,
+                            state,
+                        });
+                    } else {
+                        let paint = match self.resolve_paint(exec.state.stroke_color, exec.depth)? {
+                            ResolvedPaint::Paint(p) => p,
+                            ResolvedPaint::Shading { .. } => {
+                                return Err(Error::Unsupported(
+                                    "patrón de sombreado con trazo".into(),
+                                ));
+                            }
+                        };
+                        let style = self.intern_stroke(exec.state.stroke_style());
+                        let state = self.intern_state(exec.state.scene_state());
+                        let paint = self.intern_paint(paint);
+                        let to_node = self.intern_matrix(path.path_ctm);
+                        exec.ops.push(Op::Stroke {
+                            path: path_id.expect("ruta con contenido"),
+                            to_node,
+                            style,
+                            paint,
+                            state,
+                        });
+                    }
                 }
                 PaintMode::Both => {
+                    if SPEC {
+                        let s = Self::spec(exec);
+                        for bit in [INH_BLEND, INH_FILL_ALPHA, INH_STROKE_ALPHA, INH_SOFT_MASK] {
+                            if s.flags & bit != 0 {
+                                s.used_default |= bit;
+                            }
+                        }
+                    }
                     if exec.state.fill_alpha != 1.0
                         || exec.state.stroke_alpha != 1.0
                         || exec.state.blend != Blend::Normal
@@ -1066,40 +2068,75 @@ impl<'d> Builder<'d> {
                                 .into(),
                         ));
                     }
-                    let fill_paint = match self.resolve_paint(exec.state.fill_color, exec.depth)? {
-                        ResolvedPaint::Paint(p) => p,
-                        ResolvedPaint::Shading { .. } => {
-                            return Err(Error::Unsupported("patrón de sombreado con trazo".into()));
-                        }
-                    };
-                    let stroke_paint = match self
-                        .resolve_paint(exec.state.stroke_color, exec.depth)?
-                    {
-                        ResolvedPaint::Paint(p) => p,
-                        ResolvedPaint::Shading { .. } => {
-                            return Err(Error::Unsupported("patrón de sombreado con trazo".into()));
-                        }
-                    };
-                    let path_id = path_id.expect("ruta con contenido");
-                    let style = self.intern_stroke(exec.state.stroke_style());
-                    let state = self.intern_state(exec.state.scene_state());
-                    let fill_paint = self.intern_paint(fill_paint);
-                    let stroke_paint = self.intern_paint(stroke_paint);
-                    let to_node = self.intern_matrix(path.path_ctm);
-                    exec.ops.push(Op::Fill {
-                        path: path_id,
-                        to_node,
-                        rule,
-                        paint: fill_paint,
-                        state,
-                    });
-                    exec.ops.push(Op::Stroke {
-                        path: path_id,
-                        to_node,
-                        style,
-                        paint: stroke_paint,
-                        state,
-                    });
+                    if SPEC {
+                        let fill_paint = match self.spec_paint(exec, true)? {
+                            Some(p) => p,
+                            None => return Ok(()),
+                        };
+                        let stroke_paint = match self.spec_paint(exec, false)? {
+                            Some(p) => p,
+                            None => return Ok(()),
+                        };
+                        let style = self.intern_spec_stroke(exec, exec.state.stroke_style());
+                        let state_value = exec.state.scene_state();
+                        let state = self.intern_spec_state(exec, state_value);
+                        let to_node =
+                            self.intern_spec_path_matrix(exec, dual, spec_local_ctm, path.path_ctm);
+                        let path_id = path_id.expect("ruta con contenido");
+                        exec.ops.push(Op::Fill {
+                            path: path_id,
+                            to_node,
+                            rule,
+                            paint: fill_paint,
+                            state,
+                        });
+                        exec.ops.push(Op::Stroke {
+                            path: path_id,
+                            to_node,
+                            style,
+                            paint: stroke_paint,
+                            state,
+                        });
+                    } else {
+                        let fill_paint =
+                            match self.resolve_paint(exec.state.fill_color, exec.depth)? {
+                                ResolvedPaint::Paint(p) => p,
+                                ResolvedPaint::Shading { .. } => {
+                                    return Err(Error::Unsupported(
+                                        "patrón de sombreado con trazo".into(),
+                                    ));
+                                }
+                            };
+                        let stroke_paint =
+                            match self.resolve_paint(exec.state.stroke_color, exec.depth)? {
+                                ResolvedPaint::Paint(p) => p,
+                                ResolvedPaint::Shading { .. } => {
+                                    return Err(Error::Unsupported(
+                                        "patrón de sombreado con trazo".into(),
+                                    ));
+                                }
+                            };
+                        let path_id = path_id.expect("ruta con contenido");
+                        let style = self.intern_stroke(exec.state.stroke_style());
+                        let state = self.intern_state(exec.state.scene_state());
+                        let fill_paint = self.intern_paint(fill_paint);
+                        let stroke_paint = self.intern_paint(stroke_paint);
+                        let to_node = self.intern_matrix(path.path_ctm);
+                        exec.ops.push(Op::Fill {
+                            path: path_id,
+                            to_node,
+                            rule,
+                            paint: fill_paint,
+                            state,
+                        });
+                        exec.ops.push(Op::Stroke {
+                            path: path_id,
+                            to_node,
+                            style,
+                            paint: stroke_paint,
+                            state,
+                        });
+                    }
                 }
             }
         }
@@ -1107,39 +2144,109 @@ impl<'d> Builder<'d> {
             && let Some(id) = path_id
         {
             if path.pending_nonzero {
-                let clip = self.intern_clip(exec.state.clip, id, path.path_ctm, FillRule::NonZero);
+                let clip = if SPEC {
+                    let clip = self.intern_spec_clip(exec, id, stored_ctm, dual, FillRule::NonZero);
+                    Self::spec(exec).flags &= !INH_CLIP;
+                    clip
+                } else {
+                    self.intern_clip(exec.state.clip, id, path.path_ctm, FillRule::NonZero)
+                };
                 exec.state.clip = Some(clip);
             }
             if path.pending_evenodd {
-                let clip = self.intern_clip(exec.state.clip, id, path.path_ctm, FillRule::EvenOdd);
+                let clip = if SPEC {
+                    let clip = self.intern_spec_clip(exec, id, stored_ctm, dual, FillRule::EvenOdd);
+                    Self::spec(exec).flags &= !INH_CLIP;
+                    clip
+                } else {
+                    self.intern_clip(exec.state.clip, id, path.path_ctm, FillRule::EvenOdd)
+                };
                 exec.state.clip = Some(clip);
             }
         }
+        if SPEC {
+            Self::spec(exec).reset_path_state();
+        }
+        builder.verbs.clear();
+        builder.points.clear();
+        exec.path.builder = builder;
         Ok(())
     }
 
-    fn finish_no_paint(&mut self, exec: &mut Exec<'_>) -> Result<(), Error> {
+    fn finish_no_paint<const SPEC: bool>(&mut self, exec: &mut Exec<'_>) -> Result<(), Error> {
         let path = std::mem::replace(&mut exec.path, PathState::new());
         let mut builder = path.builder;
-        let data = std::mem::take(&mut builder).finish();
-        let need_path = !data.is_empty() || path.pending_nonzero || path.pending_evenodd;
+        let (spec_prior, spec_local_ctm) = if SPEC {
+            let s = Self::spec(exec);
+            (s.prior_possible, s.local_path_ctm)
+        } else {
+            (false, path.path_ctm)
+        };
+        if SPEC && spec_prior {
+            let s = Self::spec(exec);
+            if s.pending_nz_inherited {
+                s.used_inherited_nz = true;
+            }
+            if s.pending_eo_inherited {
+                s.used_inherited_eo = true;
+            }
+        }
+        let need_path = !builder.verbs.is_empty() || path.pending_nonzero || path.pending_evenodd;
         let path_id = if need_path {
-            Some(self.scene.add_path(data))
+            Some(self.scene.add_path_slice(&builder.verbs, &builder.points))
         } else {
             None
         };
+        if SPEC
+            && spec_prior
+            && let Some(pid) = path_id
+        {
+            let s = Self::spec(exec);
+            if s.path_meta.is_none() {
+                let fixups = s.fixups.clone();
+                let leading_virtual_close = s.leading_virtual_close;
+                s.path_meta = Some((
+                    pid,
+                    PathEntryMeta {
+                        continues_prior: true,
+                        fixups,
+                        leading_virtual_close,
+                    },
+                ));
+            }
+        }
+        let dual = SPEC && spec_prior;
+        let stored_ctm = if dual { spec_local_ctm } else { path.path_ctm };
         if (path.pending_nonzero || path.pending_evenodd)
             && let Some(id) = path_id
         {
             if path.pending_nonzero {
-                let clip = self.intern_clip(exec.state.clip, id, path.path_ctm, FillRule::NonZero);
+                let clip = if SPEC {
+                    let clip = self.intern_spec_clip(exec, id, stored_ctm, dual, FillRule::NonZero);
+                    Self::spec(exec).flags &= !INH_CLIP;
+                    clip
+                } else {
+                    self.intern_clip(exec.state.clip, id, path.path_ctm, FillRule::NonZero)
+                };
                 exec.state.clip = Some(clip);
             }
             if path.pending_evenodd {
-                let clip = self.intern_clip(exec.state.clip, id, path.path_ctm, FillRule::EvenOdd);
+                let clip = if SPEC {
+                    let clip = self.intern_spec_clip(exec, id, stored_ctm, dual, FillRule::EvenOdd);
+                    Self::spec(exec).flags &= !INH_CLIP;
+                    clip
+                } else {
+                    self.intern_clip(exec.state.clip, id, path.path_ctm, FillRule::EvenOdd)
+                };
                 exec.state.clip = Some(clip);
             }
         }
+        if SPEC {
+            Self::spec(exec).reset_path_state();
+        }
+        builder.verbs.clear();
+        builder.points.clear();
+        exec.path.builder = builder;
         Ok(())
     }
 }
@@ -1166,7 +2273,7 @@ fn word_name(word: &[u8]) -> &'static str {
     }
 }
 
-fn is_known_operator(word: &[u8]) -> bool {
+pub(crate) fn is_known_operator(word: &[u8]) -> bool {
     matches!(
         word,
         b"q" | b"Q"
