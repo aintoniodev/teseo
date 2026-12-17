@@ -507,6 +507,45 @@ fn copy_from_before(buf: &mut [u8], src: usize, dst: usize, len: usize) {
     }
 }
 
+const fn repeat_multiplier(dist: usize) -> u128 {
+    let step = dist * 8;
+    let mut value = 0u128;
+    let mut k = 0usize;
+    while k * dist < 16 {
+        value |= 1u128 << (step * k);
+        k += 1;
+    }
+    value
+}
+
+const REPEAT_MULTIPLIER: [u128; 16] = {
+    let mut table = [0u128; 16];
+    let mut dist = 1usize;
+    while dist < 16 {
+        table[dist] = repeat_multiplier(dist);
+        dist += 1;
+    }
+    table
+};
+
+#[inline(never)]
+fn copy_match_pattern(buf: &mut [u8], out_pos: usize, dist: usize, length: usize) {
+    // Distancias 1..15: repite el patrón de `dist` bytes con una multiplicación
+    // en u128, sin bucle byte a byte ni ramas por distancia. Escribe de 16 en
+    // 16 bytes; la holgura HUFFMAN_SLACK absorbe el exceso.
+    let end = out_pos + length;
+    let mut dst = out_pos;
+    let mask = (1u128 << (dist * 8)) - 1;
+    let multiplier = REPEAT_MULTIPLIER[dist];
+    while dst < end {
+        let src = dst - dist;
+        let word = u128::from_le_bytes(buf[src..src + 16].try_into().unwrap());
+        let chunk = (word & mask).wrapping_mul(multiplier);
+        buf[dst..dst + 16].copy_from_slice(&chunk.to_le_bytes());
+        dst += 16;
+    }
+}
+
 #[inline(always)]
 fn copy_match(buf: &mut [u8], out_pos: usize, dist: usize, length: usize) {
     if length <= 16 {
@@ -517,41 +556,33 @@ fn copy_match(buf: &mut [u8], out_pos: usize, dist: usize, length: usize) {
             let chunk = [byte; 16];
             buf[out_pos..out_pos + 16].copy_from_slice(&chunk);
         } else {
-            let mut i = 0usize;
-            while i < length {
-                buf[out_pos + i] = buf[out_pos + i - dist];
-                i += 1;
-            }
+            copy_match_pattern(buf, out_pos, dist, length);
         }
         return;
     }
-    copy_match_slow(buf, out_pos, dist, length);
-}
-
-#[inline(never)]
-fn copy_match_slow(buf: &mut [u8], out_pos: usize, dist: usize, length: usize) {
     if dist == 1 {
         let byte = buf[out_pos - 1];
         buf[out_pos..out_pos + length].fill(byte);
         return;
     }
+    if dist >= 16 {
+        copy_match_slow(buf, out_pos, dist, length);
+        return;
+    }
+    copy_match_pattern(buf, out_pos, dist, length);
+}
+
+#[inline(never)]
+fn copy_match_slow(buf: &mut [u8], out_pos: usize, dist: usize, length: usize) {
     if dist >= length {
         copy_from_before(buf, out_pos - dist, out_pos, length);
         return;
     }
-    if dist >= 16 {
-        let mut written = 0usize;
-        while written < length {
-            let block = (length - written).min(dist);
-            copy_from_before(buf, out_pos + written - dist, out_pos + written, block);
-            written += block;
-        }
-    } else {
-        let mut i = 0usize;
-        while i < length {
-            buf[out_pos + i] = buf[out_pos + i - dist];
-            i += 1;
-        }
+    let mut written = 0usize;
+    while written < length {
+        let block = (length - written).min(dist);
+        copy_from_before(buf, out_pos + written - dist, out_pos + written, block);
+        written += block;
     }
 }
 
