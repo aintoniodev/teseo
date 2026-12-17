@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, Builder};
 
-fn thread_count() -> usize {
+pub(crate) fn thread_count() -> usize {
     if let Ok(text) = std::env::var("TESEO_THREADS")
         && let Ok(n) = text.trim().parse::<usize>()
         && n > 0
