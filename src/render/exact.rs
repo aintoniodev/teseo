@@ -14,7 +14,7 @@ use crate::scene::{
     Blend, ClipId, FillRule, GlyphId, ImageData, ImageId, Node, NodeId, Op, Paint, PathId, Scene,
     ShadingId, StateId, StrokeId,
 };
-use crate::shading::{MeshVertex, Shading, ShadingKind};
+use crate::shading::{MeshVertex, ShadingKind};
 use crate::view::View;
 use geometry::{BoxIndex, FillShape, MeshShape, Run, Scratch, StrokeShape};
 use std::cell::RefCell;
@@ -1581,6 +1581,16 @@ impl<'a> Renderer<'a> {
                 }
             }
         } else {
+            let run_shade = match &self.scene.shadings[shading_id.index()].kind {
+                ShadingKind::FunctionBased { matrix, .. } => {
+                    let Some(inv_matrix) = matrix.invert() else {
+                        return Ok(());
+                    };
+                    run_sh.transform(&inv_matrix)
+                }
+                ShadingKind::Radial { .. } => run_sh,
+                ShadingKind::LatticeMesh { .. } => unreachable!(),
+            };
             let Renderer { scene, worker, .. } = self;
             let shading = &scene.shadings[shading_id.index()];
             let Worker {
@@ -1606,7 +1616,7 @@ impl<'a> Renderer<'a> {
                     {
                         continue;
                     }
-                    if let Some(color) = shading_color(shading, point)? {
+                    if let Some(color) = shading.color_at(run_shade.point(idx)) {
                         let m = mask_slice.map_or(1.0, |values| values[idx]);
                         let alpha = state.fill_alpha * m;
                         if alpha > 0.0 {
@@ -1696,7 +1706,7 @@ impl<'a> Renderer<'a> {
                     continue;
                 }
                 let col = (p.x * width as f64).floor() as usize;
-                let row = (p.y * height as f64).floor() as usize;
+                let row = ((1.0 - p.y) * height as f64).floor() as usize;
                 if col >= width || row >= height {
                     continue;
                 }
@@ -2053,18 +2063,6 @@ fn sample_range_in_rect(run: &Run<'_>, rect: &Rect) -> Option<Range<usize>> {
     let start = run.t.partition_point(|&t| t < t0);
     let end = run.t.partition_point(|&t| t <= t1);
     if start < end { Some(start..end) } else { None }
-}
-
-/// Función privada de sombreado para los tipos que aún no se dibujan.
-fn shading_color(shading: &Shading, _point: Point) -> Result<Option<[f32; 3]>, Error> {
-    let name = match shading.kind {
-        ShadingKind::FunctionBased { .. } => "ShadingType 1",
-        ShadingKind::Radial { .. } => "ShadingType 3",
-        ShadingKind::LatticeMesh { .. } => "ShadingType 5",
-    };
-    Err(Error::Unsupported(format!(
-        "sombreado por función ({name})"
-    )))
 }
 
 #[cfg(test)]
@@ -3254,6 +3252,129 @@ mod tests {
     }
 
     #[test]
+    fn function_shading_uses_inverse_of_matrix() {
+        use crate::function::Function;
+        use std::sync::Arc;
+
+        let matrix = Matrix::new(0.0, 2.0, -2.0, 0.0, 4.0, 1.0);
+        let f = Function::from_type4(
+            b"{ 0.5 }",
+            &[[0.0, 1.0], [0.0, 1.0]],
+            &[[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]],
+        )
+        .unwrap();
+        let mut scene = Scene::new();
+        let shading = scene.add_shading(Shading {
+            kind: ShadingKind::FunctionBased {
+                domain: [0.0, 1.0, 0.0, 1.0],
+                matrix,
+                function: Arc::new(f),
+            },
+            background: None,
+            bbox: None,
+        });
+        let state = scene.add_state(State::default());
+        let root = scene.root;
+        scene.nodes[root.index()].ops.push(Op::Shade {
+            shading,
+            to_node: Matrix::identity(),
+            state,
+        });
+        let image = render_identity(&scene, 4, 4, 1, 0);
+        let inv = matrix.invert().unwrap();
+        let mut painted = 0usize;
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let p = Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let q = inv.apply(p);
+                let got = pixel(&image, x, y);
+                if (0.0..=1.0).contains(&q.x) && (0.0..=1.0).contains(&q.y) {
+                    let expected = [
+                        (255.0 * q.x).round() as u8,
+                        (255.0 * q.y).round() as u8,
+                        128,
+                    ];
+                    assert!(dist(got, expected) <= 1, "({x},{y}): {got:?} != {expected:?}");
+                    painted += 1;
+                } else {
+                    assert_eq!(got, [255, 255, 255], "fuera en ({x},{y})");
+                }
+            }
+        }
+        assert!(painted >= 4, "píxeles pintados: {painted}");
+
+        // Una matriz sin inversa no pinta.
+        let mut singular = Scene::new();
+        let f = Function::from_type4(
+            b"{ 0.5 }",
+            &[[0.0, 1.0], [0.0, 1.0]],
+            &[[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]],
+        )
+        .unwrap();
+        let shading = singular.add_shading(Shading {
+            kind: ShadingKind::FunctionBased {
+                domain: [0.0, 1.0, 0.0, 1.0],
+                matrix: Matrix::scale(0.0, 1.0),
+                function: Arc::new(f),
+            },
+            background: None,
+            bbox: None,
+        });
+        let state = singular.add_state(State::default());
+        let root = singular.root;
+        singular.nodes[root.index()].ops.push(Op::Shade {
+            shading,
+            to_node: Matrix::identity(),
+            state,
+        });
+        let image = render_identity(&singular, 4, 4, 1, 0);
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                assert_eq!(pixel(&image, x, y), [255, 255, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn radial_shading_type3_paints() {
+        use crate::function::Function;
+        use std::sync::Arc;
+
+        let f = Function::from_type2(
+            [0.0, 1.0],
+            &[0.0, 0.0, 0.0],
+            &[1.0, 1.0, 1.0],
+            1.0,
+            None,
+        )
+        .unwrap();
+        let mut scene = Scene::new();
+        let shading = scene.add_shading(Shading {
+            kind: ShadingKind::Radial {
+                coords: [0.0, 0.0, 0.0, 0.0, 0.0, 2.0],
+                domain: [0.0, 1.0],
+                function: Arc::new(f),
+                extend: [false, true],
+            },
+            background: None,
+            bbox: None,
+        });
+        let state = scene.add_state(State::default());
+        let root = scene.root;
+        scene.nodes[root.index()].ops.push(Op::Shade {
+            shading,
+            to_node: Matrix::identity(),
+            state,
+        });
+        let image = render_identity(&scene, 2, 2, 1, 0);
+        let center = pixel(&image, 0, 0);
+        assert!(dist(center, [90, 90, 90]) <= 2, "centro: {center:?}");
+        let side = pixel(&image, 1, 0);
+        assert!(dist(side, [202, 202, 202]) <= 2, "lado: {side:?}");
+        assert_eq!(pixel(&image, 1, 1), [255, 255, 255]);
+    }
+
+    #[test]
     fn image_nearest_and_unsupported_flate() {
         let mut scene = Scene::new();
         let pixels: Vec<u8> = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
@@ -3271,10 +3392,10 @@ mod tests {
             state,
         });
         let image = render_identity(&scene, 2, 2, 1, 0);
-        assert_eq!(pixel(&image, 0, 0), [255, 0, 0]);
-        assert_eq!(pixel(&image, 1, 0), [0, 255, 0]);
-        assert_eq!(pixel(&image, 0, 1), [0, 0, 255]);
-        assert_eq!(pixel(&image, 1, 1), [255, 255, 0]);
+        assert_eq!(pixel(&image, 0, 0), [0, 0, 255]);
+        assert_eq!(pixel(&image, 1, 0), [255, 255, 0]);
+        assert_eq!(pixel(&image, 0, 1), [255, 0, 0]);
+        assert_eq!(pixel(&image, 1, 1), [0, 255, 0]);
 
         let mut flate = Scene::new();
         let source = crate::source::Source::from(vec![1, 2, 3]);
@@ -3296,6 +3417,43 @@ mod tests {
         });
         let err = render(&flate, &identity_view(1, 1), &exact_options(1, 0)).unwrap_err();
         assert!(matches!(err, Error::Unsupported(_)), "{err}");
+    }
+
+    #[test]
+    fn image_first_row_is_at_y_one_with_inverted_view() {
+        use crate::pages::{PageInfo, Rotate};
+        use crate::syntax::Dict;
+        use std::sync::Arc;
+
+        let mut scene = Scene::new();
+        let pixels: Vec<u8> = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+        let image_id = scene.add_image(crate::scene::ImageSource {
+            width: 2,
+            height: 2,
+            interpolate: false,
+            data: ImageData::Rgb(pixels.into()),
+        });
+        let state = scene.add_state(State::default());
+        let root = scene.root;
+        scene.nodes[root.index()].ops.push(Op::Image {
+            image: image_id,
+            to_node: Matrix::identity(),
+            state,
+        });
+        let page = PageInfo {
+            media_box: Rect::new(0.0, 0.0, 1.0, 1.0),
+            rotate: Rotate::Deg0,
+            user_unit: 1.0,
+            resources: Arc::new(Dict::new()),
+            contents: Vec::new(),
+        };
+        let view = View::new(&page, 2);
+        assert_eq!((view.width, view.height), (2, 2));
+        let image = render(&scene, &view, &exact_options(1, 0)).unwrap();
+        assert_eq!(pixel(&image, 0, 0), [255, 0, 0]);
+        assert_eq!(pixel(&image, 1, 0), [0, 255, 0]);
+        assert_eq!(pixel(&image, 0, 1), [0, 0, 255]);
+        assert_eq!(pixel(&image, 1, 1), [255, 255, 0]);
     }
 
     #[test]
