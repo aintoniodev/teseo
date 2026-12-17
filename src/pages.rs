@@ -11,7 +11,8 @@ use index::{Indexed, PageIndex};
 use std::sync::{Arc, OnceLock};
 
 /// Secuencias de objetos distintas que el recorrido sin índice puede tocar antes
-/// de construir el índice estructural. Justificado en docs/medidas si cambia.
+/// de construir el índice estructural. En `infinito`, leer 128 secuencias cuesta
+/// unos 31 ms y construir el índice unos 200 ms.
 const INDEX_STREAM_THRESHOLD: usize = 128;
 
 /// Giro de la página en sentido horario.
