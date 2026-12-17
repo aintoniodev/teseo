@@ -18,8 +18,17 @@ const MAX_INITIAL_RESERVE: usize = 8 << 20;
 const MAX_MATCH: usize = 258;
 /// Bytes de más que puede escribir una copia de 16 en 16.
 const COPY_OVERRUN: usize = 16;
-/// Holgura de salida del camino Huffman.
-const HUFFMAN_SLACK: usize = MAX_MATCH + COPY_OVERRUN;
+/// Racha máxima de literales de 1 bit en una vuelta del bucle rápido: con 63
+/// bits cargados, se escriben literales mientras queden 15 bits o más para el
+/// siguiente código, es decir, 63 - 15 + 1 = 49.
+const MAX_LITERAL_RUN: usize = 49;
+/// Holgura de salida del camino Huffman: una vuelta completa puede escribir la
+/// racha máxima de literales y, si le sigue, una copia de `MAX_MATCH` con su
+/// exceso.
+const HUFFMAN_SLACK: usize = MAX_LITERAL_RUN + MAX_MATCH + COPY_OVERRUN;
+/// La holgura debe caber en el búfer de trabajo para que `inflate` y `Decoder`
+/// avancen siempre en cada vuelta.
+const _: () = assert!(HUFFMAN_SLACK < BUF_SIZE);
 
 const LITLEN_PRIMARY_BITS: u32 = 11;
 const LITLEN_PRIMARY_SIZE: usize = 1 << LITLEN_PRIMARY_BITS;
@@ -1301,6 +1310,167 @@ mod tests {
                     return Err(Error::Invalid(format!("lectura: {e}")));
                 }
             }
+        }
+    }
+
+    /// Escritor de bits LSB primero para construir flujos DEFLATE en pruebas.
+    struct BitWriter {
+        value: u64,
+        count: u32,
+        bytes: Vec<u8>,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                value: 0,
+                count: 0,
+                bytes: Vec::new(),
+            }
+        }
+
+        fn write_bits(&mut self, value: u32, bits: u32) {
+            self.value |= (value as u64) << self.count;
+            self.count += bits;
+            while self.count >= 8 {
+                self.bytes.push(self.value as u8);
+                self.value >>= 8;
+                self.count -= 8;
+            }
+        }
+
+        /// Escribe un código Huffman con el bit menos significativo primero.
+        fn write_code(&mut self, code: u32, bits: u32) {
+            self.write_bits(reverse_bits(code, bits as u8), bits);
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            if self.count > 0 {
+                self.bytes.push(self.value as u8);
+            }
+            self.bytes
+        }
+    }
+
+    /// Códigos canónicos de una tabla Huffman, como `codes` en flate_rachas.py.
+    fn canonical_codes(lengths: &[u8]) -> Vec<(u32, u8)> {
+        let mut counts = [0u32; 16];
+        for &len in lengths {
+            if len > 0 {
+                counts[len as usize] += 1;
+            }
+        }
+        let mut next = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..=15 {
+            code = (code + counts[bits - 1]) << 1;
+            next[bits] = code;
+        }
+        let mut codes = vec![(0u32, 0u8); lengths.len()];
+        for (symbol, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                codes[symbol] = (next[len as usize], len);
+                next[len as usize] += 1;
+            }
+        }
+        codes
+    }
+
+    const LITERAL_RUN_COPIES: usize = 6000;
+
+    /// Flujo zlib con un bloque dinámico de literales `a` (1 bit) y `b` (2 bits),
+    /// fin de bloque y 285 (3 bits), dos distancias de 1 bit, rachas aleatorias
+    /// de 0 a 60 literales seguidas de copias de 258 bytes.
+    /// Sigue el modelo de `.arena/encargos/flate_rachas.py`.
+    fn literal_run_stream(seed: u64, distances: (usize, usize)) -> (Vec<u8>, Vec<u8>) {
+        let mut writer = BitWriter::new();
+        writer.write_bits(1, 1);
+        writer.write_bits(2, 2);
+
+        let mut litlen_lengths = [0u8; 286];
+        litlen_lengths[b'a' as usize] = 1;
+        litlen_lengths[b'b' as usize] = 2;
+        litlen_lengths[256] = 3;
+        litlen_lengths[285] = 3;
+
+        let max_dist = distances.0.max(distances.1);
+        let mut dist_lengths = vec![0u8; max_dist + 1];
+        dist_lengths[distances.0] = 1;
+        dist_lengths[distances.1] = 1;
+
+        let mut code_len_lengths = [0u8; 19];
+        code_len_lengths[..4].fill(2);
+
+        writer.write_bits((litlen_lengths.len() - 257) as u32, 5);
+        writer.write_bits((dist_lengths.len() - 1) as u32, 5);
+        writer.write_bits((CODE_LEN_ORDER.len() - 4) as u32, 4);
+        for &symbol in &CODE_LEN_ORDER {
+            writer.write_bits(code_len_lengths[symbol] as u32, 3);
+        }
+
+        let code_len_codes = canonical_codes(&code_len_lengths);
+        for &len in litlen_lengths.iter().chain(dist_lengths.iter()) {
+            let (code, bits) = code_len_codes[len as usize];
+            writer.write_code(code, bits as u32);
+        }
+
+        let litlen_codes = canonical_codes(&litlen_lengths);
+        let dist_codes = canonical_codes(&dist_lengths);
+        let write_litlen = |writer: &mut BitWriter, symbol: usize| {
+            let (code, bits) = litlen_codes[symbol];
+            writer.write_code(code, bits as u32);
+        };
+
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95);
+        let mut out = vec![b'a'; 40];
+        for _ in 0..40 {
+            write_litlen(&mut writer, b'a' as usize);
+        }
+        for _ in 0..LITERAL_RUN_COPIES {
+            for _ in 0..rng.below(61) {
+                let literal = if rng.below(100) < 97 { b'a' } else { b'b' };
+                write_litlen(&mut writer, literal as usize);
+                out.push(literal);
+            }
+            write_litlen(&mut writer, 285);
+            let symbol = if rng.below(2) == 0 {
+                distances.0
+            } else {
+                distances.1
+            };
+            let (code, bits) = dist_codes[symbol];
+            writer.write_code(code, bits as u32);
+            let dist = DIST_BASE[symbol] as usize;
+            for _ in 0..MAX_MATCH {
+                let byte = out[out.len() - dist];
+                out.push(byte);
+            }
+        }
+        write_litlen(&mut writer, 256);
+
+        let mut zlib = vec![0x78, 0x9c];
+        zlib.extend_from_slice(&writer.finish());
+        zlib.extend_from_slice(&adler32_update(1, &out).to_be_bytes());
+        (zlib, out)
+    }
+
+    #[test]
+    fn literal_run_with_match_fits_huffman_slack_in_inflate() {
+        let distance_pairs = [(0usize, 1usize), (1, 2), (2, 3)];
+        for seed in 0..12usize {
+            let (input, expected) = literal_run_stream(seed as u64, distance_pairs[seed % 3]);
+            let got = inflate(&input, None).unwrap();
+            assert_eq!(got, expected, "semilla {seed}");
+        }
+    }
+
+    #[test]
+    fn literal_run_with_match_fits_huffman_slack_in_decoder() {
+        let distance_pairs = [(0usize, 1usize), (1, 2), (2, 3)];
+        for seed in 0..12usize {
+            let (input, expected) = literal_run_stream(seed as u64, distance_pairs[seed % 3]);
+            let got = decode_chunks(&input, 1 << 20).unwrap();
+            assert_eq!(got, expected, "semilla {seed}");
         }
     }
 
