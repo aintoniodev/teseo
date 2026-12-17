@@ -582,29 +582,59 @@ fn decode_fast(
         }
 
         let mut entry = tables.litlen[(bitbuf & (LITLEN_PRIMARY_SIZE as u64 - 1)) as usize];
+        if entry & (INVALID | SUBTABLE | EOB | LENGTH) == 0 {
+            loop {
+                let nb = entry as u8 as u32;
+                bitbuf >>= nb;
+                bitcount -= nb;
+                let next = if bitcount >= 15 {
+                    tables.litlen[(bitbuf & (LITLEN_PRIMARY_SIZE as u64 - 1)) as usize]
+                } else {
+                    INVALID
+                };
+                buf[out_pos & (BUF_SIZE - 1)] = (entry >> ENTRY_SHIFT) as u8;
+                out_pos += 1;
+                entry = next;
+                if entry & (INVALID | SUBTABLE | EOB | LENGTH) != 0 {
+                    break;
+                }
+            }
+            if bitcount < 15 {
+                continue;
+            }
+        }
         if entry & SUBTABLE != 0 {
             let offset = ((entry >> ENTRY_SHIFT) as usize) & (LITLEN_SUB_SIZE - 1);
             let sub_idx =
                 ((bitbuf >> LITLEN_PRIMARY_BITS) & ((1u64 << LITLEN_SUB_BITS) - 1)) as usize;
             entry = tables.litlen_sub[(offset + sub_idx) & (LITLEN_SUB_SIZE - 1)];
-        }
-        if entry & INVALID != 0 {
-            return Err(invalid("flate: código literal/longitud no válido"));
-        }
-        if entry & EOB != 0 {
+            if entry & INVALID != 0 {
+                return Err(invalid("flate: código literal/longitud no válido"));
+            }
+            if entry & EOB != 0 {
+                let nb = entry as u8 as u32;
+                bitbuf >>= nb;
+                bitcount -= nb;
+                let new_pos = input.len() - inp.len();
+                return Ok((out_pos, new_pos, bitbuf, bitcount, Some(out_pos)));
+            }
+            if entry & LENGTH == 0 {
+                let nb = entry as u8 as u32;
+                bitbuf >>= nb;
+                bitcount -= nb;
+                buf[out_pos & (BUF_SIZE - 1)] = (entry >> ENTRY_SHIFT) as u8;
+                out_pos += 1;
+                continue;
+            }
+        } else if entry & (INVALID | EOB) != 0 {
+            if entry & INVALID != 0 {
+                return Err(invalid("flate: código literal/longitud no válido"));
+            }
             let nb = entry as u8 as u32;
             bitbuf >>= nb;
             bitcount -= nb;
             let new_pos = input.len() - inp.len();
             return Ok((out_pos, new_pos, bitbuf, bitcount, Some(out_pos)));
-        }
-        if entry & LENGTH == 0 {
-            let nb = entry as u8 as u32;
-            bitbuf >>= nb;
-            bitcount -= nb;
-            buf[out_pos & (BUF_SIZE - 1)] = (entry >> ENTRY_SHIFT) as u8;
-            out_pos += 1;
-            continue;
         }
         if bitcount < 48 {
             if inp.len() < 8 {
