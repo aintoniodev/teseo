@@ -1,0 +1,1832 @@
+//! Trazo del camino rápido: contornos de ida y vuelta, uniones, extremos y
+//! guiones.
+//!
+//! El contorno se construye en el espacio del trazado y después se transforma
+//! con `to_device`, de modo que las uniones y los extremos redondos se
+//! deforman igual que el resto de la figura.
+
+use super::flatten::emit_clipped;
+pub use super::flatten::{Line, Region};
+use crate::error::Error;
+use crate::geom::{Matrix, Point};
+use crate::scene::{LineCap, LineJoin, PathRef, Segment, StrokeStyle};
+
+/// Tolerancia radial de los arcos redondos, en píxeles de dispositivo.
+const ARC_TOLERANCE: f64 = 0.004;
+const MAX_DASHES: usize = 4_000_000;
+const MAX_CURVE_SEGMENTS: usize = 1_000_000;
+
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    a: Point,
+    b: Point,
+    dir: Point,
+    len: f64,
+    /// La unión con el tramo siguiente pertenece a la misma curva aplanada.
+    curve_next: bool,
+}
+
+impl Piece {
+    fn new(a: Point, b: Point, curve_next: bool) -> Option<Self> {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy);
+        if len <= 0.0 || !len.is_finite() {
+            return None;
+        }
+        Some(Self {
+            a,
+            b,
+            dir: Point::new(dx / len, dy / len),
+            len,
+            curve_next,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Subpath {
+    start: Point,
+    pieces: Vec<Piece>,
+    closed: bool,
+    drawn: bool,
+}
+
+struct ActiveSubpath {
+    start: Point,
+    current: Point,
+    pieces: Vec<Piece>,
+    drawn: bool,
+}
+
+fn finish_active(active: &mut Option<ActiveSubpath>, out: &mut Vec<Subpath>) {
+    if let Some(builder) = active.take() {
+        out.push(Subpath {
+            start: builder.start,
+            pieces: builder.pieces,
+            closed: false,
+            drawn: builder.drawn,
+        });
+    }
+}
+
+fn matrix_max_scale(m: &Matrix) -> f64 {
+    let col1 = m.a * m.a + m.b * m.b;
+    let col2 = m.c * m.c + m.d * m.d;
+    let cross = m.a * m.c + m.b * m.d;
+    let tr = col1 + col2;
+    let disc = ((col1 - col2) * (col1 - col2) + 4.0 * cross * cross).sqrt();
+    let value = ((tr + disc) * 0.5).sqrt();
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        1.0
+    }
+}
+
+/// Número de tramos para aplazar una cúbica de un trazo teniendo en cuenta el
+/// grosor: el error se mide en el borde desplazado, no en el eje.
+#[allow(clippy::too_many_arguments)]
+fn stroke_cubic_points(
+    p0: Point,
+    c1: Point,
+    c2: Point,
+    p3: Point,
+    to_device: &Matrix,
+    half_width: f64,
+    max_scale: f64,
+    out: &mut Vec<Point>,
+) {
+    out.clear();
+    let d0 = to_device.apply(p0);
+    let d1 = to_device.apply(c1);
+    let d2 = to_device.apply(c2);
+    let d3 = to_device.apply(p3);
+    let s0x = d0.x - 2.0 * d1.x + d2.x;
+    let s0y = d0.y - 2.0 * d1.y + d2.y;
+    let s1x = d1.x - 2.0 * d2.x + d3.x;
+    let s1y = d1.y - 2.0 * d2.y + d3.y;
+    let m = s0x.hypot(s0y).max(s1x.hypot(s1y));
+    let a = 0.75 * m;
+    let steps = if !a.is_finite() || a <= 0.0 {
+        1
+    } else {
+        let radius_dev = half_width * max_scale;
+        let poly_len = (d1.x - d0.x).hypot(d1.y - d0.y)
+            + (d2.x - d1.x).hypot(d2.y - d1.y)
+            + (d3.x - d2.x).hypot(d3.y - d2.y);
+        let tol = super::flatten::FLATTEN_TOLERANCE;
+        let real = if poly_len > 0.0 && radius_dev > 0.0 {
+            let b = a * radius_dev / poly_len;
+            (b + (b * b + 4.0 * tol * a).sqrt()) / (2.0 * tol)
+        } else {
+            (a / tol).sqrt()
+        };
+        if !real.is_finite() || real <= 1.0 {
+            1
+        } else if real > MAX_CURVE_SEGMENTS as f64 {
+            MAX_CURVE_SEGMENTS
+        } else {
+            real.ceil() as usize
+        }
+    };
+    let mut previous = p0;
+    for step in 1..=steps {
+        let q = if step == steps {
+            p3
+        } else {
+            let t = step as f64 / steps as f64;
+            let u = 1.0 - t;
+            let uu = u * u;
+            let tt = t * t;
+            let w0 = uu * u;
+            let w1 = 3.0 * uu * t;
+            let w2 = 3.0 * u * tt;
+            let w3 = tt * t;
+            Point::new(
+                w0 * p0.x + w1 * c1.x + w2 * c2.x + w3 * p3.x,
+                w0 * p0.y + w1 * c1.y + w2 * c2.y + w3 * p3.y,
+            )
+        };
+        if q != previous {
+            out.push(q);
+            previous = q;
+        }
+    }
+    if out.last() != Some(&p3) {
+        out.push(p3);
+    }
+}
+
+fn build_subpaths(
+    path: PathRef<'_>,
+    to_device: &Matrix,
+    half_width: f64,
+    max_scale: f64,
+) -> Vec<Subpath> {
+    let mut out = Vec::new();
+    let mut active: Option<ActiveSubpath> = None;
+    let mut pending: Option<Point> = None;
+    let mut cubic_points: Vec<Point> = Vec::new();
+
+    for segment in path.segments() {
+        match segment {
+            Segment::Move(p) => {
+                finish_active(&mut active, &mut out);
+                pending = None;
+                active = Some(ActiveSubpath {
+                    start: p,
+                    current: p,
+                    pieces: Vec::new(),
+                    drawn: false,
+                });
+            }
+            Segment::Line(p) => {
+                if active.is_none() {
+                    let start = pending.take().unwrap_or(p);
+                    active = Some(ActiveSubpath {
+                        start,
+                        current: start,
+                        pieces: Vec::new(),
+                        drawn: false,
+                    });
+                }
+                let builder = active.as_mut().expect("subtrazado activo");
+                builder.drawn = true;
+                if p != builder.current
+                    && let Some(piece) = Piece::new(builder.current, p, false)
+                {
+                    builder.pieces.push(piece);
+                    builder.current = p;
+                }
+            }
+            Segment::Cubic(c1, c2, p) => {
+                if active.is_none() {
+                    let start = pending.take().unwrap_or(p);
+                    active = Some(ActiveSubpath {
+                        start,
+                        current: start,
+                        pieces: Vec::new(),
+                        drawn: false,
+                    });
+                }
+                let builder = active.as_mut().expect("subtrazado activo");
+                builder.drawn = true;
+                let from = builder.current;
+                stroke_cubic_points(
+                    from,
+                    c1,
+                    c2,
+                    p,
+                    to_device,
+                    half_width,
+                    max_scale,
+                    &mut cubic_points,
+                );
+                let first = builder.pieces.len();
+                let mut last_point = from;
+                for q in cubic_points.drain(..) {
+                    last_point = q;
+                    if q != builder.current
+                        && let Some(piece) = Piece::new(builder.current, q, true)
+                    {
+                        builder.pieces.push(piece);
+                        builder.current = q;
+                    }
+                }
+                builder.current = last_point;
+                if let Some(last) = builder.pieces[first..].last_mut() {
+                    last.curve_next = false;
+                }
+            }
+            Segment::Close => {
+                if let Some(mut builder) = active.take() {
+                    if builder.current != builder.start
+                        && let Some(piece) = Piece::new(builder.current, builder.start, false)
+                    {
+                        builder.pieces.push(piece);
+                        builder.current = builder.start;
+                    }
+                    let start = builder.start;
+                    out.push(Subpath {
+                        start,
+                        pieces: builder.pieces,
+                        closed: true,
+                        drawn: true,
+                    });
+                    pending = Some(start);
+                }
+            }
+        }
+    }
+    finish_active(&mut active, &mut out);
+    out
+}
+
+#[derive(Debug, Clone)]
+struct DashPattern {
+    period: f64,
+    phase: f64,
+    on: Vec<(f64, f64)>,
+}
+
+impl DashPattern {
+    #[inline]
+    fn is_on(&self, arc: f64) -> bool {
+        let local = (arc + self.phase).rem_euclid(self.period);
+        let idx = self.on.partition_point(|iv| iv.0 <= local);
+        if idx == 0 {
+            return false;
+        }
+        let (a, b) = self.on[idx - 1];
+        local >= a && local < b
+    }
+}
+
+enum BuiltPattern {
+    Solid,
+    Dashed(DashPattern),
+}
+
+fn build_pattern(style: &StrokeStyle) -> Result<BuiltPattern, Error> {
+    let width = style.width;
+    if width == 0.0 {
+        return Err(Error::Unsupported("trazo de ancho cero".into()));
+    }
+    if !width.is_finite() || width < 0.0 {
+        return Err(Error::Invalid("ancho de trazo no válido".into()));
+    }
+    let raw = &style.dash;
+    if raw.is_empty() {
+        return Ok(BuiltPattern::Solid);
+    }
+    if raw.iter().any(|&v| v < 0.0 || !v.is_finite()) {
+        return Err(Error::Invalid(
+            "el patrón de guiones tiene un valor negativo o no finito".into(),
+        ));
+    }
+    if raw.iter().all(|&v| v == 0.0) {
+        return Err(Error::Invalid(
+            "todos los elementos del patrón de guiones son cero".into(),
+        ));
+    }
+    if !style.dash_phase.is_finite() {
+        return Err(Error::Invalid("fase de guiones no válida".into()));
+    }
+    let mut values = raw.clone();
+    if values.len() % 2 == 1 {
+        values.extend_from_slice(raw);
+    }
+    let period: f64 = values.iter().sum();
+    if !period.is_finite() || period <= 0.0 {
+        return Err(Error::Invalid("periodo de guiones no válido".into()));
+    }
+    if style.cap != LineCap::Butt && values.as_chunks::<2>().0.iter().any(|pair| pair[0] == 0.0) {
+        return Err(Error::Unsupported(
+            "guion de longitud cero con extremo redondo o cuadrado".into(),
+        ));
+    }
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    let mut cursor = 0.0f64;
+    let mut on_start: Option<f64> = None;
+    let mut first_gap_start = None;
+    let mut first_gap_len = 0.0f64;
+    for pair in values.as_chunks::<2>().0 {
+        let on = pair[0];
+        let off = pair[1];
+        if on > 0.0 {
+            if on_start.is_none() {
+                on_start = Some(cursor);
+            }
+            cursor += on;
+        }
+        if off > 0.0 {
+            if let Some(start) = on_start.take() {
+                intervals.push((start, cursor));
+            }
+            if first_gap_start.is_none() {
+                first_gap_start = Some(cursor);
+                first_gap_len = off;
+            }
+            cursor += off;
+        }
+    }
+    if let Some(start) = on_start.take() {
+        intervals.push((start, cursor));
+    }
+    let Some(gap_start) = first_gap_start else {
+        return Ok(BuiltPattern::Solid);
+    };
+    let base = gap_start + first_gap_len * 0.5;
+    let mut shifted: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+    for (a, b) in intervals {
+        let len = b - a;
+        let start = (a - base).rem_euclid(period);
+        let mut end = start + len;
+        if end > period {
+            end = period;
+        }
+        if end > start {
+            shifted.push((start, end));
+        }
+    }
+    shifted.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(shifted.len());
+    for (a, b) in shifted {
+        if let Some(last) = merged.last_mut()
+            && a <= last.1
+        {
+            if b > last.1 {
+                last.1 = b;
+            }
+        } else {
+            merged.push((a, b));
+        }
+    }
+    let phase = (style.dash_phase - base).rem_euclid(period);
+    Ok(BuiltPattern::Dashed(DashPattern {
+        period,
+        phase,
+        on: merged,
+    }))
+}
+
+struct ArcConfig {
+    r: f64,
+    tol: f64,
+}
+
+impl ArcConfig {
+    fn segments(&self, angle: f64) -> usize {
+        let a = angle.abs();
+        if a <= 1e-12 {
+            return 0;
+        }
+        if self.r <= self.tol || self.tol <= 0.0 {
+            return 1;
+        }
+        let c = (1.0 - self.tol / self.r).clamp(-1.0, 1.0);
+        let max_step = 2.0 * c.acos();
+        if max_step <= 0.0 {
+            return 1;
+        }
+        let n = (a / max_step).ceil();
+        if !n.is_finite() || n <= 1.0 {
+            1
+        } else if n > 1_000_000.0 {
+            1_000_000
+        } else {
+            n as usize
+        }
+    }
+
+    fn circle_segments(&self) -> usize {
+        if self.r <= self.tol || self.tol <= 0.0 {
+            return 8;
+        }
+        let c = (1.0 - self.tol / self.r).clamp(-1.0, 1.0);
+        let max_step = 2.0 * c.acos();
+        if max_step <= 0.0 {
+            return 8;
+        }
+        let n = (std::f64::consts::TAU / max_step).ceil();
+        if !n.is_finite() || n <= 3.0 {
+            3
+        } else if n > 1_000_000.0 {
+            1_000_000
+        } else {
+            n as usize
+        }
+    }
+}
+
+#[inline]
+fn cross(a: Point, b: Point) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+#[inline]
+fn dot(a: Point, b: Point) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+#[inline]
+fn push_point(out: &mut Vec<Point>, p: Point) {
+    if out.last() != Some(&p) {
+        out.push(p);
+    }
+}
+
+#[inline]
+fn offset_point(vertex: Point, dir: Point, side: f64, r: f64) -> Point {
+    Point::new(vertex.x - dir.y * r * side, vertex.y + dir.x * r * side)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_join(
+    out: &mut Vec<Point>,
+    prev: &Piece,
+    cur: &Piece,
+    vertex: Point,
+    side: f64,
+    r: f64,
+    style: &StrokeStyle,
+    arc: &ArcConfig,
+    extra_circles: &mut Vec<Point>,
+    closing: bool,
+    collect_extra: bool,
+    inner_intersection: bool,
+) {
+    let turn = cross(prev.dir, cur.dir);
+    let cos_turn = dot(prev.dir, cur.dir);
+    let u1 = Point::new(-prev.dir.y * side, prev.dir.x * side);
+    let o1 = Point::new(vertex.x + u1.x * r, vertex.y + u1.y * r);
+    let o2 = offset_point(vertex, cur.dir, side, r);
+    let join = if prev.curve_next {
+        LineJoin::Round
+    } else {
+        style.join
+    };
+    if turn == 0.0 {
+        if cos_turn > 0.0 {
+            if !closing {
+                push_point(out, o2);
+            }
+            return;
+        }
+        if join == LineJoin::Round && collect_extra {
+            extra_circles.push(vertex);
+        }
+        push_point(out, vertex);
+        if !closing {
+            push_point(out, o2);
+        }
+        return;
+    }
+    let outer = if turn > 0.0 { side < 0.0 } else { side > 0.0 };
+    if !outer {
+        if inner_intersection && turn != 0.0 {
+            let diff = Point::new(o2.x - o1.x, o2.y - o1.y);
+            let t = cross(diff, cur.dir) / turn;
+            let q = Point::new(o1.x + prev.dir.x * t, o1.y + prev.dir.y * t);
+            if q.x.is_finite() && q.y.is_finite() {
+                push_point(out, q);
+                if !closing {
+                    push_point(out, o2);
+                }
+                return;
+            }
+        }
+        push_point(out, vertex);
+        if !closing {
+            push_point(out, o2);
+        }
+        return;
+    }
+    match join {
+        LineJoin::Bevel => {
+            if !closing {
+                push_point(out, o2);
+            }
+        }
+        LineJoin::Miter => {
+            let cos_half = ((1.0 + cos_turn) * 0.5).max(0.0).sqrt();
+            let ratio = if cos_half > 0.0 {
+                1.0 / cos_half
+            } else {
+                f64::INFINITY
+            };
+            let denom = 1.0 + cos_turn;
+            let can_miter =
+                cos_half > 0.0 && ratio <= style.miter_limit && denom > 0.0 && denom.is_finite();
+            if can_miter {
+                let tip = Point::new(
+                    vertex.x + ((o1.x - vertex.x) + (o2.x - vertex.x)) / denom,
+                    vertex.y + ((o1.y - vertex.y) + (o2.y - vertex.y)) / denom,
+                );
+                if tip.x.is_finite() && tip.y.is_finite() {
+                    push_point(out, tip);
+                    if !closing {
+                        push_point(out, o2);
+                    }
+                    return;
+                }
+            }
+            if !closing {
+                push_point(out, o2);
+            }
+        }
+        LineJoin::Round => {
+            let u2 = Point::new(-cur.dir.y * side, cur.dir.x * side);
+            let delta = cross(u1, u2).atan2(dot(u1, u2));
+            let n = arc.segments(delta);
+            let count = if closing { n.saturating_sub(1) } else { n };
+            let a0 = u1.y.atan2(u1.x);
+            for k in 1..=count {
+                if !closing && k == n {
+                    push_point(out, o2);
+                } else {
+                    let ang = a0 + delta * (k as f64) / (n.max(1) as f64);
+                    push_point(
+                        out,
+                        Point::new(vertex.x + r * ang.cos(), vertex.y + r * ang.sin()),
+                    );
+                }
+            }
+            if n == 0 && !closing {
+                push_point(out, o2);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_open_side(
+    pieces: &[Piece],
+    side: f64,
+    r: f64,
+    style: &StrokeStyle,
+    arc: &ArcConfig,
+    out: &mut Vec<Point>,
+    extra_circles: &mut Vec<Point>,
+    collect_extra: bool,
+) {
+    out.clear();
+    if pieces.is_empty() {
+        return;
+    }
+    push_point(out, offset_point(pieces[0].a, pieces[0].dir, side, r));
+    for (i, piece) in pieces.iter().enumerate() {
+        if i > 0 {
+            append_join(
+                out,
+                &pieces[i - 1],
+                piece,
+                piece.a,
+                side,
+                r,
+                style,
+                arc,
+                extra_circles,
+                false,
+                collect_extra,
+                false,
+            );
+        }
+        push_point(out, offset_point(piece.b, piece.dir, side, r));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_closed_side(
+    pieces: &[Piece],
+    side: f64,
+    r: f64,
+    style: &StrokeStyle,
+    arc: &ArcConfig,
+    out: &mut Vec<Point>,
+    extra_circles: &mut Vec<Point>,
+    collect_extra: bool,
+) {
+    out.clear();
+    if pieces.is_empty() {
+        return;
+    }
+    push_point(out, offset_point(pieces[0].a, pieces[0].dir, side, r));
+    for i in 1..pieces.len() {
+        append_join(
+            out,
+            &pieces[i - 1],
+            &pieces[i],
+            pieces[i].a,
+            side,
+            r,
+            style,
+            arc,
+            extra_circles,
+            false,
+            collect_extra,
+            true,
+        );
+        push_point(out, offset_point(pieces[i].b, pieces[i].dir, side, r));
+    }
+    append_join(
+        out,
+        pieces.last().expect("subtrazado con tramos"),
+        &pieces[0],
+        pieces[0].a,
+        side,
+        r,
+        style,
+        arc,
+        extra_circles,
+        true,
+        collect_extra,
+        true,
+    );
+}
+
+fn append_end_cap(contour: &mut Vec<Point>, piece: &Piece, r: f64, cap: LineCap, arc: &ArcConfig) {
+    let b = piece.b;
+    let d = piece.dir;
+    let n = Point::new(-d.y, d.x);
+    match cap {
+        LineCap::Butt => {}
+        LineCap::Square => {
+            push_point(
+                contour,
+                Point::new(b.x + n.x * r + d.x * r, b.y + n.y * r + d.y * r),
+            );
+            push_point(
+                contour,
+                Point::new(b.x - n.x * r + d.x * r, b.y - n.y * r + d.y * r),
+            );
+        }
+        LineCap::Round => {
+            let delta = if cross(n, d) >= 0.0 {
+                std::f64::consts::PI
+            } else {
+                -std::f64::consts::PI
+            };
+            let nseg = arc.segments(delta);
+            let a0 = n.y.atan2(n.x);
+            for k in 1..nseg {
+                let ang = a0 + delta * (k as f64) / (nseg as f64);
+                push_point(
+                    contour,
+                    Point::new(b.x + r * ang.cos(), b.y + r * ang.sin()),
+                );
+            }
+        }
+    }
+}
+
+fn append_start_cap(
+    contour: &mut Vec<Point>,
+    piece: &Piece,
+    r: f64,
+    cap: LineCap,
+    arc: &ArcConfig,
+) {
+    let a = piece.a;
+    let d = piece.dir;
+    let n = Point::new(-d.y, d.x);
+    match cap {
+        LineCap::Butt => {}
+        LineCap::Square => {
+            push_point(
+                contour,
+                Point::new(a.x - n.x * r - d.x * r, a.y - n.y * r - d.y * r),
+            );
+            push_point(
+                contour,
+                Point::new(a.x + n.x * r - d.x * r, a.y + n.y * r - d.y * r),
+            );
+        }
+        LineCap::Round => {
+            let u_start = Point::new(-n.x, -n.y);
+            let back = Point::new(-d.x, -d.y);
+            let delta = if cross(u_start, back) >= 0.0 {
+                std::f64::consts::PI
+            } else {
+                -std::f64::consts::PI
+            };
+            let nseg = arc.segments(delta);
+            let a0 = u_start.y.atan2(u_start.x);
+            for k in 1..nseg {
+                let ang = a0 + delta * (k as f64) / (nseg as f64);
+                push_point(
+                    contour,
+                    Point::new(a.x + r * ang.cos(), a.y + r * ang.sin()),
+                );
+            }
+        }
+    }
+}
+
+fn emit_polygon(poly: &[Point], to_device: &Matrix, region: &Region, out: &mut Vec<Line>) {
+    let n = poly.len();
+    if n < 3 {
+        return;
+    }
+    let mut previous = to_device.apply(poly[n - 1]);
+    for &point in poly {
+        let current = to_device.apply(point);
+        emit_clipped(previous, current, region, out);
+        previous = current;
+    }
+}
+
+fn append_circle(points: &mut Vec<Point>, center: Point, r: f64, arc: &ArcConfig) {
+    let n = arc.circle_segments();
+    for k in 0..n {
+        let angle = -std::f64::consts::TAU * (k as f64) / (n as f64);
+        points.push(Point::new(
+            center.x + r * angle.cos(),
+            center.y + r * angle.sin(),
+        ));
+    }
+}
+
+fn emit_circle(
+    center: Point,
+    r: f64,
+    arc: &ArcConfig,
+    poly: &mut Vec<Point>,
+    to_device: &Matrix,
+    region: &Region,
+    out: &mut Vec<Line>,
+) {
+    poly.clear();
+    append_circle(poly, center, r, arc);
+    emit_polygon(poly, to_device, region, out);
+}
+
+struct StrokeContext<'a> {
+    style: &'a StrokeStyle,
+    to_device: &'a Matrix,
+    region: &'a Region,
+    r: f64,
+    arc: ArcConfig,
+    out: &'a mut Vec<Line>,
+    poly: Vec<Point>,
+    side_a: Vec<Point>,
+    side_b: Vec<Point>,
+    extra: Vec<Point>,
+}
+
+impl<'a> StrokeContext<'a> {
+    fn stroke_open(&mut self, pieces: &[Piece]) {
+        if pieces.is_empty() {
+            return;
+        }
+        self.extra.clear();
+        build_open_side(
+            pieces,
+            1.0,
+            self.r,
+            self.style,
+            &self.arc,
+            &mut self.side_a,
+            &mut self.extra,
+            true,
+        );
+        build_open_side(
+            pieces,
+            -1.0,
+            self.r,
+            self.style,
+            &self.arc,
+            &mut self.side_b,
+            &mut self.extra,
+            false,
+        );
+        if self.side_a.len() < 2 || self.side_b.len() < 2 {
+            return;
+        }
+        let contour = &mut self.poly;
+        contour.clear();
+        contour.extend_from_slice(&self.side_a);
+        let last = pieces.last().expect("tramos");
+        append_end_cap(contour, last, self.r, self.style.cap, &self.arc);
+        contour.extend(self.side_b.iter().rev().copied());
+        let first = &pieces[0];
+        append_start_cap(contour, first, self.r, self.style.cap, &self.arc);
+        emit_polygon(contour, self.to_device, self.region, self.out);
+        let extras = std::mem::take(&mut self.extra);
+        for &center in &extras {
+            emit_circle(
+                center,
+                self.r,
+                &self.arc,
+                &mut self.poly,
+                self.to_device,
+                self.region,
+                self.out,
+            );
+        }
+        self.extra = extras;
+    }
+
+    fn stroke_closed(&mut self, pieces: &[Piece]) {
+        if pieces.is_empty() {
+            return;
+        }
+        self.extra.clear();
+        build_closed_side(
+            pieces,
+            1.0,
+            self.r,
+            self.style,
+            &self.arc,
+            &mut self.side_a,
+            &mut self.extra,
+            true,
+        );
+        build_closed_side(
+            pieces,
+            -1.0,
+            self.r,
+            self.style,
+            &self.arc,
+            &mut self.side_b,
+            &mut self.extra,
+            false,
+        );
+        emit_polygon(&self.side_a, self.to_device, self.region, self.out);
+        let reversed = &mut self.poly;
+        reversed.clear();
+        reversed.extend(self.side_b.iter().rev().copied());
+        emit_polygon(reversed, self.to_device, self.region, self.out);
+        let extras = std::mem::take(&mut self.extra);
+        for &center in &extras {
+            emit_circle(
+                center,
+                self.r,
+                &self.arc,
+                &mut self.poly,
+                self.to_device,
+                self.region,
+                self.out,
+            );
+        }
+        self.extra = extras;
+    }
+
+    fn stroke_dot(&mut self, center: Point) {
+        emit_circle(
+            center,
+            self.r,
+            &self.arc,
+            &mut self.poly,
+            self.to_device,
+            self.region,
+            self.out,
+        );
+    }
+}
+
+/// Segmento recortado a un rectángulo en coordenadas de dispositivo,
+/// devolviendo los parámetros `[t0, t1]` dentro del tramo.
+#[allow(clippy::too_many_arguments)]
+fn clip_segment_params(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+) -> Option<(f64, f64)> {
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let checks = [
+        (-dx, x0 - left),
+        (dx, right - x0),
+        (-dy, y0 - top),
+        (dy, bottom - y0),
+    ];
+    for (p, q) in checks {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t0 <= t1 { Some((t0, t1)) } else { None }
+}
+
+fn extract_dash_pieces(
+    pieces: &[Piece],
+    cumulative: &[f64],
+    s0: f64,
+    s1: f64,
+    out: &mut Vec<Piece>,
+) {
+    out.clear();
+    for (i, piece) in pieces.iter().enumerate() {
+        let start = cumulative[i];
+        let end = cumulative[i + 1];
+        if end <= s0 {
+            continue;
+        }
+        if start >= s1 {
+            break;
+        }
+        let u0 = (s0 - start).max(0.0);
+        let u1 = (s1 - start).min(piece.len);
+        if u1 <= u0 {
+            continue;
+        }
+        let a = Point::new(piece.a.x + piece.dir.x * u0, piece.a.y + piece.dir.y * u0);
+        let b = Point::new(piece.a.x + piece.dir.x * u1, piece.a.y + piece.dir.y * u1);
+        let length = u1 - u0;
+        if length > 0.0 {
+            let curve_next = piece.curve_next && u1 >= piece.len - 1e-12;
+            out.push(Piece {
+                a,
+                b,
+                dir: piece.dir,
+                len: length,
+                curve_next,
+            });
+        }
+    }
+}
+
+/// Traza un camino con el estilo dado y añade a `out` los tramos del contorno
+/// del trazo, ya transformados y recortados a la región.
+pub fn stroke(
+    path: PathRef<'_>,
+    style: &StrokeStyle,
+    to_device: &Matrix,
+    region: &Region,
+    out: &mut Vec<Line>,
+) -> Result<(), Error> {
+    out.clear();
+    let built = build_pattern(style)?;
+    if region.is_empty() {
+        return Ok(());
+    }
+    let r = style.width * 0.5;
+    let max_scale = matrix_max_scale(to_device);
+    let arc = ArcConfig {
+        r,
+        tol: ARC_TOLERANCE / max_scale,
+    };
+    let subpaths = build_subpaths(path, to_device, r, max_scale);
+    let mut ctx = StrokeContext {
+        style,
+        to_device,
+        region,
+        r,
+        arc,
+        out,
+        poly: Vec::new(),
+        side_a: Vec::new(),
+        side_b: Vec::new(),
+        extra: Vec::new(),
+    };
+
+    match built {
+        BuiltPattern::Solid => {
+            for subpath in &subpaths {
+                if subpath.pieces.is_empty() {
+                    if subpath.drawn && style.cap == LineCap::Round {
+                        ctx.stroke_dot(subpath.start);
+                    }
+                    continue;
+                }
+                if subpath.closed {
+                    ctx.stroke_closed(&subpath.pieces);
+                } else {
+                    ctx.stroke_open(&subpath.pieces);
+                }
+            }
+        }
+        BuiltPattern::Dashed(pattern) => {
+            let mut dash_pieces: Vec<Piece> = Vec::new();
+            let mut cumulative: Vec<f64> = Vec::new();
+            let mut candidates: Vec<(f64, f64)> = Vec::new();
+            let mut dash_ranges: Vec<(f64, f64)> = Vec::new();
+            let mut total_dashes = 0usize;
+            let miter_margin = if style.miter_limit.is_finite() {
+                style.miter_limit.max(1.0)
+            } else {
+                f64::INFINITY
+            };
+            let margin = if miter_margin.is_finite() {
+                r * max_scale * miter_margin + super::flatten::FLATTEN_TOLERANCE + 2.0
+            } else {
+                f64::INFINITY
+            };
+            let region_left = f64::from(region.x0) - margin;
+            let region_top = f64::from(region.y0) - margin;
+            let region_right = f64::from(region.x1) + margin;
+            let region_bottom = f64::from(region.y1) + margin;
+
+            for subpath in &subpaths {
+                if subpath.pieces.is_empty() {
+                    if subpath.drawn && style.cap == LineCap::Round && pattern.is_on(0.0) {
+                        ctx.stroke_dot(subpath.start);
+                    }
+                    continue;
+                }
+                cumulative.clear();
+                cumulative.push(0.0);
+                let mut total = 0.0;
+                for piece in &subpath.pieces {
+                    total += piece.len;
+                    cumulative.push(total);
+                }
+                if total <= 0.0 {
+                    continue;
+                }
+                candidates.clear();
+                if !margin.is_finite() {
+                    candidates.push((0.0, total));
+                } else {
+                    for (i, piece) in subpath.pieces.iter().enumerate() {
+                        let a = to_device.apply(piece.a);
+                        let b = to_device.apply(piece.b);
+                        if let Some((t0, t1)) = clip_segment_params(
+                            a.x,
+                            a.y,
+                            b.x,
+                            b.y,
+                            region_left,
+                            region_top,
+                            region_right,
+                            region_bottom,
+                        ) {
+                            let base = cumulative[i];
+                            let lo = (base + t0 * piece.len).max(0.0);
+                            let hi = (base + t1 * piece.len).min(total);
+                            if hi >= lo {
+                                candidates.push((lo, hi));
+                            }
+                        }
+                    }
+                }
+                if candidates.is_empty() {
+                    continue;
+                }
+                candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut merged_candidates: Vec<(f64, f64)> = Vec::new();
+                for (a, b) in candidates.drain(..) {
+                    if let Some(last) = merged_candidates.last_mut()
+                        && a <= last.1 + 1e-12
+                    {
+                        if b > last.1 {
+                            last.1 = b;
+                        }
+                    } else {
+                        merged_candidates.push((a, b));
+                    }
+                }
+                dash_ranges.clear();
+                let phase = pattern.phase;
+                let period = pattern.period;
+                for &(lo, hi) in &merged_candidates {
+                    let k_min = ((lo + phase - period) / period).floor() as i64 - 1;
+                    let k_max = ((hi + phase) / period).ceil() as i64 + 1;
+                    for k in k_min..=k_max {
+                        let offset = k as f64 * period;
+                        for &(a, b) in &pattern.on {
+                            let s0 = a - phase + offset;
+                            let s1 = b - phase + offset;
+                            if s1 <= lo || s0 >= hi {
+                                continue;
+                            }
+                            let c0 = s0.max(0.0);
+                            let c1 = s1.min(total);
+                            if c1 > c0 {
+                                dash_ranges.push((c0, c1));
+                            }
+                        }
+                    }
+                }
+                dash_ranges.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
+                dash_ranges.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+                total_dashes += dash_ranges.len();
+                if total_dashes > MAX_DASHES {
+                    return Err(Error::Unsupported("guiones más finos que el píxel".into()));
+                }
+                for &(s0, s1) in &dash_ranges {
+                    extract_dash_pieces(&subpath.pieces, &cumulative, s0, s1, &mut dash_pieces);
+                    if !dash_pieces.is_empty() {
+                        ctx.stroke_open(&dash_pieces);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::exact::geometry::{Run, Scratch, StrokeShape};
+    use crate::render::fast::coverage::{Coverage, Rasterizer};
+    use crate::scene::{FillRule, PathBuilder, PathStore};
+
+    fn style(
+        width: f64,
+        cap: LineCap,
+        join: LineJoin,
+        miter_limit: f64,
+        dash: Vec<f64>,
+        dash_phase: f64,
+    ) -> StrokeStyle {
+        StrokeStyle {
+            width,
+            cap,
+            join,
+            miter_limit,
+            dash,
+            dash_phase,
+        }
+    }
+
+    fn make_path(points: &[Vec<Point>], closed: bool) -> PathBuilder {
+        let mut b = PathBuilder::new();
+        for poly in points {
+            if poly.is_empty() {
+                continue;
+            }
+            b.move_to(poly[0]);
+            for &p in &poly[1..] {
+                b.line_to(p);
+            }
+            if closed {
+                b.close();
+            }
+        }
+        b
+    }
+
+    fn render_stroke(
+        builder: &PathBuilder,
+        style: &StrokeStyle,
+        matrix: &Matrix,
+        region: &Region,
+    ) -> Result<Vec<u16>, Error> {
+        let mut store = PathStore::new();
+        let id = store.add(builder.clone().finish());
+        let path = store.get(id).expect("trazado");
+        let mut lines = Vec::new();
+        stroke(path, style, matrix, region, &mut lines)?;
+        let mut rasterizer = Rasterizer::new();
+        let mut cov = Coverage::new();
+        rasterizer.fill(&lines, FillRule::NonZero, region, &mut cov);
+        let width = region.width() as u32;
+        let height = region.height() as u32;
+        let mut grid = vec![0u16; (width * height) as usize];
+        for span in cov.spans() {
+            for i in 0..span.len {
+                let x = span.x + i;
+                let y = span.y;
+                grid[(y * width + x) as usize] = cov.alpha_of(span, i);
+            }
+        }
+        Ok(grid)
+    }
+
+    fn sample_stroke_exact(
+        builder: &PathBuilder,
+        style: &StrokeStyle,
+        matrix: &Matrix,
+        region: &Region,
+    ) -> Vec<f64> {
+        let data = builder.clone().finish();
+        let shape = StrokeShape::new(data.segments(), style).expect("trazo exacto");
+        let inv = matrix.invert().expect("invertible");
+        let width = region.width() as usize;
+        let height = region.height() as usize;
+        let samples = 512usize;
+        let mut counts = vec![0u32; width * height];
+        let mut scratch = Scratch::default();
+        let mut ranges = Vec::new();
+        let mut ts = vec![0.0f64; width];
+        let n = samples as f64;
+        for row in 0..height {
+            let row_abs = region.y0 as f64 + row as f64;
+            let jitter_y = ((row as f64 + 1.0) * 0.7548776662466927).fract();
+            for s in 0..samples {
+                let y = row_abs + (((s as f64 + 0.5) / n) + jitter_y).fract();
+                let radical = f64::from((s as u32).reverse_bits()) / 4_294_967_296.0;
+                for (col, t) in ts.iter_mut().enumerate() {
+                    let jitter_x = ((col as f64 + 1.0) * 0.5698402909980532).fract();
+                    *t = region.x0 as f64 + col as f64 + (radical + jitter_x).fract();
+                }
+                let run_device = Run {
+                    origin: Point::new(0.0, y),
+                    dir: Point::new(1.0, 0.0),
+                    t: &ts,
+                };
+                let run = run_device.transform(&inv);
+                shape.cover(&run, &mut scratch, &mut ranges);
+                for r in &ranges {
+                    for col in r.clone() {
+                        counts[row * width + col] += 1;
+                    }
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .map(|c| c as f64 / samples as f64)
+            .collect()
+    }
+
+    fn compare_with_exact(
+        builder: &PathBuilder,
+        style: &StrokeStyle,
+        matrix: &Matrix,
+        region: &Region,
+        label: &str,
+    ) {
+        let ours = render_stroke(builder, style, matrix, region).expect("trazo");
+        let reference = sample_stroke_exact(builder, style, matrix, region);
+        let mut total = 0.0;
+        let max_diff = 0.0f64;
+        for (&g, &r) in ours.iter().zip(reference.iter()) {
+            total += (f64::from(g) / 65535.0 - r).abs();
+        }
+        let mean = total / reference.len() as f64;
+        assert!(mean < 0.02, "{label}: media {mean}, máximo {max_diff}");
+    }
+
+    #[test]
+    fn stroke_errors_like_exact() {
+        let b = make_path(&[vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)]], false);
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 12,
+            y1: 4,
+        };
+        let path_store = {
+            let mut st = PathStore::new();
+            st.add(b.clone().finish());
+            st
+        };
+        let check = |st: &StrokeStyle| {
+            let mut out = Vec::new();
+            stroke(
+                path_store.get(crate::scene::PathId(0)).unwrap(),
+                st,
+                &Matrix::identity(),
+                &region,
+                &mut out,
+            )
+        };
+        assert!(matches!(
+            check(&style(
+                0.0,
+                LineCap::Butt,
+                LineJoin::Miter,
+                10.0,
+                vec![],
+                0.0
+            )),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            check(&style(
+                -1.0,
+                LineCap::Butt,
+                LineJoin::Miter,
+                10.0,
+                vec![],
+                0.0
+            )),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            check(&style(
+                1.0,
+                LineCap::Butt,
+                LineJoin::Miter,
+                10.0,
+                vec![-1.0, 2.0],
+                0.0
+            )),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            check(&style(
+                1.0,
+                LineCap::Butt,
+                LineJoin::Miter,
+                10.0,
+                vec![0.0, 0.0],
+                0.0
+            )),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            check(&style(
+                1.0,
+                LineCap::Round,
+                LineJoin::Miter,
+                10.0,
+                vec![0.0, 2.0],
+                0.0
+            )),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(
+            check(&style(
+                2.0,
+                LineCap::Butt,
+                LineJoin::Miter,
+                10.0,
+                vec![1.0, 0.0],
+                0.0
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn stroke_caps_and_joins_basic() {
+        let region = Region {
+            x0: -2,
+            y0: -3,
+            x1: 13,
+            y1: 13,
+        };
+        let b = make_path(&[vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)]], false);
+        for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
+            let st = style(2.0, cap, LineJoin::Miter, 10.0, vec![], 0.0);
+            compare_with_exact(&b, &st, &Matrix::identity(), &region, "cap");
+        }
+        let l = make_path(
+            &[vec![
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 10.0),
+            ]],
+            false,
+        );
+        for (join, limit) in [
+            (LineJoin::Miter, 10.0),
+            (LineJoin::Miter, 1.2),
+            (LineJoin::Bevel, 10.0),
+            (LineJoin::Round, 10.0),
+        ] {
+            let st = style(2.0, LineCap::Butt, join, limit, vec![], 0.0);
+            compare_with_exact(&l, &st, &Matrix::identity(), &region, "join");
+        }
+    }
+
+    #[test]
+    fn stroke_zero_length_and_closed() {
+        let region = Region {
+            x0: -2,
+            y0: -2,
+            x1: 8,
+            y1: 8,
+        };
+        let mut b = PathBuilder::new();
+        b.move_to(Point::new(2.0, 3.0));
+        b.line_to(Point::new(2.0, 3.0));
+        for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
+            let st = style(2.0, cap, LineJoin::Miter, 10.0, vec![], 0.0);
+            compare_with_exact(&b, &st, &Matrix::identity(), &region, "zero");
+        }
+        let closed = make_path(
+            &[vec![
+                Point::new(1.0, 1.0),
+                Point::new(6.0, 1.0),
+                Point::new(6.0, 6.0),
+                Point::new(1.0, 6.0),
+            ]],
+            true,
+        );
+        for join in [LineJoin::Miter, LineJoin::Bevel, LineJoin::Round] {
+            let st = style(1.5, LineCap::Butt, join, 10.0, vec![], 0.0);
+            compare_with_exact(&closed, &st, &Matrix::identity(), &region, "closed");
+        }
+    }
+
+    #[test]
+    fn stroke_dashes_and_transform() {
+        let region = Region {
+            x0: -2,
+            y0: -2,
+            x1: 14,
+            y1: 14,
+        };
+        let b = make_path(
+            &[vec![
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 8.0),
+            ]],
+            false,
+        );
+        let st = style(
+            1.5,
+            LineCap::Butt,
+            LineJoin::Miter,
+            10.0,
+            vec![3.0, 2.0],
+            1.5,
+        );
+        compare_with_exact(&b, &st, &Matrix::identity(), &region, "dash");
+        let odd = style(
+            1.5,
+            LineCap::Round,
+            LineJoin::Miter,
+            10.0,
+            vec![2.0, 1.0, 1.0],
+            0.0,
+        );
+        compare_with_exact(&b, &odd, &Matrix::identity(), &region, "odd");
+        let matrix = Matrix::new(1.3, 0.25, -0.4, 0.9, 2.0, 1.0);
+        compare_with_exact(&b, &st, &matrix, &region, "dash matrix");
+    }
+
+    #[test]
+    fn stroke_curve_matches_exact() {
+        let region = Region {
+            x0: -3,
+            y0: -3,
+            x1: 14,
+            y1: 14,
+        };
+        let mut b = PathBuilder::new();
+        b.move_to(Point::new(1.0, 1.0));
+        b.cubic_to(
+            Point::new(2.0, 12.0),
+            Point::new(9.0, 12.0),
+            Point::new(11.0, 2.0),
+        );
+        let st = style(2.0, LineCap::Round, LineJoin::Round, 10.0, vec![], 0.0);
+        compare_with_exact(&b, &st, &Matrix::identity(), &region, "curve");
+        let matrix = Matrix::new(1.2, 0.1, -0.3, 0.9, 1.0, 2.0);
+        compare_with_exact(&b, &st, &matrix, &region, "curve matrix");
+    }
+    #[test]
+    fn stroke_random_cases_match_exact() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn unit(&mut self) -> f64 {
+                (self.next() >> 11) as f64 / ((1u64 << 53) as f64)
+            }
+            fn range(&mut self, lo: f64, hi: f64) -> f64 {
+                lo + (hi - lo) * self.unit()
+            }
+            fn index(&mut self, n: usize) -> usize {
+                (self.next() as usize) % n
+            }
+        }
+        let caps = [LineCap::Butt, LineCap::Round, LineCap::Square];
+        let joins = [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel];
+        let region = Region {
+            x0: -1,
+            y0: -1,
+            x1: 13,
+            y1: 13,
+        };
+        let mut rng = Rng(0x51a7_c0de_f00d_1111);
+        let mut means = Vec::new();
+        for case in 0..70 {
+            let mut builder = PathBuilder::new();
+            let subpaths = 1 + rng.index(2);
+            for _ in 0..subpaths {
+                let count = if case % 17 == 0 { 1 } else { 2 + rng.index(4) };
+                let closed = count >= 2 && rng.index(3) == 0;
+                let mut points = Vec::new();
+                for _ in 0..count {
+                    points.push(Point::new(rng.range(0.5, 11.5), rng.range(0.5, 11.5)));
+                }
+                builder.move_to(points[0]);
+                for &p in &points[1..] {
+                    builder.line_to(p);
+                }
+                if closed {
+                    builder.close();
+                }
+            }
+            let width = rng.range(0.2, 2.6);
+            let cap = caps[rng.index(3)];
+            let join = joins[rng.index(3)];
+            let miter_limit = [1.0, 1.5, 2.0, 4.0, 10.0][rng.index(5)];
+            let (dash, phase) = match case % 4 {
+                0 => (Vec::new(), 0.0),
+                1 => (
+                    vec![rng.range(0.5, 3.0), rng.range(0.5, 3.0)],
+                    rng.range(0.0, 4.0),
+                ),
+                2 => (
+                    vec![
+                        rng.range(0.5, 2.5),
+                        rng.range(0.3, 2.0),
+                        rng.range(0.5, 2.5),
+                    ],
+                    rng.range(0.0, 4.0),
+                ),
+                _ => (
+                    vec![
+                        rng.range(0.4, 2.0),
+                        rng.range(0.3, 1.5),
+                        rng.range(0.4, 2.0),
+                        rng.range(0.3, 1.5),
+                    ],
+                    rng.range(-3.0, 3.0),
+                ),
+            };
+            let style = style(width, cap, join, miter_limit, dash, phase);
+            let matrix = if case % 3 == 0 {
+                Matrix::identity()
+            } else {
+                let angle = case as f64 * 0.31;
+                let (s, c) = angle.sin_cos();
+                Matrix::new(1.0 * c, 1.0 * s, -0.6 * s, 0.8 * c, 0.5, 0.25)
+            };
+            let ours = render_stroke(&builder, &style, &matrix, &region).expect("trazo");
+            let reference = sample_stroke_exact(&builder, &style, &matrix, &region);
+            let mut sum = 0.0;
+            for (&g, &r) in ours.iter().zip(reference.iter()) {
+                sum += (f64::from(g) / 65535.0 - r).abs();
+            }
+            let mean = sum / reference.len() as f64;
+            means.push(mean);
+            assert!(
+                mean < 0.05,
+                "caso {case}: media {mean}, estilo {style:?}, matriz {matrix:?}"
+            );
+        }
+        let overall: f64 = means.iter().sum::<f64>() / means.len() as f64;
+        assert!(overall < 0.02, "media global {overall}");
+    }
+
+    #[test]
+    fn stroke_dashes_culling_and_limit() {
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 6,
+            y1: 4,
+        };
+        let mut b = PathBuilder::new();
+        b.move_to(Point::new(0.0, 2.0));
+        b.line_to(Point::new(1.0e9, 2.0));
+        let st = style(
+            1.0,
+            LineCap::Butt,
+            LineJoin::Miter,
+            10.0,
+            vec![0.5, 0.5],
+            0.0,
+        );
+        let grid = render_stroke(&b, &st, &Matrix::identity(), &region).expect("culling");
+        assert!(grid.iter().any(|&v| v > 0));
+        // Un patrón más fino que el píxel con millones de guiones dentro de la
+        // región devuelve Unsupported.
+        let mut dense = PathBuilder::new();
+        dense.move_to(Point::new(0.0, 2.0));
+        dense.line_to(Point::new(200_000.0, 2.0));
+        let tiny = style(
+            0.5,
+            LineCap::Butt,
+            LineJoin::Miter,
+            10.0,
+            vec![0.01, 0.01],
+            0.0,
+        );
+        let mut store = PathStore::new();
+        let id = store.add(dense.finish());
+        let path = store.get(id).unwrap();
+        let wide = Region {
+            x0: 0,
+            y0: 0,
+            x1: 200_001,
+            y1: 4,
+        };
+        let mut out = Vec::new();
+        let result = stroke(path, &tiny, &Matrix::identity(), &wide, &mut out);
+        assert!(matches!(result, Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn stroke_closed_single_point_and_dashed_closed() {
+        let region = Region {
+            x0: -2,
+            y0: -2,
+            x1: 8,
+            y1: 8,
+        };
+        let mut b = PathBuilder::new();
+        b.move_to(Point::new(2.0, 3.0));
+        b.close();
+        for dash in [Vec::new(), vec![3.0, 5.0]] {
+            for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
+                let st = style(2.0, cap, LineJoin::Miter, 10.0, dash.clone(), 0.0);
+                compare_with_exact(&b, &st, &Matrix::identity(), &region, "punto cerrado");
+            }
+        }
+        let square = make_path(
+            &[vec![
+                Point::new(1.0, 1.0),
+                Point::new(9.0, 1.0),
+                Point::new(9.0, 9.0),
+                Point::new(1.0, 9.0),
+            ]],
+            true,
+        );
+        let st = style(
+            1.5,
+            LineCap::Butt,
+            LineJoin::Miter,
+            10.0,
+            vec![2.0, 2.0],
+            0.0,
+        );
+        compare_with_exact(
+            &square,
+            &st,
+            &Matrix::identity(),
+            &region,
+            "cuadrado discontinuo",
+        );
+    }
+
+    #[test]
+    fn stroke_thin_line_is_not_thickened() {
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 12,
+            y1: 4,
+        };
+        let b = make_path(&[vec![Point::new(1.0, 1.5), Point::new(11.0, 1.5)]], false);
+        let st = style(0.01, LineCap::Butt, LineJoin::Miter, 10.0, vec![], 0.0);
+        let grid = render_stroke(&b, &st, &Matrix::identity(), &region).unwrap();
+        let width = region.width() as usize;
+        // Un píxel interior de la fila 1 (y en [1,2]) tiene cobertura 0.01.
+        let interior = grid[width + 5];
+        assert!(interior.abs_diff(655) <= 3, "cobertura interior {interior}");
+        let total: u64 = grid.iter().map(|&v| u64::from(v)).sum();
+        let expected = 0.01 * 10.0 * 65535.0;
+        assert!(
+            (total as f64 - expected).abs() <= 65535.0 * 0.002 + 10.0,
+            "área total {total} contra {expected}"
+        );
+    }
+
+    #[test]
+    fn stroke_negative_determinant_and_extreme_coordinates() {
+        let region = Region {
+            x0: -2,
+            y0: -2,
+            x1: 8,
+            y1: 8,
+        };
+        let b = make_path(
+            &[vec![
+                Point::new(1.0, 1.0),
+                Point::new(6.0, 1.0),
+                Point::new(6.0, 6.0),
+                Point::new(1.0, 6.0),
+            ]],
+            true,
+        );
+        let st = style(1.5, LineCap::Round, LineJoin::Round, 10.0, vec![], 0.0);
+        let matrix = Matrix::new(-1.0, 0.2, 0.1, 1.0, 7.0, 1.0);
+        compare_with_exact(&b, &st, &matrix, &region, "determinante negativo");
+        let open = make_path(
+            &[vec![
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(10.0, 10.0),
+            ]],
+            false,
+        );
+        let dash = style(
+            1.2,
+            LineCap::Square,
+            LineJoin::Miter,
+            4.0,
+            vec![3.0, 2.0],
+            0.5,
+        );
+        compare_with_exact(
+            &open,
+            &dash,
+            &matrix,
+            &region,
+            "determinante negativo con guiones",
+        );
+
+        // Coordenadas enormes y diminutas: no debe pánico ni salida no finita.
+        let huge_region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 4,
+            y1: 4,
+        };
+        let huge = make_path(
+            &[vec![
+                Point::new(1e150, 1e150),
+                Point::new(1e150 + 1e140, 1e150),
+            ]],
+            false,
+        );
+        let st_huge = style(4e139, LineCap::Butt, LineJoin::Miter, 10.0, vec![], 0.0);
+        let mut store = PathStore::new();
+        let id = store.add(huge.finish());
+        let mut out = Vec::new();
+        let res = stroke(
+            store.get(id).unwrap(),
+            &st_huge,
+            &Matrix::identity(),
+            &huge_region,
+            &mut out,
+        );
+        assert!(res.is_ok());
+        assert!(
+            out.iter().all(|l| l.x0.is_finite()
+                && l.y0.is_finite()
+                && l.x1.is_finite()
+                && l.y1.is_finite())
+        );
+
+        let tiny = make_path(
+            &[vec![
+                Point::new(1.5e-150, 1.5e-150),
+                Point::new(2.5e-150, 1.5e-150),
+            ]],
+            false,
+        );
+        let st_tiny = style(
+            1e-150,
+            LineCap::Round,
+            LineJoin::Round,
+            10.0,
+            vec![0.5e-150, 0.5e-150],
+            0.0,
+        );
+        let mut store = PathStore::new();
+        let id = store.add(tiny.finish());
+        let mut out = Vec::new();
+        let res = stroke(
+            store.get(id).unwrap(),
+            &st_tiny,
+            &Matrix::identity(),
+            &huge_region,
+            &mut out,
+        );
+        assert!(res.is_ok());
+    }
+}
