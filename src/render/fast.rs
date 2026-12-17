@@ -5,6 +5,7 @@
 
 pub mod coverage;
 pub mod flatten;
+pub mod hatch;
 pub mod stroke;
 
 mod band;
@@ -16,6 +17,7 @@ mod glyphs;
 mod image;
 mod mask;
 mod mesh;
+pub use mesh::{MeshTimings, render_timed};
 mod plan;
 mod shade;
 mod tiling;
@@ -30,8 +32,7 @@ use crate::scene::Scene;
 use crate::view::View;
 
 /// Dibuja la escena por el camino general rápido.
-pub fn render(scene: &Scene, view: &View, options: &Options) -> Result<Image, Error> {
-    let _ = options;
+pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, Error> {
     scene.validate()?;
     if view.width == 0 || view.height == 0 {
         return Image::new(view.width, view.height, Vec::new());
@@ -39,6 +40,12 @@ pub fn render(scene: &Scene, view: &View, options: &Options) -> Result<Image, Er
     if view.page_to_pixel.invert().is_none() {
         let total = (view.width as usize) * (view.height as usize) * 3;
         return Image::new(view.width, view.height, vec![255u8; total]);
+    }
+    if let Some(hatch) = hatch::recognize(scene, view) {
+        return Ok(hatch.render());
+    }
+    if let Some(image) = mesh::try_render(scene, view)? {
+        return Ok(image);
     }
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
     band::render_bands(scene, &plan, view)
