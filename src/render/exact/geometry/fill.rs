@@ -123,6 +123,7 @@ impl FillShape {
         let oy = run.origin.y;
         let dx = run.dir.x;
         let dy = run.dir.y;
+        let inv_dir_sq = 1.0 / (dx * dx + dy * dy);
         let edges = &self.edges;
         let t = run.t;
         {
@@ -143,13 +144,12 @@ impl FillShape {
                         return;
                     }
                     let sign: i32 = if sa_positive { 1 } else { -1 };
-                    let ax = edge.a.x - ox;
-                    let ay = edge.a.y - oy;
-                    let ex = edge.b.x - edge.a.x;
-                    let ey = edge.b.y - edge.a.y;
-                    let denominator = dx * ey - dy * ex;
-                    let numerator = ax * ey - ay * ex;
-                    let crossing_t = numerator / denominator;
+                    // El cruce se calcula con los mismos lados que deciden que lo hay:
+                    // con signos opuestos, `s` queda en [0, 1] y el punto pertenece a la arista.
+                    let s = sa / (sa - sb);
+                    let px = edge.a.x + s * (edge.b.x - edge.a.x);
+                    let py = edge.a.y + s * (edge.b.y - edge.a.y);
+                    let crossing_t = ((px - ox) * dx + (py - oy) * dy) * inv_dir_sq;
                     let index = first_greater(t, crossing_t);
                     if index < n {
                         diffs[index] += sign;

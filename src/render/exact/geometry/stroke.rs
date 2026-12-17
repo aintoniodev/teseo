@@ -295,7 +295,9 @@ fn build_subpaths(segments: &[Segment], tolerance: f64) -> Vec<RawSubpath> {
                         start,
                         pieces: builder.pieces,
                         closed: true,
-                        drawn: builder.drawn,
+                        // Cerrar sin tramos deja un subtrazado de un punto cerrado:
+                        // ISO 32000, 8.5.3.2 lo pinta con extremo redondo.
+                        drawn: true,
                     });
                     pending = Some(start);
                 }
@@ -531,7 +533,7 @@ enum PatternBuild {
     Dashed(DashPattern),
 }
 
-fn build_pattern(style: &StrokeStyle, cap: LineCap) -> Result<PatternBuild, Error> {
+fn build_pattern(style: &StrokeStyle) -> Result<PatternBuild, Error> {
     let width = style.width;
     if width == 0.0 {
         return Err(Error::Unsupported("trazo de ancho cero".into()));
@@ -564,7 +566,7 @@ fn build_pattern(style: &StrokeStyle, cap: LineCap) -> Result<PatternBuild, Erro
     if !period.is_finite() || period <= 0.0 {
         return Err(Error::Invalid("periodo de guiones no válido".into()));
     }
-    if cap != LineCap::Butt && values.as_chunks::<2>().0.iter().any(|pair| pair[0] == 0.0) {
+    if style.cap != LineCap::Butt && values.as_chunks::<2>().0.iter().any(|pair| pair[0] == 0.0) {
         return Err(Error::Unsupported(
             "guion de longitud cero con extremo redondo o cuadrado".into(),
         ));
@@ -784,7 +786,7 @@ impl StrokeShape {
         segments: impl Iterator<Item = Segment>,
         style: &StrokeStyle,
     ) -> Result<Self, Error> {
-        let pattern_build = build_pattern(style, style.cap)?;
+        let pattern_build = build_pattern(style)?;
         let segments: Vec<Segment> = segments.collect();
         let bbox = path_bbox(&segments);
         let tolerance = flatten_tolerance(bbox);

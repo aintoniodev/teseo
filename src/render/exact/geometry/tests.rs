@@ -813,6 +813,36 @@ fn stroke_caps_and_lateral_extent() {
 }
 
 #[test]
+fn stroke_closed_single_point_paints_only_with_round_cap() {
+    let center = Point::new(2.0, 3.0);
+    let single_closed = vec![Segment::Move(center), Segment::Close];
+    let repeated_closed = make_segments(&[(vec![center, center, center], true)]);
+    for segments in [single_closed, repeated_closed] {
+        for dash in [Vec::new(), vec![3.0, 5.0]] {
+            for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
+                let style = style_with(2.0, cap, LineJoin::Miter, 10.0, dash.clone(), 0.0);
+                let shape = StrokeShape::new(segments.clone().into_iter(), &style).expect("trazo");
+                let inside = Point::new(2.6, 3.0);
+                match cap {
+                    LineCap::Butt | LineCap::Square => {
+                        assert!(!point_covered(&shape, center), "{cap:?} {dash:?}");
+                        assert!(!point_covered(&shape, inside), "{cap:?} {dash:?}");
+                    }
+                    LineCap::Round => {
+                        assert!(point_covered(&shape, center), "{cap:?} {dash:?}");
+                        assert!(point_covered(&shape, inside), "{cap:?} {dash:?}");
+                        assert!(
+                            !point_covered(&shape, Point::new(3.1, 3.0)),
+                            "{cap:?} {dash:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn stroke_joins_and_miter_limit() {
     let path = [(
         vec![
@@ -1371,6 +1401,120 @@ fn line_hits_rect_independent(
     ts.into_iter()
         .filter(|&t| t >= t_min && t <= t_max && t.is_finite())
         .any(|t| rect.contains(Point::new(origin.x + dir.x * t, origin.y + dir.y * t)))
+}
+
+#[test]
+fn fill_rotated_rays_through_vertices_far_origin_match_reference() {
+    struct Case {
+        points: [Point; 3],
+        origin: Point,
+        dir: Point,
+        vertex_t: f64,
+        span: f64,
+    }
+    let cases = [
+        // Coordenadas pequeñas: la recta pasa a pocos ulp de dos vértices y es
+        // casi paralela a la arista que los une; el origen está a ~1e6.
+        Case {
+            points: [
+                Point::new(-0.3888119021858527, 0.8901754495471499),
+                Point::new(4.144792431553047, 4.113884904945647),
+                Point::new(3.16221202692606, 0.6959885884070833),
+            ],
+            origin: Point::new(-877479.2550590335, -623947.895337633),
+            dir: Point::new(0.8149711969966437, 0.5795014651110537),
+            vertex_t: 1076704.8002250793,
+            span: 8.0,
+        },
+        // Coordenadas cerca de 1e6: la resta de las componentes de la arista
+        // pierde precisión y el denominador antiguo cambiaba de escala o de signo.
+        Case {
+            points: [
+                Point::new(1000000.0079118458, 1000000.919268982),
+                Point::new(999998.5496498185, 999997.6071141544),
+                Point::new(1000000.7823246715, 999998.601217415),
+            ],
+            origin: Point::new(1174155.3344111391, 1395560.4240781902),
+            dir: Point::new(-0.40295017500849634, -0.9152219165102101),
+            vertex_t: 432204.2663404936,
+            span: 8.0,
+        },
+        Case {
+            points: [
+                Point::new(999999.801134549, 1000000.2725726584),
+                Point::new(999998.8541659609, 1000000.5174180316),
+                Point::new(999999.1523087772, 999999.7168413355),
+            ],
+            origin: Point::new(7957175.878768396, -798826.4200186253),
+            dir: Point::new(-0.9681618532209579, 0.2503250406326946),
+            vertex_t: 7185963.849420589,
+            span: 5.0,
+        },
+    ];
+    for (case_index, case) in cases.iter().enumerate() {
+        let edges = [
+            (case.points[0], case.points[1]),
+            (case.points[1], case.points[2]),
+            (case.points[2], case.points[0]),
+        ];
+        let mut builder = crate::scene::PathBuilder::new();
+        builder.move_to(case.points[0]);
+        builder.line_to(case.points[1]);
+        builder.line_to(case.points[2]);
+        builder.close();
+        let shape = FillShape::new(builder.finish().segments()).expect("forma");
+        let samples = 21usize;
+        let t: Vec<f64> = (0..samples)
+            .map(|i| case.vertex_t - case.span + 2.0 * case.span * i as f64 / (samples - 1) as f64)
+            .collect();
+        let run = Run {
+            origin: case.origin,
+            dir: case.dir,
+            t: &t,
+        };
+        let xs = case.points.map(|p| p.x);
+        let ys = case.points.map(|p| p.y);
+        let min_x = xs[0].min(xs[1]).min(xs[2]);
+        let max_x = xs[0].max(xs[1]).max(xs[2]);
+        let min_y = ys[0].min(ys[1]).min(ys[2]);
+        let max_y = ys[0].max(ys[1]).max(ys[2]);
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let flags = covered_flags(&shape, &run, rule);
+            let mut inside_box = 0usize;
+            let mut checked = 0usize;
+            for (i, &flag) in flags.iter().enumerate() {
+                let p = run.point(i);
+                let in_box = p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y;
+                if in_box {
+                    inside_box += 1;
+                } else {
+                    assert!(
+                        !flag,
+                        "caso {case_index}, regla {rule:?}, muestra {i} fuera de la caja: p={p:?}"
+                    );
+                }
+                let distance = edges
+                    .iter()
+                    .map(|&(a, b)| distance_segment(p, a, b))
+                    .fold(f64::INFINITY, f64::min);
+                if distance <= 1e-5 {
+                    continue;
+                }
+                checked += 1;
+                let winding = winding_number(&edges, p);
+                let expected = match rule {
+                    FillRule::NonZero => winding != 0,
+                    FillRule::EvenOdd => winding & 1 != 0,
+                };
+                assert_eq!(
+                    flag, expected,
+                    "caso {case_index}, regla {rule:?}, muestra {i}: p={p:?}, vueltas={winding}"
+                );
+            }
+            assert!(inside_box > 0 && inside_box < samples);
+            assert!(checked > 0);
+        }
+    }
 }
 
 #[test]
