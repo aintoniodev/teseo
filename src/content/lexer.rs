@@ -1,0 +1,485 @@
+//! Léxico rápido de flujos de contenido PDF.
+//!
+//! Lee números directamente del texto, sin reservar memoria por operando, y
+//! representa las cadenas y los nombres como tramos prestados de los bytes de
+//! entrada para decodificarlos solo cuando un operador los usa.
+
+use crate::error::Error;
+use std::borrow::Cow;
+use std::sync::Arc;
+
+const POW10: [f64; 16] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
+fn is_white(b: u8) -> bool {
+    matches!(b, 0x00 | 0x09 | 0x0a | 0x0c | 0x0d | 0x20)
+}
+
+fn is_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn syntax(offset: u64, what: &'static str) -> Error {
+    Error::Syntax { offset, what }
+}
+
+/// Tipo de pieza léxica de un contenido.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TokenKind<'a> {
+    Number(f64),
+    Name(&'a [u8]),
+    Literal(&'a [u8]),
+    Hex(&'a [u8]),
+    ArrayStart,
+    ArrayEnd,
+    DictStart,
+    DictEnd,
+    Keyword(&'a [u8]),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Token<'a> {
+    pub kind: TokenKind<'a>,
+    pub offset: u64,
+}
+
+/// Concatena varios flujos como si fueran uno solo, con un espacio virtual en
+/// cada frontera.
+pub struct Lexer<'a> {
+    chunks: &'a [Arc<[u8]>],
+    chunk: usize,
+    pos: usize,
+    offset_base: u64,
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(chunks: &'a [Arc<[u8]>]) -> Self {
+        Self {
+            chunks,
+            chunk: 0,
+            pos: 0,
+            offset_base: 0,
+        }
+    }
+
+    pub fn offset(&self) -> u64 {
+        self.offset_base + self.pos as u64
+    }
+
+    fn current_chunk(&self) -> Option<&'a [u8]> {
+        let chunks: &'a [Arc<[u8]>] = self.chunks;
+        let item = chunks.get(self.chunk)?;
+        Some(item)
+    }
+
+    fn skip_white_and_comments(&mut self) {
+        loop {
+            let Some(data) = self.current_chunk() else {
+                return;
+            };
+            if self.pos >= data.len() {
+                self.offset_base += data.len() as u64;
+                self.chunk += 1;
+                self.pos = 0;
+                continue;
+            }
+            let b = data[self.pos];
+            if is_white(b) {
+                self.pos += 1;
+                continue;
+            }
+            if b == b'%' {
+                self.pos += 1;
+                while self.pos < data.len() && !matches!(data[self.pos], b'\r' | b'\n') {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            return;
+        }
+    }
+
+    /// Devuelve la siguiente pieza léxica, o `None` al agotar todos los flujos.
+    pub fn next(&mut self) -> Result<Option<Token<'a>>, Error> {
+        self.skip_white_and_comments();
+        let Some(data) = self.current_chunk() else {
+            return Ok(None);
+        };
+        if self.pos >= data.len() {
+            return Ok(None);
+        }
+        let start = self.pos;
+        let offset = self.offset_base + start as u64;
+        let b = data[start];
+        let kind = match b {
+            b'(' => {
+                self.pos = start + 1;
+                let inside = start + 1;
+                let mut depth = 1usize;
+                while self.pos < data.len() {
+                    let c = data[self.pos];
+                    self.pos += 1;
+                    match c {
+                        b'\\' => {
+                            if self.pos < data.len() {
+                                self.pos += 1;
+                            }
+                        }
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let end = self.pos - 1;
+                                return Ok(Some(Token {
+                                    kind: TokenKind::Literal(&data[inside..end]),
+                                    offset,
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(syntax(offset, "cadena literal sin cerrar"));
+            }
+            b'<' => {
+                if data.get(start + 1) == Some(&b'<') {
+                    self.pos = start + 2;
+                    TokenKind::DictStart
+                } else {
+                    self.pos = start + 1;
+                    let inside = self.pos;
+                    while self.pos < data.len() {
+                        let c = data[self.pos];
+                        if c == b'>' {
+                            let end = self.pos;
+                            self.pos += 1;
+                            let raw = &data[inside..end];
+                            for &h in raw {
+                                if !is_white(h) && hex_val(h).is_none() {
+                                    return Err(syntax(offset, "dígito hexadecimal no válido"));
+                                }
+                            }
+                            return Ok(Some(Token {
+                                kind: TokenKind::Hex(raw),
+                                offset,
+                            }));
+                        }
+                        self.pos += 1;
+                    }
+                    return Err(syntax(offset, "cadena hexadecimal sin cerrar"));
+                }
+            }
+            b'>' => {
+                if data.get(start + 1) == Some(&b'>') {
+                    self.pos = start + 2;
+                    TokenKind::DictEnd
+                } else {
+                    return Err(syntax(offset, "signo > inesperado"));
+                }
+            }
+            b'[' => {
+                self.pos = start + 1;
+                TokenKind::ArrayStart
+            }
+            b']' => {
+                self.pos = start + 1;
+                TokenKind::ArrayEnd
+            }
+            b')' => return Err(syntax(offset, "paréntesis de cierre inesperado")),
+            b'/' => {
+                self.pos = start + 1;
+                let name_start = self.pos;
+                while self.pos < data.len() {
+                    let c = data[self.pos];
+                    if is_white(c) || is_delimiter(c) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                TokenKind::Name(&data[name_start..self.pos])
+            }
+            b'{' | b'}' => {
+                self.pos = start + 1;
+                TokenKind::Keyword(&data[start..self.pos])
+            }
+            _ => {
+                let mut i = start;
+                while i < data.len() {
+                    let c = data[i];
+                    if is_white(c) || is_delimiter(c) {
+                        break;
+                    }
+                    i += 1;
+                }
+                self.pos = i;
+                let word = &data[start..i];
+                match word {
+                    b"true" | b"false" | b"null" => TokenKind::Keyword(word),
+                    _ => {
+                        let first = word[0];
+                        if first.is_ascii_digit() || matches!(first, b'+' | b'-' | b'.') {
+                            if let Some(v) = parse_number_word(word, offset)? {
+                                TokenKind::Number(v)
+                            } else {
+                                TokenKind::Keyword(word)
+                            }
+                        } else {
+                            TokenKind::Keyword(word)
+                        }
+                    }
+                }
+            }
+        };
+        Ok(Some(Token { kind, offset }))
+    }
+}
+
+/// Reconoce un número PDF. El camino corto usa una mantisa entera dividida
+/// entre una potencia de diez exacta; si no, delega en `str::parse`.
+fn parse_number_word(word: &[u8], offset: u64) -> Result<Option<f64>, Error> {
+    let mut i = 0usize;
+    let mut negative = false;
+    if i < word.len() && (word[i] == b'+' || word[i] == b'-') {
+        negative = word[i] == b'-';
+        i += 1;
+    }
+    let mut mantissa: u64 = 0;
+    let mut total_digits: u32 = 0;
+    let mut frac_digits: u32 = 0;
+    let mut after_dot = false;
+    let mut saw_digit = false;
+    while i < word.len() {
+        let b = word[i];
+        match b {
+            b'0'..=b'9' => {
+                saw_digit = true;
+                total_digits = total_digits.saturating_add(1);
+                if total_digits <= 15 {
+                    mantissa = mantissa * 10 + u64::from(b - b'0');
+                }
+                if after_dot {
+                    frac_digits = frac_digits.saturating_add(1);
+                }
+                i += 1;
+            }
+            b'.' if !after_dot => {
+                after_dot = true;
+                i += 1;
+            }
+            _ => return Ok(None),
+        }
+    }
+    if !saw_digit {
+        return Ok(None);
+    }
+    if total_digits <= 15 && frac_digits <= 15 {
+        let value = if frac_digits == 0 {
+            mantissa as f64
+        } else {
+            mantissa as f64 / POW10[frac_digits as usize]
+        };
+        return Ok(Some(if negative { -value } else { value }));
+    }
+    let text = std::str::from_utf8(word).map_err(|_| syntax(offset, "número no válido"))?;
+    let value: f64 = text
+        .parse()
+        .map_err(|_| syntax(offset, "número no válido"))?;
+    if !value.is_finite() {
+        return Err(syntax(offset, "número fuera de rango"));
+    }
+    Ok(Some(value))
+}
+
+/// Decodifica los escapes `#xx` de un nombre PDF.
+pub fn decode_name(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
+    if !raw.contains(&b'#') {
+        return Ok(Cow::Borrowed(raw));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if b == b'#' {
+            let h = raw.get(i + 1).copied().and_then(hex_val);
+            let l = raw.get(i + 2).copied().and_then(hex_val);
+            match (h, l) {
+                (Some(h), Some(l)) => {
+                    out.push((h << 4) | l);
+                    i += 3;
+                }
+                _ => return Err(Error::Invalid("escape # incompleto en nombre".into())),
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    Ok(Cow::Owned(out))
+}
+
+/// Tipo de cadena literal o hexadecimal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StringKind {
+    Literal,
+    Hex,
+}
+
+/// Decodifica una cadena literal o hexadecimal en `out`.
+pub fn decode_string(raw: &[u8], kind: StringKind, out: &mut Vec<u8>) {
+    out.clear();
+    match kind {
+        StringKind::Literal => {
+            let mut i = 0usize;
+            while i < raw.len() {
+                let b = raw[i];
+                i += 1;
+                match b {
+                    b'\\' => {
+                        if i >= raw.len() {
+                            break;
+                        }
+                        let e = raw[i];
+                        i += 1;
+                        match e {
+                            b'n' => out.push(b'\n'),
+                            b'r' => out.push(b'\r'),
+                            b't' => out.push(b'\t'),
+                            b'b' => out.push(0x08),
+                            b'f' => out.push(0x0c),
+                            b'(' => out.push(b'('),
+                            b')' => out.push(b')'),
+                            b'\\' => out.push(b'\\'),
+                            b'\n' => {}
+                            b'\r' => {
+                                if i < raw.len() && raw[i] == b'\n' {
+                                    i += 1;
+                                }
+                            }
+                            b'0'..=b'7' => {
+                                let mut v = u32::from(e - b'0');
+                                for _ in 0..2 {
+                                    if i < raw.len() && (b'0'..=b'7').contains(&raw[i]) {
+                                        v = v * 8 + u32::from(raw[i] - b'0');
+                                        i += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                out.push((v & 0xff) as u8);
+                            }
+                            other => out.push(other),
+                        }
+                    }
+                    b'\r' => {
+                        if i < raw.len() && raw[i] == b'\n' {
+                            i += 1;
+                        }
+                        out.push(b'\n');
+                    }
+                    other => out.push(other),
+                }
+            }
+        }
+        StringKind::Hex => {
+            let mut high: Option<u8> = None;
+            for &b in raw {
+                if is_white(b) {
+                    continue;
+                }
+                let Some(v) = hex_val(b) else {
+                    continue;
+                };
+                match high.take() {
+                    Some(h) => out.push((h << 4) | v),
+                    None => high = Some(v),
+                }
+            }
+            if let Some(h) = high {
+                out.push(h << 4);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunks(parts: &[&[u8]]) -> Vec<Arc<[u8]>> {
+        parts.iter().map(|p| Arc::from(*p)).collect()
+    }
+
+    #[test]
+    fn number_bits_match_parse() {
+        let texts = [
+            "0",
+            "-0",
+            "+.5",
+            "4.",
+            "-.002",
+            "1.23456789012345",
+            "999999999999999",
+            "0.000000000000001",
+            "123456789012345.5",
+            "-3.141592653589793",
+        ];
+        for text in texts {
+            let c = chunks(&[text.as_bytes()]);
+            let mut lex = Lexer::new(&c);
+            let tok = lex.next().unwrap().unwrap();
+            let expected: f64 = text.parse().unwrap();
+            match tok.kind {
+                TokenKind::Number(v) => assert_eq!(v.to_bits(), expected.to_bits(), "{text}"),
+                other => panic!("{text} -> {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn strings_and_comments() {
+        let c = chunks(&[b"(hola (mundo) \\(x\\) \\101\\n) % comentario\n <48 65 6C> /A#20B"]);
+        let mut lex = Lexer::new(&c);
+        let mut out = Vec::new();
+        match lex.next().unwrap().unwrap().kind {
+            TokenKind::Literal(raw) => decode_string(raw, StringKind::Literal, &mut out),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(out, b"hola (mundo) (x) A\n");
+        match lex.next().unwrap().unwrap().kind {
+            TokenKind::Hex(raw) => decode_string(raw, StringKind::Hex, &mut out),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(out, b"Hel");
+        match lex.next().unwrap().unwrap().kind {
+            TokenKind::Name(raw) => assert_eq!(decode_name(raw).unwrap().as_ref(), b"A B"),
+            other => panic!("{other:?}"),
+        }
+        assert!(lex.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn multiple_chunks_are_one_stream() {
+        let c = chunks(&[b"1 0", b"0 1 0 0", b"cm /F Do"]);
+        let mut lex = Lexer::new(&c);
+        let mut words = Vec::new();
+        while let Some(tok) = lex.next().unwrap() {
+            words.push(tok.kind);
+        }
+        assert_eq!(words.len(), 9);
+        assert_eq!(words[7], TokenKind::Name(b"F"));
+        assert_eq!(words[8], TokenKind::Keyword(b"Do"));
+    }
+}
