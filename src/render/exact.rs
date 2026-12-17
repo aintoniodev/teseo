@@ -3,6 +3,8 @@
 mod blend;
 mod geometry;
 
+pub mod geometry;
+
 use crate::error::Error;
 use crate::font;
 use crate::geom::{Matrix, Point, Rect};
