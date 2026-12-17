@@ -17,7 +17,7 @@ mod glyphs;
 mod image;
 mod mask;
 mod mesh;
-pub use mesh::{MeshTimings, render_timed};
+pub use mesh::{MeshTimings, render_timed as render_mesh_timed};
 mod plan;
 mod rect_stroke;
 mod shade;

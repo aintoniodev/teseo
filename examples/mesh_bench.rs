@@ -12,7 +12,7 @@ use std::time::Instant;
 use teseo::content::build_scene;
 use teseo::document::Document;
 use teseo::pages::PageTree;
-use teseo::render::fast::{MeshTimings, render_timed};
+use teseo::render::fast::{MeshTimings, render_mesh_timed};
 use teseo::view::View;
 
 const DEFAULT_REPEATS: usize = 8;
@@ -71,7 +71,7 @@ fn run_once(pdf: &Path) -> Result<Sample, String> {
     let view = View::new(&page, 1000);
     let start = Instant::now();
     let mut times = MeshTimings::default();
-    let image = render_timed(&scene, &view, &mut times)
+    let image = render_mesh_timed(&scene, &view, &mut times)
         .map_err(|e| format!("dibujo: {e}"))?
         .ok_or_else(|| "la escena no se reconoció como malla".to_string())?;
     black_box(&image);
