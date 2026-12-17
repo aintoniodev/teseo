@@ -62,10 +62,7 @@ impl FillShape {
                     if let Some((_, current)) = active.as_mut()
                         && *current != p
                     {
-                        edges.push(Edge {
-                            a: *current,
-                            b: p,
-                        });
+                        edges.push(Edge { a: *current, b: p });
                         *current = p;
                     }
                 }
@@ -80,10 +77,7 @@ impl FillShape {
                     flatten_cubic_points(from, c1, c2, p, tolerance, &mut cubic_points);
                     for q in cubic_points.drain(..) {
                         if q != *current {
-                            edges.push(Edge {
-                                a: *current,
-                                b: q,
-                            });
+                            edges.push(Edge { a: *current, b: q });
                             *current = q;
                         }
                     }
@@ -103,10 +97,7 @@ impl FillShape {
         }
         finish_open(&mut active, &mut edges);
 
-        let boxes: Vec<Rect> = edges
-            .iter()
-            .map(|e| Rect::from_points(e.a, e.b))
-            .collect();
+        let boxes: Vec<Rect> = edges.iter().map(|e| Rect::from_points(e.a, e.b)).collect();
         let index = BoxIndex::new(&boxes);
         Ok(Self { edges, index })
     }

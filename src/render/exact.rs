@@ -38,6 +38,7 @@ fn render_with_occlusion(
     render_internal(scene, view, options, occlusion, None)
 }
 
+#[cfg(test)]
 fn render_with_tiling_choice(
     scene: &Scene,
     view: &View,
@@ -1449,20 +1450,10 @@ impl<'a> Renderer<'a> {
                 for idx in a..b {
                     let point = run_pat.point(idx);
                     let t_sample = run_pat.t[idx];
-                    let (cx0, cx1) = cells_over_interval(
-                        point.x,
-                        point.x,
-                        bbox.x0(),
-                        bbox.x1(),
-                        x_step,
-                    )?;
-                    let (cy0, cy1) = cells_over_interval(
-                        point.y,
-                        point.y,
-                        bbox.y0(),
-                        bbox.y1(),
-                        y_step,
-                    )?;
+                    let (cx0, cx1) =
+                        cells_over_interval(point.x, point.x, bbox.x0(), bbox.x1(), x_step)?;
+                    let (cy0, cy1) =
+                        cells_over_interval(point.y, point.y, bbox.y0(), bbox.y1(), y_step)?;
                     if cx0 > cx1 || cy0 > cy1 {
                         continue;
                     }
@@ -1476,12 +1467,9 @@ impl<'a> Renderer<'a> {
                                 bbox.x1() + dx,
                                 bbox.y1() + dy,
                             );
-                            let Some((t0, t1)) = line_rect_t_interval(
-                                run_pat.origin,
-                                run_pat.dir,
-                                &shifted,
-                                0.0,
-                            ) else {
+                            let Some((t0, t1)) =
+                                line_rect_t_interval(run_pat.origin, run_pat.dir, &shifted, 0.0)
+                            else {
                                 continue;
                             };
                             if t_sample < t0 || t_sample > t1 {
@@ -1504,13 +1492,10 @@ impl<'a> Renderer<'a> {
                                 dir: run_pat.dir,
                                 t: &run_pat.t[idx..idx + 1],
                             };
-                            if let Some(group) =
-                                self.scene.nodes[paint.cell.index()].group
+                            if let Some(group) = self.scene.nodes[paint.cell.index()].group
                                 && group.knockout
                             {
-                                return Err(Error::Unsupported(
-                                    "grupo knockout".into(),
-                                ));
+                                return Err(Error::Unsupported("grupo knockout".into()));
                             }
                             self.ensure_canvases(ctx.canvas_depth + 1);
                             self.worker.canvases[ctx.canvas_depth + 1].init_isolated(1);
@@ -1529,8 +1514,7 @@ impl<'a> Renderer<'a> {
                             };
                             let Renderer { worker, .. } = self;
                             let Worker { canvases, .. } = worker;
-                            let (left, right) =
-                                canvases.split_at_mut(ctx.canvas_depth + 1);
+                            let (left, right) = canvases.split_at_mut(ctx.canvas_depth + 1);
                             let parent = &mut left[ctx.canvas_depth];
                             let cell_canvas = &right[0];
                             let cs = [
@@ -3628,7 +3612,10 @@ mod tests {
                         (255.0 * q.y).round() as u8,
                         128,
                     ];
-                    assert!(dist(got, expected) <= 1, "({x},{y}): {got:?} != {expected:?}");
+                    assert!(
+                        dist(got, expected) <= 1,
+                        "({x},{y}): {got:?} != {expected:?}"
+                    );
                     painted += 1;
                 } else {
                     assert_eq!(got, [255, 255, 255], "fuera en ({x},{y})");
@@ -3674,14 +3661,8 @@ mod tests {
         use crate::function::Function;
         use std::sync::Arc;
 
-        let f = Function::from_type2(
-            [0.0, 1.0],
-            &[0.0, 0.0, 0.0],
-            &[1.0, 1.0, 1.0],
-            1.0,
-            None,
-        )
-        .unwrap();
+        let f = Function::from_type2([0.0, 1.0], &[0.0, 0.0, 0.0], &[1.0, 1.0, 1.0], 1.0, None)
+            .unwrap();
         let mut scene = Scene::new();
         let shading = scene.add_shading(Shading {
             kind: ShadingKind::Radial {
@@ -3998,7 +3979,14 @@ mod tests {
         let auto = render(&scene, &view, &options).unwrap();
         assert_eq!(dense, sparse);
         assert_eq!(dense, auto);
-        assert!(dense.rgb.chunks_exact(3).any(|p| p != [255, 255, 255]));
+        assert!(
+            dense
+                .rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|p| p.as_slice() != [255, 255, 255])
+        );
     }
 
     #[test]
@@ -4050,8 +4038,7 @@ mod tests {
                 "tardó {elapsed:?}"
             );
         }
-        let mean = image.rgb.iter().map(|&b| f64::from(b)).sum::<f64>()
-            / image.rgb.len() as f64;
+        let mean = image.rgb.iter().map(|&b| f64::from(b)).sum::<f64>() / image.rgb.len() as f64;
         assert!(
             (mean - 127.5).abs() <= 2.0,
             "tono medio {mean} frente a 127.5"

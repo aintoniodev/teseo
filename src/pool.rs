@@ -16,7 +16,6 @@ fn thread_count() -> usize {
         .unwrap_or(1)
 }
 
-
 /// Pila de cada hilo del pool.
 ///
 /// El modo exacto admite hasta 300 niveles de nodos anidados (grupos, celdas

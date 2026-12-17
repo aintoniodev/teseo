@@ -564,13 +564,7 @@ fn build_pattern(style: &StrokeStyle, cap: LineCap) -> Result<PatternBuild, Erro
     if !period.is_finite() || period <= 0.0 {
         return Err(Error::Invalid("periodo de guiones no válido".into()));
     }
-    if cap != LineCap::Butt
-        && values
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .any(|pair| pair[0] == 0.0)
-    {
+    if cap != LineCap::Butt && values.as_chunks::<2>().0.iter().any(|pair| pair[0] == 0.0) {
         return Err(Error::Unsupported(
             "guion de longitud cero con extremo redondo o cuadrado".into(),
         ));
