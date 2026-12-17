@@ -19,7 +19,7 @@
 //! con las demás cadenas de segmentos.
 
 use crate::error::Error;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 mod chain;
@@ -47,6 +47,25 @@ const MEMORY_BUDGET: usize = 300 << 20;
 const MAX_CHUNK_OUTPUT_CAP: usize = 32 << 20;
 /// Mínimo de salida por trozo para no trocear en exceso con muchos hilos.
 const MIN_CHUNK_OUTPUT_CAP: usize = 1 << 20;
+/// Tope de bytes decodificados y aún sin entregar, contando `u16` como dos
+/// bytes. Deja margen para las decodificaciones en curso y los grupos de
+/// búferes dentro de los 400 MB de memoria propia.
+pub(super) const IN_FLIGHT_BUDGET: usize = 192 << 20;
+/// Reserva mínima de memoria por decodificación en curso.
+const MIN_DECODE_RESERVE: usize = 9 << 20;
+/// Memoria que conservan los grupos de búferes reutilizables. Se comparten
+/// entre llamadas para que las arenas del asignador de los hilos no acumulen
+/// reservas nuevas en cada flujo.
+pub(super) const U16_POOL_BUDGET: usize = 300 << 20;
+pub(super) const U8_POOL_BUDGET: usize = 16 << 20;
+
+/// Reserva por decodificación en curso. Un trozo puede pasarse de
+/// `max_output` en su última frontera de bloque y, antes de cambiar a bytes,
+/// su prefijo ocupa dos bytes por valor: tres veces `max_output` cubre el
+/// cuerpo más grande medido antes de cambiar la reserva por el tamaño real.
+pub(super) fn decode_reserve(max_output: usize) -> usize {
+    max_output.saturating_mul(3).max(MIN_DECODE_RESERVE)
+}
 
 pub(super) fn invalid(what: &'static str) -> Error {
     Error::Invalid(what.into())
@@ -58,6 +77,12 @@ pub(super) fn invalid(what: &'static str) -> Error {
 pub(super) struct Pools {
     pub(super) u16_pool: Mutex<Vec<Vec<u16>>>,
     pub(super) u8_pool: Mutex<Vec<Vec<u8>>>,
+}
+
+/// Grupo compartido entre llamadas, acotado por los presupuestos de memoria.
+pub(super) fn global_pools() -> &'static Pools {
+    static POOLS: OnceLock<Pools> = OnceLock::new();
+    POOLS.get_or_init(Pools::default)
 }
 
 #[derive(Clone, Copy)]
@@ -85,12 +110,6 @@ fn choose_chunk_bytes(payload_len: usize, threads: usize) -> usize {
     // ahorran búsquedas; con más hilos se prioriza que quepan en caché.
     let max_chunk = if threads == 1 { 3 << 20 } else { MAX_CHUNK };
     target.clamp(MIN_CHUNK, max_chunk)
-}
-
-/// Cuántos trozos fijos pueden ir por delante de la cadena; las
-/// continuaciones de un trozo se atienden siempre que la cadena las necesita.
-pub(super) fn max_ahead_for(threads: usize) -> usize {
-    (threads.max(1) * 3).div_ceil(2).max(2)
 }
 
 /// Tamaño máximo de salida por trozo. Con más hilos entran más trozos en vuelo

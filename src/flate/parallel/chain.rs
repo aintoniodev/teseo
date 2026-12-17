@@ -8,6 +8,7 @@
 //! lista tiene prioridad sobre decodificar un trozo nuevo.
 
 use std::collections::VecDeque;
+use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
@@ -20,8 +21,8 @@ use super::marker::{
 };
 use super::search::find_candidate;
 use super::{
-    Config, EXPANSION_ESTIMATE, MAX_INITIAL_CHUNK_OUTPUT, Pools, SERIAL_THRESHOLD, default_config,
-    invalid, max_ahead_for,
+    Config, EXPANSION_ESTIMATE, IN_FLIGHT_BUDGET, MAX_INITIAL_CHUNK_OUTPUT, Pools,
+    SERIAL_THRESHOLD, U8_POOL_BUDGET, U16_POOL_BUDGET, decode_reserve, default_config, invalid,
 };
 use crate::error::Error;
 
@@ -337,7 +338,8 @@ fn decode_speculative_from(
                 })
                 .collect();
             let old: Vec<u16> = slice[..prefix_len].to_vec();
-            let est = span_estimate(payload.len(), start_bit, limit);
+            let est = span_estimate(payload.len(), start_bit, limit)
+                .min(max_output.saturating_add(64 << 10));
             let ctx = ByteContext {
                 base_byte,
                 history_len: HISTORY,
@@ -429,6 +431,7 @@ fn decode_exact_chunk(
     limit: Option<u64>,
     window: &[u8],
     max_output: usize,
+    pools: &Pools,
 ) -> Result<DecodedChunk, Error> {
     let payload_bits = payload.len() as u64 * 8;
     if start_bit >= payload_bits {
@@ -442,11 +445,23 @@ fn decode_exact_chunk(
     }
     let mut tables = Box::new(DecodeTables::default());
     let hist_len = window.len();
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(hist_len)
-        .map_err(|_| invalid("flate: sin memoria"))?;
-    buf.extend_from_slice(window);
-    let est = span_estimate(payload.len(), start_bit, limit);
+    // Reutiliza el búfer del grupo sin ponerlo a cero: el decodificador
+    // escribe desde `hist_len` hacia delante y luego se recorta el resultado.
+    let mut buf = pools
+        .u8_pool
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default();
+    if buf.len() < hist_len {
+        let delta = hist_len - buf.len();
+        buf.try_reserve(delta)
+            .map_err(|_| invalid("flate: sin memoria"))?;
+        buf.resize(hist_len, 0);
+    }
+    buf[..hist_len].copy_from_slice(window);
+    let est =
+        span_estimate(payload.len(), start_bit, limit).min(max_output.saturating_add(64 << 10));
     let ctx = ByteContext {
         base_byte,
         history_len: hist_len,
@@ -541,6 +556,7 @@ struct Delivery<'a> {
     order: usize,
     offset: u64,
     len: usize,
+    mem_bytes: usize,
     body: ChunkBody,
     window_before: Vec<u8>,
     dest: Option<&'a mut [u8]>,
@@ -553,9 +569,62 @@ pub(super) struct Stats {
     pub(super) redone: usize,
     pub(super) capped: usize,
     pub(super) skipped: usize,
+    /// Máximo de bytes decodificados y aún sin entregar, contando `u16`
+    /// como dos bytes.
+    pub(super) max_in_flight_bytes: usize,
+    /// Veces que se ha abandonado la especulación y se ha seguido en serie.
+    pub(super) fallbacks: usize,
+}
+
+/// Bytes que ocupa el cuerpo de un trozo ya decodificado.
+fn body_memory(body: &ChunkBody) -> usize {
+    match body {
+        ChunkBody::U16 { len, .. } => len.saturating_mul(2),
+        ChunkBody::Split { old, tail } => old.len().saturating_mul(2).saturating_add(tail.len()),
+        ChunkBody::Plain(bytes) => bytes.len(),
+    }
+}
+
+fn outcome_memory(outcome: &Outcome) -> usize {
+    match outcome {
+        Outcome::Exact(Ok(chunk)) | Outcome::Redone(Ok(chunk)) | Outcome::Spec(Ok(Some(chunk))) => {
+            body_memory(&chunk.body)
+        }
+        _ => 0,
+    }
+}
+
+/// Devuelve los búferes de un cuerpo descartado al grupo compartido para que
+/// no queden retenidos en las arenas del hilo que lo decodificó.
+fn recycle_body(body: ChunkBody, pools: &'static Pools) {
+    match body {
+        ChunkBody::U16 { values, .. } => return_u16(pools, values),
+        ChunkBody::Split { old, tail } => {
+            return_u16(pools, old);
+            return_u8(pools, tail);
+        }
+        ChunkBody::Plain(bytes) => return_u8(pools, bytes),
+    }
+}
+
+fn recycle_outcome(outcome: Outcome, pools: &'static Pools) {
+    match outcome {
+        Outcome::Exact(Ok(chunk)) | Outcome::Redone(Ok(chunk)) | Outcome::Spec(Ok(Some(chunk))) => {
+            recycle_body(chunk.body, pools)
+        }
+        _ => {}
+    }
 }
 
 type Callback<'a> = &'a (dyn Fn(u64, &[u8]) + Sync + 'a);
+
+/// Fallos de especulación (rehacer o saltar por falta de candidato) que se
+/// toleran antes de abandonar y seguir en serie. Medido con los flujos de la
+/// tabla: `fijo` (56 rehechos y 23 saltos) y `guardado` (44 rehechos) fallan
+/// desde los primeros trozos y con un fallo pasan al decodificador de bytes
+/// en 292 ms y 15 ms; `abismo9`, `malla4`, `gigapixel500` y `ceros2g` no
+/// tienen ningún fallo, así que nunca abandonan.
+const FALLBACK_AFTER: usize = 1;
 
 struct Shared<'a> {
     payload: &'a [u8],
@@ -564,6 +633,7 @@ struct Shared<'a> {
     results: Vec<Option<Outcome>>,
     cursor: Option<usize>,
     redo_plan: Option<usize>,
+    pending_redo: Option<RedoRequest>,
     prev_end_bit: u64,
     window: Vec<u8>,
     total_len: u64,
@@ -575,19 +645,24 @@ struct Shared<'a> {
     order_lens: Vec<u64>,
     delivery_adlers: Vec<Option<u32>>,
     deliveries_pending: usize,
-    live: usize,
-    max_ahead: usize,
+    active_decodes: usize,
+    in_flight_bytes: usize,
+    decode_reserve: usize,
+    in_flight_limit: usize,
+    fail_streak: usize,
     abort: bool,
     overflow: bool,
     error: Option<Error>,
     panic: Option<Box<dyn std::any::Any + Send + 'static>>,
     callback: Option<Callback<'a>>,
     direct_storage: Option<&'a mut [u8]>,
+    pools: &'static Pools,
     stats: Stats,
 }
 
 enum Work<'a> {
     Decode { plan_id: usize, plan: Plan },
+    Redo(RedoRequest),
     Deliver(Delivery<'a>, Option<Callback<'a>>),
 }
 
@@ -645,10 +720,19 @@ impl<'a> Shared<'a> {
         Some(new_id)
     }
 
+    fn add_in_flight(&mut self, bytes: usize) {
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(bytes);
+        self.stats.max_in_flight_bytes = self.stats.max_in_flight_bytes.max(self.in_flight_bytes);
+    }
+
+    fn drop_in_flight(&mut self, bytes: usize) {
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
+    }
+
     /// Cancela las continuaciones especulativas colgadas de un plan y deja su
     /// `next` apuntando al siguiente plan fijo. Las que ya tenían resultado
-    /// sueltan su ficha aquí; las que siguen en un hilo la sueltan al ver la
-    /// marca de canceladas.
+    /// sueltan su ficha y su memoria aquí; las que siguen en un hilo la sueltan
+    /// al ver la marca de canceladas.
     fn cancel_continuations_after(&mut self, plan_id: usize) {
         let mut next = self.plans[plan_id].next;
         let mut first_fixed = None;
@@ -659,12 +743,46 @@ impl<'a> Shared<'a> {
                 break;
             }
             self.plans[id].cancelled = true;
-            if self.results[id].take().is_some() {
-                self.live = self.live.saturating_sub(1);
+            if let Some(outcome) = self.results[id].take() {
+                let bytes = outcome_memory(&outcome);
+                self.drop_in_flight(bytes);
+                recycle_outcome(outcome, self.pools);
             }
             next = plan.next;
         }
         self.plans[plan_id].next = first_fixed;
+    }
+
+    /// Cancela en cascada todos los planes que siguen a `plan_id`.
+    fn cancel_all_after(&mut self, plan_id: usize) {
+        let mut next = self.plans[plan_id].next.take();
+        while let Some(id) = next {
+            let plan = self.plans[id];
+            self.plans[id].cancelled = true;
+            if let Some(outcome) = self.results[id].take() {
+                let bytes = outcome_memory(&outcome);
+                self.drop_in_flight(bytes);
+                recycle_outcome(outcome, self.pools);
+            }
+            next = plan.next;
+        }
+    }
+
+    /// Abandona la especulación y pasa a decodificar el resto en serie con el
+    /// decodificador de bytes desde la posición ya verificada de la cadena.
+    fn enter_serial_tail(&mut self, plan_id: usize) -> RedoRequest {
+        self.stats.fallbacks += 1;
+        self.cancel_all_after(plan_id);
+        self.plans[plan_id].limit = None;
+        self.plans[plan_id].next = None;
+        self.fail_streak = 0;
+        self.redo_plan = Some(plan_id);
+        RedoRequest {
+            plan_id,
+            start_bit: self.prev_end_bit,
+            limit: None,
+            window: self.window.clone(),
+        }
     }
 
     /// Avanza la cadena todo lo que pueda. Devuelve una petición de rehacer
@@ -684,6 +802,7 @@ impl<'a> Shared<'a> {
             let chunk = match outcome {
                 Outcome::Exact(Ok(chunk)) => {
                     self.stats.exact_chunks += 1;
+                    self.fail_streak = 0;
                     chunk
                 }
                 Outcome::Exact(Err(e)) => {
@@ -706,16 +825,27 @@ impl<'a> Shared<'a> {
                 }
                 Outcome::Spec(Ok(Some(chunk))) if chunk.start_bit == self.prev_end_bit => {
                     self.stats.spec_chunks += 1;
+                    self.fail_streak = 0;
                     chunk
                 }
                 Outcome::Spec(Ok(None)) if plan.next.is_some() => {
                     self.stats.skipped += 1;
-                    self.live = self.live.saturating_sub(1);
+                    self.fail_streak += 1;
+                    if self.fail_streak >= FALLBACK_AFTER {
+                        return Some(self.enter_serial_tail(plan_id));
+                    }
                     self.cursor = plan.next;
                     continue;
                 }
-                Outcome::Spec(_) => {
+                other => {
+                    let bytes = outcome_memory(&other);
+                    self.drop_in_flight(bytes);
+                    recycle_outcome(other, self.pools);
                     self.stats.redone += 1;
+                    self.fail_streak += 1;
+                    if self.fail_streak >= FALLBACK_AFTER {
+                        return Some(self.enter_serial_tail(plan_id));
+                    }
                     self.cancel_continuations_after(plan_id);
                     self.redo_plan = Some(plan_id);
                     return Some(RedoRequest {
@@ -747,6 +877,7 @@ impl<'a> Shared<'a> {
         let end_bit = chunk.end_bit;
         let expected_adler = chunk.expected_adler;
         let body = chunk.body;
+        let bytes = body_memory(&body);
         let offset = self.total_len;
         let len_here = body_len(&body);
         let window_before = if needs_window(&body) {
@@ -757,6 +888,8 @@ impl<'a> Shared<'a> {
         let new_window = match window_after_body(&body, &self.window) {
             Ok(w) => w,
             Err(e) => {
+                self.drop_in_flight(bytes);
+                recycle_body(body, self.pools);
                 self.fail(e);
                 return None;
             }
@@ -766,6 +899,8 @@ impl<'a> Shared<'a> {
         self.prev_end_bit = end_bit;
         let dest = self.reserve_dest(len_here);
         if self.abort {
+            self.drop_in_flight(bytes);
+            recycle_body(body, self.pools);
             return None;
         }
         let order = self.next_order;
@@ -777,6 +912,7 @@ impl<'a> Shared<'a> {
             order,
             offset,
             len: len_here,
+            mem_bytes: bytes,
             body,
             window_before,
             dest,
@@ -791,8 +927,8 @@ impl<'a> Shared<'a> {
         if redone {
             let capped = plan.limit.is_none_or(|l| end_bit < l);
             if capped {
+                self.stats.capped += 1;
                 self.redo_plan = Some(plan_id);
-                self.live += 1;
                 return Some(RedoRequest {
                     plan_id,
                     start_bit: self.prev_end_bit,
@@ -815,24 +951,26 @@ impl<'a> Shared<'a> {
         None
     }
 
-    fn handle_redo(&mut self, req: RedoRequest) {
-        if self.abort {
-            self.redo_plan = None;
-            return;
-        }
-        let result = decode_exact_chunk(
-            self.payload,
-            req.start_bit,
-            req.limit,
-            &req.window,
-            self.cfg.max_output,
-        );
-        self.results[req.plan_id] = Some(Outcome::Redone(result));
-        self.redo_plan = None;
-    }
-
     fn finished(&self) -> bool {
         self.abort || (self.stream_finished && self.deliveries_pending == 0)
+    }
+
+    /// El plan que la cadena espera ahora siempre puede ejecutarse, aunque el
+    /// tope de bytes esté lleno. Si no, sus bytes guardados por delante no se
+    /// podrían entregar hasta que la cadena llegara a ellos, y la cadena no
+    /// puede llegar sin decodificar este plan: bloqueo mutuo. Cuando el cursor
+    /// es una continuación, su sucesora también se deja pasar porque nace de
+    /// ella y es el siguiente eslabón que la cadena pedirá sin soltar antes
+    /// sus entregas.
+    fn is_chain_needed(&self, plan_id: usize) -> bool {
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
+        if plan_id == cursor {
+            return true;
+        }
+        self.plans[cursor].kind == PlanKind::Continuation
+            && self.plans[cursor].next == Some(plan_id)
     }
 
     fn select_work(&mut self, preferred: Option<usize>) -> Option<Work<'a>> {
@@ -848,24 +986,41 @@ impl<'a> Shared<'a> {
         if let Some(delivery) = self.deliveries.pop_front() {
             return Some(Work::Deliver(delivery, self.callback));
         }
-        let can_decode =
-            !self.stream_finished && self.cursor.is_some() && !self.decode_queue.is_empty();
-        if can_decode {
-            while let Some(plan_id) = self.decode_queue.pop_front() {
-                if self.plans[plan_id].cancelled || self.plans[plan_id].issued {
-                    continue;
-                }
-                if self.plans[plan_id].kind == PlanKind::Fixed && self.live >= self.max_ahead {
-                    self.decode_queue.push_front(plan_id);
-                    break;
-                }
-                self.plans[plan_id].issued = true;
-                self.live += 1;
-                return Some(Work::Decode {
-                    plan_id,
-                    plan: self.plans[plan_id],
-                });
+        if let Some(req) = self.pending_redo.take() {
+            return Some(Work::Redo(req));
+        }
+        if self.stream_finished || self.cursor.is_none() {
+            return None;
+        }
+        if let Some(pos) = self.decode_queue.iter().position(|&plan_id| {
+            !self.plans[plan_id].cancelled
+                && !self.plans[plan_id].issued
+                && self.is_chain_needed(plan_id)
+        }) {
+            let plan_id = self.decode_queue.remove(pos)?;
+            self.plans[plan_id].issued = true;
+            self.active_decodes += 1;
+            return Some(Work::Decode {
+                plan_id,
+                plan: self.plans[plan_id],
+            });
+        }
+        let projected = self
+            .in_flight_bytes
+            .saturating_add(self.active_decodes.saturating_mul(self.decode_reserve));
+        if projected.saturating_add(self.decode_reserve) > self.in_flight_limit {
+            return None;
+        }
+        while let Some(plan_id) = self.decode_queue.pop_front() {
+            if self.plans[plan_id].cancelled || self.plans[plan_id].issued {
+                continue;
             }
+            self.plans[plan_id].issued = true;
+            self.active_decodes += 1;
+            return Some(Work::Decode {
+                plan_id,
+                plan: self.plans[plan_id],
+            });
         }
         None
     }
@@ -881,15 +1036,28 @@ fn return_u16(pools: &Pools, values: Vec<u16>) {
     if values.is_empty() {
         return;
     }
+    let bytes = values.capacity().saturating_mul(2);
+    if bytes > U16_POOL_BUDGET {
+        return;
+    }
     let mut pool = pools.u16_pool.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.len() < 16 {
+    let used: usize = pool
+        .iter()
+        .map(|buf| buf.capacity().saturating_mul(2))
+        .sum();
+    if pool.len() < 16 && used.saturating_add(bytes) <= U16_POOL_BUDGET {
         pool.push(values);
     }
 }
 
 fn return_u8(pools: &Pools, buf: Vec<u8>) {
+    let bytes = buf.capacity();
+    if bytes > U8_POOL_BUDGET {
+        return;
+    }
     let mut pool = pools.u8_pool.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.len() < 16 {
+    let used: usize = pool.iter().map(|b| b.capacity()).sum();
+    if pool.len() < 16 && used.saturating_add(bytes) <= U8_POOL_BUDGET {
         pool.push(buf);
     }
 }
@@ -970,6 +1138,7 @@ fn perform_delivery(
                     to.copy_from_slice(from);
                     adler = adler32_update(adler, to);
                 }
+                return_u8(pools, bytes);
             }
             ChunkBody::U16 { values, len } => {
                 let mut values_left = &values[..len];
@@ -1003,6 +1172,7 @@ fn perform_delivery(
                     adler = adler32_update(adler, to);
                 }
                 return_u16(pools, old);
+                return_u8(pools, tail);
             }
         }
         return Ok(adler);
@@ -1015,6 +1185,7 @@ fn perform_delivery(
     match body {
         ChunkBody::Plain(bytes) => {
             deliver_bytes(&bytes, offset, &mut written, &mut adler, callback);
+            return_u8(pools, bytes);
         }
         ChunkBody::Split { old, tail } => {
             if !old.is_empty() {
@@ -1034,6 +1205,7 @@ fn perform_delivery(
                 result?;
             }
             deliver_bytes(&tail, offset, &mut written, &mut adler, callback);
+            return_u8(pools, tail);
         }
         ChunkBody::U16 { values, len } => {
             let want = len.min(DELIVERY_SLICE);
@@ -1065,45 +1237,68 @@ fn store_decoded(
     plan: Plan,
     outcome: Outcome,
 ) {
-    let mut redo;
-    {
-        let mut state = lock(shared);
-        if state.abort {
-            return;
-        }
-        if state.stream_finished {
-            state.live = state.live.saturating_sub(1);
-            cv.notify_all();
-            return;
-        }
-        if state.plans[plan_id].cancelled {
-            state.live = state.live.saturating_sub(1);
-            cv.notify_all();
-            return;
-        }
-        let end_bit = match &outcome {
-            Outcome::Exact(Ok(chunk)) | Outcome::Spec(Ok(Some(chunk))) => {
-                if !chunk.finished && plan.limit.is_none_or(|l| chunk.end_bit < l) {
-                    Some(chunk.end_bit)
-                } else {
-                    None
-                }
+    let mut state = lock(shared);
+    state.active_decodes = state.active_decodes.saturating_sub(1);
+    if state.abort {
+        recycle_outcome(outcome, state.pools);
+        cv.notify_all();
+        return;
+    }
+    if state.stream_finished || state.plans[plan_id].cancelled {
+        recycle_outcome(outcome, state.pools);
+        cv.notify_all();
+        return;
+    }
+    let end_bit = match &outcome {
+        Outcome::Exact(Ok(chunk)) | Outcome::Spec(Ok(Some(chunk))) => {
+            if !chunk.finished && plan.limit.is_none_or(|l| chunk.end_bit < l) {
+                Some(chunk.end_bit)
+            } else {
+                None
             }
-            _ => None,
-        };
-        if let Some(end_bit) = end_bit {
-            let _ = state.create_continuation(plan_id, plan, end_bit);
         }
-        state.results[plan_id] = Some(outcome);
-        redo = state.advance();
-        cv.notify_all();
+        _ => None,
+    };
+    if let Some(end_bit) = end_bit {
+        let _ = state.create_continuation(plan_id, plan, end_bit);
     }
-    while let Some(req) = redo.take() {
-        let mut state = lock(shared);
-        state.handle_redo(req);
-        redo = state.advance();
-        cv.notify_all();
+    let bytes = outcome_memory(&outcome);
+    state.add_in_flight(bytes);
+    state.results[plan_id] = Some(outcome);
+    if let Some(req) = state.advance() {
+        state.pending_redo = Some(req);
     }
+    cv.notify_all();
+}
+
+fn store_redo(
+    shared: &Mutex<Shared<'_>>,
+    cv: &Condvar,
+    plan_id: usize,
+    result: Result<DecodedChunk, Error>,
+) {
+    let mut state = lock(shared);
+    let outcome = Outcome::Redone(result);
+    if state.abort {
+        state.redo_plan = None;
+        recycle_outcome(outcome, state.pools);
+        cv.notify_all();
+        return;
+    }
+    if state.plans[plan_id].cancelled {
+        state.redo_plan = None;
+        recycle_outcome(outcome, state.pools);
+        cv.notify_all();
+        return;
+    }
+    let bytes = outcome_memory(&outcome);
+    state.add_in_flight(bytes);
+    state.results[plan_id] = Some(outcome);
+    state.redo_plan = None;
+    if let Some(req) = state.advance() {
+        state.pending_redo = Some(req);
+    }
+    cv.notify_all();
 }
 
 fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools: &Pools) {
@@ -1139,6 +1334,7 @@ fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools
                         plan.limit,
                         &[],
                         cfg.max_output,
+                        pools,
                     ))
                 } else {
                     Outcome::Spec(decode_speculative(
@@ -1154,8 +1350,29 @@ fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools
                 store_decoded(shared, cv, plan_id, plan, outcome);
                 preferred = Some(plan_id);
             }
+            Work::Redo(req) => {
+                let plan_id = req.plan_id;
+                let (payload, cfg) = {
+                    let state = lock(shared);
+                    if state.abort {
+                        return;
+                    }
+                    (state.payload, state.cfg)
+                };
+                let result = decode_exact_chunk(
+                    payload,
+                    req.start_bit,
+                    req.limit,
+                    &req.window,
+                    cfg.max_output,
+                    pools,
+                );
+                store_redo(shared, cv, plan_id, result);
+                preferred = Some(plan_id);
+            }
             Work::Deliver(delivery, callback) => {
                 let order = delivery.order;
+                let mem_bytes = delivery.mem_bytes;
                 let result = perform_delivery(delivery, callback, pools);
                 let mut state = lock(shared);
                 if state.abort {
@@ -1165,7 +1382,7 @@ fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools
                     Ok(adler) => {
                         state.delivery_adlers[order] = Some(adler);
                         state.deliveries_pending -= 1;
-                        state.live = state.live.saturating_sub(1);
+                        state.drop_in_flight(mem_bytes);
                     }
                     Err(e) => state.fail(e),
                 }
@@ -1229,6 +1446,7 @@ fn build_shared<'a>(
         results: (0..segments).map(|_| None).collect(),
         cursor: Some(0),
         redo_plan: None,
+        pending_redo: None,
         prev_end_bit: 0,
         window: Vec::new(),
         total_len: 0,
@@ -1240,14 +1458,18 @@ fn build_shared<'a>(
         order_lens: Vec::new(),
         delivery_adlers: Vec::new(),
         deliveries_pending: 0,
-        live: 0,
-        max_ahead: max_ahead_for(cfg.threads),
+        active_decodes: 0,
+        in_flight_bytes: 0,
+        decode_reserve: decode_reserve(cfg.max_output),
+        in_flight_limit: IN_FLIGHT_BUDGET,
+        fail_streak: 0,
         abort: false,
         overflow: false,
         error: None,
         panic: None,
         callback,
         direct_storage: storage,
+        pools: super::global_pools(),
         stats: Stats::default(),
     }
 }
@@ -1260,10 +1482,10 @@ fn run_pipeline<'a>(
 ) -> Result<RunOutcome, Error> {
     let shared = Mutex::new(build_shared(payload, cfg, callback, storage));
     let cv = Condvar::new();
-    let pools = Pools::default();
+    let pools = super::global_pools();
     let work = |worker_id: usize| {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            worker_loop(worker_id, &shared, &cv, &pools);
+            worker_loop(worker_id, &shared, &cv, pools);
         }));
         if let Err(payload) = result {
             let mut state = lock(&shared);
@@ -1323,11 +1545,35 @@ fn run_pipeline<'a>(
 // Interfaz
 // ---------------------------------------------------------------------------
 
+/// Con un solo hilo no se especula: se decodifica en serie por tramos con el
+/// decodificador de bytes y se entrega cada tramo a `f`.
+fn inflate_chunks_serial(
+    input: &[u8],
+    f: &(dyn Fn(u64, &[u8]) + Sync),
+) -> Result<(u64, Stats), Error> {
+    const CHUNK: usize = 1 << 20;
+    let mut decoder = crate::flate::Decoder::new(input)?;
+    let mut buf = vec![0u8; CHUNK];
+    let mut offset = 0u64;
+    loop {
+        let n = decoder.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        f(offset, &buf[..n]);
+        offset += n as u64;
+    }
+    Ok((offset, Stats::default()))
+}
+
 pub(super) fn inflate_chunks_with_config_stats(
     input: &[u8],
     cfg: Config,
     f: &(dyn Fn(u64, &[u8]) + Sync),
 ) -> Result<(u64, Stats), Error> {
+    if cfg.threads.max(1) == 1 {
+        return inflate_chunks_serial(input, f);
+    }
     let payload = parse_zlib_header(input)?;
     match run_pipeline(payload, cfg, Some(f), None)? {
         RunOutcome::Done(total, stats) => Ok((total, stats)),
@@ -1350,6 +1596,9 @@ pub(super) fn inflate_parallel_with_config(
     size_hint: Option<usize>,
     cfg: Config,
 ) -> Result<Vec<u8>, Error> {
+    if cfg.threads.max(1) == 1 {
+        return crate::flate::inflate(input, size_hint);
+    }
     let payload = parse_zlib_header(input)?;
     let mut capacity = size_hint
         .filter(|&h| h > 0)

@@ -4,7 +4,10 @@ use super::chain::{
     adler32_combine, inflate_chunks_with_config, inflate_chunks_with_config_stats,
     inflate_parallel_with_config,
 };
-use super::{Config, SERIAL_THRESHOLD, default_max_output, inflate_chunks, inflate_parallel};
+use super::{
+    Config, IN_FLIGHT_BUDGET, SERIAL_THRESHOLD, default_max_output, inflate_chunks,
+    inflate_parallel,
+};
 use crate::error::Error;
 use std::sync::Mutex;
 
@@ -1192,4 +1195,261 @@ fn redone_and_capped_match_serial() {
     }
     assert_eq!(out.len() as u64, total);
     assert_eq!(out, expected);
+}
+
+struct TestBits {
+    value: u64,
+    bits: u32,
+    bytes: Vec<u8>,
+}
+
+impl TestBits {
+    fn new() -> Self {
+        Self {
+            value: 0,
+            bits: 0,
+            bytes: Vec::new(),
+        }
+    }
+
+    fn write(&mut self, value: u32, n: u32) {
+        debug_assert!(n <= 32);
+        self.value |= (value as u64) << self.bits;
+        self.bits += n;
+        while self.bits >= 8 {
+            self.bytes.push(self.value as u8);
+            self.value >>= 8;
+            self.bits -= 8;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.bytes.push(self.value as u8);
+        }
+        self.bytes
+    }
+}
+
+fn adler32_bytes(bytes: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in bytes {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+fn wrap_zlib(payload: Vec<u8>, expected: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut zlib = vec![0x78, 0x01];
+    zlib.extend_from_slice(&payload);
+    zlib.extend_from_slice(&adler32_bytes(expected).to_be_bytes());
+    (zlib, expected.to_vec())
+}
+
+fn fixed_symbol(symbol: u16) -> (u32, u32) {
+    let (code, len) = match symbol {
+        0..=143 => (0x30 + symbol as u32, 8),
+        144..=255 => (0x190 + symbol as u32 - 144, 9),
+        256..=279 => (symbol as u32 - 256, 7),
+        _ => (0xC0 + symbol as u32 - 280, 8),
+    };
+    let reversed = (0..len).fold(0u32, |acc, i| (acc << 1) | ((code >> i) & 1));
+    (reversed, len)
+}
+
+fn write_fixed_symbol(bits: &mut TestBits, symbol: u16) {
+    let (code, len) = fixed_symbol(symbol);
+    bits.write(code, len);
+}
+
+/// Flujo zlib de bloques con Huffman fijo (tipo 1). La búsqueda de candidatos
+/// no reconoce este tipo de bloque y la cadena acaba abandonando la
+/// especulación.
+fn fixed_huffman_stream(blocks: usize, literals_per_block: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut bits = TestBits::new();
+    let mut expected = Vec::with_capacity(blocks * literals_per_block);
+    for block in 0..blocks {
+        let last = block + 1 == blocks;
+        bits.write(u32::from(last), 1);
+        bits.write(1, 2);
+        for i in 0..literals_per_block {
+            let byte = ((block * 37 + i * 13 + 5) & 0xFF) as u8;
+            write_fixed_symbol(&mut bits, byte as u16);
+            expected.push(byte);
+        }
+        write_fixed_symbol(&mut bits, 256);
+    }
+    wrap_zlib(bits.finish(), &expected)
+}
+
+fn dynamic_zero_block(bits: &mut TestBits, last: bool, matches: usize, literals: usize) {
+    bits.write(u32::from(last), 1);
+    bits.write(2, 2);
+    bits.write(29, 5);
+    bits.write(0, 5);
+    bits.write(14, 4);
+    let order = [
+        16usize, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let lengths = [0u8; 19];
+    let mut cl = lengths;
+    cl[1] = 1;
+    cl[2] = 2;
+    cl[17] = 3;
+    cl[18] = 3;
+    for &symbol in &order[..18] {
+        bits.write(cl[symbol] as u32, 3);
+    }
+    // Longitudes de literal/longitud: símbolo 0 y 256 de 2 bits, 285 de 1 bit.
+    // Símbolo 2 del alfabeto de longitudes: código 2 (10 invertido -> 01).
+    bits.write(1, 2);
+    // 255 ceros: 138 + 117 con el símbolo 18 (7 bits extra cada uno).
+    bits.write(7, 3);
+    bits.write(127, 7);
+    bits.write(7, 3);
+    bits.write(106, 7);
+    // Longitud 2 para el símbolo 256.
+    bits.write(1, 2);
+    // 28 ceros.
+    bits.write(7, 3);
+    bits.write(17, 7);
+    // Longitudes 1 para el símbolo 285 y para la única distancia.
+    bits.write(0, 1);
+    bits.write(0, 1);
+    // Códigos del bloque: literales 0 (01) y coincidencias 285/dist 0 (00).
+    for _ in 0..literals {
+        bits.write(1, 2);
+    }
+    for _ in 0..matches {
+        bits.write(0, 1);
+        bits.write(0, 1);
+    }
+    // Fin de bloque: símbolo 256, código 11.
+    bits.write(3, 2);
+}
+
+/// Flujo de ceros de 64 MiB en bloques dinámicos que solo usan el literal 0 y
+/// coincidencias de longitud 258 a distancia 1.
+fn zeros_64mb_stream() -> (Vec<u8>, usize) {
+    let blocks = 512usize;
+    let matches = 508usize;
+    let literals = 8usize;
+    let mut bits = TestBits::new();
+    for block in 0..blocks {
+        dynamic_zero_block(&mut bits, block + 1 == blocks, matches, literals);
+    }
+    let payload = bits.finish();
+    let mut zlib = vec![0x78, 0x01];
+    zlib.extend_from_slice(&payload);
+    // 512 * (8 + 508 * 258) = 64 MiB exactos y todos los bytes son cero.
+    let total = blocks * (literals + matches * 258);
+    assert_eq!(total, 64 << 20);
+    zlib.extend_from_slice(&adler32_bytes(&vec![0u8; 1 << 20]).to_be_bytes());
+    // El Adler de 64 MiB de ceros se calcula por bloques grandes para no
+    // reservar la salida entera en la prueba.
+    let mut adler = 1u32;
+    let chunk = vec![0u8; 1 << 20];
+    let mut left = total;
+    while left > 0 {
+        let n = left.min(chunk.len());
+        adler = super::super::adler32_update(adler, &chunk[..n]);
+        left -= n;
+    }
+    let end = zlib.len() - 4;
+    zlib[end..].copy_from_slice(&adler.to_be_bytes());
+    (zlib, total)
+}
+
+#[test]
+fn zero_flow_bytes_in_flight_stay_under_budget() {
+    let (stream, expected_len) = zeros_64mb_stream();
+    let cfg = config_with_cap(10, 2048, 256 << 10);
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (total, stats) = with_timeout("tope de memoria", {
+        let stream = stream.clone();
+        let seen = std::sync::Arc::clone(&seen);
+        move || {
+            inflate_chunks_with_config_stats(&stream, cfg, &|_, bytes| {
+                seen.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            })
+        }
+    })
+    .unwrap_or_else(|e| panic!("tope de memoria: {e}"));
+    assert_eq!(total as usize, expected_len);
+    assert_eq!(
+        seen.load(std::sync::atomic::Ordering::Relaxed) as usize,
+        expected_len
+    );
+    assert!(stats.capped > 0, "se esperaban continuaciones: {stats:?}");
+    assert!(
+        stats.max_in_flight_bytes <= IN_FLIGHT_BUDGET,
+        "bytes en vuelo {} por encima del tope {IN_FLIGHT_BUDGET}: {stats:?}",
+        stats.max_in_flight_bytes
+    );
+}
+
+#[test]
+fn fixed_huffman_flow_abandons_speculation() {
+    let (stream, expected) = fixed_huffman_stream(24, 300);
+    assert_eq!(
+        require_ok(super::super::inflate(&stream, None), "serial"),
+        expected
+    );
+    let cfg = config(4, 64);
+    let pieces = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let (total, stats) = with_timeout("abandono de Huffman fijo", {
+        let stream = stream.clone();
+        let pieces = std::sync::Arc::clone(&pieces);
+        move || {
+            inflate_chunks_with_config_stats(&stream, cfg, &|offset, bytes| {
+                pieces.lock().unwrap().push((offset, bytes.to_vec()));
+            })
+        }
+    })
+    .unwrap_or_else(|e| panic!("abandono de Huffman fijo: {e}"));
+    assert!(stats.fallbacks >= 1, "no se ha abandonado: {stats:?}");
+    let mut pieces = std::mem::take(&mut *pieces.lock().unwrap());
+    pieces.sort_by_key(|(offset, _)| *offset);
+    let mut out = Vec::new();
+    for (offset, bytes) in pieces {
+        assert_eq!(offset as usize, out.len());
+        out.extend_from_slice(&bytes);
+    }
+    assert_eq!(out.len() as u64, total);
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn panic_in_callback_during_redo_propagates_without_hanging() {
+    let (stream, _) = false_candidate_stream();
+    let result = with_timeout("pánico durante un rehecho", move || {
+        std::panic::catch_unwind(|| {
+            let _ = inflate_chunks_with_config(&stream, config(3, 20), |offset, _| {
+                if offset > 0 {
+                    panic!("fallo de quien recibe durante un rehecho");
+                }
+            });
+        })
+        .is_err()
+    });
+    assert!(result);
+}
+
+#[test]
+fn error_in_middle_of_serial_tail_propagates_without_hanging() {
+    let (mut stream, _) = fixed_huffman_stream(24, 300);
+    // El abandono ocurre en los primeros trozos; el error se mete a mitad del
+    // resto que ya decodifica el camino en serie.
+    let middle = 2 + stream[2..].len() / 2;
+    stream[middle] ^= 0x5A;
+    let serial = super::super::inflate(&stream, None);
+    assert!(serial.is_err(), "el flujo roto debería fallar en serie");
+    let result = with_timeout("error en el tramo en serie", move || {
+        inflate_parallel_with_config(&stream, None, config(4, 64))
+            .map(|v| v.len())
+            .map_err(|e| e.to_string())
+    });
+    assert!(result.is_err(), "el error del tramo en serie no se propaga");
 }
