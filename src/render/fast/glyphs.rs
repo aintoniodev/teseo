@@ -11,14 +11,77 @@ use crate::scene::{GlyphId, PathStore, Scene};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-/// Caja envolvente de cada glifo usado en la escena.
+/// Reparto del área de tinta de un glifo en una rejilla de 8×8 celdas sobre
+/// su caja, en unidades de em, y sus agregados 4×4 y 2×2.
+pub(super) struct GlyphAreaInfo {
+    pub bbox: Rect,
+    pub area_em: f32,
+    pub cells8: [f32; 64],
+    pub cells4: [f32; 16],
+    pub cells2: [f32; 4],
+}
+
+/// Caja y área de cada glifo usado en la escena.
+pub(super) const TINY_GLYPH_MAX: f64 = 1.2;
+
 pub(super) struct GlyphBBoxes {
     dense: Vec<Option<Rect>>,
     sparse: Option<HashMap<GlyphId, Option<Rect>>>,
+    dense_areas: Vec<Option<GlyphAreaInfo>>,
+    sparse_areas: HashMap<GlyphId, GlyphAreaInfo>,
+    has_areas: bool,
 }
 
 impl GlyphBBoxes {
-    pub fn from_scene(scene: &Scene) -> Result<Self, Error> {
+    pub fn from_scene(scene: &Scene, want_areas: bool) -> Result<Self, Error> {
+        if scene.glyphs.len() >= 50_000
+            && let Some((bits, max_id)) = scan_used_parallel(&scene.glyphs)
+        {
+            return Self::from_bits(bits, max_id, want_areas);
+        }
+        Self::from_scene_sequential(scene, want_areas)
+    }
+
+    fn from_bits(bits: Vec<u64>, max_id: u32, want_areas: bool) -> Result<Self, Error> {
+        let use_dense_areas = max_id <= 4096;
+        let mut dense_areas: Vec<Option<GlyphAreaInfo>> = if use_dense_areas {
+            (0..max_id as usize + 1).map(|_| None).collect()
+        } else {
+            Vec::new()
+        };
+        let mut dense: Vec<Option<Rect>> = vec![None; max_id as usize + 1];
+        let mut sparse_areas: HashMap<GlyphId, GlyphAreaInfo> = HashMap::new();
+        let has_areas = want_areas;
+        for (word_index, &word) in bits.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                let id = word_index * 64 + bit;
+                let glyph = GlyphId(id as u32);
+                let path = font::outline(glyph)?;
+                let bbox = path.bbox();
+                dense[id] = bbox;
+                if want_areas && let Some(b) = bbox {
+                    let info = compute_area_info(&path, b);
+                    if use_dense_areas {
+                        dense_areas[id] = Some(info);
+                    } else {
+                        sparse_areas.insert(glyph, info);
+                    }
+                }
+                w &= w - 1;
+            }
+        }
+        Ok(Self {
+            dense,
+            sparse: None,
+            dense_areas,
+            sparse_areas,
+            has_areas,
+        })
+    }
+
+    fn from_scene_sequential(scene: &Scene, want_areas: bool) -> Result<Self, Error> {
         let max_id = scene
             .glyphs
             .iter()
@@ -28,29 +91,55 @@ impl GlyphBBoxes {
         if max_id <= 200_000 {
             let mut dense: Vec<Option<Rect>> = vec![None; max_id + 1];
             let mut seen = vec![false; max_id + 1];
+            let mut dense_areas: Vec<Option<GlyphAreaInfo>> = if max_id <= 4096 {
+                (0..max_id + 1).map(|_| None).collect()
+            } else {
+                Vec::new()
+            };
+            let mut sparse_areas: HashMap<GlyphId, GlyphAreaInfo> = HashMap::new();
             for item in &scene.glyphs {
                 let idx = item.glyph.0 as usize;
                 if !seen[idx] {
                     seen[idx] = true;
                     let path = font::outline(item.glyph)?;
-                    dense[idx] = path.bbox();
+                    let bbox = path.bbox();
+                    dense[idx] = bbox;
+                    if want_areas && let Some(b) = bbox {
+                        let info = compute_area_info(&path, b);
+                        if let Some(slot) = dense_areas.get_mut(idx) {
+                            *slot = Some(info);
+                        } else {
+                            sparse_areas.insert(item.glyph, info);
+                        }
+                    }
                 }
             }
             Ok(Self {
                 dense,
                 sparse: None,
+                dense_areas,
+                sparse_areas,
+                has_areas: want_areas,
             })
         } else {
             let mut sparse: HashMap<GlyphId, Option<Rect>> = HashMap::new();
+            let mut sparse_areas: HashMap<GlyphId, GlyphAreaInfo> = HashMap::new();
             for item in &scene.glyphs {
                 if let std::collections::hash_map::Entry::Vacant(entry) = sparse.entry(item.glyph) {
                     let path = font::outline(item.glyph)?;
-                    entry.insert(path.bbox());
+                    let bbox = path.bbox();
+                    if want_areas && let Some(b) = bbox {
+                        sparse_areas.insert(item.glyph, compute_area_info(&path, b));
+                    }
+                    entry.insert(bbox);
                 }
             }
             Ok(Self {
                 dense: Vec::new(),
                 sparse: Some(sparse),
+                dense_areas: Vec::new(),
+                sparse_areas,
+                has_areas: want_areas,
             })
         }
     }
@@ -61,6 +150,155 @@ impl GlyphBBoxes {
             None => self.dense.get(glyph.0 as usize).copied().flatten(),
         }
     }
+
+    /// Tabla densa de cajas, si la escena no usa identificadores enormes.
+    #[inline]
+    pub fn dense(&self) -> Option<&[Option<Rect>]> {
+        if self.sparse.is_none() && !self.dense.is_empty() {
+            Some(&self.dense)
+        } else {
+            None
+        }
+    }
+
+    /// Indica si se prepararon las tablas de área.
+    #[inline]
+    pub fn has_areas(&self) -> bool {
+        self.has_areas
+    }
+
+    /// Tabla de área del glifo, si tiene tinta.
+    #[inline]
+    pub fn area(&self, glyph: GlyphId) -> Option<&GlyphAreaInfo> {
+        if !self.has_areas {
+            return None;
+        }
+        let idx = glyph.0 as usize;
+        if let Some(slot) = self.dense_areas.get(idx) {
+            return slot.as_ref();
+        }
+        self.sparse_areas.get(&glyph)
+    }
+}
+
+/// Recorre los glifos usados en paralelo con un mapa de bits de 65 536
+/// glifos; `None` si algún identificador se sale o no hay hilos suficientes.
+fn scan_used_parallel(glyphs: &[crate::scene::RunGlyph]) -> Option<(Vec<u64>, u32)> {
+    let threads = crate::pool::thread_count();
+    if threads <= 1 {
+        return None;
+    }
+    let chunks = (threads * 2).max(2).min(glyphs.len().div_ceil(4096).max(1));
+    if chunks <= 1 {
+        return None;
+    }
+    let chunk_len = glyphs.len().div_ceil(chunks);
+    let parts: Vec<Option<(Vec<u64>, u32)>> = crate::pool::parallel_map(chunks, |ci| {
+        let start = ci * chunk_len;
+        if start >= glyphs.len() {
+            return Some((vec![0u64; 1024], 0));
+        }
+        let end = (start + chunk_len).min(glyphs.len());
+        let mut bits = vec![0u64; 1024];
+        let mut max_id = 0u32;
+        for item in &glyphs[start..end] {
+            let id = item.glyph.0;
+            if id >= 65_536 {
+                return None;
+            }
+            bits[(id >> 6) as usize] |= 1u64 << (id & 63);
+            if id > max_id {
+                max_id = id;
+            }
+        }
+        Some((bits, max_id))
+    });
+    let mut all = vec![0u64; 1024];
+    let mut max_id = 0u32;
+    for part in parts {
+        let (bits, id) = part?;
+        max_id = max_id.max(id);
+        for (dst, src) in all.iter_mut().zip(bits.iter()) {
+            *dst |= *src;
+        }
+    }
+    Some((all, max_id))
+}
+
+/// Calcula la rejilla de áreas de un glifo a partir de su contorno.
+fn compute_area_info(path: &crate::scene::PathData, bbox: Rect) -> GlyphAreaInfo {
+    let mut info = GlyphAreaInfo {
+        bbox,
+        area_em: 0.0,
+        cells8: [0.0; 64],
+        cells4: [0.0; 16],
+        cells2: [0.0; 4],
+    };
+    let width = bbox.width();
+    let height = bbox.height();
+    if !(width > 0.0 && height > 0.0) {
+        return info;
+    }
+    const SCALE: f64 = 64.0;
+    let matrix = Matrix::scale(SCALE, SCALE);
+    let dev = bbox.transform_bbox(&matrix);
+    let region = Region {
+        x0: dev.x0().floor() as i32 - 1,
+        y0: dev.y0().floor() as i32 - 1,
+        x1: dev.x1().ceil() as i32 + 1,
+        y1: dev.y1().ceil() as i32 + 1,
+    };
+    let mut store = PathStore::new();
+    let pid = store.add(path.clone());
+    let Some(path_ref) = store.get(pid) else {
+        return info;
+    };
+    let mut lines = Vec::new();
+    flatten::flatten(path_ref, &matrix, &region, &mut lines);
+    if lines.is_empty() {
+        return info;
+    }
+    let mut grid = super::tiny::AreaGrid::new(8, 8);
+    let cw = width / 8.0;
+    let ch = height / 8.0;
+    let inv_x = 1.0 / (SCALE * cw);
+    let inv_y = 1.0 / (SCALE * ch);
+    let origin_x = region.x0 as f64 - bbox.x0() * SCALE;
+    let origin_y = region.y0 as f64 - bbox.y0() * SCALE;
+    for line in &lines {
+        let x0 = (f64::from(line.x0) + origin_x) * inv_x;
+        let y0 = (f64::from(line.y0) + origin_y) * inv_y;
+        let x1 = (f64::from(line.x1) + origin_x) * inv_x;
+        let y1 = (f64::from(line.y1) + origin_y) * inv_y;
+        grid.add_edge(x0, y0, x1, y1);
+    }
+    let cells = grid.finish();
+    let cell_area = cw * ch;
+    let mut total = 0.0f64;
+    for (i, &value) in cells.iter().enumerate() {
+        let v = (value * cell_area).clamp(0.0, cell_area);
+        info.cells8[i] = v as f32;
+        total += v;
+    }
+    info.area_em = total as f32;
+    for y in 0..4 {
+        for x in 0..4 {
+            let sum = info.cells8[(2 * y) * 8 + 2 * x]
+                + info.cells8[(2 * y) * 8 + 2 * x + 1]
+                + info.cells8[(2 * y + 1) * 8 + 2 * x]
+                + info.cells8[(2 * y + 1) * 8 + 2 * x + 1];
+            info.cells4[y * 4 + x] = sum;
+        }
+    }
+    for y in 0..2 {
+        for x in 0..2 {
+            info.cells2[y * 2 + x] = info.cells4[(2 * y) * 4 + 2 * x]
+                + info.cells4[(2 * y) * 4 + 2 * x + 1]
+                + info.cells4[(2 * y + 1) * 4 + 2 * x]
+                + info.cells4[(2 * y + 1) * 4 + 2 * x + 1];
+        }
+    }
+    info
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
