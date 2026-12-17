@@ -60,14 +60,14 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
-fn parse_num(text: &str, nombre: &str) -> Result<f64, String> {
-    let valor: f64 = text
+fn parse_num(text: &str, name: &str) -> Result<f64, String> {
+    let value: f64 = text
         .parse()
-        .map_err(|_| format!("{nombre} no es un número: {text}"))?;
-    if !valor.is_finite() || valor < 0.0 {
-        return Err(format!("{nombre} no es un valor no negativo: {text}"));
+        .map_err(|_| format!("{name} no es un número: {text}"))?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!("{name} no es un valor no negativo: {text}"));
     }
-    Ok(valor)
+    Ok(value)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,16 +77,16 @@ struct Metrics {
     max: u8,
 }
 
-fn medir(a: &Image, b: &Image) -> Option<Metrics> {
+fn measure(a: &Image, b: &Image) -> Option<Metrics> {
     if a.width != b.width || a.height != b.height || a.rgb.len() != b.rgb.len() {
         return None;
     }
-    let muestras = a.rgb.len();
-    if muestras == 0 {
+    let samples = a.rgb.len();
+    if samples == 0 {
         return None;
     }
-    let mut suma = 0u64;
-    let mut histograma = [0u64; 256];
+    let mut sum = 0u64;
+    let mut histogram = [0u64; 256];
     for (pa, pb) in a
         .rgb
         .as_chunks::<3>()
@@ -94,37 +94,34 @@ fn medir(a: &Image, b: &Image) -> Option<Metrics> {
         .iter()
         .zip(b.rgb.as_chunks::<3>().0.iter())
     {
-        let mut mayor = 0u8;
-        for canal in 0..3 {
-            let d = pa[canal].abs_diff(pb[canal]);
-            suma += u64::from(d);
-            mayor = mayor.max(d);
+        let mut largest = 0u8;
+        for channel in 0..3 {
+            let d = pa[channel].abs_diff(pb[channel]);
+            sum += u64::from(d);
+            largest = largest.max(d);
         }
-        histograma[usize::from(mayor)] += 1;
+        histogram[usize::from(largest)] += 1;
     }
-    let pixeles = (a.rgb.len() / 3) as u128;
-    let rango = (pixeles * 99).div_ceil(100).max(1);
-    let mut acumulado = 0u128;
+    let pixels = (a.rgb.len() / 3) as u128;
+    let cutoff = (pixels * 99).div_ceil(100).max(1);
+    let mut accumulated = 0u128;
     let mut p99 = 0u8;
-    for (valor, &cuenta) in histograma.iter().enumerate() {
-        acumulado += u128::from(cuenta);
-        if acumulado >= rango {
-            p99 = valor as u8;
+    for (value, &count) in histogram.iter().enumerate() {
+        accumulated += u128::from(count);
+        if accumulated >= cutoff {
+            p99 = value as u8;
             break;
         }
     }
-    let max = histograma
-        .iter()
-        .rposition(|&cuenta| cuenta > 0)
-        .unwrap_or(0) as u8;
+    let max = histogram.iter().rposition(|&count| count > 0).unwrap_or(0) as u8;
     Some(Metrics {
-        mean: suma as f64 / muestras as f64,
+        mean: sum as f64 / samples as f64,
         p99,
         max,
     })
 }
 
-fn imagen_diferencia(a: &Image, b: &Image) -> Image {
+fn difference_image(a: &Image, b: &Image) -> Image {
     let mut rgb = Vec::with_capacity(a.rgb.len());
     for (&x, &y) in a.rgb.iter().zip(&b.rgb) {
         let d = x.abs_diff(y).saturating_mul(8);
@@ -166,14 +163,14 @@ fn run() -> i32 {
         );
         return 2;
     }
-    let Some(m) = medir(&a, &b) else {
+    let Some(m) = measure(&a, &b) else {
         eprintln!("no se pueden comparar las imágenes");
         return 2;
     };
-    if let Some(ruta) = &args.diff {
-        let diff = imagen_diferencia(&a, &b);
-        if let Err(e) = image::write_ppm(ruta, &diff) {
-            eprintln!("no se pudo escribir {}: {e}", ruta.display());
+    if let Some(path) = &args.diff {
+        let diff = difference_image(&a, &b);
+        if let Err(e) = image::write_ppm(path, &diff) {
+            eprintln!("no se pudo escribir {}: {e}", path.display());
             return 2;
         }
     }
@@ -191,11 +188,11 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Metrics, medir};
+    use super::{Metrics, measure};
     use teseo::image::Image;
 
     #[test]
-    fn metricas_basicas() {
+    fn basic_metrics() {
         let a = Image {
             width: 2,
             height: 2,
@@ -205,13 +202,13 @@ mod tests {
         b.rgb[0] = 3;
         b.rgb[3] = 20;
         b.rgb[4] = 5;
-        let m = medir(&a, &b).unwrap();
-        let suma = 3.0 + 10.0 + 5.0;
-        assert!((m.mean - suma / 12.0).abs() < 1e-12);
+        let m = measure(&a, &b).unwrap();
+        let sum = 3.0 + 10.0 + 5.0;
+        assert!((m.mean - sum / 12.0).abs() < 1e-12);
         assert_eq!(m.max, 10);
         assert_eq!(m.p99, 10);
         assert_eq!(
-            medir(
+            measure(
                 &a,
                 &Image {
                     width: 1,
@@ -224,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn p99_por_pixel() {
+    fn p99_per_pixel() {
         let mut rgb_a = Vec::new();
         let mut rgb_b = Vec::new();
         for i in 0..100u8 {
@@ -242,7 +239,7 @@ mod tests {
             height: 1,
             rgb: rgb_b,
         };
-        let m = medir(&a, &b).unwrap();
+        let m = measure(&a, &b).unwrap();
         assert_eq!(m.p99, 0);
         assert_eq!(m.max, 40);
         assert_eq!(
