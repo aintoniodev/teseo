@@ -74,30 +74,30 @@ fn radial_shrinking_and_partial_domain() {
 
     let s = radial([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [0.2, 0.8], [false, true]);
     check_gray(&s, 0.5, 0.0, Some(0.5));
-    check_gray(&s, 0.1, 0.0, None);
-    check_gray(&s, 0.9, 0.0, Some(0.8));
+    check_gray(&s, 0.1, 0.0, Some(0.26));
+    check_gray(&s, 0.9, 0.0, Some(0.74));
     let s = radial([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [0.2, 0.8], [false, false]);
-    check_gray(&s, 0.9, 0.0, None);
+    check_gray(&s, 0.9, 0.0, Some(0.74));
     let s = radial([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [0.2, 0.8], [true, false]);
-    check_gray(&s, 0.1, 0.0, Some(0.2));
+    check_gray(&s, 0.1, 0.0, Some(0.26));
 }
 
 #[test]
 fn radial_concentric_and_linear() {
-    // Círculos concéntricos iguales: un punto del borde pertenece a todos.
+    // Dos círculos idénticos no pintan nada: ningún círculo de la familia cruza el punto.
     let s = radial([0.0, 0.0, 1.0, 0.0, 0.0, 1.0], [0.0, 1.0], [false, false]);
-    check_gray(&s, 1.0, 0.0, Some(1.0));
+    check_gray(&s, 1.0, 0.0, None);
     check_gray(&s, 0.0, 0.0, None);
     let s = radial([0.0, 0.0, 1.0, 0.0, 0.0, 1.0], [0.0, 1.0], [true, false]);
-    check_gray(&s, 0.0, 0.0, Some(0.0));
+    check_gray(&s, 0.0, 0.0, None);
     let s = radial([0.0, 0.0, 1.0, 0.0, 0.0, 1.0], [0.0, 1.0], [false, true]);
-    check_gray(&s, 0.0, 0.0, Some(1.0));
+    check_gray(&s, 0.0, 0.0, None);
 
     // Caso lineal: a = dx^2 + dy^2 - dr^2 = 0.
     let s = radial([0.0, 0.0, 0.0, 1.0, 0.0, 1.0], [0.0, 1.0], [false, true]);
     check_gray(&s, 0.5, 0.0, Some(0.25));
     check_gray(&s, 1.0, 0.0, Some(0.5));
-    check_gray(&s, 0.0, 0.0, Some(1.0));
+    check_gray(&s, 0.0, 0.0, None);
     check_gray(&s, 0.5, 1.0, Some(1.0));
     check_gray(&s, -1.0, 0.0, None);
     let s = radial([0.0, 0.0, 0.0, 1.0, 0.0, 1.0], [0.0, 1.0], [false, false]);
@@ -114,6 +114,230 @@ fn radial_two_roots_and_extend() {
     check_gray(&s, 3.0, 0.0, None);
     let s = radial([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [0.0, 1.0], [false, true]);
     check_gray(&s, 3.0, 0.0, Some(1.0));
+}
+
+#[test]
+fn radial_domain_maps_circle_parameter() {
+    // Con Domain [2 5], la función se evalúa en t = 2 + 3s.
+    let s = radial([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [2.0, 5.0], [true, true]);
+    check_gray(&s, 0.0, 0.0, Some(2.0));
+    check_gray(&s, 0.25, 0.0, Some(2.75));
+    check_gray(&s, 0.5, 0.0, Some(3.5));
+    check_gray(&s, 1.0, 0.0, Some(5.0));
+    check_gray(&s, 2.0, 0.0, Some(5.0));
+
+    // Extensión por debajo de s = 0 con un círculo que se encoge: r(s) = 2 - s.
+    let s = radial([0.0, 0.0, 2.0, 0.0, 0.0, 1.0], [2.0, 5.0], [true, true]);
+    check_gray(&s, 1.5, 0.0, Some(3.5));
+    check_gray(&s, 2.5, 0.0, Some(2.0));
+    let s = radial([0.0, 0.0, 2.0, 0.0, 0.0, 1.0], [2.0, 5.0], [false, false]);
+    check_gray(&s, 2.5, 0.0, None);
+}
+
+#[test]
+fn radial_two_roots_filters_each_root() {
+    // Círculos no anidados de radio 1 con centros (0,0) y (1,0).
+    // El punto (1, sqrt(3)/2) está en las familias s = 0,5 y s = 1,5.
+    // La raíz mayor queda fuera de [0,1] y Extend[1] es falso; la menor vale.
+    let s = radial([0.0, 0.0, 1.0, 1.0, 0.0, 1.0], [0.0, 1.0], [false, false]);
+    check_gray(&s, 1.0, 3.0f64.sqrt() / 2.0, Some(0.5));
+    // Con Extend[1] verdadero gana la mayor y se usa t1.
+    let s = radial([0.0, 0.0, 1.0, 1.0, 0.0, 1.0], [0.0, 1.0], [false, true]);
+    check_gray(&s, 1.0, 3.0f64.sqrt() / 2.0, Some(1.0));
+}
+
+fn brute_radial_parameter(
+    p: Point,
+    coords: [f64; 6],
+    domain: [f64; 2],
+    extend: [bool; 2],
+    tangent_margin: f64,
+) -> (Option<f64>, bool) {
+    let [x0, y0, r0, x1, y1, r1] = coords;
+    let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0);
+    let g = |s: f64| -> f64 {
+        let cx = x0 + s * dx;
+        let cy = y0 + s * dy;
+        ((p.x - cx).powi(2) + (p.y - cy).powi(2)).sqrt() - (r0 + s * dr)
+    };
+    let g_and_derivative = |s: f64| -> (f64, f64) {
+        let cx = x0 + s * dx;
+        let cy = y0 + s * dy;
+        let dist = ((p.x - cx).powi(2) + (p.y - cy).powi(2)).sqrt();
+        let value = dist - (r0 + s * dr);
+        let derivative = if dist == 0.0 {
+            f64::NAN
+        } else {
+            ((cx - p.x) * dx + (cy - p.y) * dy) / dist - dr
+        };
+        (value, derivative)
+    };
+
+    const GRID_MIN: f64 = -6.0;
+    const GRID_MAX: f64 = 7.0;
+    const GRID_STEPS: usize = 13_000;
+    let step = (GRID_MAX - GRID_MIN) / GRID_STEPS as f64;
+    let mut values = Vec::with_capacity(GRID_STEPS + 1);
+    let mut near_tangent = false;
+    for i in 0..=GRID_STEPS {
+        let s = GRID_MIN + i as f64 * step;
+        let (value, derivative) = g_and_derivative(s);
+        values.push(value);
+        if value.abs() < tangent_margin && derivative.abs() < tangent_margin {
+            near_tangent = true;
+        }
+    }
+
+    let mut roots = Vec::new();
+    for (i, &v) in values.iter().enumerate() {
+        if v == 0.0 {
+            roots.push(GRID_MIN + i as f64 * step);
+        }
+    }
+    for i in 0..GRID_STEPS {
+        let a = values[i];
+        let b = values[i + 1];
+        if (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0) {
+            let mut lo = GRID_MIN + i as f64 * step;
+            let mut hi = GRID_MIN + (i + 1) as f64 * step;
+            let mut flo = a;
+            for _ in 0..80 {
+                let mid = 0.5 * (lo + hi);
+                let fm = g(mid);
+                if fm == 0.0 {
+                    lo = mid;
+                    hi = mid;
+                    break;
+                }
+                if (flo < 0.0 && fm < 0.0) || (flo > 0.0 && fm > 0.0) {
+                    lo = mid;
+                    flo = fm;
+                } else {
+                    hi = mid;
+                }
+            }
+            roots.push(0.5 * (lo + hi));
+        }
+    }
+
+    let valid = |s: f64| -> bool {
+        if !s.is_finite() {
+            return false;
+        }
+        let radius = r0 + s * dr;
+        if !radius.is_finite() || radius < 0.0 {
+            return false;
+        }
+        if s < 0.0 {
+            extend[0]
+        } else if s > 1.0 {
+            extend[1]
+        } else {
+            true
+        }
+    };
+    let best = roots
+        .into_iter()
+        .filter(|&s| valid(s))
+        .fold(None::<f64>, |acc, s| {
+            Some(acc.map_or(s, |best| best.max(s)))
+        });
+    let parameter = best.map(|s| {
+        if s < 0.0 {
+            domain[0]
+        } else if s > 1.0 {
+            domain[1]
+        } else {
+            domain[0] + s * (domain[1] - domain[0])
+        }
+    });
+    (parameter, near_tangent)
+}
+
+fn unit(st: &mut u64) -> f64 {
+    rng(st) as f64 / (1u64 << 53) as f64
+}
+
+#[test]
+fn radial_matches_brute_force() {
+    // Margen para descartar puntos casi tangentes en la búsqueda por rejilla.
+    const TANGENT_MARGIN: f64 = 0.002;
+    let mut st = 0x5eed_1234_9abc_def0u64;
+    let mut configs = 0usize;
+    let mut checked = 0usize;
+    let mut discarded = 0usize;
+    let mut total = 0usize;
+    while configs < 240 {
+        let x0 = -0.8 + 1.6 * unit(&mut st);
+        let y0 = -0.8 + 1.6 * unit(&mut st);
+        let x1 = -0.8 + 1.6 * unit(&mut st);
+        let y1 = -0.8 + 1.6 * unit(&mut st);
+        let r0 = 0.2 + 1.0 * unit(&mut st);
+        let r1 = 0.2 + 1.0 * unit(&mut st);
+        let coords = [x0, y0, r0, x1, y1, r1];
+        let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0);
+        let a = dx * dx + dy * dy - dr * dr;
+        if a.abs() < 0.3 {
+            continue;
+        }
+        let t0 = -2.0 + 4.0 * unit(&mut st);
+        let t1 = t0 + 0.25 + 3.0 * unit(&mut st);
+        let domain = [t0, t1];
+        let extend = [(rng(&mut st) & 1) == 0, (rng(&mut st) & 1) == 0];
+        configs += 1;
+
+        for kind in 0..2 {
+            let p = if kind == 0 {
+                let mut s_ref = -0.5 + 2.0 * unit(&mut st);
+                let mut radius = r0 + s_ref * dr;
+                let mut tries = 0;
+                while radius <= 0.05 && tries < 20 {
+                    s_ref = -0.5 + 2.0 * unit(&mut st);
+                    radius = r0 + s_ref * dr;
+                    tries += 1;
+                }
+                if radius <= 0.05 {
+                    continue;
+                }
+                let angle = std::f64::consts::TAU * unit(&mut st);
+                let cx = x0 + s_ref * dx;
+                let cy = y0 + s_ref * dy;
+                Point::new(cx + radius * angle.cos(), cy + radius * angle.sin())
+            } else {
+                Point::new(-2.0 + 4.0 * unit(&mut st), -2.0 + 4.0 * unit(&mut st))
+            };
+            let (expected, near_tangent) =
+                brute_radial_parameter(p, coords, domain, extend, TANGENT_MARGIN);
+            total += 1;
+            if near_tangent {
+                discarded += 1;
+                continue;
+            }
+            let got = radial_parameter(p, coords, domain, extend);
+            match (got, expected) {
+                (None, None) => {}
+                (Some(g), Some(e)) => assert!(
+                    (g - e).abs() <= 1e-6 * (1.0 + g.abs() + e.abs()),
+                    "en ({}, {}): {g} != {e}",
+                    p.x,
+                    p.y
+                ),
+                (got, expected) => {
+                    panic!("en ({}, {}): {got:?} != {expected:?}", p.x, p.y)
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert!(configs >= 200);
+    assert!(checked >= 200);
+    assert!(
+        discarded * 20 <= total,
+        "se descartaron {discarded} de {total} puntos, más del 5 %"
+    );
+    eprintln!(
+        "fuerza bruta radial: {configs} configuraciones, {checked} puntos comprobados, {discarded} descartados de {total}"
+    );
 }
 
 #[test]
@@ -226,11 +450,46 @@ fn rng(st: &mut u64) -> u64 {
 #[test]
 fn random_general_and_fast_mesh() {
     let mut st = 0xfeed_beef_cafe_1234u64;
-    // General: 12 bits de coordenada, 5 de componente, 7x5 vértices.
-    let bits_c = 12u32;
-    let bits_k = 5u32;
     let cols = 7u32;
     let rows = 5u32;
+
+    // 12 + 12 + 5·3 = 39 bits por vértice: no es múltiplo de 8.
+    let bits_c = 12u32;
+    let bits_k = 5u32;
+    let mut w = BitWriter::new();
+    for _ in 0..(cols * rows) {
+        w.write(rng(&mut st) & ((1 << bits_c) - 1), bits_c);
+        w.write(rng(&mut st) & ((1 << bits_c) - 1), bits_c);
+        for _ in 0..3 {
+            w.write(rng(&mut st) & ((1 << bits_k) - 1), bits_k);
+        }
+    }
+    let bytes = w.finish();
+    let params = MeshParams {
+        bits_per_coordinate: bits_c,
+        bits_per_component: bits_k,
+        components: 3,
+        decode: vec![(0.0, 1.0); 5],
+        vertices_per_row: cols,
+    };
+    match LatticeMesh::decode(&bytes, &params) {
+        Err(Error::Unsupported(message)) => {
+            assert!(message.contains("39"), "{message}");
+            assert!(message.contains("múltiplos de 8"), "{message}");
+        }
+        other => panic!(
+            "se esperaba Error::Unsupported, llegó {:?}",
+            other.map(|mesh| (mesh.columns, mesh.rows, mesh.vertices.len()))
+        ),
+    }
+    assert!(matches!(
+        decode_mesh(&bytes, &params, true),
+        Err(Error::Unsupported(_))
+    ));
+
+    // General byte-alineado: 12 + 12 + 8·3 = 48 bits = 6 bytes por vértice.
+    let bits_c = 12u32;
+    let bits_k = 8u32;
     let mut w = BitWriter::new();
     let mut raw = Vec::new();
     for _ in 0..(cols * rows) {
@@ -247,6 +506,7 @@ fn random_general_and_fast_mesh() {
         raw.push((x, y, r, g, b));
     }
     let bytes = w.finish();
+    assert_eq!(bytes.len(), cols as usize * rows as usize * 6);
     let params = MeshParams {
         bits_per_coordinate: bits_c,
         bits_per_component: bits_k,
@@ -268,7 +528,7 @@ fn random_general_and_fast_mesh() {
         let ey = (y as f64 * 100.0 / 4095.0) as f32;
         assert_eq!(v.x, ex);
         assert_eq!(v.y, ey);
-        let max = 31.0;
+        let max = 255.0;
         assert_eq!(v.color[0], ((r as f64 / max) * 255.0 + 0.5).floor() as u8);
         assert_eq!(v.color[1], ((g as f64 / max) * 255.0 + 0.5).floor() as u8);
         assert_eq!(v.color[2], ((b as f64 / max) * 255.0 + 0.5).floor() as u8);

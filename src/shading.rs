@@ -1,13 +1,15 @@
 //! Sombreados PDF de tipos 1, 3 y 5 ya leídos.
 //!
-//! El tipo 5 se decodifica de un flujo binario. Cada vértice se empaqueta sin alinear a
-//! byte, como pide ISO 32000-1 §8.7.4.5.2 para las mallas de tipo 5 (en los tipos 4 y 6
-//! sí se alinea cada vértice). Hay un camino rápido para 16 bits por coordenada, 8 por
-//! componente y RGB; el general da exactamente el mismo resultado.
+//! El tipo 5 se decodifica de un flujo binario. Cada vértice debe ocupar un número
+//! entero de bytes (por ejemplo 12 + 12 + 8·3); si los bits por vértice no son
+//! múltiplo de 8 se devuelve `Error::Unsupported`. Hay un camino rápido para 16 bits
+//! por coordenada, 8 por componente y RGB; el general da exactamente el mismo resultado.
+//! El tipo 1 usa `Domain` `[0 1 0 1]` cuando falta.
 //!
-//! `Shading::color_at` recibe coordenadas del sombreado. En el tipo 3 se elige el mayor
-//! parámetro válido con radio no negativo y se aplica `Extend`; si la función falla,
-//! devuelve `None` (el llamador usará el fondo).
+//! `Shading::color_at` recibe coordenadas del sombreado. En el tipo 3 el parámetro de
+//! los círculos es `s` en [0,1]; la función se evalúa en `t = t0 + s (t1 - t0)` y se
+//! aplica `Extend` fuera de ese intervalo. Gana la mayor `s` válida con radio no
+//! negativo; si no hay ninguna raíz válida, devuelve `None` (el llamador usará el fondo).
 
 use crate::document::Document;
 use crate::error::Error;
@@ -166,9 +168,9 @@ impl Shading {
                 function,
                 extend,
             } => {
-                let s = radial_parameter(p, *coords, *domain, *extend)?;
+                let t = radial_parameter(p, *coords, *domain, *extend)?;
                 let mut tmp = [0.0f64; 3];
-                function.eval(&[s], &mut tmp).ok()?;
+                function.eval(&[t], &mut tmp).ok()?;
                 Some([tmp[0] as f32, tmp[1] as f32, tmp[2] as f32])
             }
             ShadingKind::LatticeMesh { .. } => None,
@@ -232,6 +234,11 @@ fn decode_mesh(bytes: &[u8], params: &MeshParams, general: bool) -> Result<Latti
     }
     let vertex_bits = params.bits_per_coordinate as usize * 2
         + params.bits_per_component as usize * params.components;
+    if !vertex_bits.is_multiple_of(8) {
+        return Err(Error::Unsupported(format!(
+            "malla tipo 5 con {vertex_bits} bits por vértice; solo se admiten múltiplos de 8"
+        )));
+    }
     let total_bits = bytes
         .len()
         .checked_mul(8)
@@ -374,36 +381,33 @@ fn radial_parameter(
     let b = -2.0 * (ux * dx + uy * dy + r0 * dr);
     let c = ux * ux + uy * uy - r0 * r0;
 
-    let valid = |s: f64| -> Option<f64> {
+    let valid_s = |s: f64| -> bool {
         if !s.is_finite() {
-            return None;
+            return false;
         }
-        if r0 + s * dr >= 0.0 { Some(s) } else { None }
+        let radius = r0 + s * dr;
+        if !radius.is_finite() || radius < 0.0 {
+            return false;
+        }
+        if s < 0.0 {
+            extend[0]
+        } else if s > 1.0 {
+            extend[1]
+        } else {
+            true
+        }
+    };
+
+    let mut best_s: Option<f64> = None;
+    let mut consider = |s: f64| {
+        if valid_s(s) && best_s.is_none_or(|best| s > best) {
+            best_s = Some(s);
+        }
     };
 
     if a == 0.0 {
         if b != 0.0 {
-            let s = -c / b;
-            if let Some(s) = valid(s) {
-                if s < t0 {
-                    return if extend[0] { Some(t0) } else { None };
-                }
-                if s > t1 {
-                    return if extend[1] { Some(t1) } else { None };
-                }
-                return Some(s);
-            }
-        } else if c == 0.0 {
-            // El punto está en todos los círculos de la familia.
-            if r0 + t1 * dr >= 0.0 {
-                return Some(t1);
-            }
-            if dr != 0.0 {
-                let sc = -r0 / dr;
-                if sc >= t0 && sc <= t1 {
-                    return Some(sc);
-                }
-            }
+            consider(-c / b);
         }
     } else {
         let mut disc = b * b - 4.0 * a * c;
@@ -416,49 +420,23 @@ fn radial_parameter(
         if disc >= 0.0 {
             let sd = disc.sqrt();
             let q = -0.5 * (b + if b >= 0.0 { sd } else { -sd });
-            let (s1, s2) = if q == 0.0 {
-                let s = -b / (2.0 * a);
-                (s, s)
+            if q == 0.0 {
+                consider(-b / (2.0 * a));
             } else {
-                (q / a, c / q)
-            };
-            let mut best: Option<f64> = None;
-            for s in [s1, s2] {
-                if let Some(s) = valid(s) {
-                    best = Some(match best {
-                        Some(m) => m.max(s),
-                        None => s,
-                    });
-                }
-            }
-            if let Some(s) = best {
-                if s < t0 {
-                    return if extend[0] { Some(t0) } else { None };
-                }
-                if s > t1 {
-                    return if extend[1] { Some(t1) } else { None };
-                }
-                return Some(s);
+                consider(q / a);
+                consider(c / q);
             }
         }
     }
 
-    // Sin raíces válidas: solo queda la extensión de círculos degenerados.
-    let inside = |cx: f64, cy: f64, r: f64| -> bool {
-        if r < 0.0 {
-            return false;
-        }
-        let ddx = p.x - cx;
-        let ddy = p.y - cy;
-        ddx * ddx + ddy * ddy <= r * r
-    };
-    if extend[0] && inside(x0, y0, r0) {
-        return Some(t0);
+    let s = best_s?;
+    if s < 0.0 {
+        Some(t0)
+    } else if s > 1.0 {
+        Some(t1)
+    } else {
+        Some(t0 + s * (t1 - t0))
     }
-    if extend[1] && inside(x1, y1, r1) {
-        return Some(t1);
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -581,7 +559,9 @@ fn parse_bbox(doc: &Document, dict: &Dict) -> Result<Option<Rect>, Error> {
 }
 
 fn parse_domain4(doc: &Document, dict: &Dict) -> Result<[f64; 4], Error> {
-    let obj = required(doc, dict, b"Domain", "Domain")?;
+    let Some(obj) = optional(doc, dict, b"Domain")? else {
+        return Ok([0.0, 1.0, 0.0, 1.0]);
+    };
     let vals = parse_numbers(doc, &obj, "Domain")?;
     if vals.len() != 4 {
         return Err(Error::Invalid("Domain debe tener cuatro valores".into()));

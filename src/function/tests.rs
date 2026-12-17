@@ -1,5 +1,4 @@
 use super::*;
-use std::fs;
 
 fn eval_src(
     src: &str,
@@ -432,12 +431,30 @@ fn direct(x: f64, y: f64) -> (i32, [f64; 3]) {
     }
 }
 
+const ORACLE_STEPS: usize = 10_000;
+const ORACLE_STEP: &str = concat!(
+    "2 copy dup mul exch dup mul add 4 lt {2 copy mul 2 mul 3 1 roll dup mul exch dup mul ",
+    "exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll} if\n",
+);
+
+/// Programa del oráculo de Mandelbrot: cabecera, pasos iguales y cola.
+fn oracle_program() -> Vec<u8> {
+    let mut source = String::with_capacity(32 + ORACLE_STEP.len() * (ORACLE_STEPS + 1));
+    source.push_str("{ 0 0 0\n");
+    for _ in 0..ORACLE_STEPS {
+        source.push_str(ORACLE_STEP);
+    }
+    source.push_str(&format!(
+        "pop pop 3 1 roll pop pop dup {ORACLE_STEPS} ge {{pop 0 0 0}} \
+         {{sqrt 40 mul dup sin 1 add 2 div exch dup 50 add sin 1 add 2 div \
+         exch 110 add sin 1 add 2 div}} ifelse }}"
+    ));
+    source.into_bytes()
+}
+
 #[test]
 fn real_oracle_2000_points() {
-    let Ok(bytes) = fs::read("/tmp/oraculo_prog.ps") else {
-        eprintln!("aviso: falta /tmp/oraculo_prog.ps; se omite el contraste real");
-        return;
-    };
+    let bytes = oracle_program();
     let domain = [[-2.1, 0.7], [-1.4, 1.4]];
     let range = [[0.0, 1.0]; 3];
     let f = Function::from_type4(&bytes, &domain, &range).expect("programa real");
@@ -555,7 +572,7 @@ fn equivalent_programs_identical_bits() {
 #[test]
 #[ignore]
 fn bench_oracle_operators() {
-    let bytes = fs::read("/tmp/oraculo_prog.ps").expect("programa real");
+    let bytes = oracle_program();
     let domain = [[-2.1, 0.7], [-1.4, 1.4]];
     let range = [[0.0, 1.0]; 3];
     let f = Function::from_type4(&bytes, &domain, &range).unwrap();
