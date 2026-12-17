@@ -1,5 +1,5 @@
 //! Mallas de sombreado tipo 5: reparto de triángulos por banda y rasterizado
-//! con 4×4 submuestras por píxel.
+//! con 8×8 submuestras por píxel.
 
 use super::band::BandWorker;
 use super::canvas::intersect;
