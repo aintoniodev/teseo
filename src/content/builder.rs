@@ -279,15 +279,7 @@ impl<'d> Builder<'d> {
         })?;
         let reference = raw.as_ref();
         let id = if let Some(r) = reference {
-            if let Some(&id) = self.font_refs.get(&r) {
-                id
-            } else {
-                let def = parse_font(self.doc, raw)?;
-                let id = FontDefId(self.fonts.len() as u32);
-                self.fonts.push(def);
-                self.font_refs.insert(r, id);
-                id
-            }
+            self.get_font_ref(r)?
         } else {
             let def = parse_font(self.doc, raw)?;
             let id = FontDefId(self.fonts.len() as u32);
@@ -297,6 +289,18 @@ impl<'d> Builder<'d> {
         if let Some(table) = self.resource_tables.get_mut(&scope) {
             table.fonts.insert(name.to_vec(), id);
         }
+        Ok(id)
+    }
+
+    pub fn get_font_ref(&mut self, reference: ObjRef) -> Result<FontDefId, Error> {
+        if let Some(&id) = self.font_refs.get(&reference) {
+            return Ok(id);
+        }
+        let raw = Obj::Ref(reference);
+        let def = parse_font(self.doc, &raw)?;
+        let id = FontDefId(self.fonts.len() as u32);
+        self.fonts.push(def);
+        self.font_refs.insert(reference, id);
         Ok(id)
     }
 

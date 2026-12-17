@@ -979,12 +979,22 @@ fn unsupported_operators_and_operands() {
 #[test]
 fn extgstate_fields_and_blend_array() {
     let resources = "<< /ExtGState << /G0 5 0 R >> /Font << /F1 6 0 R >> >>";
-    let gs = "<< /Type /ExtGState /LW 3 /LC 1 /LJ 2 /ML 4 /D [[5 2] 1] /ca 0.4 /CA 0.6 /BM [/Unknown /Screen] /Font [/F1 12] >>";
+    let gs = "<< /Type /ExtGState /LW 3 /LC 1 /LJ 2 /ML 4 /D [[5 2] 1] /ca 0.4 /CA 0.6 /BM [/Unknown /Screen] /Font [6 0 R 12] >>";
     let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
-    let s = scene("/G0 gs 0 0 5 5 m 5 5 l S", resources, &[gs, font]).unwrap();
+    let s = scene(
+        "/G0 gs 0 0 5 5 m 5 5 l S BT 1 0 0 1 10 20 Tm (A) Tj ET",
+        resources,
+        &[gs, font],
+    )
+    .unwrap();
     let Op::Stroke { style, state, .. } = s.nodes[0].ops[0] else {
         panic!()
     };
+    let Op::Glyph { to_node, .. } = &s.nodes[0].ops[1] else {
+        panic!()
+    };
+    assert!((to_node.a - 12.0).abs() < 1e-9);
+    assert!((to_node.d - 12.0).abs() < 1e-9);
     let st = &s.strokes[style.index()];
     assert_eq!(st.width, 3.0);
     assert_eq!(st.cap, LineCap::Round);
@@ -1020,6 +1030,30 @@ fn extgstate_fields_and_blend_array() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn extgstate_font_requires_indirect_reference() {
+    let resources = "<< /ExtGState << /G0 5 0 R >> /Font << /F1 6 0 R >> >>";
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    assert!(matches!(
+        scene(
+            "/G0 gs BT (A) Tj ET",
+            resources,
+            &["<< /Type /ExtGState /Font [/F1 12] >>", font]
+        ),
+        Err(Error::Invalid(_))
+    ));
+    let s = scene(
+        "/G0 gs BT 1 0 0 1 0 0 Tm (A) Tj ET",
+        resources,
+        &["<< /Type /ExtGState /Font [6 0 R 9] >>", font],
+    )
+    .unwrap();
+    let Op::Glyph { to_node, .. } = &s.nodes[0].ops[0] else {
+        panic!()
+    };
+    assert!((to_node.a - 9.0).abs() < 1e-9);
 }
 
 #[test]

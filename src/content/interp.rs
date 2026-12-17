@@ -724,8 +724,8 @@ impl<'d> Builder<'d> {
         if let Some(v) = def.blend {
             exec.state.blend = v;
         }
-        if let Some((name, size)) = &def.font {
-            let font = self.get_font(exec.scope, name)?;
+        if let Some((reference, size)) = &def.font {
+            let font = self.get_font_ref(*reference)?;
             exec.state.font = Some(font);
             exec.state.font_size = *size;
         }

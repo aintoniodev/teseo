@@ -269,7 +269,7 @@ pub struct ExtGStateDef {
     pub stroke_alpha: Option<f32>,
     pub blend: Option<Blend>,
     pub soft_mask: Option<SoftMaskAction>,
-    pub font: Option<(Vec<u8>, f64)>,
+    pub font: Option<(ObjRef, f64)>,
     pub ais_true: bool,
 }
 
@@ -436,14 +436,12 @@ pub fn parse_extgstate(doc: &Document, obj: &Obj) -> Result<ExtGStateDef, Error>
                 "Font de ExtGState debe tener dos elementos".into(),
             ));
         }
-        let name_obj = doc.deref(&arr[0])?;
-        let name = name_obj
-            .as_name()
-            .ok_or_else(|| Error::Invalid("Font de ExtGState sin nombre".into()))?
-            .to_vec();
+        let font_ref = arr[0].as_ref().ok_or_else(|| {
+            Error::Invalid("Font de ExtGState debe ser una referencia indirecta".into())
+        })?;
         let size_obj = doc.deref(&arr[1])?;
         let size = as_number(&size_obj, "Font de ExtGState")?;
-        out.font = Some((name, size));
+        out.font = Some((font_ref, size));
     }
     if let Some(v) = get_optional(doc, dict, b"AIS")? {
         let ais = v
