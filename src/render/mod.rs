@@ -12,10 +12,17 @@ use crate::view::View;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
     /// Modo exacto por muestras dentro de cada píxel (ADR 0005).
-    Exact { samples: u32 },
+    Exact { samples: u32, seed: u32 },
     /// Camino general rápido con aceleraciones.
     #[default]
     Fast,
+}
+
+impl Mode {
+    /// Modo exacto con la semilla por defecto.
+    pub fn exact(samples: u32) -> Self {
+        Mode::Exact { samples, seed: 0 }
+    }
 }
 
 /// Opciones del dibujante.

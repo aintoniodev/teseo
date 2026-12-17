@@ -6,10 +6,13 @@
 //! por coordenada, 8 por componente y RGB; el general da exactamente el mismo resultado.
 //! El tipo 1 usa `Domain` `[0 1 0 1]` cuando falta.
 //!
-//! `Shading::color_at` recibe coordenadas del sombreado. En el tipo 3 el parámetro de
-//! los círculos es `s` en [0,1]; la función se evalúa en `t = t0 + s (t1 - t0)` y se
-//! aplica `Extend` fuera de ese intervalo. Gana la mayor `s` válida con radio no
-//! negativo; si no hay ninguna raíz válida, devuelve `None` (el llamador usará el fondo).
+//! `Shading::color_at` recibe, en el tipo 1, coordenadas del DOMINIO: no aplica
+//! `Matrix` (el dibujante lleva la serie con la inversa de `Matrix` antes de
+//! llamarla). En el tipo 3 recibe coordenadas del espacio del sombreado y el
+//! parámetro de los círculos es `s` en [0,1]; la función se evalúa en
+//! `t = t0 + s (t1 - t0)` y se aplica `Extend` fuera de ese intervalo. Gana la
+//! mayor `s` válida con radio no negativo; si no hay ninguna raíz válida,
+//! devuelve `None` (el llamador usará el fondo).
 
 use crate::document::Document;
 use crate::error::Error;
@@ -147,9 +150,12 @@ impl Shading {
         })
     }
 
-    /// Color en un punto en coordenadas del sombreado, para los tipos 1 y 3.
+    /// Color en un punto para los tipos 1 y 3, o `None` si no se pinta.
     ///
-    /// Fuera del dominio o de la extensión devuelve `None`.
+    /// En el tipo 1 el punto está en coordenadas del dominio y se evalúa contra
+    /// `Domain`; `Matrix` no se aplica aquí. En el tipo 3 el punto está en
+    /// coordenadas del espacio del sombreado. Fuera del dominio o de la
+    /// extensión devuelve `None`.
     pub fn color_at(&self, p: Point) -> Option<[f32; 3]> {
         match &self.kind {
             ShadingKind::FunctionBased {
@@ -460,12 +466,23 @@ impl ColorSpace {
 
 fn required(doc: &Document, dict: &Dict, key: &[u8], what: &'static str) -> Result<Obj, Error> {
     let v = dict.get(key).ok_or(Error::Missing(what))?;
-    doc.deref(v)
+    let obj = doc.deref(v)?;
+    if matches!(obj, Obj::Null) {
+        return Err(Error::Missing(what));
+    }
+    Ok(obj)
 }
 
 fn optional(doc: &Document, dict: &Dict, key: &[u8]) -> Result<Option<Obj>, Error> {
     match dict.get(key) {
-        Some(v) => Ok(Some(doc.deref(v)?)),
+        Some(v) => {
+            let obj = doc.deref(v)?;
+            if matches!(obj, Obj::Null) {
+                Ok(None)
+            } else {
+                Ok(Some(obj))
+            }
+        }
         None => Ok(None),
     }
 }
