@@ -19,10 +19,12 @@ mod glyphs;
 mod image;
 mod mask;
 mod mesh;
-pub use mesh::{MeshTimings, render_timed};
+pub use mesh::{MeshTimings, render_timed as render_mesh_timed};
 mod plan;
+mod rect_stroke;
 mod shade;
 mod tiling;
+mod tiny;
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +34,59 @@ use crate::image::Image;
 use crate::render::Options;
 use crate::scene::Scene;
 use crate::view::View;
+use std::time::{Duration, Instant};
+
+/// Tiempos de las dos etapas del camino rápido.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PhaseTimes {
+    pub prepare: Duration,
+    pub draw: Duration,
+}
+
+/// Lo mismo que `render`, devolviendo además el tiempo de cada etapa.
+pub fn render_timed(
+    scene: &Scene,
+    view: &View,
+    _options: &Options,
+) -> Result<(Image, PhaseTimes), Error> {
+    scene.validate()?;
+    if view.width == 0 || view.height == 0 {
+        return Ok((
+            Image::new(view.width, view.height, Vec::new())?,
+            PhaseTimes::default(),
+        ));
+    }
+    if view.page_to_pixel.invert().is_none() {
+        let total = (view.width as usize) * (view.height as usize) * 3;
+        return Ok((
+            Image::new(view.width, view.height, vec![255u8; total])?,
+            PhaseTimes::default(),
+        ));
+    }
+    if let Some(hatch) = hatch::recognize(scene, view) {
+        let start = Instant::now();
+        let image = hatch.render();
+        return Ok((
+            image,
+            PhaseTimes {
+                prepare: Duration::ZERO,
+                draw: start.elapsed(),
+            },
+        ));
+    }
+    let start = Instant::now();
+    let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
+    let prepare = start.elapsed();
+    let start = Instant::now();
+    let image = band::render_bands(scene, &plan, view, None)?;
+    Ok((
+        image,
+        PhaseTimes {
+            prepare,
+            draw: start.elapsed(),
+        },
+    ))
+}
 
 /// Dibuja la escena por el camino general rápido.
 pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, Error> {

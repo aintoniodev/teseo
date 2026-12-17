@@ -5,6 +5,7 @@ use super::clip::{CLIP_EMPTY, CLIP_NONE};
 use super::flatten::Region;
 use super::plan::Context;
 use super::plan::{Plan, Step, intersect_bounds, op_state};
+use super::tiny::invertible;
 use crate::geom::Rect;
 use crate::pool;
 use crate::scene::{Op, Paint, Scene};
@@ -74,7 +75,7 @@ fn op_box(
     match *op {
         Op::Fill { path, to_node, .. } => {
             let to_mat = scene.matrices[to_node.index()];
-            if to_mat.invert().is_none() {
+            if !invertible(&to_mat) {
                 return empty();
             }
             let Some(data) = scene.paths.get(path) else {
@@ -93,7 +94,7 @@ fn op_box(
             ..
         } => {
             let to_mat = scene.matrices[to_node.index()];
-            if to_mat.invert().is_none() {
+            if !invertible(&to_mat) {
                 return empty();
             }
             let Some(data) = scene.paths.get(path) else {
@@ -119,7 +120,7 @@ fn op_box(
             shading, to_node, ..
         } => {
             let to_mat = scene.matrices[to_node.index()];
-            if to_mat.invert().is_none() {
+            if !invertible(&to_mat) {
                 return empty();
             }
             let Some(shade) = scene.shadings.get(shading.index()) else {
@@ -141,7 +142,7 @@ fn op_box(
         }
         Op::Image { image, to_node, .. } => {
             let to_mat = scene.matrices[to_node.index()];
-            if to_mat.invert().is_none() {
+            if !invertible(&to_mat) {
                 return empty();
             }
             let Some(img) = scene.images.get(image.index()) else {
@@ -161,29 +162,39 @@ fn op_box(
             if glyph_run.glyphs.start >= glyph_run.glyphs.end {
                 return empty();
             }
-            if glyph_run.to_node.invert().is_none() {
+            if !invertible(&glyph_run.to_node) {
                 return empty();
             }
             let r = glyph_run.to_node.then(ctx.node_to_device);
-            let mut union: Option<Rect> = None;
+            let dense = plan.glyph_bbox.dense();
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            let mut any = false;
             for gi in glyph_run.glyphs.start..glyph_run.glyphs.end {
                 let Some(item) = scene.glyphs.get(gi as usize) else {
                     continue;
                 };
-                let Some(bbox) = plan.glyph_bbox.get(item.glyph) else {
+                let bbox = match dense {
+                    Some(d) if (item.glyph.0 as usize) < d.len() => d[item.glyph.0 as usize],
+                    _ => plan.glyph_bbox.get(item.glyph),
+                };
+                let Some(bbox) = bbox else {
                     continue;
                 };
+                any = true;
                 let x = f64::from(item.x);
-                let shifted = Rect::new(bbox.x0() + x, bbox.y0(), bbox.x1() + x, bbox.y1());
-                let t = shifted.transform_bbox(&r);
-                union = Some(match union {
-                    Some(current) => current.union(&t),
-                    None => t,
-                });
+                min_x = min_x.min(x + bbox.x0());
+                max_x = max_x.max(x + bbox.x1());
+                min_y = min_y.min(bbox.y0());
+                max_y = max_y.max(bbox.y1());
             }
-            let Some(rect) = union else {
+            if !any {
                 return empty();
-            };
+            }
+            let union = Rect::new(min_x, min_y, max_x, max_y);
+            let rect = union.transform_bbox(&r);
             finalize(rect, ctx, clip, width, height)
         }
         Op::Child { .. } => empty(),
@@ -191,6 +202,14 @@ fn op_box(
 }
 
 fn step_box(plan: &Plan, scene: &Scene, view: &View, index: usize) -> Region {
+    if plan.stroke_fast.contains_key(&(index as u32)) {
+        return Region {
+            x0: 0,
+            y0: 0,
+            x1: view.width as i32,
+            y1: view.height as i32,
+        };
+    }
     let Step::Draw { op, ctx, clip } = plan.steps[index] else {
         return empty();
     };
