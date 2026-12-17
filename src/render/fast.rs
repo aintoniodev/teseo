@@ -6,6 +6,7 @@
 pub mod coverage;
 pub mod flatten;
 pub mod hatch;
+pub mod nest;
 pub mod stroke;
 
 mod band;
@@ -42,6 +43,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     }
     if let Some(hatch) = hatch::recognize(scene, view) {
         return Ok(hatch.render());
+    }
+    if let Some(nest) = nest::recognize(scene, view) {
+        return Ok(nest.render());
     }
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
     band::render_bands(scene, &plan, view)
