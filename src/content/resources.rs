@@ -174,6 +174,7 @@ pub enum PaintType {
 }
 
 pub struct PatternHeader {
+    pub object: ObjRef,
     pub stream: Arc<Stream>,
     pub stream_bbox: Rect,
     pub x_step: f64,
@@ -188,8 +189,8 @@ pub enum ParsedPattern {
     Shading { shading: Obj, matrix: Matrix },
 }
 
-pub fn parse_pattern_header(doc: &Document, reference: ObjRef) -> Result<ParsedPattern, Error> {
-    let resolved = doc.resolve(reference)?;
+pub fn parse_pattern_header(doc: &Document, raw: &Obj) -> Result<ParsedPattern, Error> {
+    let resolved = doc.deref(raw)?;
     let dict = resolved
         .as_dict()
         .ok_or_else(|| Error::Invalid("patrón sin diccionario".into()))?;
@@ -197,6 +198,9 @@ pub fn parse_pattern_header(doc: &Document, reference: ObjRef) -> Result<ParsedP
     let pattern_type = as_integer(&pattern_type, "PatternType")?;
     match pattern_type {
         1 => {
+            let reference = raw.as_ref().ok_or_else(|| {
+                Error::Invalid("patrón de mosaico sin referencia indirecta".into())
+            })?;
             let stream = resolved
                 .as_stream()
                 .cloned()
@@ -222,6 +226,7 @@ pub fn parse_pattern_header(doc: &Document, reference: ObjRef) -> Result<ParsedP
             let matrix = parse_optional_matrix(doc, dict, b"Matrix")?;
             let resources = parse_own_resources(doc, dict, reference)?;
             Ok(ParsedPattern::Tiling(PatternHeader {
+                object: reference,
                 stream,
                 stream_bbox: bbox,
                 x_step,

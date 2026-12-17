@@ -714,6 +714,47 @@ fn inherited_mask_transforms_into_non_group_form_coordinates() {
 }
 
 #[test]
+fn direct_shading_pattern_is_read_and_cached() {
+    let resources = "<< /Pattern << /P << /Type /Pattern /PatternType 2 /Matrix [2 0 0 1 1 0] /Shading 5 0 R >> >> >>";
+    let shading = "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Function 6 0 R >>";
+    let func = stream_body(
+        "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]",
+        "{ pop pop 1 0 0 }",
+    );
+    let s = scene(
+        "/Pattern cs /P scn 0 0 10 10 re f /Pattern cs /P scn 10 0 0 10 0 0 cm 0 0 5 5 re f",
+        resources,
+        &[shading, &func],
+    )
+    .unwrap();
+    let ops = &s.nodes[0].ops;
+    assert_eq!(ops.len(), 2);
+    let Op::Shade {
+        shading: sh0,
+        to_node,
+        state,
+    } = &ops[0]
+    else {
+        panic!()
+    };
+    assert!((to_node.a - 2.0).abs() < 1e-9);
+    assert!((to_node.e - 1.0).abs() < 1e-9);
+    assert!(s.states[state.index()].clip.is_some());
+    let Op::Shade { shading: sh1, .. } = &ops[1] else {
+        panic!()
+    };
+    assert_eq!(sh0, sh1);
+    assert_eq!(s.shadings.len(), 1);
+
+    // Un patrón de mosaico directo no es un flujo indirecto.
+    let direct_tiling = "<< /Pattern << /P << /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 2 /BBox [0 0 10 10] /XStep 10 /YStep 10 >> >> >>";
+    assert!(matches!(
+        scene("/Pattern cs /P scn 0 0 1 1 re f", direct_tiling, &[]),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
 fn pattern_to_node_uses_pattern_matrix_not_ctm() {
     let pattern = stream_body(
         "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 2 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Matrix [2 0 0 1 3 4] /Resources << >>",

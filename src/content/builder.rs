@@ -159,7 +159,6 @@ pub struct Builder<'d> {
     fonts: Vec<FontDef>,
     font_refs: HashMap<ObjRef, FontDefId>,
     patterns: Vec<PatternInfo>,
-    pattern_cache: HashMap<(ObjRef, Option<ResourceScopeId>), PatternDefId>,
     shading_refs: HashMap<ObjRef, ShadingId>,
     image_refs: HashMap<ObjRef, ImageId>,
 }
@@ -179,7 +178,6 @@ impl<'d> Builder<'d> {
             fonts: Vec::new(),
             font_refs: HashMap::new(),
             patterns: Vec::new(),
-            pattern_cache: HashMap::new(),
             shading_refs: HashMap::new(),
             image_refs: HashMap::new(),
         }
@@ -499,54 +497,39 @@ impl<'d> Builder<'d> {
                 String::from_utf8_lossy(name)
             ))
         })?;
-        let reference = raw
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("patrón no es referencia indirecta".into()))?;
-        let parsed = parse_pattern_header(self.doc, reference)?;
+        let parsed = parse_pattern_header(self.doc, raw)?;
         let id = match parsed {
             ParsedPattern::Tiling(header) => {
-                let (effective_scope, cache_scope) = match &header.resources {
+                let effective_scope = match &header.resources {
                     FormResources::Own { scope: own, dict } => {
                         self.ensure_scope(*own, dict.clone());
-                        (*own, None)
+                        *own
                     }
-                    FormResources::Inherit => (scope, Some(scope)),
+                    FormResources::Inherit => scope,
                 };
-                let key = (reference, cache_scope);
-                if let Some(&id) = self.pattern_cache.get(&key) {
-                    id
-                } else {
-                    let id = PatternDefId(self.patterns.len() as u32);
-                    self.patterns.push(PatternInfo::Tiling {
-                        object: reference,
-                        stream: header.stream,
-                        bbox: header.stream_bbox,
-                        x_step: header.x_step,
-                        y_step: header.y_step,
-                        matrix: header.matrix,
-                        paint_type: header.paint_type,
-                        effective_scope,
-                    });
-                    self.pattern_cache.insert(key, id);
-                    id
-                }
+                let id = PatternDefId(self.patterns.len() as u32);
+                self.patterns.push(PatternInfo::Tiling {
+                    object: header.object,
+                    stream: header.stream,
+                    bbox: header.stream_bbox,
+                    x_step: header.x_step,
+                    y_step: header.y_step,
+                    matrix: header.matrix,
+                    paint_type: header.paint_type,
+                    effective_scope,
+                });
+                id
             }
             ParsedPattern::Shading { shading, matrix } => {
-                let key = (reference, None);
-                if let Some(&id) = self.pattern_cache.get(&key) {
-                    id
-                } else {
-                    let shading = self.get_shading_from_obj(&shading)?;
-                    if self.scene.shadings[shading.index()].background.is_some() {
-                        return Err(Error::Unsupported(
-                            "patrón de sombreado con /Background".into(),
-                        ));
-                    }
-                    let id = PatternDefId(self.patterns.len() as u32);
-                    self.patterns.push(PatternInfo::Shading { shading, matrix });
-                    self.pattern_cache.insert(key, id);
-                    id
+                let shading = self.get_shading_from_obj(&shading)?;
+                if self.scene.shadings[shading.index()].background.is_some() {
+                    return Err(Error::Unsupported(
+                        "patrón de sombreado con /Background".into(),
+                    ));
                 }
+                let id = PatternDefId(self.patterns.len() as u32);
+                self.patterns.push(PatternInfo::Shading { shading, matrix });
+                id
             }
         };
         if let Some(table) = self.resource_tables.get_mut(&scope) {
