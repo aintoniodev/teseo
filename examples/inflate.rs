@@ -1,27 +1,31 @@
 //! Lee un flujo zlib de un archivo y escribe la salida.
 //!
-//! Uso: `inflate [--stream] <entrada.zlib> [salida]`
-//! Sin `--stream` usa `inflate`; con `--stream` usa `Decoder` por trozos y
-//! escribe sin cargar la salida entera en memoria.
+//! Uso: `inflate [--stream | --parallel] <entrada.zlib> [salida]`
+//! Sin opciones usa `inflate`; con `--stream` usa `Decoder` por trozos y
+//! escribe sin cargar la salida entera en memoria; con `--parallel` usa
+//! `inflate_parallel`.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use teseo::flate::{Decoder, inflate};
+use teseo::flate::{Decoder, inflate, inflate_parallel};
 use teseo::sys::{Advice, Mmap};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stream = false;
+    let mut parallel = false;
     let mut paths = Vec::new();
     for arg in std::env::args().skip(1) {
         if arg == "--stream" {
             stream = true;
+        } else if arg == "--parallel" {
+            parallel = true;
         } else {
             paths.push(arg);
         }
     }
-    if paths.is_empty() || paths.len() > 2 {
-        eprintln!("uso: inflate [--stream] <entrada.zlib> [salida]");
+    if paths.is_empty() || paths.len() > 2 || (stream && parallel) {
+        eprintln!("uso: inflate [--stream | --parallel] <entrada.zlib> [salida]");
         std::process::exit(2);
     }
 
@@ -49,6 +53,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             out.write_all(&buf[..n])?;
         }
+    } else if parallel {
+        let decoded = inflate_parallel(data, None)?;
+        out.write_all(&decoded)?;
     } else {
         let decoded = inflate(data, None)?;
         out.write_all(&decoded)?;

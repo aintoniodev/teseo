@@ -1,0 +1,101 @@
+//! Funciones de tipo 4 preparadas para evaluar muchos puntos.
+//!
+//! `Function::batch` compila el programa una vez y `BatchFunction::eval_points`
+//! lo ejecuta en bloques de carriles. El resultado coincide bit a bit con
+//! `Function::eval`; los puntos con operaciones dudosas (no finitas, errores,
+//! desbordamiento de entero o tipos que dependen de los datos) se recalculan
+//! con `Function::eval`.
+
+mod compile;
+mod eval;
+mod kernels;
+#[cfg(test)]
+mod tests;
+
+use crate::function::Function;
+
+use compile::Compiled;
+use eval::scalar_point;
+
+/// Función preparada para evaluar muchos puntos. Da lo mismo que
+/// `Function::eval`, bit a bit.
+pub struct BatchFunction {
+    function: Function,
+    compiled: Option<Compiled>,
+}
+
+impl Function {
+    /// Prepara esta función para evaluar muchos puntos por lotes.
+    pub fn batch(&self) -> BatchFunction {
+        BatchFunction {
+            function: self.clone(),
+            compiled: compile::compile(self, compile::Options::default()).ok(),
+        }
+    }
+}
+
+#[cfg(test)]
+fn batch_with(function: &Function, options: compile::Options) -> BatchFunction {
+    BatchFunction {
+        function: function.clone(),
+        compiled: compile::compile(function, options).ok(),
+    }
+}
+
+impl BatchFunction {
+    /// Número de entradas de la función.
+    pub(crate) fn input_count(&self) -> usize {
+        self.function.inputs()
+    }
+
+    /// Evalúa la función en cada punto; `None` en los puntos donde `eval`
+    /// daría error.
+    ///
+    /// El resultado es el de las tres primeras salidas (el resto no se
+    /// devuelve), convertidas a `f32` como hace `Shading::color_at`.
+    pub fn eval_points(&self, inputs: &[&[f64]], out: &mut [Option<[f32; 3]>]) {
+        assert_eq!(
+            inputs.len(),
+            out.len(),
+            "eval_points necesita un resultado por punto"
+        );
+        let stride = self.input_count();
+        let n = inputs.len();
+        let mut flat = vec![0.0f64; n * stride];
+        for (i, input) in inputs.iter().enumerate() {
+            if input.len() < stride {
+                // `eval` devolvería error por tamaño; NaN fuerza el mismo None
+                // también en los caminos escalares de respaldo.
+                for j in 0..stride {
+                    flat[i * stride + j] = f64::NAN;
+                }
+            } else {
+                flat[i * stride..(i + 1) * stride].copy_from_slice(&input[..stride]);
+            }
+        }
+        self.eval_flat_inner(&flat, out);
+    }
+
+    /// Evalúa una lista plana de coordenadas (stride = entradas de la función).
+    pub(crate) fn eval_flat(&self, flat: &[f64], out: &mut [Option<[f32; 3]>]) {
+        let stride = self.input_count();
+        assert!(
+            flat.len() >= out.len() * stride,
+            "faltan coordenadas para los puntos"
+        );
+        self.eval_flat_inner(&flat[..out.len() * stride], out);
+    }
+
+    fn eval_flat_inner(&self, flat: &[f64], out: &mut [Option<[f32; 3]>]) {
+        if let Some(compiled) = &self.compiled {
+            eval::eval_compiled(compiled, &self.function, flat, out);
+            return;
+        }
+        let stride = self.input_count();
+        let mut scratch = vec![0.0f64; self.function.outputs()];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let inp = &flat[i * stride..(i + 1) * stride];
+            *slot = scalar_point(&self.function, inp, &mut scratch);
+        }
+    }
+}
