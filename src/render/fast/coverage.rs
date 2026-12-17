@@ -1,9 +1,9 @@
 //! Cobertura exacta por píxel del camino rápido.
 //!
-//! El relleno acumula el área real de la figura dentro de cada píxel. Los
-//! píxeles sencillos usan el área con signo; los que tienen aristas que se
-//! solapan en altura o vueltas fuera de `{0, ±1}` se resuelven por franjas
-//! horizontales con la regla de relleno aplicada de izquierda a derecha.
+//! El relleno acumula el área real de la figura dentro de cada píxel. Las
+//! filas con pocos bordes se resuelven por franjas exactas con los cortes de
+//! cada arista; las filas densas parten la fila en franjas horizontales y
+//! acumulan el área con signo de los bordes que delimitan cada intervalo.
 
 use super::flatten::clip_line_raw;
 pub use super::flatten::{Line, Region};
@@ -184,6 +184,7 @@ impl Coverage {
             alpha: offset,
         });
     }
+
     #[inline]
     fn push_dense_row(&mut self, y: u32, x_start: u32, cells: &[f64]) {
         let n = cells.len();
@@ -266,47 +267,6 @@ impl<'a> Iterator for Rows<'a> {
             y,
             spans: &self.spans[start..self.pos],
         })
-    }
-}
-
-fn radix_sort_u64(data: &mut [u64], tmp: &mut [u64]) {
-    const BUCKETS: usize = 2048;
-    const MASK: u64 = (BUCKETS - 1) as u64;
-    let mut counts = [0u32; BUCKETS];
-    for pass in 0..6 {
-        let shift = pass * 11;
-        counts.fill(0);
-        if pass % 2 == 0 {
-            for &v in data.iter() {
-                counts[((v >> shift) & MASK) as usize] += 1;
-            }
-            let mut sum = 0u32;
-            for c in &mut counts {
-                let k = *c;
-                *c = sum;
-                sum += k;
-            }
-            for &v in data.iter() {
-                let b = ((v >> shift) & MASK) as usize;
-                tmp[counts[b] as usize] = v;
-                counts[b] += 1;
-            }
-        } else {
-            for &v in tmp.iter() {
-                counts[((v >> shift) & MASK) as usize] += 1;
-            }
-            let mut sum = 0u32;
-            for c in &mut counts {
-                let k = *c;
-                *c = sum;
-                sum += k;
-            }
-            for &v in tmp.iter() {
-                let b = ((v >> shift) & MASK) as usize;
-                data[counts[b] as usize] = v;
-                counts[b] += 1;
-            }
-        }
     }
 }
 
@@ -531,12 +491,10 @@ fn fill_rect(x0: f64, y0: f64, x1: f64, y1: f64, width: u32, height: u32, out: &
 
 #[derive(Debug, Clone, Copy)]
 struct Edge {
-    /// Extremo con `y` menor.
     y0: f64,
     y1: f64,
     x0: f64,
     slope: f64,
-    /// +1 si va hacia `y` creciente, -1 si va hacia `y` decreciente.
     dir: i32,
     row0: u32,
     row1: u32,
@@ -555,13 +513,9 @@ struct RowEdge {
     yb: f64,
     xa: f64,
     slope: f64,
-    height: f64,
     xmin: f64,
     xmax: f64,
     dir: i32,
-    c_min: i64,
-    c_max: i64,
-    full_start: i64,
 }
 
 impl RowEdge {
@@ -572,278 +526,11 @@ impl RowEdge {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct PixelSeg {
-    sy0: f64,
-    sy1: f64,
-    x0: f64,
-    x1: f64,
-    dir: i32,
-}
-
-#[derive(Debug, Clone, Copy)]
 struct StripLine {
     x_mid: f64,
     x0: f64,
     x1: f64,
     dir: i32,
-}
-
-#[derive(Default)]
-struct WindingTree {
-    breaks: Vec<f64>,
-    min: Vec<i32>,
-    max: Vec<i32>,
-    add: Vec<i32>,
-    values: Vec<i32>,
-    nseg: usize,
-    fast: bool,
-}
-
-impl WindingTree {
-    fn prepare(&mut self) {
-        self.breaks.sort_by(|a, b| a.total_cmp(b));
-        self.breaks.dedup();
-        if self.breaks.len() < 2 {
-            self.breaks.clear();
-            self.breaks.push(0.0);
-            self.breaks.push(1.0);
-        }
-        self.nseg = self.breaks.len() - 1;
-        self.fast = self.nseg <= 24;
-        if self.fast {
-            self.values.clear();
-            self.values.resize(self.nseg, 0);
-            self.min.clear();
-            self.max.clear();
-            self.add.clear();
-        } else {
-            let size = 4 * self.nseg + 4;
-            self.min.clear();
-            self.min.resize(size, 0);
-            self.max.clear();
-            self.max.resize(size, 0);
-            self.add.clear();
-            self.add.resize(size, 0);
-            self.values.clear();
-        }
-    }
-
-    fn add_range(&mut self, ql: usize, qr: usize, value: i32) {
-        if ql < qr && self.nseg > 0 {
-            if self.fast {
-                for slot in &mut self.values[ql..qr.min(self.nseg)] {
-                    *slot += value;
-                }
-            } else {
-                let n = self.nseg;
-                self.add_range_rec(1, 0, n, ql, qr, value);
-            }
-        }
-    }
-
-    fn add_range_rec(
-        &mut self,
-        node: usize,
-        left: usize,
-        right: usize,
-        ql: usize,
-        qr: usize,
-        value: i32,
-    ) {
-        if ql <= left && right <= qr {
-            self.add[node] += value;
-            self.min[node] += value;
-            self.max[node] += value;
-            return;
-        }
-        let mid = (left + right) >> 1;
-        if ql < mid {
-            self.add_range_rec(node << 1, left, mid, ql, qr, value);
-        }
-        if qr > mid {
-            self.add_range_rec(node << 1 | 1, mid, right, ql, qr, value);
-        }
-        let lazy = self.add[node];
-        self.min[node] = lazy + self.min[node << 1].min(self.min[node << 1 | 1]);
-        self.max[node] = lazy + self.max[node << 1].max(self.max[node << 1 | 1]);
-    }
-
-    fn query_range(&self, ql: usize, qr: usize) -> (i32, i32) {
-        if ql >= qr || self.nseg == 0 {
-            return (0, 0);
-        }
-        if self.fast {
-            let qr = qr.min(self.nseg);
-            if ql >= qr {
-                return (0, 0);
-            }
-            let mut lo = i32::MAX;
-            let mut hi = i32::MIN;
-            for &v in &self.values[ql..qr] {
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-            return (lo, hi);
-        }
-        let n = self.nseg;
-        self.query_rec(1, 0, n, ql, qr, 0)
-    }
-
-    fn query_rec(
-        &self,
-        node: usize,
-        left: usize,
-        right: usize,
-        ql: usize,
-        qr: usize,
-        acc: i32,
-    ) -> (i32, i32) {
-        if ql <= left && right <= qr {
-            return (self.min[node] + acc, self.max[node] + acc);
-        }
-        let mid = (left + right) >> 1;
-        let next_acc = acc + self.add[node];
-        let mut lo = i32::MAX;
-        let mut hi = i32::MIN;
-        if ql < mid {
-            let (a, b) = self.query_rec(node << 1, left, mid, ql, qr, next_acc);
-            lo = lo.min(a);
-            hi = hi.max(b);
-        }
-        if qr > mid {
-            let (a, b) = self.query_rec(node << 1 | 1, mid, right, ql, qr, next_acc);
-            lo = lo.min(a);
-            hi = hi.max(b);
-        }
-        (lo, hi)
-    }
-
-    fn collect_changes(&self, out: &mut Vec<f64>) {
-        if self.nseg > 1 {
-            let n = self.nseg;
-            self.collect_changes_rec(1, 0, n, 0, out);
-        }
-    }
-
-    fn collect_changes_rec(
-        &self,
-        node: usize,
-        left: usize,
-        right: usize,
-        acc: i32,
-        out: &mut Vec<f64>,
-    ) -> (i32, i32) {
-        let lo = self.min[node] + acc;
-        let hi = self.max[node] + acc;
-        if lo == hi || right - left == 1 {
-            return (lo, hi);
-        }
-        let mid = (left + right) >> 1;
-        let next = acc + self.add[node];
-        let (first_left, last_left) = self.collect_changes_rec(node << 1, left, mid, next, out);
-        let (first_right, last_right) =
-            self.collect_changes_rec(node << 1 | 1, mid, right, next, out);
-        if last_left != first_right {
-            out.push(self.breaks[mid]);
-        }
-        (first_left, last_right)
-    }
-
-    fn y_range_indices(&self, y0: f64, y1: f64) -> (usize, usize) {
-        if self.nseg == 0 || y1 <= y0 {
-            return (0, 0);
-        }
-        let ql = self
-            .breaks
-            .partition_point(|&b| b <= y0)
-            .saturating_sub(1)
-            .min(self.nseg);
-        let qr = self.breaks.partition_point(|&b| b < y1).min(self.nseg);
-        (ql, qr)
-    }
-
-    fn range_min_max(&self, y0: f64, y1: f64) -> (i32, i32) {
-        let (ql, qr) = self.y_range_indices(y0, y1);
-        self.query_range(ql, qr)
-    }
-
-    fn point_value(&self, y: f64) -> i32 {
-        if self.nseg == 0 {
-            return 0;
-        }
-        let idx = self
-            .breaks
-            .partition_point(|&b| b <= y)
-            .saturating_sub(1)
-            .min(self.nseg - 1);
-        if self.fast {
-            return self.values[idx];
-        }
-        let n = self.nseg;
-        let mut node = 1usize;
-        let mut left = 0usize;
-        let mut right = n;
-        let mut acc = 0i32;
-        loop {
-            if right - left == 1 {
-                return acc + self.add[node];
-            }
-            acc += self.add[node];
-            let mid = (left + right) >> 1;
-            if idx < mid {
-                node <<= 1;
-                right = mid;
-            } else {
-                node = node << 1 | 1;
-                left = mid;
-            }
-        }
-    }
-
-    fn measure(&self, rule: FillRule) -> f64 {
-        if self.nseg == 0 {
-            return 0.0;
-        }
-        if self.fast {
-            let mut total = 0.0;
-            for i in 0..self.nseg {
-                if rule_inside(rule, self.values[i]) {
-                    total += self.breaks[i + 1] - self.breaks[i];
-                }
-            }
-            return total;
-        }
-        let n = self.nseg;
-        self.measure_rec(rule, 1, 0, n, 0)
-    }
-
-    fn measure_rec(&self, rule: FillRule, node: usize, left: usize, right: usize, acc: i32) -> f64 {
-        let lo = self.min[node] + acc;
-        let hi = self.max[node] + acc;
-        let len = self.breaks[right] - self.breaks[left];
-        match rule {
-            FillRule::NonZero => {
-                if lo > 0 || hi < 0 {
-                    return len;
-                }
-                if lo == 0 && hi == 0 {
-                    return 0.0;
-                }
-            }
-            FillRule::EvenOdd => {
-                if lo == hi {
-                    return if lo & 1 != 0 { len } else { 0.0 };
-                }
-            }
-        }
-        if right - left == 1 {
-            return if rule_inside(rule, lo) { len } else { 0.0 };
-        }
-        let mid = (left + right) >> 1;
-        let next_acc = acc + self.add[node];
-        self.measure_rec(rule, node << 1, left, mid, next_acc)
-            + self.measure_rec(rule, node << 1 | 1, mid, right, next_acc)
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -853,32 +540,132 @@ struct SmallEvent {
     point: f64,
 }
 
+/// Arista activa de una fila, guardada en coordenadas de la fila.
+#[derive(Debug, Clone, Copy)]
+struct ActiveEdge {
+    x_row: f64,
+    slope: f64,
+    ya: f64,
+    yb_rem: f64,
+    dir: i32,
+    id: u32,
+}
+
+impl ActiveEdge {
+    #[inline]
+    fn yb(&self) -> f64 {
+        self.yb_rem.min(1.0)
+    }
+
+    #[inline]
+    fn dir(&self) -> i32 {
+        self.dir
+    }
+
+    #[inline]
+    fn x(&self, y: f64) -> f64 {
+        self.x_row + y * self.slope
+    }
+}
+
+/// Segmento ya ordenado por su posición media, con las x en los extremos de
+/// la franja. La clave de orden ocupa los 27 bits bajos y el bit alto guarda
+/// la dirección.
+#[derive(Debug, Clone, Copy, Default)]
+struct DenseLine {
+    x0: f32,
+    x1: f32,
+    key_dir: u32,
+}
+
+const DIR_BIT: u32 = 1 << 31;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DenseInput {
+    x: f32,
+    slope: f32,
+    ya: f32,
+    yb: f32,
+    dir: i32,
+}
+
+impl DenseLine {
+    #[inline]
+    fn new(x0: f64, x1: f64, dir: i32, scale: f64, _width: f64) -> Self {
+        let mid = 0.5 * (x0 + x1);
+        let key = ((mid * scale) as u32) & !DIR_BIT;
+        Self {
+            x0: x0 as f32,
+            x1: x1 as f32,
+            key_dir: key | if dir > 0 { DIR_BIT } else { 0 },
+        }
+    }
+
+    #[inline]
+    fn new_f32(x0: f32, x1: f32, dir: i32, scale: f32) -> Self {
+        let mid = 0.5 * (x0 + x1);
+        let key = ((mid * scale) as u32) & !DIR_BIT;
+        Self {
+            x0,
+            x1,
+            key_dir: key | if dir > 0 { DIR_BIT } else { 0 },
+        }
+    }
+
+    #[inline]
+    fn dir(&self) -> i32 {
+        if self.key_dir & DIR_BIT != 0 { 1 } else { -1 }
+    }
+}
+
+/// Presupuesto de pares arista-franja para cortar por todos los extremos.
+const MODERATE_INCIDENCES: usize = 8192;
+const CUT_MAX_ACTIVE: usize = 4096;
+const CUT_MAX_BREAKS: usize = 1024;
+const CUT_BUDGET: usize = 600_000;
+const FALLBACK_STRIPS: usize = 16;
+const FINE_FALLBACK_STRIPS: usize = 128;
+const TINY_FALLBACK_STRIPS: usize = 128;
+const TINY_EDGE_SPAN: f64 = 1.0 / 32.0;
+const TINY_ACTIVE_MIN: usize = 64;
+const RADIX_BITS: u32 = 12;
+const RADIX_BUCKETS: usize = 1 << RADIX_BITS;
+const RADIX_PASSES: u32 = 2;
+const KEY_SCALE: f64 = ((1u64 << (RADIX_BITS * RADIX_PASSES)) - 1) as f64;
+
 #[derive(Default)]
 struct Work {
     edges: Vec<Edge>,
+    active: Vec<ActiveEdge>,
+    pos: Vec<u32>,
+    start_counts: Vec<u32>,
+    end_counts: Vec<u32>,
+    start_offsets: Vec<u32>,
+    end_offsets: Vec<u32>,
+    start_cursor: Vec<u32>,
+    end_cursor: Vec<u32>,
+    start_order: Vec<u32>,
+    end_order: Vec<u32>,
     row_diff: Vec<i32>,
     row_offsets: Vec<u32>,
     row_cursor: Vec<u32>,
     row_entries: Vec<u32>,
-    active_rows: Vec<u32>,
     row_edges: Vec<RowEdge>,
-    row_inc: Vec<u64>,
-    row_full: Vec<u64>,
-    col_edges: Vec<u32>,
-    tree: WindingTree,
-    crit: Vec<f64>,
-    pixel_segs: Vec<PixelSeg>,
-    strip_lines: Vec<StripLine>,
+    dense_active: Vec<ActiveEdge>,
     fast_lines: Vec<StripLine>,
-    changes: Vec<f64>,
     slab_breaks: Vec<f64>,
     small_events: Vec<SmallEvent>,
     cells: Vec<f64>,
     slab_stack: Vec<(f64, f64, u8)>,
-    break_bits: Vec<u64>,
-    sort_tmp: Vec<u64>,
     start_masks: Vec<u64>,
     end_masks: Vec<u64>,
+    diff_a: Vec<f64>,
+    diff_b: Vec<f64>,
+    dense_lines: Vec<DenseLine>,
+    dense_tmp: Vec<DenseLine>,
+    dense_edges: Vec<u32>,
+    dense_inputs: Vec<DenseInput>,
+    buckets: Vec<Vec<DenseLine>>,
 }
 
 impl Work {
@@ -924,7 +711,6 @@ impl Work {
             min_row = min_row.min(edge.row0);
             max_row = max_row.max(edge.row1);
         }
-        let _ = height;
         if self.edges.len() <= 12 {
             for row in min_row..=max_row {
                 let row_f = row as f64;
@@ -933,28 +719,7 @@ impl Work {
                     if row < edge.row0 || row > edge.row1 {
                         continue;
                     }
-                    let ya = (edge.y0 - row_f).max(0.0);
-                    let yb = (edge.y1 - row_f).min(1.0);
-                    if yb <= ya {
-                        continue;
-                    }
-                    let xa = edge.x_at(row_f + ya);
-                    let xb = edge.x_at(row_f + yb);
-                    let xmin = xa.min(xb);
-                    let xmax = xa.max(xb);
-                    self.row_edges.push(RowEdge {
-                        ya,
-                        yb,
-                        xa,
-                        slope: edge.slope,
-                        height: yb - ya,
-                        xmin,
-                        xmax,
-                        dir: edge.dir,
-                        c_min: xmin.floor() as i64,
-                        c_max: xmax.ceil() as i64 - 1,
-                        full_start: xmax.ceil() as i64,
-                    });
+                    push_row_edge(&mut self.row_edges, edge, row_f);
                 }
                 if !self.row_edges.is_empty() {
                     self.process_row_small(row, rule, width as i64, out);
@@ -962,6 +727,149 @@ impl Work {
             }
             return;
         }
+        let incidences: usize = self
+            .edges
+            .iter()
+            .map(|e| (e.row1 - e.row0 + 1) as usize)
+            .sum();
+        if incidences <= MODERATE_INCIDENCES {
+            self.rasterize_entries(rule, width, min_row, max_row, out);
+            return;
+        }
+        let row_count = (max_row - min_row + 1) as usize;
+        self.start_counts.clear();
+        self.start_counts.resize(row_count + 1, 0);
+        self.end_counts.clear();
+        self.end_counts.resize(row_count + 1, 0);
+        for edge in &self.edges {
+            let s = (edge.row0 - min_row) as usize;
+            let e = (edge.row1 + 1 - min_row) as usize;
+            self.start_counts[s] += 1;
+            self.end_counts[e] += 1;
+        }
+        prefix_counts(
+            &self.start_counts,
+            &mut self.start_offsets,
+            &mut self.start_cursor,
+        );
+        prefix_counts(
+            &self.end_counts,
+            &mut self.end_offsets,
+            &mut self.end_cursor,
+        );
+        let total = self.edges.len();
+        self.start_order.clear();
+        self.start_order.resize(total, 0);
+        self.end_order.clear();
+        self.end_order.resize(total, 0);
+        for (idx, edge) in self.edges.iter().enumerate() {
+            let s = (edge.row0 - min_row) as usize;
+            let slot = self.start_cursor[s] as usize;
+            self.start_order[slot] = idx as u32;
+            self.start_cursor[s] += 1;
+            let e = (edge.row1 + 1 - min_row) as usize;
+            let slot = self.end_cursor[e] as usize;
+            self.end_order[slot] = idx as u32;
+            self.end_cursor[e] += 1;
+        }
+        self.pos.clear();
+        self.pos.resize(total, u32::MAX);
+        let mut active = std::mem::take(&mut self.active);
+        active.clear();
+        for r in 0..row_count {
+            let row = min_row + r as u32;
+            let end_begin = self.end_offsets[r] as usize;
+            let end_end = self.end_offsets[r + 1] as usize;
+            for k in end_begin..end_end {
+                let idx = self.end_order[k] as usize;
+                let p = self.pos[idx];
+                if p != u32::MAX {
+                    let last = active.len() - 1;
+                    if p as usize != last {
+                        let moved = active[last];
+                        active[p as usize] = moved;
+                        self.pos[moved.id as usize] = p;
+                    }
+                    active.pop();
+                    self.pos[idx] = u32::MAX;
+                }
+            }
+            let start_begin = self.start_offsets[r] as usize;
+            let start_end = self.start_offsets[r + 1] as usize;
+            let row_f = row as f64;
+            for k in start_begin..start_end {
+                let idx = self.start_order[k] as usize;
+                let edge = &self.edges[idx];
+                let ya = (edge.y0 - row_f).clamp(0.0, 1.0);
+                let yb_rem = edge.y1 - row_f;
+                if yb_rem <= 0.0 {
+                    continue;
+                }
+                self.pos[idx] = active.len() as u32;
+                active.push(ActiveEdge {
+                    x_row: edge.x_at(row_f),
+                    slope: edge.slope,
+                    ya,
+                    yb_rem,
+                    dir: edge.dir,
+                    id: idx as u32,
+                });
+            }
+            if !active.is_empty() {
+                if active.len() <= 64 {
+                    self.row_edges.clear();
+                    for edge in &active {
+                        let ya = edge.ya;
+                        let yb = edge.yb();
+                        let xa = edge.x(ya);
+                        let xb = edge.x(yb);
+                        let xmin = xa.min(xb);
+                        let xmax = xa.max(xb);
+                        self.row_edges.push(RowEdge {
+                            ya,
+                            yb,
+                            xa,
+                            slope: edge.slope,
+                            xmin,
+                            xmax,
+                            dir: edge.dir(),
+                        });
+                    }
+                    self.process_row_small(row, rule, width as i64, out);
+                } else {
+                    self.process_row_dense(&active, row, rule, width, out);
+                }
+            }
+            self.advance_active(&mut active, r + 1 < row_count);
+        }
+        for edge in &active {
+            self.pos[edge.id as usize] = u32::MAX;
+        }
+        active.clear();
+        self.active = active;
+    }
+
+    fn advance_active(&mut self, active: &mut [ActiveEdge], more_rows: bool) {
+        if !more_rows {
+            return;
+        }
+        for edge in active.iter_mut() {
+            edge.x_row += edge.slope;
+            if edge.ya > 0.0 {
+                edge.ya = (edge.ya - 1.0).max(0.0);
+            }
+            edge.yb_rem -= 1.0;
+        }
+    }
+
+    fn rasterize_entries(
+        &mut self,
+        rule: FillRule,
+        width: usize,
+        min_row: u32,
+        max_row: u32,
+        out: &mut Coverage,
+    ) {
         let row_count = (max_row - min_row + 1) as usize;
         self.row_diff.clear();
         self.row_diff.resize(row_count + 1, 0);
@@ -973,14 +881,12 @@ impl Work {
         }
         self.row_offsets.clear();
         self.row_offsets.resize(row_count + 1, 0);
-        self.active_rows.clear();
         let mut running = 0i32;
         let mut total = 0u32;
         for r in 0..row_count {
             running += self.row_diff[r];
             self.row_offsets[r] = total;
             if running > 0 {
-                self.active_rows.push(r as u32);
                 total += running as u32;
             }
         }
@@ -998,48 +904,521 @@ impl Work {
                 self.row_cursor[pos] += 1;
             }
         }
-
-        for ai in 0..self.active_rows.len() {
-            let row_rel = self.active_rows[ai];
-            let row = min_row + row_rel;
-            let start = self.row_offsets[row_rel as usize] as usize;
-            let end = self.row_offsets[row_rel as usize + 1] as usize;
-            self.row_edges.clear();
+        for r in 0..row_count {
+            let start = self.row_offsets[r] as usize;
+            let end = self.row_offsets[r + 1] as usize;
+            if start == end {
+                continue;
+            }
+            let row = min_row + r as u32;
             let row_f = row as f64;
+            self.row_edges.clear();
             for slot in start..end {
-                let global = self.row_entries[slot] as usize;
-                let edge = self.edges[global];
-                let ya = (edge.y0 - row_f).max(0.0);
-                let yb = (edge.y1 - row_f).min(1.0);
-                if yb <= ya {
-                    continue;
-                }
-                let xa = edge.x_at(row_f + ya);
-                let xb = edge.x_at(row_f + yb);
-                let xmin = xa.min(xb);
-                let xmax = xa.max(xb);
-                let c_min = xmin.floor() as i64;
-                let c_max = xmax.ceil() as i64 - 1;
-                let full_start = xmax.ceil() as i64;
-                self.row_edges.push(RowEdge {
-                    ya,
-                    yb,
-                    xa,
-                    slope: edge.slope,
-                    height: yb - ya,
-                    xmin,
-                    xmax,
-                    dir: edge.dir,
-                    c_min,
-                    c_max,
-                    full_start,
-                });
+                let edge = &self.edges[self.row_entries[slot] as usize];
+                push_row_edge(&mut self.row_edges, edge, row_f);
             }
             if self.row_edges.len() <= 64 {
                 self.process_row_small(row, rule, width as i64, out);
             } else {
-                self.process_row(row, rule, width as i64, out);
+                self.dense_active.clear();
+                for re in &self.row_edges {
+                    self.dense_active.push(ActiveEdge {
+                        x_row: re.xa - re.ya * re.slope,
+                        slope: re.slope,
+                        ya: re.ya,
+                        yb_rem: re.yb,
+                        dir: re.dir,
+                        id: 0,
+                    });
+                }
+                let active = std::mem::take(&mut self.dense_active);
+                self.process_row_dense(&active, row, rule, width, out);
+                self.dense_active = active;
             }
+        }
+    }
+
+    fn process_row_dense(
+        &mut self,
+        active: &[ActiveEdge],
+        row: u32,
+        rule: FillRule,
+        width: usize,
+        out: &mut Coverage,
+    ) {
+        let mut has_partial = false;
+        let mut tiny_count = 0usize;
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let small_active = active.len() <= 8192;
+        if small_active {
+            for edge in active {
+                let ya = edge.ya;
+                let yb = edge.yb();
+                let xa = edge.x_row;
+                let xb = edge.x_row + edge.slope;
+                if xa.is_finite() && xb.is_finite() {
+                    min_x = min_x.min(xa.min(xb));
+                    max_x = max_x.max(xa.max(xb));
+                }
+                let partial = ya > 1e-7 || yb < 1.0 - 1e-7;
+                if partial {
+                    has_partial = true;
+                    if yb - ya < TINY_EDGE_SPAN {
+                        tiny_count += 1;
+                    }
+                }
+            }
+        } else {
+            has_partial = active.iter().any(|e| e.ya > 1e-5 || e.yb() < 1.0 - 1e-5);
+            min_x = 0.0;
+            max_x = width as f64;
+        }
+        let (offset, ncols) = if small_active {
+            let lo = (min_x.floor() as i64).clamp(0, width as i64) as usize;
+            let hi = (max_x.ceil() as i64).clamp(0, width as i64) as usize;
+            if hi > lo { (lo, hi - lo) } else { (0, width) }
+        } else {
+            (0, width)
+        };
+        self.diff_a.clear();
+        self.diff_a.resize(ncols + 1, 0.0);
+        self.diff_b.clear();
+        self.diff_b.resize(ncols + 1, 0.0);
+        let tiny_many = tiny_count * 2 > active.len() && active.len() > TINY_ACTIVE_MIN;
+        let mut cut_mode = false;
+        if has_partial && active.len() <= CUT_MAX_ACTIVE && !tiny_many {
+            let mut cut_breaks = Vec::new();
+            cut_breaks.push(0.0);
+            cut_breaks.push(1.0);
+            for edge in active {
+                let ya = edge.ya;
+                let yb = edge.yb();
+                if ya > 1e-7 && ya < 1.0 - 1e-7 {
+                    cut_breaks.push(ya);
+                }
+                if yb > 1e-7 && yb < 1.0 - 1e-7 {
+                    cut_breaks.push(yb);
+                }
+            }
+            cut_breaks.sort_unstable_by(|a, b| a.total_cmp(b));
+            cut_breaks.dedup_by(|a, b| (*a - *b).abs() <= 1e-7);
+            let strips = cut_breaks.len() - 1;
+            if strips <= CUT_MAX_BREAKS && active.len() * strips <= CUT_BUDGET {
+                cut_mode = true;
+                let min_height = 1.0 / 256.0;
+                for pair in cut_breaks.windows(2) {
+                    let v0 = pair[0];
+                    let v1 = pair[1];
+                    if v1 <= v0 {
+                        continue;
+                    }
+                    let mut edges = std::mem::take(&mut self.dense_edges);
+                    edges.clear();
+                    for (i, edge) in active.iter().enumerate() {
+                        let ya = edge.ya;
+                        let yb = edge.yb();
+                        if ya <= v0 + 1e-6 && yb >= v1 - 1e-6 {
+                            edges.push(i as u32);
+                        }
+                    }
+                    if !edges.is_empty() {
+                        self.process_cut_strip(
+                            active, &edges, v0, v1, 0, min_height, rule, width, offset,
+                        );
+                    }
+                    self.dense_edges = edges;
+                }
+            }
+        }
+        if !cut_mode {
+            if !has_partial {
+                let min_height = 1.0 / 128.0;
+                let mut edges = std::mem::take(&mut self.dense_edges);
+                edges.clear();
+                edges.extend(0..active.len() as u32);
+                self.process_cut_strip(
+                    active, &edges, 0.0, 1.0, 0, min_height, rule, width, offset,
+                );
+                self.dense_edges = edges;
+            } else {
+                let strips = if tiny_many {
+                    TINY_FALLBACK_STRIPS
+                } else if active.len() <= CUT_MAX_ACTIVE {
+                    FINE_FALLBACK_STRIPS
+                } else {
+                    FALLBACK_STRIPS
+                };
+                let inv = 1.0 / strips as f64;
+                let width_f = width as f64;
+                let scale = KEY_SCALE / width.max(1) as f64;
+                if tiny_many {
+                    let strips_f = strips as f64;
+                    if self.buckets.len() < strips {
+                        self.buckets.resize_with(strips, Vec::new);
+                    }
+                    for bucket in &mut self.buckets[..strips] {
+                        bucket.clear();
+                    }
+                    for edge in active {
+                        let ya = edge.ya;
+                        let yb = edge.yb();
+                        if yb < ya {
+                            continue;
+                        }
+                        let slope = edge.slope;
+                        let x_row = edge.x_row;
+                        let dir = edge.dir();
+                        let start = ya * strips_f - 0.5;
+                        let end = yb * strips_f - 0.5;
+                        let smin = start.ceil() as i64;
+                        if smin > end.floor() as i64 || smin < 0 || smin >= strips as i64 {
+                            continue;
+                        }
+                        let step = inv * slope;
+                        let smax = (end.floor() as i64).min(strips as i64 - 1);
+                        for s in smin..=smax {
+                            let xa = x_row + (s as f64 * inv) * slope;
+                            let xb = xa + step;
+                            self.buckets[s as usize]
+                                .push(DenseLine::new(xa, xb, dir, scale, width_f));
+                        }
+                    }
+                    for s in 0..strips {
+                        if self.buckets[s].is_empty() {
+                            continue;
+                        }
+                        std::mem::swap(&mut self.dense_lines, &mut self.buckets[s]);
+                        self.sort_dense_lines(width);
+                        let lines = std::mem::take(&mut self.dense_lines);
+                        self.add_sorted_intervals(&lines, rule, inv, width, offset);
+                        std::mem::swap(&mut self.dense_lines, &mut self.buckets[s]);
+                    }
+                } else if active.len() > CUT_MAX_ACTIVE {
+                    let scale_f = (KEY_SCALE / width.max(1) as f64) as f32;
+                    let inv_f = inv as f32;
+                    let mut inputs = std::mem::take(&mut self.dense_inputs);
+                    inputs.clear();
+                    inputs.reserve(active.len());
+                    for edge in active {
+                        let ya = edge.ya as f32;
+                        let yb = edge.yb() as f32;
+                        if yb <= ya {
+                            continue;
+                        }
+                        inputs.push(DenseInput {
+                            x: edge.x_row as f32,
+                            slope: edge.slope as f32,
+                            ya,
+                            yb,
+                            dir: edge.dir(),
+                        });
+                    }
+                    for s in 0..strips {
+                        let v0 = s as f32 * inv_f;
+                        let mid = v0 + 0.5 * inv_f;
+                        self.dense_lines.clear();
+                        self.dense_lines.reserve(inputs.len());
+                        for edge in &inputs {
+                            if mid < edge.ya || mid > edge.yb {
+                                continue;
+                            }
+                            let xa = edge.x + v0 * edge.slope;
+                            let xb = xa + inv_f * edge.slope;
+                            self.dense_lines
+                                .push(DenseLine::new_f32(xa, xb, edge.dir, scale_f));
+                        }
+                        if self.dense_lines.is_empty() {
+                            continue;
+                        }
+                        self.sort_dense_lines(width);
+                        let lines = std::mem::take(&mut self.dense_lines);
+                        self.add_sorted_intervals(&lines, rule, inv, width, offset);
+                        self.dense_lines = lines;
+                    }
+                    self.dense_inputs = inputs;
+                } else {
+                    for s in 0..strips {
+                        let v0 = s as f64 * inv;
+                        let v1 = v0 + inv;
+                        let mid = 0.5 * (v0 + v1);
+                        let step = inv;
+                        self.dense_lines.clear();
+                        for edge in active {
+                            let ya = edge.ya;
+                            let yb = edge.yb();
+                            if mid < ya || mid > yb {
+                                continue;
+                            }
+                            let xa = edge.x_row + v0 * edge.slope;
+                            let xb = xa + step * edge.slope;
+                            self.dense_lines.push(DenseLine::new(
+                                xa,
+                                xb,
+                                edge.dir(),
+                                scale,
+                                width_f,
+                            ));
+                        }
+                        if self.dense_lines.is_empty() {
+                            continue;
+                        }
+                        self.sort_dense_lines(width);
+                        let lines = std::mem::take(&mut self.dense_lines);
+                        self.add_sorted_intervals(&lines, rule, inv, width, offset);
+                        self.dense_lines = lines;
+                    }
+                }
+            }
+        }
+        let mut cells = std::mem::take(&mut self.cells);
+        cells.clear();
+        cells.resize(ncols, 0.0);
+        let mut a = 0.0f64;
+        let mut b = 0.0f64;
+        for (c, cell) in cells.iter_mut().enumerate() {
+            a += self.diff_a[c];
+            b += self.diff_b[c];
+            *cell = a * (offset + c) as f64 + b;
+        }
+        out.push_dense_row(row, offset as u32, &cells);
+        self.cells = cells;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_cut_strip(
+        &mut self,
+        active: &[ActiveEdge],
+        edges: &[u32],
+        v0: f64,
+        v1: f64,
+        depth: u8,
+        min_height: f64,
+        rule: FillRule,
+        width: usize,
+        offset: usize,
+    ) {
+        if v1 <= v0 || edges.is_empty() {
+            return;
+        }
+        self.dense_lines.clear();
+        let width_f = width as f64;
+        let scale = KEY_SCALE / width.max(1) as f64;
+        for &i in edges {
+            let edge = &active[i as usize];
+            let slope = edge.slope;
+            let base = edge.x_row;
+            let xa = base + v0 * slope;
+            let xb = base + v1 * slope;
+            self.dense_lines
+                .push(DenseLine::new(xa, xb, edge.dir(), scale, width_f));
+        }
+        self.sort_dense_lines(width);
+        let crossing = self.has_crossing();
+        let height = v1 - v0;
+        if crossing && height > min_height && depth < 12 {
+            let mid = 0.5 * (v0 + v1);
+            self.process_cut_strip(
+                active,
+                edges,
+                v0,
+                mid,
+                depth + 1,
+                min_height,
+                rule,
+                width,
+                offset,
+            );
+            self.process_cut_strip(
+                active,
+                edges,
+                mid,
+                v1,
+                depth + 1,
+                min_height,
+                rule,
+                width,
+                offset,
+            );
+            return;
+        }
+        let lines = std::mem::take(&mut self.dense_lines);
+        self.add_sorted_intervals(&lines, rule, height, width, offset);
+        self.dense_lines = lines;
+    }
+
+    fn sort_dense_lines(&mut self, width: usize) {
+        let n = self.dense_lines.len();
+        if n < 2 {
+            return;
+        }
+        if n <= 16 {
+            for i in 1..n {
+                let cur = self.dense_lines[i];
+                let cur_mid = cur.x0 + cur.x1;
+                let mut j = i;
+                while j > 0 && self.dense_lines[j - 1].x0 + self.dense_lines[j - 1].x1 > cur_mid {
+                    self.dense_lines[j] = self.dense_lines[j - 1];
+                    j -= 1;
+                }
+                self.dense_lines[j] = cur;
+            }
+            return;
+        }
+        if n <= 128 {
+            self.dense_lines
+                .sort_unstable_by_key(|line| line.key_dir & !DIR_BIT);
+            return;
+        }
+        let _ = width;
+        self.dense_tmp.clear();
+        self.dense_tmp.resize(n, DenseLine::default());
+        for pass in 0..RADIX_PASSES {
+            let shift = pass * RADIX_BITS;
+            let source_is_lines = pass % 2 == 0;
+            let mut counts = [0u32; RADIX_BUCKETS];
+            {
+                let source: &[DenseLine] = if source_is_lines {
+                    &self.dense_lines
+                } else {
+                    &self.dense_tmp
+                };
+                for line in source {
+                    let b = ((line.key_dir >> shift) & (RADIX_BUCKETS as u32 - 1)) as usize;
+                    counts[b] += 1;
+                }
+            }
+            let mut sum = 0u32;
+            for c in counts.iter_mut() {
+                let k = *c;
+                *c = sum;
+                sum += k;
+            }
+            if source_is_lines {
+                for &line in &self.dense_lines {
+                    let b = ((line.key_dir >> shift) & (RADIX_BUCKETS as u32 - 1)) as usize;
+                    let dst = counts[b] as usize;
+                    counts[b] += 1;
+                    self.dense_tmp[dst] = line;
+                }
+            } else {
+                let tmp = std::mem::take(&mut self.dense_tmp);
+                for &line in &tmp {
+                    let b = ((line.key_dir >> shift) & (RADIX_BUCKETS as u32 - 1)) as usize;
+                    let dst = counts[b] as usize;
+                    counts[b] += 1;
+                    self.dense_lines[dst] = line;
+                }
+                self.dense_tmp = tmp;
+            }
+        }
+        if RADIX_PASSES % 2 == 1 {
+            std::mem::swap(&mut self.dense_lines, &mut self.dense_tmp);
+        }
+    }
+
+    fn has_crossing(&self) -> bool {
+        const EPS: f32 = 1e-4;
+        for pair in self.dense_lines.windows(2) {
+            if pair[0].x0 > pair[1].x0 + EPS || pair[0].x1 > pair[1].x1 + EPS {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn add_boundary(
+        &mut self,
+        x0: f64,
+        x1: f64,
+        height: f64,
+        sign: f64,
+        width: usize,
+        offset: usize,
+    ) {
+        let c0 = x0.floor();
+        let c1 = x1.floor();
+        if c0 == c1 && c0 >= offset as f64 && (c0 as usize) < width {
+            let c = c0 as usize - offset;
+            if c < self.diff_b.len() - 1 {
+                if c > 0 {
+                    let value = sign * height;
+                    self.diff_b[0] += value;
+                    self.diff_b[c] -= value;
+                }
+                let frac = 0.5 * (x0 + x1) - c0;
+                let value = sign * height * frac;
+                self.diff_b[c] += value;
+                self.diff_b[c + 1] -= value;
+            }
+            return;
+        }
+        add_edge_contribution(
+            &mut self.diff_a,
+            &mut self.diff_b,
+            x0,
+            x1,
+            height,
+            sign,
+            width,
+            offset,
+        );
+    }
+
+    fn add_sorted_intervals(
+        &mut self,
+        lines: &[DenseLine],
+        rule: FillRule,
+        height: f64,
+        width: usize,
+        offset: usize,
+    ) {
+        if height <= 0.0 {
+            return;
+        }
+        let mut winding = 0i32;
+        let mut left: Option<DenseLine> = None;
+        for &line in lines {
+            let was = rule_inside(rule, winding);
+            winding += line.dir();
+            let now = rule_inside(rule, winding);
+            if !was && now {
+                left = Some(line);
+            } else if was
+                && !now
+                && let Some(l) = left.take()
+            {
+                self.add_boundary(
+                    f64::from(l.x0),
+                    f64::from(l.x1),
+                    height,
+                    -1.0,
+                    width,
+                    offset,
+                );
+                self.add_boundary(
+                    f64::from(line.x0),
+                    f64::from(line.x1),
+                    height,
+                    1.0,
+                    width,
+                    offset,
+                );
+            }
+        }
+        if let Some(l) = left {
+            let w = width as f64;
+            self.add_boundary(
+                f64::from(l.x0),
+                f64::from(l.x1),
+                height,
+                -1.0,
+                width,
+                offset,
+            );
+            self.add_boundary(w, w, height, 1.0, width, offset);
         }
     }
 
@@ -1468,792 +1847,6 @@ impl Work {
         self.small_events = events;
         self.cells = cells;
     }
-
-    fn process_row(&mut self, y: u32, rule: FillRule, width: i64, out: &mut Coverage) {
-        let mut bits = std::mem::take(&mut self.break_bits);
-        bits.clear();
-        bits.push(0.0f64.to_bits());
-        bits.push(1.0f64.to_bits());
-        for edge in &self.row_edges {
-            bits.push(edge.ya.to_bits());
-            bits.push(edge.yb.to_bits());
-        }
-        if bits.len() < 32 {
-            bits.sort_unstable();
-        } else {
-            let mut tmp = std::mem::take(&mut self.sort_tmp);
-            tmp.clear();
-            tmp.resize(bits.len(), 0);
-            radix_sort_u64(&mut bits, &mut tmp);
-            self.sort_tmp = tmp;
-        }
-        bits.dedup();
-        let breaks = &mut self.tree.breaks;
-        breaks.clear();
-        breaks.extend(bits.iter().map(|&b| f64::from_bits(b)));
-        self.break_bits = bits;
-        self.tree.prepare();
-
-        self.row_inc.clear();
-        self.row_full.clear();
-        {
-            let row_edges = &self.row_edges;
-            let row_inc = &mut self.row_inc;
-            let row_full = &mut self.row_full;
-            for (idx, edge) in row_edges.iter().enumerate() {
-                let c0 = (edge.c_min.max(0)).min(width);
-                let c1 = (edge.c_max.min(width - 1)).max(-1);
-                if c0 <= c1 {
-                    for c in c0..=c1 {
-                        row_inc.push(((c as u64) << 32) | idx as u64);
-                    }
-                }
-                if edge.full_start < width {
-                    let col = edge.full_start.max(0);
-                    row_full.push(((col as u64) << 32) | idx as u64);
-                }
-            }
-        }
-        self.row_inc.sort_unstable();
-        self.row_full.sort_unstable();
-
-        let mut inc_index = 0usize;
-        let mut full_index = 0usize;
-        let mut cursor = 0i64;
-        let mut base_area = 0.0f64;
-
-        loop {
-            let next_inc = if inc_index < self.row_inc.len() {
-                (self.row_inc[inc_index] >> 32) as i64
-            } else {
-                width
-            };
-            let next_full = if full_index < self.row_full.len() {
-                (self.row_full[full_index] >> 32) as i64
-            } else {
-                width
-            };
-            let next_col = next_inc.min(next_full);
-            if next_col >= width {
-                break;
-            }
-            if cursor < next_col {
-                let len = (next_col - cursor) as u32;
-                self.emit_gap(cursor as u32, len, y, rule, out);
-            }
-            cursor = next_col;
-
-            while full_index < self.row_full.len()
-                && (self.row_full[full_index] >> 32) as i64 == cursor
-            {
-                let ei = (self.row_full[full_index] & 0xffff_ffff) as usize;
-                let edge = self.row_edges[ei];
-                let ia = self
-                    .tree
-                    .breaks
-                    .binary_search_by(|p| p.total_cmp(&edge.ya))
-                    .unwrap_or(0);
-                let ib = self
-                    .tree
-                    .breaks
-                    .binary_search_by(|p| p.total_cmp(&edge.yb))
-                    .unwrap_or(self.tree.nseg);
-                self.tree.add_range(ia, ib, edge.dir);
-                base_area += f64::from(edge.dir) * edge.height;
-                full_index += 1;
-            }
-
-            self.col_edges.clear();
-            while inc_index < self.row_inc.len() && (self.row_inc[inc_index] >> 32) as i64 == cursor
-            {
-                self.col_edges
-                    .push((self.row_inc[inc_index] & 0xffff_ffff) as u32);
-                inc_index += 1;
-            }
-            if self.col_edges.is_empty() {
-                self.emit_gap(cursor as u32, 1, y, rule, out);
-            } else {
-                let col_edges = std::mem::take(&mut self.col_edges);
-                self.process_touched_column(cursor as u32, y, rule, base_area, &col_edges, out);
-                self.col_edges = col_edges;
-            }
-            cursor += 1;
-        }
-        if cursor < width {
-            let len = (width - cursor) as u32;
-            self.emit_gap(cursor as u32, len, y, rule, out);
-        }
-    }
-
-    fn emit_gap(&mut self, x: u32, len: u32, y: u32, rule: FillRule, out: &mut Coverage) {
-        if len == 0 {
-            return;
-        }
-        let fraction = self.tree.measure(rule);
-        if fraction <= 0.0 {
-            return;
-        }
-        if fraction >= 1.0 {
-            out.push_full(y, x, len);
-            return;
-        }
-        let alpha = quantize(fraction);
-        if alpha == 0 {
-            return;
-        }
-        if alpha == FULL_ALPHA {
-            out.push_full(y, x, len);
-        } else {
-            out.push_alpha_repeat(y, x, len, alpha);
-        }
-    }
-
-    fn process_touched_column(
-        &mut self,
-        col: u32,
-        y: u32,
-        rule: FillRule,
-        base_area: f64,
-        col_edges: &[u32],
-        out: &mut Coverage,
-    ) {
-        let cf = f64::from(col);
-        let mut signed_area = base_area;
-        for &ei in col_edges {
-            let edge = &self.row_edges[ei as usize];
-            let a = cf + 1.0 - edge.x_at(edge.ya);
-            let b = cf + 1.0 - edge.x_at(edge.yb);
-            let integral = clamp_integral(a, b, edge.height);
-            signed_area += f64::from(edge.dir) * integral;
-        }
-        let fast = if col_edges.len() == 1 {
-            self.try_fast_single(cf, col_edges[0], signed_area)
-        } else {
-            self.try_fast_column(cf, col_edges, signed_area)
-        };
-        let coverage = if let Some(area) = fast {
-            area.abs()
-        } else {
-            self.general_column(cf, col_edges, rule)
-        };
-        let alpha = quantize(coverage);
-        if alpha == 0 {
-            return;
-        }
-        if alpha == FULL_ALPHA {
-            out.push_full(y, col, 1);
-        } else {
-            out.push_alpha(y, col, alpha);
-        }
-    }
-
-    #[inline]
-    fn try_fast_single(&mut self, col: f64, edge_index: u32, signed_area: f64) -> Option<f64> {
-        let edge = self.row_edges[edge_index as usize];
-        let c0 = col;
-        let c1 = col + 1.0;
-        let ya = edge.ya;
-        let yb = edge.yb;
-        let mut crit = [0.0f64; 6];
-        let mut count = 4usize;
-        crit[0] = 0.0;
-        crit[1] = 1.0;
-        crit[2] = ya;
-        crit[3] = yb;
-        if edge.slope != 0.0 {
-            let y_c = ya + (c0 - edge.xa) / edge.slope;
-            let y_c1 = ya + (c1 - edge.xa) / edge.slope;
-            if y_c > ya && y_c < yb {
-                crit[count] = y_c;
-                count += 1;
-            }
-            if y_c1 > ya && y_c1 < yb {
-                crit[count] = y_c1;
-                count += 1;
-            }
-        }
-        // Ordenar por inserción: como mucho seis valores.
-        for i in 1..count {
-            let value = crit[i];
-            let mut j = i;
-            while j > 0 && crit[j - 1] > value {
-                crit[j] = crit[j - 1];
-                j -= 1;
-            }
-            crit[j] = value;
-        }
-        let mut min_w = i32::MAX;
-        let mut max_w = i32::MIN;
-        let dir = edge.dir;
-        let mut seg_ptr = 0usize;
-        for i in 0..count - 1 {
-            let v0 = crit[i];
-            let v1 = crit[i + 1];
-            if v1 <= v0 {
-                continue;
-            }
-            let mid = 0.5 * (v0 + v1);
-            let state: i8 = if mid <= ya || mid >= yb {
-                0 // inactiva o a la derecha del píxel
-            } else {
-                let x = edge.x_at(mid);
-                if x <= c0 {
-                    1 // a la izquierda: suma `dir` en todo el píxel
-                } else if x < c1 {
-                    2 // dentro del píxel
-                } else {
-                    0
-                }
-            };
-            let (bmin, bmax) = if self.tree.fast {
-                let breaks = &self.tree.breaks;
-                let values = &self.tree.values;
-                while seg_ptr + 1 < breaks.len() && breaks[seg_ptr + 1] <= v0 {
-                    seg_ptr += 1;
-                }
-                let mut s = seg_ptr;
-                let mut lo = i32::MAX;
-                let mut hi = i32::MIN;
-                let end = self.tree.nseg;
-                let mut found = false;
-                while s < end && breaks[s] < v1 {
-                    let val = values[s];
-                    lo = lo.min(val);
-                    hi = hi.max(val);
-                    found = true;
-                    s += 1;
-                }
-                if found { (lo, hi) } else { (0, 0) }
-            } else {
-                self.tree.range_min_max(v0, v1)
-            };
-            let (lo, hi) = match state {
-                1 => (bmin + dir, bmax + dir),
-                2 => {
-                    if dir > 0 {
-                        (bmin, bmax + dir)
-                    } else {
-                        (bmin + dir, bmax)
-                    }
-                }
-                _ => (bmin, bmax),
-            };
-            if lo < min_w {
-                min_w = lo;
-            }
-            if hi > max_w {
-                max_w = hi;
-            }
-            if min_w < -1 || max_w > 1 || (min_w < 0 && max_w > 0) {
-                return None;
-            }
-        }
-        if (min_w >= 0 && max_w <= 1) || (min_w >= -1 && max_w <= 0) {
-            Some(signed_area)
-        } else {
-            None
-        }
-    }
-
-    /// Comprueba si el píxel cumple las condiciones del camino corto y, si es
-    /// así, devuelve su área con signo acumulada.
-    fn try_fast_column(&mut self, col: f64, col_edges: &[u32], signed_area: f64) -> Option<f64> {
-        let c0 = col;
-        let c1 = col + 1.0;
-
-        let mut crit = std::mem::take(&mut self.crit);
-        crit.clear();
-        crit.push(0.0);
-        crit.push(1.0);
-
-        for &ei in col_edges {
-            let edge = &self.row_edges[ei as usize];
-            let ya = edge.ya;
-            let yb = edge.yb;
-            crit.push(ya);
-            crit.push(yb);
-            if edge.slope != 0.0 {
-                let y_c = ya + (c0 - edge.xa) / edge.slope;
-                let y_c1 = ya + (c1 - edge.xa) / edge.slope;
-                if y_c > ya && y_c < yb {
-                    crit.push(y_c);
-                }
-                if y_c1 > ya && y_c1 < yb {
-                    crit.push(y_c1);
-                }
-            }
-        }
-
-        insertion_sort(&mut crit);
-        crit.dedup();
-        let mut min_w = i32::MAX;
-        let mut max_w = i32::MIN;
-        let mut seg_ptr = 0usize;
-        let mut lines = std::mem::take(&mut self.fast_lines);
-        let mut ok = true;
-        for pair in crit.windows(2) {
-            let v0 = pair[0];
-            let v1 = pair[1];
-            if v1 <= v0 {
-                continue;
-            }
-            let mid = 0.5 * (v0 + v1);
-            let mut left_add = 0i32;
-            lines.clear();
-            for &ei in col_edges {
-                let edge = &self.row_edges[ei as usize];
-                if mid >= edge.ya && mid <= edge.yb {
-                    let x = edge.x_at(mid);
-                    if x <= c0 {
-                        left_add += edge.dir;
-                    } else if x < c1 {
-                        lines.push(StripLine {
-                            x_mid: x,
-                            x0: edge.x_at(v0),
-                            x1: edge.x_at(v1),
-                            dir: edge.dir,
-                        });
-                    }
-                }
-            }
-            // Ordenar por inserción; el número de aristas por píxel es pequeño.
-            for i in 1..lines.len() {
-                let current = lines[i];
-                let mut j = i;
-                while j > 0 && lines[j - 1].x_mid > current.x_mid {
-                    lines[j] = lines[j - 1];
-                    j -= 1;
-                }
-                lines[j] = current;
-            }
-            let mut offset = 0i32;
-            let mut min_off = 0i32;
-            let mut max_off = 0i32;
-            for i in 0..lines.len() {
-                if i > 0
-                    && (lines[i - 1].x0 > lines[i].x0 + 1e-12
-                        || lines[i - 1].x1 > lines[i].x1 + 1e-12)
-                {
-                    ok = false;
-                    break;
-                }
-                offset += lines[i].dir;
-                if offset < min_off {
-                    min_off = offset;
-                }
-                if offset > max_off {
-                    max_off = offset;
-                }
-            }
-            if !ok {
-                break;
-            }
-            let (bmin, bmax) = if self.tree.fast {
-                let breaks = &self.tree.breaks;
-                let values = &self.tree.values;
-                while seg_ptr + 1 < breaks.len() && breaks[seg_ptr + 1] <= v0 {
-                    seg_ptr += 1;
-                }
-                let mut seg = seg_ptr;
-                let mut lo = i32::MAX;
-                let mut hi = i32::MIN;
-                let end = self.tree.nseg;
-                let mut found = false;
-                while seg < end && breaks[seg] < v1 {
-                    let val = values[seg];
-                    lo = lo.min(val);
-                    hi = hi.max(val);
-                    found = true;
-                    seg += 1;
-                }
-                if found { (lo, hi) } else { (0, 0) }
-            } else {
-                self.tree.range_min_max(v0, v1)
-            };
-            let lo = bmin + left_add + min_off;
-            let hi = bmax + left_add + max_off;
-            if lo < min_w {
-                min_w = lo;
-            }
-            if hi > max_w {
-                max_w = hi;
-            }
-            if min_w < -1 || max_w > 1 || (min_w < 0 && max_w > 0) {
-                ok = false;
-                break;
-            }
-        }
-        self.crit = crit;
-        self.fast_lines = lines;
-        if !ok {
-            return None;
-        }
-        if (min_w >= 0 && max_w <= 1) || (min_w >= -1 && max_w <= 0) {
-            Some(signed_area)
-        } else {
-            None
-        }
-    }
-
-    fn general_column(&mut self, col: f64, col_edges: &[u32], rule: FillRule) -> f64 {
-        let c0 = col;
-        let c1 = col + 1.0;
-        let mut crit = std::mem::take(&mut self.crit);
-        let mut segs = std::mem::take(&mut self.pixel_segs);
-        let mut lines = std::mem::take(&mut self.strip_lines);
-        crit.clear();
-        segs.clear();
-        crit.extend_from_slice(&[0.0, 0.25, 0.5, 0.75, 1.0]);
-        if self.tree.fast {
-            let nseg = self.tree.nseg;
-            for i in 0..nseg.saturating_sub(1) {
-                if self.tree.values[i] != self.tree.values[i + 1] {
-                    crit.push(self.tree.breaks[i + 1]);
-                }
-            }
-        } else {
-            let mut changes = std::mem::take(&mut self.changes);
-            changes.clear();
-            self.tree.collect_changes(&mut changes);
-            crit.extend_from_slice(&changes);
-            self.changes = changes;
-        }
-
-        for &ei in col_edges {
-            let edge = &self.row_edges[ei as usize];
-            let ya = edge.ya;
-            let yb = edge.yb;
-            crit.push(ya);
-            crit.push(yb);
-            let (lo, hi) = if edge.slope == 0.0 {
-                (ya, yb)
-            } else {
-                let y_c = ya + (c0 - edge.xa) / edge.slope;
-                let y_c1 = ya + (c1 - edge.xa) / edge.slope;
-                (y_c.min(y_c1).max(ya), y_c.max(y_c1).min(yb))
-            };
-            if hi > lo {
-                let x0 = edge.x_at(lo);
-                let x1 = edge.x_at(hi);
-                segs.push(PixelSeg {
-                    sy0: lo,
-                    sy1: hi,
-                    x0,
-                    x1,
-                    dir: edge.dir,
-                });
-                crit.push(lo);
-                crit.push(hi);
-            }
-        }
-        crit.sort_by(|a, b| a.total_cmp(b));
-        crit.dedup();
-
-        let mut area = 0.0f64;
-        let mut base_lines: Vec<ColumnLine> = Vec::new();
-        let mut scratch: Vec<OrderedLine> = Vec::new();
-        let mut cuts: Vec<f64> = Vec::new();
-        for pair in crit.windows(2) {
-            let v0 = pair[0];
-            let v1 = pair[1];
-            if v1 <= v0 {
-                continue;
-            }
-            let h = v1 - v0;
-            let mid = 0.5 * (v0 + v1);
-            let mut base_winding = self.tree.point_value(mid);
-            for &ei in col_edges {
-                let edge = &self.row_edges[ei as usize];
-                if mid >= edge.ya && mid <= edge.yb {
-                    let x = edge.x_at(mid);
-                    if x <= c0 {
-                        base_winding += edge.dir;
-                    }
-                }
-            }
-            lines.clear();
-            for seg in &segs {
-                if mid >= seg.sy0 && mid <= seg.sy1 && seg.sy1 > seg.sy0 {
-                    let slope = (seg.x1 - seg.x0) / (seg.sy1 - seg.sy0);
-                    let xm = seg.x0 + (mid - seg.sy0) * slope;
-                    if xm > c0 && xm < c1 {
-                        let x_at_v0 = seg.x0 + (v0 - seg.sy0) * slope;
-                        let x_at_v1 = seg.x0 + (v1 - seg.sy0) * slope;
-                        lines.push(StripLine {
-                            x_mid: xm,
-                            x0: x_at_v0,
-                            x1: x_at_v1,
-                            dir: seg.dir,
-                        });
-                    }
-                }
-            }
-            lines.sort_by(|a, b| a.x_mid.total_cmp(&b.x_mid));
-            let mut crossing = false;
-            for i in 1..lines.len() {
-                if lines[i - 1].x0 > lines[i].x0 + 1e-12 || lines[i - 1].x1 > lines[i].x1 + 1e-12 {
-                    crossing = true;
-                    break;
-                }
-            }
-            if !crossing {
-                let mut winding = base_winding;
-                let mut prev0 = c0;
-                let mut prev1 = c0;
-                for line in &lines {
-                    if rule_inside(rule, winding) {
-                        area += 0.5 * h * ((line.x0 - prev0) + (line.x1 - prev1));
-                    }
-                    winding += line.dir;
-                    prev0 = line.x0;
-                    prev1 = line.x1;
-                }
-                if rule_inside(rule, winding) {
-                    area += 0.5 * h * ((c1 - prev0) + (c1 - prev1));
-                }
-                continue;
-            }
-            // Con cruces, si hay pocas aristas se corta por todos sus cruces
-            // exactos; si hay muchísimas, se parte por la mitad mientras la
-            // cobertura cambie más de 1/255, hasta 1/256 de subdivisión.
-            if lines.len() <= 96 {
-                area += column_exact_area(
-                    &lines,
-                    base_winding,
-                    rule,
-                    c0,
-                    c1,
-                    v0,
-                    v1,
-                    &mut cuts,
-                    &mut scratch,
-                );
-            } else {
-                base_lines.clear();
-                for line in &lines {
-                    base_lines.push(ColumnLine {
-                        x0: line.x0,
-                        slope: (line.x1 - line.x0) / h,
-                        dir: line.dir,
-                    });
-                }
-                area += column_slab_area(
-                    &base_lines,
-                    v0,
-                    base_winding,
-                    rule,
-                    c0,
-                    c1,
-                    v0,
-                    v1,
-                    0,
-                    &mut scratch,
-                );
-            }
-        }
-
-        self.crit = crit;
-        self.pixel_segs = segs;
-        self.strip_lines = lines;
-        area.clamp(0.0, 1.0)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ColumnLine {
-    x0: f64,
-    slope: f64,
-    dir: i32,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct OrderedLine {
-    x0: f64,
-    x1: f64,
-    dir: i32,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn column_exact_area(
-    lines: &[StripLine],
-    base_winding: i32,
-    rule: FillRule,
-    c0: f64,
-    c1: f64,
-    v0: f64,
-    v1: f64,
-    cuts: &mut Vec<f64>,
-    scratch: &mut Vec<OrderedLine>,
-) -> f64 {
-    let h = v1 - v0;
-    cuts.clear();
-    cuts.push(v0);
-    cuts.push(v1);
-    for i in 0..lines.len() {
-        let a = lines[i];
-        for b in &lines[i + 1..] {
-            let d0 = b.x0 - a.x0;
-            let d1 = b.x1 - a.x1;
-            if (d0 > 0.0 && d1 < 0.0) || (d0 < 0.0 && d1 > 0.0) {
-                let t = d0 / (d0 - d1);
-                if t > 0.0 && t < 1.0 {
-                    cuts.push(v0 + t * h);
-                }
-            }
-        }
-    }
-    cuts.sort_by(|a, b| a.total_cmp(b));
-    cuts.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
-    let mut area = 0.0;
-    for sub in cuts.windows(2) {
-        let a = sub[0];
-        let b = sub[1];
-        let hh = b - a;
-        if hh <= 0.0 {
-            continue;
-        }
-        scratch.clear();
-        let inv = 1.0 / h;
-        for line in lines {
-            let xa = line.x0 + (a - v0) * inv * (line.x1 - line.x0);
-            let xb = line.x0 + (b - v0) * inv * (line.x1 - line.x0);
-            scratch.push(OrderedLine {
-                x0: xa,
-                x1: xb,
-                dir: line.dir,
-            });
-        }
-        scratch.sort_by(|p, q| (p.x0 + p.x1).total_cmp(&(q.x0 + q.x1)));
-        let mut winding = base_winding;
-        let mut prev0 = c0;
-        let mut prev1 = c0;
-        for line in scratch.iter() {
-            if rule_inside(rule, winding) {
-                area += 0.5 * hh * ((line.x0 - prev0) + (line.x1 - prev1));
-            }
-            winding += line.dir;
-            prev0 = line.x0;
-            prev1 = line.x1;
-        }
-        if rule_inside(rule, winding) {
-            area += 0.5 * hh * ((c1 - prev0) + (c1 - prev1));
-        }
-    }
-    area
-}
-
-#[allow(clippy::too_many_arguments)]
-fn column_slab_area(
-    base: &[ColumnLine],
-    base_v0: f64,
-    base_winding: i32,
-    rule: FillRule,
-    c0: f64,
-    c1: f64,
-    v0: f64,
-    v1: f64,
-    depth: u8,
-    scratch: &mut Vec<OrderedLine>,
-) -> f64 {
-    let h = v1 - v0;
-    if h <= 0.0 {
-        return 0.0;
-    }
-    let (area, crossing) =
-        column_base_area(base, base_v0, base_winding, rule, c0, c1, v0, v1, scratch);
-    if !crossing || depth >= 8 {
-        return area;
-    }
-    let mid = 0.5 * (v0 + v1);
-    let (left_approx, left_cross) =
-        column_base_area(base, base_v0, base_winding, rule, c0, c1, v0, mid, scratch);
-    let (right_approx, right_cross) =
-        column_base_area(base, base_v0, base_winding, rule, c0, c1, mid, v1, scratch);
-    if (area - (left_approx + right_approx)).abs() <= h / 255.0 {
-        return left_approx + right_approx;
-    }
-    let left = if left_cross {
-        column_slab_area(
-            base,
-            base_v0,
-            base_winding,
-            rule,
-            c0,
-            c1,
-            v0,
-            mid,
-            depth + 1,
-            scratch,
-        )
-    } else {
-        left_approx
-    };
-    let right = if right_cross {
-        column_slab_area(
-            base,
-            base_v0,
-            base_winding,
-            rule,
-            c0,
-            c1,
-            mid,
-            v1,
-            depth + 1,
-            scratch,
-        )
-    } else {
-        right_approx
-    };
-    left + right
-}
-
-#[allow(clippy::too_many_arguments)]
-fn column_base_area(
-    base: &[ColumnLine],
-    base_v0: f64,
-    base_winding: i32,
-    rule: FillRule,
-    c0: f64,
-    c1: f64,
-    v0: f64,
-    v1: f64,
-    scratch: &mut Vec<OrderedLine>,
-) -> (f64, bool) {
-    scratch.clear();
-    for line in base {
-        let x0 = line.x0 + (v0 - base_v0) * line.slope;
-        let x1 = line.x0 + (v1 - base_v0) * line.slope;
-        scratch.push(OrderedLine {
-            x0,
-            x1,
-            dir: line.dir,
-        });
-    }
-    scratch.sort_by(|a, b| (a.x0 + a.x1).total_cmp(&(b.x0 + b.x1)));
-    let mut crossing = false;
-    for i in 1..scratch.len() {
-        if scratch[i - 1].x0 > scratch[i].x0 + 1e-12 || scratch[i - 1].x1 > scratch[i].x1 + 1e-12 {
-            crossing = true;
-            break;
-        }
-    }
-    let h = v1 - v0;
-    let mut winding = base_winding;
-    let mut area = 0.0;
-    let mut prev0 = c0;
-    let mut prev1 = c0;
-    for line in scratch.iter() {
-        if rule_inside(rule, winding) {
-            area += 0.5 * h * ((line.x0 - prev0) + (line.x1 - prev1));
-        }
-        winding += line.dir;
-        prev0 = line.x0;
-        prev1 = line.x1;
-    }
-    if rule_inside(rule, winding) {
-        area += 0.5 * h * ((c1 - prev0) + (c1 - prev1));
-    }
-    (area, crossing)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2401,6 +1994,41 @@ fn push_edge(edges: &mut Vec<Edge>, x0: f64, y0: f64, x1: f64, y1: f64, height: 
 }
 
 #[inline]
+fn push_row_edge(row_edges: &mut Vec<RowEdge>, edge: &Edge, row_f: f64) {
+    let ya = (edge.y0 - row_f).max(0.0);
+    let yb = (edge.y1 - row_f).min(1.0);
+    if yb <= ya {
+        return;
+    }
+    let xa = edge.x_at(row_f + ya);
+    let xb = edge.x_at(row_f + yb);
+    let xmin = xa.min(xb);
+    let xmax = xa.max(xb);
+    row_edges.push(RowEdge {
+        ya,
+        yb,
+        xa,
+        slope: edge.slope,
+        xmin,
+        xmax,
+        dir: edge.dir,
+    });
+}
+
+#[inline]
+fn prefix_counts(counts: &[u32], offsets: &mut Vec<u32>, cursor: &mut Vec<u32>) {
+    offsets.clear();
+    offsets.resize(counts.len(), 0);
+    let mut total = 0u32;
+    for (i, &c) in counts.iter().enumerate() {
+        offsets[i] = total;
+        total += c;
+    }
+    cursor.clear();
+    cursor.extend_from_slice(offsets);
+}
+
+#[inline]
 fn primitive_g(z: f64) -> f64 {
     if z <= 0.0 {
         0.0
@@ -2408,6 +2036,113 @@ fn primitive_g(z: f64) -> f64 {
         0.5 * z * z
     } else {
         z - 0.5
+    }
+}
+
+/// Suma a la fila `sign * P(c)` para la arista que va de `x0` a `x1` a lo
+/// largo de una altura `height`, donde `P(c)` es la integral de
+/// `clamp(x(y) - c, 0, 1)`. La actualización es O(1) en el número de
+/// columnas.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn add_edge_contribution(
+    diff_a: &mut [f64],
+    diff_b: &mut [f64],
+    x0: f64,
+    x1: f64,
+    height: f64,
+    sign: f64,
+    width: usize,
+    offset: usize,
+) {
+    if height <= 0.0 {
+        return;
+    }
+    let c0 = x0.floor();
+    let c1 = x1.floor();
+    let max_index = diff_b.len() - 1;
+    if c0 == c1 && c0 >= offset as f64 && (c0 as usize) < width {
+        let c = c0 as usize - offset;
+        if c >= max_index {
+            return;
+        }
+        if c > 0 {
+            let value = sign * height;
+            diff_b[0] += value;
+            diff_b[c] -= value;
+        }
+        let frac = 0.5 * (x0 + x1) - c0;
+        let value = sign * height * frac;
+        diff_b[c] += value;
+        diff_b[c + 1] -= value;
+        return;
+    }
+    let dx = x1 - x0;
+    let xmin = x0.min(x1);
+    let xmax = x0.max(x1);
+    let full_end = (xmin.floor() as i64).clamp(offset as i64, width as i64) as usize;
+    if full_end > offset {
+        let end = (full_end - offset).min(max_index);
+        let value = sign * height;
+        diff_b[0] += value;
+        diff_b[end] -= value;
+    }
+    if dx == 0.0 {
+        let c = x0.floor();
+        let frac = x0 - c;
+        if frac > 0.0 && c >= 0.0 && (c as usize) < width && (c as usize) >= offset {
+            let ci = c as usize - offset;
+            if ci < max_index {
+                let value = sign * height * frac;
+                diff_b[ci] += value;
+                diff_b[ci + 1] -= value;
+            }
+        }
+        return;
+    }
+    let c_start = xmin.ceil() as i64;
+    let c_end = (xmax - 1.0).floor() as i64;
+    let (a, b) = if dx > 0.0 {
+        let inv = height / dx;
+        (-inv, inv * (x1 - 0.5))
+    } else {
+        let inv = height / dx;
+        (inv, inv * (0.5 - x0))
+    };
+    let l = c_start.max(offset as i64);
+    let r = (c_end.min(width as i64 - 1) + 1).max(0) as usize;
+    if l < r as i64 && (l as usize) < width {
+        let ll = l as usize - offset;
+        let rr = (r.min(width) - offset).min(max_index);
+        if ll < rr {
+            diff_a[ll] += sign * a;
+            diff_a[rr] -= sign * a;
+            diff_b[ll] += sign * b;
+            diff_b[rr] -= sign * b;
+        }
+    }
+    let b0 = xmin.floor() as i64;
+    let b1 = xmax.floor() as i64;
+    for (bi, c) in [b0, b1].into_iter().enumerate() {
+        if bi == 1 && b1 == b0 {
+            continue;
+        }
+        if c < offset as i64 || c >= width as i64 {
+            continue;
+        }
+        if (c as usize) < full_end {
+            continue;
+        }
+        if c >= c_start && c <= c_end {
+            continue;
+        }
+        let p = (height / dx) * (primitive_g(x1 - c as f64) - primitive_g(x0 - c as f64));
+        let value = sign * p;
+        let ci = c as usize - offset;
+        if ci < max_index {
+            diff_b[ci] += value;
+            diff_b[ci + 1] -= value;
+        }
     }
 }
 
@@ -3296,5 +3031,153 @@ mod tests {
             grid[0],
             expected
         );
+    }
+    #[test]
+    fn dense_figures_match_many_sample_reference() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn unit(&mut self) -> f64 {
+                (self.next() >> 11) as f64 / (1u64 << 53) as f64
+            }
+            fn range(&mut self, lo: f64, hi: f64) -> f64 {
+                lo + (hi - lo) * self.unit()
+            }
+        }
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 16,
+            y1: 16,
+        };
+        let samples = 2048usize;
+        let mut rng = Rng(0x51e3_a7c9_2d4b_8f61);
+        for case in 0..5 {
+            let mut b = PathBuilder::new();
+            match case {
+                0 => {
+                    // Agujas que se cruzan en todas las direcciones.
+                    for _ in 0..28 {
+                        let (cx, cy) = (rng.range(0.0, 16.0), rng.range(0.0, 16.0));
+                        let angle = rng.range(0.0, std::f64::consts::TAU);
+                        let len = rng.range(4.0, 15.0);
+                        let half = rng.range(0.02, 0.16);
+                        let (ux, uy) = (angle.cos(), angle.sin());
+                        let (nx, ny) = (-uy * half, ux * half);
+                        b.move_to(Point::new(cx + nx, cy + ny));
+                        b.line_to(Point::new(cx + ux * len, cy + uy * len));
+                        b.line_to(Point::new(cx - nx, cy - ny));
+                        b.close();
+                    }
+                }
+                1 => {
+                    // Estrellas que se cruzan.
+                    for _ in 0..5 {
+                        let (cx, cy) = (rng.range(4.0, 12.0), rng.range(4.0, 12.0));
+                        let n = 5 + 2 * (rng.next() as usize % 4);
+                        let step = 2 + (rng.next() as usize % 2);
+                        let radius = rng.range(3.0, 7.5);
+                        for i in 0..n {
+                            let t = i as f64
+                                * rng.range(0.9, 1.1)
+                                * std::f64::consts::TAU
+                                * step as f64
+                                / n as f64;
+                            let p = Point::new(cx + radius * t.cos(), cy + radius * t.sin());
+                            if i == 0 {
+                                b.move_to(p);
+                            } else {
+                                b.line_to(p);
+                            }
+                        }
+                        b.close();
+                    }
+                }
+                2 => {
+                    // Peine casi vertical.
+                    for j in 0..42 {
+                        let x = 0.2 + j as f64 * 0.37;
+                        let lean = rng.range(-0.25, 0.25);
+                        let half = rng.range(0.01, 0.08);
+                        b.move_to(Point::new(x - half, -1.0));
+                        b.line_to(Point::new(x + half, -1.0));
+                        b.line_to(Point::new(x + lean, 17.0));
+                        b.close();
+                    }
+                }
+                3 => {
+                    // Peine casi horizontal.
+                    for j in 0..36 {
+                        let y = 7.2 + j as f64 * 0.045;
+                        let thick = rng.range(0.01, 0.06);
+                        let tilt = rng.range(-0.4, 0.4);
+                        b.move_to(Point::new(-1.0, y));
+                        b.line_to(Point::new(-1.0, y + thick));
+                        b.line_to(Point::new(17.0, y + tilt));
+                        b.close();
+                    }
+                }
+                _ => {
+                    // Bordes repetidos y coincidentes.
+                    let mut shapes: Vec<Vec<(f64, f64)>> = Vec::new();
+                    for _ in 0..6 {
+                        let (cx, cy) = (rng.range(3.0, 13.0), rng.range(3.0, 13.0));
+                        let n = 5 + (rng.next() as usize % 4);
+                        let radius = rng.range(2.0, 6.0);
+                        let pts: Vec<(f64, f64)> = (0..n)
+                            .map(|i| {
+                                let t = i as f64 * std::f64::consts::TAU / n as f64;
+                                (cx + radius * t.cos(), cy + radius * t.sin())
+                            })
+                            .collect();
+                        shapes.push(pts);
+                    }
+                    for (index, pts) in shapes.iter().enumerate() {
+                        let copies = if index % 2 == 0 { 2 } else { 3 };
+                        for copy in 0..copies {
+                            let reverse = copy == 1 && index % 4 == 1;
+                            let iter: Box<dyn Iterator<Item = &(f64, f64)>> = if reverse {
+                                Box::new(pts.iter().rev())
+                            } else {
+                                Box::new(pts.iter())
+                            };
+                            for (i, &(x, y)) in iter.enumerate() {
+                                if i == 0 {
+                                    b.move_to(Point::new(x, y));
+                                } else {
+                                    b.line_to(Point::new(x, y));
+                                }
+                            }
+                            b.close();
+                        }
+                    }
+                }
+            }
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let grid = fill_path(b.clone(), &Matrix::identity(), &region, rule);
+                let reference = sample_fill_exact(&b, &Matrix::identity(), &region, rule, samples);
+                let mut sum = 0.0f64;
+                let mut worst = 0.0f64;
+                for (&g, &r) in grid.iter().zip(reference.iter()) {
+                    let diff = (f64::from(g) / 65535.0 - r).abs();
+                    sum += diff;
+                    worst = worst.max(diff);
+                }
+                let mean = sum / reference.len() as f64;
+                assert!(
+                    worst <= 1.0 / 32.0,
+                    "caso {case} regla {rule:?}: peor {worst} > 1/32"
+                );
+                assert!(
+                    mean <= 1.0 / 255.0,
+                    "caso {case} regla {rule:?}: media {mean} > 1/255"
+                );
+            }
+        }
     }
 }

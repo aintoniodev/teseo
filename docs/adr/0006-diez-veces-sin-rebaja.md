@@ -4,4 +4,4 @@ Cada prueba tiene que ser diez veces más rápida que el mejor rival correcto me
 
 Teseo entra en la arena antes de cumplir el 10× en todas, en cuanto las doce pruebas sean correctas y sea el más rápido en cada una. La búsqueda continúa en las rondas siguientes.
 
-Donde ningún rival acierta, en `fractal` y en el zoom de `babel`, la meta es bajar de 10 segundos.
+El mejor rival correcto es el que acepta la arena (ADR 0008).
