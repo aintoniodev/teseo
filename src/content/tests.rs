@@ -6,6 +6,22 @@ use crate::scene::{
     Blend, FillRule, GlyphId, ImageData, LineCap, LineJoin, NodeId, Op, Paint, Scene, Segment,
 };
 
+fn op_matrix(s: &Scene, id: crate::scene::MatrixId) -> crate::geom::Matrix {
+    s.matrices[id.index()]
+}
+
+fn op_paint(s: &Scene, id: crate::scene::PaintId) -> &Paint {
+    &s.paints[id.index()]
+}
+
+fn op_tiling(s: &Scene, id: crate::scene::TilingId) -> &crate::scene::Tiling {
+    &s.tilings[id.index()]
+}
+
+fn op_run(s: &Scene, id: crate::scene::RunId) -> &crate::scene::GlyphRun {
+    &s.runs[id.index()]
+}
+
 fn classic(objects: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
@@ -125,7 +141,7 @@ fn path_and_fill_basics() {
         panic!();
     };
     assert_eq!(*rule, FillRule::EvenOdd);
-    assert_eq!(*paint, Paint::Rgb([0.0, 0.0, 0.0]));
+    assert_eq!(*op_paint(&s, *paint), Paint::Rgb([0.0, 0.0, 0.0]));
     assert!(s.states[state.index()].clip.is_some());
     let segs: Vec<Segment> = s.paths.get(*path).unwrap().segments().collect();
     assert_eq!(segs.len(), 5, "el re del relleno");
@@ -228,7 +244,7 @@ fn q_restores_state_and_unused_q_does_not_add_state() {
     let Op::Fill { paint, .. } = &s.nodes[0].ops[0] else {
         panic!();
     };
-    assert_eq!(*paint, Paint::Rgb([0.0, 0.0, 0.0]));
+    assert_eq!(*op_paint(&s, *paint), Paint::Rgb([0.0, 0.0, 0.0]));
     let s = scene("Q Q 0 0 1 1 re f", "<< >>", &[]).unwrap();
     assert_eq!(s.nodes[0].ops.len(), 1);
 }
@@ -245,18 +261,18 @@ fn colors_clamp_and_cmyk_conversion() {
     let Op::Fill { paint: p1, .. } = &ops[0] else {
         panic!()
     };
-    assert_eq!(*p1, Paint::Rgb([1.0, 0.0, 0.5]));
+    assert_eq!(*op_paint(&s, *p1), Paint::Rgb([1.0, 0.0, 0.5]));
     let Op::Fill { paint: p2, .. } = &ops[1] else {
         panic!()
     };
-    assert_eq!(*p2, Paint::Rgb([0.5, 0.5, 0.5]));
+    assert_eq!(*op_paint(&s, *p2), Paint::Rgb([0.5, 0.5, 0.5]));
     let Op::Stroke {
         paint: p3, style, ..
     } = &ops[2]
     else {
         panic!()
     };
-    assert_eq!(*p3, Paint::Rgb([0.2, 0.3, 0.4]));
+    assert_eq!(*op_paint(&s, *p3), Paint::Rgb([0.2, 0.3, 0.4]));
     assert_eq!(s.strokes[style.index()].width, 1.0);
 }
 
@@ -272,21 +288,21 @@ fn color_space_operators_and_initial_colors() {
     let Op::Fill { paint: p1, .. } = &ops[0] else {
         panic!()
     };
-    assert_eq!(*p1, Paint::Rgb([1.0, 0.0, 0.0]));
+    assert_eq!(*op_paint(&s, *p1), Paint::Rgb([1.0, 0.0, 0.0]));
     let Op::Stroke { paint: p2, .. } = &ops[1] else {
         panic!()
     };
-    assert_eq!(*p2, Paint::Rgb([0.0, 1.0, 0.0]));
+    assert_eq!(*op_paint(&s, *p2), Paint::Rgb([0.0, 1.0, 0.0]));
     let Op::Fill { paint: p3, .. } = &ops[2] else {
         panic!()
     };
-    assert_eq!(*p3, Paint::Rgb([0.5, 0.5, 0.5]));
+    assert_eq!(*op_paint(&s, *p3), Paint::Rgb([0.5, 0.5, 0.5]));
 
     let s = scene("/DeviceRGB cs 0.25 0.5 0.75 sc 0 0 1 1 re f", "<< >>", &[]).unwrap();
     let Op::Fill { paint, .. } = &s.nodes[0].ops[0] else {
         panic!()
     };
-    assert_eq!(*paint, Paint::Rgb([0.25, 0.5, 0.75]));
+    assert_eq!(*op_paint(&s, *paint), Paint::Rgb([0.25, 0.5, 0.75]));
     assert!(scene("/Indexed cs 0 0 1 1 re f", "<< >>", &[]).is_err());
 }
 
@@ -303,33 +319,44 @@ fn text_metrics_scaling_and_invisible_mode() {
     )
     .unwrap();
     let ops = &s.nodes[0].ops;
-    // A y espacio (sin contorno) del primer Tj; A y B del hex string; modo 3 no pinta.
-    assert_eq!(ops.len(), 3, "glifos: {ops:?}");
-    let Op::Glyph {
-        glyph: g0,
-        to_node: m0,
-        ..
-    } = &ops[0]
-    else {
+    // Primer Tj: una serie con A (el espacio no tiene contorno). Segundo Tj: una
+    // serie con A y B. El modo 3 no pinta.
+    assert_eq!(ops.len(), 2, "series: {ops:?}");
+    let Op::Glyphs { run: r0, .. } = &ops[0] else {
         panic!();
     };
-    assert_eq!(*g0, crate::font::glyph_for_code(b'A'));
+    let run0 = op_run(&s, *r0);
+    let m0 = run0.to_node;
+    let glyphs0 = &s.glyphs[run0.glyphs.start as usize..run0.glyphs.end as usize];
+    assert_eq!(glyphs0.len(), 1);
+    assert_eq!(glyphs0[0].glyph, crate::font::glyph_for_code(b'A'));
+    assert_eq!(glyphs0[0].x, 0.0);
     // Origen del glifo en (100, 200), escala 10.
     assert!((m0.e - 100.0).abs() < 1e-9);
     assert!((m0.f - 200.0).abs() < 1e-9);
     assert!((m0.a - 10.0).abs() < 1e-9);
     assert!((m0.d - 10.0).abs() < 1e-9);
-    let Op::Glyph { to_node: m1, .. } = &ops[1] else {
+    let Op::Glyphs { run: r1, .. } = &ops[1] else {
         panic!();
     };
+    let run1 = op_run(&s, *r1);
+    let m1 = run1.to_node;
     // Segundo Tj: origen (0,0), escala horizontal 0.5 y 50/100.
     assert!((m1.a - 5.0).abs() < 1e-9);
     assert!((m1.d - 10.0).abs() < 1e-9);
-    // Avance de A (667/1000 em) más Tc 2 y Th 0.5: (6.67 + 2) * 0.5 = 4.335.
-    let Op::Glyph { to_node: m2, .. } = &ops[2] else {
-        panic!();
-    };
-    assert!((m2.e - 4.335).abs() < 1e-9, "e={}", m2.e);
+    let glyphs1 = &s.glyphs[run1.glyphs.start as usize..run1.glyphs.end as usize];
+    assert_eq!(glyphs1.len(), 2);
+    assert_eq!(glyphs1[0].x, 0.0);
+    assert_eq!(glyphs1[1].glyph, crate::font::glyph_for_code(b'B'));
+    // Avance de A (667/1000 em) más Tc 2 y Th 0.5: (6.67 + 2) * 0.5 = 4.335,
+    // que en el espacio de la serie es 4.335 / (10 * 0.5) = 0.867 em.
+    assert!(
+        (f64::from(glyphs1[1].x) - 0.867).abs() < 1e-6,
+        "x={}",
+        glyphs1[1].x
+    );
+    let b_origin = m1.apply(crate::Point::new(f64::from(glyphs1[1].x), 0.0));
+    assert!((b_origin.x - 4.335).abs() < 1e-6, "e={}", b_origin.x);
 }
 
 #[test]
@@ -348,7 +375,10 @@ fn widths_override_and_text_leading_quote_operators() {
     let origins: Vec<(f64, f64)> = ops
         .iter()
         .map(|op| match op {
-            Op::Glyph { to_node, .. } => (to_node.e, to_node.f),
+            Op::Glyphs { run, .. } => {
+                let m = op_run(&s, *run).to_node;
+                (m.e, m.f)
+            }
             _ => panic!(),
         })
         .collect();
@@ -363,22 +393,24 @@ fn widths_override_and_text_leading_quote_operators() {
         &[font],
     )
     .unwrap();
-    let origins2: Vec<(f64, f64)> = s2.nodes[0]
-        .ops
-        .iter()
-        .map(|op| match op {
-            Op::Glyph { to_node, .. } => (to_node.e, to_node.f),
-            _ => panic!(),
-        })
-        .collect();
+    assert_eq!(s2.nodes[0].ops.len(), 2);
+    let Op::Glyphs { run: r1, .. } = &s2.nodes[0].ops[1] else {
+        panic!()
+    };
+    let run1 = op_run(&s2, *r1);
+    let m = run1.to_node;
+    let glyphs = &s2.glyphs[run1.glyphs.start as usize..run1.glyphs.end as usize];
+    assert_eq!(glyphs.len(), 2);
     // La " vuelve a la línea siguiente (misma línea, leading 0) y fija Tw=5, Tc=3:
     // el primer A avanza 10 + 3 (Tw no cuenta en código 65); el espacio avanza
     // 2.78 + 3 + 5; el segundo A empieza tras ambos.
-    assert!(origins2[0].0.abs() < 1e-9);
-    assert!(origins2[1].0.abs() < 1e-9);
+    assert!(m.e.abs() < 1e-9);
+    let first = m.apply(crate::Point::new(f64::from(glyphs[0].x), 0.0));
+    assert!(first.x.abs() < 1e-9);
     let a_advance = 10.0 + 3.0;
     let space_advance = 2.78 + 3.0 + 5.0;
-    assert!((origins2[2].0 - (a_advance + space_advance)).abs() < 1e-9);
+    let second = m.apply(crate::Point::new(f64::from(glyphs[1].x), 0.0));
+    assert!((second.x - (a_advance + space_advance)).abs() < 1e-6);
 }
 
 #[test]
@@ -392,12 +424,19 @@ fn tj_array_numbers_adjust_position() {
     )
     .unwrap();
     let ops = &s.nodes[0].ops;
-    assert_eq!(ops.len(), 2);
-    let Op::Glyph { to_node: m1, .. } = &ops[1] else {
+    assert_eq!(ops.len(), 1);
+    let Op::Glyphs { run, .. } = &ops[0] else {
         panic!()
     };
-    // Avance de A 6.67; el ajuste -250 resta -(-250/1000*10) = +2.5.
-    assert!((m1.e - (6.67 + 2.5)).abs() < 1e-9, "e={}", m1.e);
+    let run = op_run(&s, *run);
+    let glyphs = &s.glyphs[run.glyphs.start as usize..run.glyphs.end as usize];
+    assert_eq!(glyphs.len(), 2);
+    // Avance de A 6.67; el ajuste -250 suma 2.5. En el espacio de la serie
+    // (escala 10) el segundo glifo está en (6.67 + 2.5) / 10 em.
+    let origin = run
+        .to_node
+        .apply(crate::Point::new(f64::from(glyphs[1].x), 0.0));
+    assert!((origin.x - (6.67 + 2.5)).abs() < 1e-6, "e={}", origin.x);
 }
 
 #[test]
@@ -431,7 +470,7 @@ fn forms_matrix_bbox_group_and_state_inheritance() {
     .unwrap();
     let ops = &s.nodes[0].ops;
     assert_eq!(ops.len(), 2);
-    let (n0, m0, st0) = match ops[0] {
+    let (n0, m0_id, st0) = match ops[0] {
         Op::Child {
             node,
             to_node,
@@ -439,6 +478,7 @@ fn forms_matrix_bbox_group_and_state_inheritance() {
         } => (node, to_node, state),
         _ => panic!(),
     };
+    let m0 = op_matrix(&s, m0_id);
     assert_eq!(
         s.nodes[n0.index()].bbox,
         Some(crate::Rect::new(0.0, 0.0, 10.0, 20.0))
@@ -504,7 +544,7 @@ fn form_without_group_inherits_colors_and_transparency() {
     let Op::Fill { paint, state, .. } = &s.nodes[node.index()].ops[0] else {
         panic!()
     };
-    assert_eq!(*paint, Paint::Rgb([0.9, 0.1, 0.2]));
+    assert_eq!(*op_paint(&s, *paint), Paint::Rgb([0.9, 0.1, 0.2]));
     let inner = &s.states[state.index()];
     assert_eq!(inner.blend, Blend::Multiply);
     assert_eq!(inner.fill_alpha, 0.5);
@@ -737,6 +777,7 @@ fn direct_shading_pattern_is_read_and_cached() {
     else {
         panic!()
     };
+    let to_node = op_matrix(&s, *to_node);
     assert!((to_node.a - 2.0).abs() < 1e-9);
     assert!((to_node.e - 1.0).abs() < 1e-9);
     assert!(s.states[state.index()].clip.is_some());
@@ -773,17 +814,11 @@ fn pattern_to_node_uses_pattern_matrix_not_ctm() {
     let Op::Fill { paint, .. } = &s.nodes[node.index()].ops[0] else {
         panic!()
     };
-    let Paint::Tiling {
-        cell,
-        to_node,
-        bbox,
-        x_step,
-        y_step,
-    } = paint
-    else {
+    let Paint::Tiling(tiling) = op_paint(&s, *paint) else {
         panic!()
     };
-    let (cell, to_node, bbox, x_step, y_step) = (*cell, *to_node, *bbox, *x_step, *y_step);
+    let t = op_tiling(&s, *tiling);
+    let (cell, to_node, bbox, x_step, y_step) = (t.cell, t.to_node, t.bbox, t.x_step, t.y_step);
     assert!((to_node.a - 2.0).abs() < 1e-9);
     assert!((to_node.e - 3.0).abs() < 1e-9);
     assert_eq!(bbox, crate::Rect::new(0.0, 0.0, 10.0, 10.0));
@@ -822,10 +857,12 @@ fn uncolored_pattern_color_is_in_node_key() {
         .ops
         .iter()
         .map(|op| match op {
-            Op::Fill {
-                paint: Paint::Tiling { cell, .. },
-                ..
-            } => *cell,
+            Op::Fill { paint, .. } => {
+                let Paint::Tiling(tiling) = op_paint(&s, *paint) else {
+                    panic!()
+                };
+                op_tiling(&s, *tiling).cell
+            }
             _ => panic!(),
         })
         .collect();
@@ -836,8 +873,8 @@ fn uncolored_pattern_color_is_in_node_key() {
     let Op::Fill { paint: p1, .. } = &s.nodes[cells[1].index()].ops[0] else {
         panic!()
     };
-    assert_eq!(*p0, Paint::Rgb([1.0, 0.0, 0.0]));
-    assert_eq!(*p1, Paint::Rgb([0.0, 1.0, 0.0]));
+    assert_eq!(*op_paint(&s, *p0), Paint::Rgb([1.0, 0.0, 0.0]));
+    assert_eq!(*op_paint(&s, *p1), Paint::Rgb([0.0, 1.0, 0.0]));
 }
 
 #[test]
@@ -865,6 +902,7 @@ fn shading_pattern_clips_with_path_and_rejects_stroke_text() {
     else {
         panic!()
     };
+    let to_node = op_matrix(&s, *to_node);
     assert!((to_node.a - 2.0).abs() < 1e-9);
     assert!((to_node.e - 1.0).abs() < 1e-9);
     let clip_id = s.states[state.index()].clip.unwrap();
@@ -954,6 +992,7 @@ fn images_rgb_gray_and_flate_range() {
     let Op::Image { image, to_node, .. } = s.nodes[0].ops[0] else {
         panic!()
     };
+    let to_node = op_matrix(&s, to_node);
     assert!((to_node.a - 2.0).abs() < 1e-9);
     assert!((to_node.e - 10.0).abs() < 1e-9);
     let img = &s.images[image.index()];
@@ -1031,9 +1070,10 @@ fn extgstate_fields_and_blend_array() {
     let Op::Stroke { style, state, .. } = s.nodes[0].ops[0] else {
         panic!()
     };
-    let Op::Glyph { to_node, .. } = &s.nodes[0].ops[1] else {
+    let Op::Glyphs { run, .. } = &s.nodes[0].ops[1] else {
         panic!()
     };
+    let to_node = op_run(&s, *run).to_node;
     assert!((to_node.a - 12.0).abs() < 1e-9);
     assert!((to_node.d - 12.0).abs() < 1e-9);
     let st = &s.strokes[style.index()];
@@ -1167,9 +1207,10 @@ fn extgstate_font_requires_indirect_reference() {
         &["<< /Type /ExtGState /Font [6 0 R 9] >>", font],
     )
     .unwrap();
-    let Op::Glyph { to_node, .. } = &s.nodes[0].ops[0] else {
+    let Op::Glyphs { run, .. } = &s.nodes[0].ops[0] else {
         panic!()
     };
+    let to_node = op_run(&s, *run).to_node;
     assert!((to_node.a - 9.0).abs() < 1e-9);
 }
 
@@ -1184,7 +1225,7 @@ fn contents_split_between_operands_and_operator() {
     let Op::Fill { paint, .. } = &s.nodes[0].ops[0] else {
         panic!()
     };
-    assert_eq!(*paint, Paint::Rgb([0.1, 0.2, 0.3]));
+    assert_eq!(*op_paint(&s, *paint), Paint::Rgb([0.1, 0.2, 0.3]));
     let Op::Fill { path, .. } = &s.nodes[0].ops[0] else {
         panic!()
     };
@@ -1265,13 +1306,13 @@ fn shading_sh_shared_and_state() {
     let (a, ma) = match &ops[0] {
         Op::Shade {
             shading, to_node, ..
-        } => (*shading, *to_node),
+        } => (*shading, op_matrix(&s, *to_node)),
         _ => panic!(),
     };
     let (b, mb) = match &ops[1] {
         Op::Shade {
             shading, to_node, ..
-        } => (*shading, *to_node),
+        } => (*shading, op_matrix(&s, *to_node)),
         _ => panic!(),
     };
     assert_eq!(a, b);
@@ -1308,6 +1349,7 @@ fn metamorphic_equivalent_forms_give_same_geometry() {
                     paint,
                     ..
                 } => {
+                    let to_node = op_matrix(s, *to_node);
                     let points: Vec<(i64, i64)> = s
                         .paths
                         .get(*path)
@@ -1325,7 +1367,7 @@ fn metamorphic_equivalent_forms_give_same_geometry() {
                             Segment::Close => (0, 0),
                         })
                         .collect();
-                    let color = match paint {
+                    let color = match op_paint(s, *paint) {
                         Paint::Rgb(c) => [c[0].to_bits(), c[1].to_bits(), c[2].to_bits()],
                         _ => panic!(),
                     };
@@ -1337,11 +1379,11 @@ fn metamorphic_equivalent_forms_give_same_geometry() {
     };
     assert_eq!(compare(&a), compare(&b));
     let pa = match &a.nodes[0].ops[0] {
-        Op::Fill { paint, .. } => paint.clone(),
+        Op::Fill { paint, .. } => op_paint(&a, *paint).clone(),
         _ => panic!(),
     };
     let pb = match &b.nodes[0].ops[0] {
-        Op::Fill { paint, .. } => paint.clone(),
+        Op::Fill { paint, .. } => op_paint(&b, *paint).clone(),
         _ => panic!(),
     };
     assert_eq!(pa, pb);
@@ -1408,11 +1450,425 @@ fn glyph_ids_advance_without_outline() {
     .unwrap();
     let ops = &s.nodes[0].ops;
     assert_eq!(ops.len(), 1);
-    let Op::Glyph { glyph, to_node, .. } = &ops[0] else {
+    let Op::Glyphs { run, .. } = &ops[0] else {
         panic!()
     };
-    assert_eq!(*glyph, crate::font::glyph_for_code(b'A'));
+    let run = op_run(&s, *run);
+    let glyphs = &s.glyphs[run.glyphs.start as usize..run.glyphs.end as usize];
+    assert_eq!(glyphs.len(), 1);
+    assert_eq!(glyphs[0].glyph, crate::font::glyph_for_code(b'A'));
     // El espacio no tiene contorno pero avanza: 2 * 278/1000 * 10 = 5.56.
-    assert!((to_node.e - 5.56).abs() < 1e-9, "e={}", to_node.e);
+    assert!((run.to_node.e - 5.56).abs() < 1e-9, "e={}", run.to_node.e);
     assert_eq!(GlyphId::from(0), GlyphId(0));
+}
+
+#[test]
+fn compact_text_run_positions_match_hand_calculation() {
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /Widths [600] >>";
+    let resources = "<< /Font << /F1 5 0 R >> >>";
+    let s = scene(
+        "BT /F1 10 Tf 50 Tz 2 Tc 3 Tw 4 Ts 1 0 0 1 100 50 Tm [(A) -500 (A A) 0 (A)] TJ ET",
+        resources,
+        &[font],
+    )
+    .unwrap();
+    let ops = &s.nodes[0].ops;
+    assert_eq!(ops.len(), 1);
+    let Op::Glyphs { run, .. } = &ops[0] else {
+        panic!()
+    };
+    let run = op_run(&s, *run);
+    let m = run.to_node;
+    // S = scale(10*0.5, 10), rise 4 y Tm = translate(100, 50).
+    assert!((m.a - 5.0).abs() < 1e-12);
+    assert!(m.b.abs() < 1e-12);
+    assert!(m.c.abs() < 1e-12);
+    assert!((m.d - 10.0).abs() < 1e-12);
+    assert!((m.e - 100.0).abs() < 1e-12);
+    assert!((m.f - 54.0).abs() < 1e-12);
+    let glyphs = &s.glyphs[run.glyphs.start as usize..run.glyphs.end as usize];
+    assert_eq!(glyphs.len(), 4);
+    for glyph in glyphs {
+        assert_eq!(glyph.glyph, crate::font::glyph_for_code(b'A'));
+    }
+    // A (600) con fs 10, Tc 2 y Tz 0.5 avanza (6 + 2) * 0.5 = 4;
+    // -500 en TJ suma (-(-500)/1000) * 10 * 0.5 = 2.5;
+    // el espacio (278) suma (2.78 + 2 + 3) * 0.5 = 3.89.
+    let expected_em = [0.0, 6.5 / 5.0, 14.39 / 5.0, 18.39 / 5.0];
+    let expected_node = [(100.0, 54.0), (106.5, 54.0), (114.39, 54.0), (118.39, 54.0)];
+    for i in 0..glyphs.len() {
+        assert!(
+            (f64::from(glyphs[i].x) - expected_em[i]).abs() < 1e-6,
+            "glifo {i}: x={}",
+            glyphs[i].x
+        );
+        let origin = m.apply(crate::Point::new(f64::from(glyphs[i].x), 0.0));
+        assert!(
+            (origin.x - expected_node[i].0).abs() < 1e-5
+                && (origin.y - expected_node[i].1).abs() < 1e-5,
+            "glifo {i}: origen ({}, {})",
+            origin.x,
+            origin.y
+        );
+    }
+
+    // Texto rotado 90 grados con Ts: el avance va en vertical y el rise en -x.
+    let s = scene(
+        "BT /F1 10 Tf 4 Ts 0 1 -1 0 20 30 Tm (AA) Tj ET",
+        resources,
+        &[font],
+    )
+    .unwrap();
+    let Op::Glyphs { run, .. } = &s.nodes[0].ops[0] else {
+        panic!()
+    };
+    let run = op_run(&s, *run);
+    let m = run.to_node;
+    assert!(m.a.abs() < 1e-12);
+    assert!((m.b - 10.0).abs() < 1e-12);
+    assert!((m.c + 10.0).abs() < 1e-12);
+    assert!(m.d.abs() < 1e-12);
+    assert!((m.e - 16.0).abs() < 1e-12);
+    assert!((m.f - 30.0).abs() < 1e-12);
+    let glyphs = &s.glyphs[run.glyphs.start as usize..run.glyphs.end as usize];
+    assert_eq!(glyphs.len(), 2);
+    let first = m.apply(crate::Point::new(f64::from(glyphs[0].x), 0.0));
+    let second = m.apply(crate::Point::new(f64::from(glyphs[1].x), 0.0));
+    assert!((first.x - 16.0).abs() < 1e-5 && (first.y - 30.0).abs() < 1e-5);
+    assert!((glyphs[1].x - 0.6).abs() < 1e-6, "x={}", glyphs[1].x);
+    assert!((second.x - 16.0).abs() < 1e-5 && (second.y - 36.0).abs() < 1e-5);
+}
+
+#[test]
+fn compact_pattern_and_clip_positions_match_hand_calculation() {
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let pattern = stream_body(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 2 /BBox [0 0 4 4] /XStep 5 /YStep 6 /Matrix [1 0 0 1 1 2] /Resources << >>",
+        "0 0 2 2 re f",
+    );
+    let resources = "<< /Font << /F1 5 0 R >> /Pattern << /P 6 0 R >> >>";
+    let s = scene(
+        "q 2 0 0 2 10 20 cm /Pattern cs /P scn 0 0 5 5 re f 0 0 4 4 re W n BT /F1 10 Tf 1 0 0 1 0 0 Tm (A) Tj ET Q",
+        resources,
+        &[font, &pattern],
+    )
+    .unwrap();
+    let ops = &s.nodes[0].ops;
+    assert_eq!(ops.len(), 2);
+    let Op::Fill {
+        to_node,
+        paint,
+        rule,
+        ..
+    } = &ops[0]
+    else {
+        panic!()
+    };
+    assert_eq!(*rule, FillRule::NonZero);
+    let m = op_matrix(&s, *to_node);
+    assert!((m.a - 2.0).abs() < 1e-12 && (m.d - 2.0).abs() < 1e-12);
+    assert!((m.e - 10.0).abs() < 1e-12 && (m.f - 20.0).abs() < 1e-12);
+    let Paint::Tiling(tiling) = op_paint(&s, *paint) else {
+        panic!()
+    };
+    let tiling = op_tiling(&s, *tiling);
+    assert!((tiling.to_node.a - 1.0).abs() < 1e-12);
+    assert!((tiling.to_node.e - 1.0).abs() < 1e-12);
+    assert!((tiling.to_node.f - 2.0).abs() < 1e-12);
+    assert_eq!(tiling.bbox, crate::Rect::new(0.0, 0.0, 4.0, 4.0));
+    assert_eq!((tiling.x_step, tiling.y_step), (5.0, 6.0));
+    assert_eq!(s.nodes[tiling.cell.index()].ops.len(), 1);
+
+    assert_eq!(s.clips.len(), 1);
+    let clip = &s.clips[0];
+    assert!(clip.parent.is_none());
+    assert_eq!(clip.rule, FillRule::NonZero);
+    assert!((clip.to_node.a - 2.0).abs() < 1e-12);
+    assert!((clip.to_node.e - 10.0).abs() < 1e-12);
+    assert!((clip.to_node.f - 20.0).abs() < 1e-12);
+    let Op::Glyphs { run, state } = &ops[1] else {
+        panic!()
+    };
+    assert_eq!(s.states[state.index()].clip, Some(crate::scene::ClipId(0)));
+    let run = op_run(&s, *run);
+    let m = run.to_node;
+    assert!((m.a - 20.0).abs() < 1e-12 && (m.d - 20.0).abs() < 1e-12);
+    assert!((m.e - 10.0).abs() < 1e-12 && (m.f - 20.0).abs() < 1e-12);
+    let glyphs = &s.glyphs[run.glyphs.start as usize..run.glyphs.end as usize];
+    assert_eq!(glyphs.len(), 1);
+    assert_eq!(glyphs[0].x, 0.0);
+}
+
+#[test]
+fn builder_reuses_last_matrix_paint_and_state() {
+    let s = scene(
+        "2 0 0 2 0 0 cm 0 0 1 1 re f 0 0 1 1 re f 1 0 0 rg 0 0 1 1 re f 1 0 0 rg 0 0 1 1 re f",
+        "<< >>",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(s.nodes[0].ops.len(), 4);
+    assert_eq!(s.states.len(), 1);
+    // Identidad (índice 0) y la escala 2 repetida; no se añade una por relleno.
+    assert_eq!(s.matrices.len(), 2);
+    // Negro y rojo, cada uno reutilizado en el relleno siguiente.
+    assert_eq!(s.paints.len(), 2);
+
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let s = scene(
+        "BT /F1 10 Tf (A) Tj (A) Tj ET",
+        "<< /Font << /F1 5 0 R >> >>",
+        &[font],
+    )
+    .unwrap();
+    assert_eq!(s.runs.len(), 2);
+    assert_eq!(s.paints.len(), 1);
+    assert_eq!(s.states.len(), 1);
+}
+
+#[test]
+fn exact_mode_compact_scene_matches_base_hashes() {
+    use crate::render::{self, Mode, Options};
+    use crate::view::View;
+
+    fn stream_object(dict: &str, data: &str) -> Vec<u8> {
+        format!(
+            "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
+            data.len()
+        )
+        .into_bytes()
+    }
+
+    fn build_pdf(content: &str, resources: &str, extras: &[Vec<u8>]) -> Vec<u8> {
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources {resources} /Contents 4 0 R >>"
+            )
+            .into_bytes(),
+            stream_object("", content),
+        ];
+        objects.extend(extras.iter().cloned());
+        classic(&objects)
+    }
+
+    fn fnv(image: &crate::image::Image) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in image.rgb.iter() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= u64::from(image.width);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= u64::from(image.height);
+        h.wrapping_mul(0x0000_0100_0000_01b3)
+    }
+
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec();
+    let font_widths =
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /Widths [600] >>"
+            .to_vec();
+    let pat = stream_object(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 2 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Matrix [1 2 -1 1 5 3] /Resources << >>",
+        "0 0 5 5 re f",
+    );
+    let pat_res = "<< /Pattern << /P 5 0 R >> >>";
+    let form = stream_object(
+        "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /ExtGState << /G0 6 0 R >> /Font << /F1 7 0 R >> >>",
+        "/G0 gs 0 0 5 5 re f BT /F1 6 Tf 1 0 0 1 1 1 Tm (AB) Tj ET",
+    );
+    let gs = b"<< /Type /ExtGState /ca 0.5 /BM /Multiply >>".to_vec();
+    let shading = b"<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Matrix [1 0 0 1 5 5] /Function 6 0 R >>".to_vec();
+    let func = stream_object(
+        "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]",
+        "{ pop pop 1 0 0 }",
+    );
+    let img = {
+        let mut b = b"<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 12 >>\nstream\n".to_vec();
+        b.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
+        b.extend_from_slice(b"\nendstream");
+        b
+    };
+    let mask_form = stream_object(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> /Resources << >>",
+        "1 1 1 rg 0 0 100 100 re f",
+    );
+    let gs_mask = b"<< /Type /ExtGState /SMask << /S /Luminosity /G 6 0 R >> >>".to_vec();
+
+    type SceneCase = (&'static str, Vec<u8>, u32, u32, u32, u32, u64);
+    let scenes: Vec<SceneCase> = vec![
+        (
+            "fills_blend",
+            build_pdf(
+                "0 0 100 100 re 0.9 0.8 0.7 rg f 5 5 60 50 re 0.2 0.5 0.8 rg /G0 gs f 30 20 50 60 re 0.8 0.2 0.3 rg f*",
+                "<< /ExtGState << /G0 5 0 R >> >>",
+                std::slice::from_ref(&gs),
+            ),
+            40,
+            40,
+            8,
+            0,
+            0x5983_88ee_f410_da95,
+        ),
+        (
+            "strokes",
+            build_pdf(
+                "[2 4 1 1] 2 d 3 w 1 J 1 j 2 3 m 40 50 l 70 20 l 90 80 l S 1 w 0 J 0 j 10 10 m 90 10 l S",
+                "<< >>",
+                &[],
+            ),
+            40,
+            40,
+            4,
+            1,
+            0x47f9_a452_d9dc_88b5,
+        ),
+        (
+            "image",
+            build_pdf(
+                "90 0 0 90 5 5 cm /Im1 Do",
+                "<< /XObject << /Im1 5 0 R >> >>",
+                std::slice::from_ref(&img),
+            ),
+            32,
+            32,
+            2,
+            0,
+            0x956b_4f15_a6bf_659b,
+        ),
+        (
+            "shading",
+            build_pdf(
+                "/S sh 10 10 50 50 re W f",
+                "<< /Shading << /S 5 0 R >> >>",
+                &[shading, func],
+            ),
+            32,
+            32,
+            4,
+            0,
+            0x18da_c3b5_bc8c_57ed,
+        ),
+        (
+            "tiling_pattern",
+            build_pdf(
+                "/Pattern cs /P scn 0 0 100 100 re f 2 0 0 2 17 23 cm /Pattern cs /P scn 0 0 10 10 re f",
+                pat_res,
+                std::slice::from_ref(&pat),
+            ),
+            40,
+            40,
+            4,
+            0,
+            0xeed0_8830_f24c_688c,
+        ),
+        (
+            "clipping",
+            build_pdf(
+                "0 0 60 100 re 20 0 60 60 re W* n 0.2 0.7 0.3 rg 0 0 100 100 re f 3 0 0 3 11 9 cm 1 0 0 rg 0 0 20 20 re f",
+                "<< >>",
+                &[],
+            ),
+            32,
+            32,
+            4,
+            0,
+            0xd64e_a492_d8b4_edfb,
+        ),
+        (
+            "soft_mask",
+            build_pdf(
+                "/G0 gs 10 10 60 60 re 1 0 0 rg f",
+                "<< /ExtGState << /G0 5 0 R >> >>",
+                &[gs_mask, mask_form],
+            ),
+            32,
+            32,
+            4,
+            0,
+            0xdaed_5ca3_fdab_bb17,
+        ),
+        (
+            "form_group_text",
+            build_pdf(
+                "1 0 0 1 10 20 cm /F Do 2 0 0 2 0 0 cm /F Do",
+                "<< /XObject << /F 5 0 R >> >>",
+                &[form, gs, font.clone()],
+            ),
+            48,
+            48,
+            4,
+            0,
+            0xcf48_3b4b_9176_e42d,
+        ),
+        (
+            "text_simple",
+            build_pdf(
+                "BT /F1 12 Tf 1 0 0 1 8 40 Tm (A A) Tj 0 -15 Td (A  A) Tj ET",
+                "<< /Font << /F1 5 0 R >> >>",
+                std::slice::from_ref(&font),
+            ),
+            48,
+            48,
+            8,
+            0,
+            0xb41d_a768_2122_c439,
+        ),
+        (
+            "text_tj_spacing",
+            build_pdf(
+                "BT /F1 12 Tf 50 Tz 2 Tc 3 Tw 4 Ts 1 0 0 1 5 40 Tm [(A) -300 (A A) 120 (A)] TJ ET",
+                "<< /Font << /F1 5 0 R >> >>",
+                &[font_widths],
+            ),
+            48,
+            48,
+            8,
+            2,
+            0x967b_e8f6_5e70_c005,
+        ),
+        (
+            "text_rotated",
+            build_pdf(
+                "BT /F1 11 Tf 3 Ts 0.8 0.6 -0.6 0.8 20 25 Tm (AA) Tj 5 4 (A A) \" ET",
+                "<< /Font << /F1 5 0 R >> >>",
+                std::slice::from_ref(&font),
+            ),
+            48,
+            48,
+            8,
+            0,
+            0xcdc9_a233_eeba_e795,
+        ),
+        (
+            "text_pattern_clip",
+            build_pdf(
+                "q 0 0 50 100 re W n BT /Pattern cs /P scn /F1 10 Tf 0.9 0.4 -0.4 0.9 15 30 Tm (AA) Tj ET Q",
+                "<< /Font << /F1 5 0 R >> /Pattern << /P 6 0 R >> >>",
+                &[font, pat],
+            ),
+            48,
+            48,
+            8,
+            0,
+            0x40f2_674d_de51_60c7,
+        ),
+    ];
+    for (name, bytes, w, h, samples, seed, expected) in scenes {
+        let doc = Document::from_bytes(bytes).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        let page = tree.page(&doc, 1).unwrap();
+        let scene = build_scene(&doc, &page).unwrap();
+        let view = View {
+            width: w,
+            height: h,
+            page_to_pixel: crate::geom::Matrix::scale(f64::from(w) / 100.0, f64::from(h) / 100.0),
+        };
+        let options = Options {
+            mode: Mode::Exact { samples, seed },
+        };
+        let image = render::render(&scene, &view, &options).unwrap();
+        assert_eq!(fnv(&image), expected, "escena {name}");
+    }
 }

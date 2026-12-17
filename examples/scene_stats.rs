@@ -125,7 +125,7 @@ fn main() {
             Ok(scene) => {
                 let ops: usize = scene.nodes.iter().map(|n| n.ops.len()).sum();
                 println!(
-                    "{name} p={} abrir={:.6}s pagina={:.6}s build_scene={:.6}s nodos={} ops={} trazados={} estados={} recortes={} sombreados={} imagenes={} trazos={}",
+                    "{name} p={} abrir={:.6}s pagina={:.6}s build_scene={:.6}s nodos={} ops={} trazados={} estados={} recortes={} sombreados={} imagenes={} trazos={} matrices={} pinturas={} mosaicos={} series={} glifos={}",
                     target.page,
                     open_s,
                     page_s,
@@ -138,6 +138,11 @@ fn main() {
                     scene.shadings.len(),
                     scene.images.len(),
                     scene.strokes.len(),
+                    scene.matrices.len(),
+                    scene.paints.len(),
+                    scene.tilings.len(),
+                    scene.runs.len(),
+                    scene.glyphs.len(),
                 );
             }
             Err(e) => println!(
