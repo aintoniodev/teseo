@@ -507,6 +507,7 @@ fn run_band(
     view: &View,
     band_index: usize,
     st: &mut BandState,
+    base: Option<&[f32]>,
 ) -> Result<Vec<u8>, Error> {
     st.clip_cache.clear();
     st.mask_cache.clear();
@@ -545,6 +546,12 @@ fn run_band(
     let result = (|| -> Result<Vec<u8>, Error> {
         let mut root = st.free.pop().unwrap_or_default();
         root.init_isolated(band_region);
+        if let Some(base) = base {
+            let width = view.width as usize;
+            let start = band_top as usize * width * 4;
+            let len = width * band_h * 4;
+            root.rgba.copy_from_slice(&base[start..start + len]);
+        }
         st.stack.push(root);
         {
             let mut worker = BandWorker::new(scene, plan, view, band_index, st);
@@ -594,7 +601,12 @@ fn run_band(
     result
 }
 
-pub(super) fn render_bands(scene: &Scene, plan: &Plan, view: &View) -> Result<Image, Error> {
+pub(super) fn render_bands(
+    scene: &Scene,
+    plan: &Plan,
+    view: &View,
+    base: Option<&[f32]>,
+) -> Result<Image, Error> {
     let band_count = plan.bands.len();
     if band_count == 0 {
         return Image::new(view.width, view.height, Vec::new());
@@ -607,7 +619,7 @@ pub(super) fn render_bands(scene: &Scene, plan: &Plan, view: &View) -> Result<Im
     pool::parallel_chunks(band_count, 1, |worker, range| {
         let band = range.start;
         let mut st = slots[worker].lock().unwrap();
-        let res = run_band(scene, plan, view, band, &mut st);
+        let res = run_band(scene, plan, view, band, &mut st, base);
         *results[band].lock().unwrap() = Some(res);
     });
     let mut rgb = Vec::with_capacity((view.width as usize) * (view.height as usize) * 3);
