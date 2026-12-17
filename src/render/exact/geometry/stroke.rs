@@ -200,12 +200,14 @@ struct RawSubpath {
     start: Point,
     pieces: Vec<RawPiece>,
     closed: bool,
+    drawn: bool,
 }
 
 struct ActiveSubpath {
     start: Point,
     current: Point,
     pieces: Vec<RawPiece>,
+    drawn: bool,
 }
 
 fn finish_active(active: &mut Option<ActiveSubpath>, out: &mut Vec<RawSubpath>) {
@@ -214,6 +216,7 @@ fn finish_active(active: &mut Option<ActiveSubpath>, out: &mut Vec<RawSubpath>) 
             start: builder.start,
             pieces: builder.pieces,
             closed: false,
+            drawn: builder.drawn,
         });
     }
 }
@@ -233,6 +236,7 @@ fn build_subpaths(segments: &[Segment], tolerance: f64) -> Vec<RawSubpath> {
                     start: p,
                     current: p,
                     pieces: Vec::new(),
+                    drawn: false,
                 });
             }
             Segment::Line(p) => {
@@ -242,9 +246,11 @@ fn build_subpaths(segments: &[Segment], tolerance: f64) -> Vec<RawSubpath> {
                         start,
                         current: start,
                         pieces: Vec::new(),
+                        drawn: false,
                     });
                 }
                 let builder = active.as_mut().expect("subtrazado activo");
+                builder.drawn = true;
                 if p != builder.current {
                     let piece = RawPiece::new(builder.current, p, false);
                     builder.pieces.push(piece);
@@ -258,9 +264,11 @@ fn build_subpaths(segments: &[Segment], tolerance: f64) -> Vec<RawSubpath> {
                         start,
                         current: start,
                         pieces: Vec::new(),
+                        drawn: false,
                     });
                 }
                 let builder = active.as_mut().expect("subtrazado activo");
+                builder.drawn = true;
                 cubic_points.clear();
                 flatten_cubic_points(builder.current, c1, c2, p, tolerance, &mut cubic_points);
                 let first_piece = builder.pieces.len();
@@ -287,6 +295,7 @@ fn build_subpaths(segments: &[Segment], tolerance: f64) -> Vec<RawSubpath> {
                         start,
                         pieces: builder.pieces,
                         closed: true,
+                        drawn: builder.drawn,
                     });
                     pending = Some(start);
                 }
@@ -336,20 +345,11 @@ fn add_cap(primitives: &mut Vec<Primitive>, vertex: Point, dir_out: Point, r: f6
 
 fn zero_dot(point: Point, r: f64, cap: LineCap) -> Option<Primitive> {
     match cap {
-        LineCap::Butt => None,
+        LineCap::Butt | LineCap::Square => None,
         LineCap::Round => Some(Primitive::Circle {
             center: point,
             radius: r,
         }),
-        LineCap::Square => {
-            let pts = [
-                Point::new(point.x - r, point.y - r),
-                Point::new(point.x + r, point.y - r),
-                Point::new(point.x + r, point.y + r),
-                Point::new(point.x - r, point.y + r),
-            ];
-            Primitive::poly(&pts)
-        }
     }
 }
 
@@ -432,7 +432,9 @@ fn build_solid(
     let mut primitives: Vec<Primitive> = Vec::new();
     for subpath in subpaths {
         if subpath.pieces.is_empty() {
-            if let Some(prim) = zero_dot(subpath.start, r, cap) {
+            if subpath.drawn
+                && let Some(prim) = zero_dot(subpath.start, r, cap)
+            {
                 primitives.push(prim);
             }
             continue;
@@ -1112,7 +1114,9 @@ fn build_dashed(
 
     for subpath in subpaths {
         if subpath.pieces.is_empty() {
-            if let Some(prim) = zero_dot(subpath.start, r, cap) {
+            if subpath.drawn
+                && let Some(prim) = zero_dot(subpath.start, r, cap)
+            {
                 let active = pattern.on_arc(0.0);
                 dots.push(ActivePrimitive { prim, active });
             }

@@ -469,13 +469,6 @@ fn model_open_polyline(
         verts.pop();
     }
     if verts.len() < 2 {
-        if verts.len() == 1 {
-            return match cap {
-                LineCap::Butt => false,
-                LineCap::Round => (p.x - verts[0].x).hypot(p.y - verts[0].y) <= r,
-                LineCap::Square => (p.x - verts[0].x).abs() <= r && (p.y - verts[0].y).abs() <= r,
-            };
-        }
         return false;
     }
     let mut dirs = Vec::new();
@@ -795,24 +788,30 @@ fn stroke_caps_and_lateral_extent() {
             LineCap::Square => assert!(point_covered(&shape, corner)),
         }
     }
-    let zero = make_segments(&[(vec![Point::new(2.0, 3.0)], false)]);
+    let lone_move = make_segments(&[(vec![Point::new(2.0, 3.0)], false)]);
+    for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
+        let style = style_with(2.0, cap, LineJoin::Miter, 10.0, Vec::new(), 0.0);
+        let shape = StrokeShape::new(lone_move.clone().into_iter(), &style).expect("trazo");
+        assert!(!point_covered(&shape, Point::new(2.0, 3.0)));
+        assert!(!point_covered(&shape, Point::new(2.6, 3.0)));
+    }
+    let zero = make_segments(&[(
+        vec![Point::new(2.0, 3.0), Point::new(2.0, 3.0)],
+        false,
+    )]);
     for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
         let style = style_with(2.0, cap, LineJoin::Miter, 10.0, Vec::new(), 0.0);
         let shape = StrokeShape::new(zero.clone().into_iter(), &style).expect("trazo");
         let expected = Point::new(2.6, 3.0);
         let diagonal = Point::new(2.8, 3.8);
         match cap {
-            LineCap::Butt => {
+            LineCap::Butt | LineCap::Square => {
                 assert!(!point_covered(&shape, expected));
                 assert!(!point_covered(&shape, diagonal));
             }
             LineCap::Round => {
                 assert!(point_covered(&shape, expected));
                 assert!(!point_covered(&shape, diagonal));
-            }
-            LineCap::Square => {
-                assert!(point_covered(&shape, expected));
-                assert!(point_covered(&shape, diagonal));
             }
         }
     }
