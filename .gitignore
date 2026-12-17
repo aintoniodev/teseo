@@ -1,0 +1,5 @@
+/target
+/out
+*.pdf
+*.ppm
+.DS_Store
