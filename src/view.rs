@@ -81,6 +81,7 @@ mod tests {
             user_unit,
             resources: Arc::new(Dict::new()),
             contents: Vec::new(),
+            group: None,
         }
     }
 

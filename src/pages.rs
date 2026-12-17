@@ -3,6 +3,7 @@
 use crate::document::Document;
 use crate::error::Error;
 use crate::geom::Rect;
+use crate::scene::Group;
 use crate::syntax::{Dict, Obj, ObjRef};
 use std::sync::Arc;
 
@@ -36,6 +37,7 @@ pub struct PageInfo {
     pub user_unit: f64,
     pub resources: Arc<Dict>,
     pub contents: Vec<ObjRef>,
+    pub group: Option<Group>,
 }
 
 /// Árbol de páginas de un documento.
@@ -89,6 +91,57 @@ fn parse_resources(doc: &Document, value: &Obj) -> Result<Arc<Dict>, Error> {
         Obj::Dict(d) => Ok(d),
         _ => Err(Error::Invalid("Resources no es diccionario".into())),
     }
+}
+
+fn group_optional(doc: &Document, dict: &Dict, key: &[u8]) -> Result<Option<Obj>, Error> {
+    let Some(raw) = dict.get(key) else {
+        return Ok(None);
+    };
+    let resolved = doc.deref(raw)?;
+    if matches!(resolved, Obj::Null) {
+        Ok(None)
+    } else {
+        Ok(Some(resolved))
+    }
+}
+
+/// Analiza un `/Group` de transparencia. Un valor nulo o ausente no es grupo.
+pub(crate) fn parse_group_value(
+    doc: &Document,
+    value: Option<&Obj>,
+) -> Result<Option<Group>, Error> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let resolved = doc.deref(raw)?;
+    let dict = match resolved {
+        Obj::Null => return Ok(None),
+        Obj::Dict(d) => d,
+        _ => return Err(Error::Invalid("Group no es diccionario".into())),
+    };
+    let s = group_optional(doc, &dict, b"S")?.ok_or(Error::Missing("Group /S"))?;
+    let name = s
+        .as_name()
+        .ok_or_else(|| Error::Invalid("Group /S no es nombre".into()))?;
+    if name != b"Transparency" {
+        return Err(Error::Unsupported(format!(
+            "Group /S /{}",
+            String::from_utf8_lossy(name)
+        )));
+    }
+    let isolated = match group_optional(doc, &dict, b"I")? {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| Error::Invalid("Group /I no es booleano".into()))?,
+    };
+    let knockout = match group_optional(doc, &dict, b"K")? {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| Error::Invalid("Group /K no es booleano".into()))?,
+    };
+    Ok(Some(Group { isolated, knockout }))
 }
 
 fn parse_user_unit(doc: &Document, dict: &Dict) -> Result<f64, Error> {
@@ -244,12 +297,14 @@ impl PageTree {
                     .unwrap_or_else(|| Arc::new(Dict::new()));
                 let user_unit = parse_user_unit(doc, node_dict)?;
                 let contents = parse_contents(doc, node_dict)?;
+                let group = parse_group_value(doc, node_dict.get(b"Group"))?;
                 return Ok(PageInfo {
                     media_box,
                     rotate,
                     user_unit,
                     resources,
                     contents,
+                    group,
                 });
             };
 
@@ -356,6 +411,39 @@ mod tests {
         assert_eq!(p2.user_unit, 1.0);
         assert!(p2.resources.get(b"XObject").is_some());
         assert_eq!(p2.contents, vec![ObjRef { num: 6, r#gen: 0 }]);
+    }
+
+    #[test]
+    fn same_contents_keep_own_group_and_group_is_not_inherited() {
+        let objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 10 10] /Group << /S /Transparency /I true /K true >> >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Group << /S /Transparency /I false /K true >> >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Group << /S /Transparency /I true /K false >> >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>".to_vec(),
+            b"<< /Length 1 >>\nstream\nq\nendstream".to_vec(),
+        ];
+        let doc = Document::from_bytes(build_classic(&objects, "")).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        let p1 = tree.page(&doc, 1).unwrap();
+        let p2 = tree.page(&doc, 2).unwrap();
+        let p3 = tree.page(&doc, 3).unwrap();
+        assert_eq!(
+            p1.group,
+            Some(crate::scene::Group {
+                isolated: false,
+                knockout: true
+            })
+        );
+        assert_eq!(
+            p2.group,
+            Some(crate::scene::Group {
+                isolated: true,
+                knockout: false
+            })
+        );
+        assert_eq!(p3.group, None, "el Group del padre no se hereda");
+        assert_eq!(p1.contents, p2.contents);
     }
 
     #[test]

@@ -4,7 +4,6 @@ mod builder;
 mod interp;
 mod lexer;
 mod operands;
-mod page;
 mod resources;
 mod state;
 mod text;

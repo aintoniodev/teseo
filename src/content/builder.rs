@@ -1,7 +1,6 @@
 //! Construcción de la `Scene`, deduplicación de nodos y estado, y caché de
 //! recursos.
 
-use crate::content::page;
 use crate::content::resources::{
     ExtGStateDef, FontDef, FormDef, FormResources, PaintType, ParsedPattern, ResourceScopeId,
     SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_extgstate, parse_font,
@@ -711,9 +710,8 @@ impl<'d> Builder<'d> {
                 .ok_or_else(|| Error::Invalid("Contents no es un flujo".into()))?;
             chunks.push(self.doc.stream_data(stream)?);
         }
-        let group = page::page_group(self.doc, page)?;
         self.scene.nodes[0].bbox = None;
-        self.scene.nodes[0].group = group;
+        self.scene.nodes[0].group = page.group;
         let initial = GraphicsState::default();
         let ops = self.execute_content(&chunks, ResourceScopeId::Page, initial, 0)?;
         self.scene.nodes[0].ops = ops;

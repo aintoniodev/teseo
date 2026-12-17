@@ -1215,6 +1215,37 @@ fn page_root_group_read_from_page_dictionary() {
 }
 
 #[test]
+fn pages_sharing_contents_keep_distinct_groups() {
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 100 100] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << >> /Contents 5 0 R /Group << /S /Transparency /I true>> >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << >> /Contents 5 0 R /Group << /S /Transparency /K true >> >>".to_vec(),
+        b"<< /Length 13 >>\nstream\n0 0 1 1 re f\nendstream".to_vec(),
+    ];
+    let doc = Document::from_bytes(classic(&objects)).unwrap();
+    let tree = PageTree::open(&doc).unwrap();
+    let p1 = tree.page(&doc, 1).unwrap();
+    let p2 = tree.page(&doc, 2).unwrap();
+    let s1 = build_scene(&doc, &p1).unwrap();
+    let s2 = build_scene(&doc, &p2).unwrap();
+    assert_eq!(
+        s1.nodes[0].group,
+        Some(crate::scene::Group {
+            isolated: true,
+            knockout: false
+        })
+    );
+    assert_eq!(
+        s2.nodes[0].group,
+        Some(crate::scene::Group {
+            isolated: false,
+            knockout: true
+        })
+    );
+}
+
+#[test]
 fn glyph_ids_advance_without_outline() {
     let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
     let resources = "<< /Font << /F1 5 0 R >> >>";

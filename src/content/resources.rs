@@ -7,6 +7,7 @@ use crate::content::state::{
 use crate::document::Document;
 use crate::error::Error;
 use crate::geom::{Matrix, Rect};
+use crate::pages::parse_group_value;
 use crate::scene::{Blend, Group, ImageData, ImageSource, LineCap, LineJoin};
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 use std::sync::Arc;
@@ -89,42 +90,6 @@ pub fn parse_rect_array(vals: &[f64], what: &str) -> Result<Rect, Error> {
         return Err(Error::Invalid(format!("{what} debe tener cuatro valores")));
     }
     Ok(Rect::new(vals[0], vals[1], vals[2], vals[3]))
-}
-
-/// Analiza un `/Group` de transparencia. Un valor nulo o ausente no es grupo.
-pub fn parse_group_value(doc: &Document, value: Option<&Obj>) -> Result<Option<Group>, Error> {
-    let Some(raw) = value else {
-        return Ok(None);
-    };
-    let resolved = doc.deref(raw)?;
-    let dict = match resolved {
-        Obj::Null => return Ok(None),
-        Obj::Dict(d) => d,
-        _ => return Err(Error::Invalid("Group no es diccionario".into())),
-    };
-    let s = required(doc, &dict, b"S", "Group /S")?;
-    let name = s
-        .as_name()
-        .ok_or_else(|| Error::Invalid("Group /S no es nombre".into()))?;
-    if name != b"Transparency" {
-        return Err(Error::Unsupported(format!(
-            "Group /S /{}",
-            String::from_utf8_lossy(name)
-        )));
-    }
-    let isolated = match get_optional(doc, &dict, b"I")? {
-        None => false,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| Error::Invalid("Group /I no es booleano".into()))?,
-    };
-    let knockout = match get_optional(doc, &dict, b"K")? {
-        None => false,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| Error::Invalid("Group /K no es booleano".into()))?,
-    };
-    Ok(Some(Group { isolated, knockout }))
 }
 
 #[derive(Debug, Clone)]
