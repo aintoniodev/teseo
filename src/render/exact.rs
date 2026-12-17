@@ -710,7 +710,7 @@ impl<'a> Renderer<'a> {
         self.ensure_frame(0);
         self.ensure_canvases(0);
         self.worker.canvases[0].init_isolated(len);
-        self.eval_node(1, 0, 0, root, run, false)?;
+        self.eval_node(0, 0, 0, root, run, false)?;
         let canvas = &self.worker.canvases[0];
         for i in 0..len {
             let base = i * 4;
@@ -3211,6 +3211,111 @@ mod tests {
         let err = render(&scene, &identity_view(1, 1), &exact_options(1, 0)).unwrap_err();
         let text = err.to_string();
         assert!(text.contains("300"), "{text}");
+    }
+
+    #[test]
+    fn three_hundred_nested_groups_do_not_overflow_the_stack() {
+        let mut scene = Scene::new();
+        let rect = rect_path(&mut scene, Rect::new(0.0, 0.0, 1.0, 1.0));
+        let state = scene.add_state(State::default());
+        let group = Group {
+            isolated: false,
+            knockout: false,
+        };
+        let mut previous = scene.add_node(Node {
+            group: Some(group),
+            bbox: None,
+            ops: vec![Op::Fill {
+                path: rect,
+                to_node: Matrix::identity(),
+                rule: FillRule::NonZero,
+                paint: Paint::Rgb([1.0, 0.0, 0.0]),
+                state,
+            }],
+        });
+        for _ in 1..300 {
+            previous = scene.add_node(Node {
+                group: Some(group),
+                bbox: None,
+                ops: vec![Op::Child {
+                    node: previous,
+                    to_node: Matrix::identity(),
+                    state,
+                }],
+            });
+        }
+        let root = scene.root;
+        scene.nodes[root.index()].ops.push(Op::Child {
+            node: previous,
+            to_node: Matrix::identity(),
+            state,
+        });
+        let image = render_identity(&scene, 4, 4, 1, 0);
+        assert_eq!(pixel(&image, 0, 0), [255, 0, 0]);
+        assert_eq!(pixel(&image, 3, 3), [255, 255, 255]);
+    }
+
+    #[test]
+    fn three_hundred_nested_pattern_cells_do_not_overflow_the_stack() {
+        let mut scene = Scene::new();
+        let page = rect_path(&mut scene, Rect::new(0.0, 0.0, 4.0, 4.0));
+        let cell_cover = rect_path(&mut scene, Rect::new(0.0, 0.0, 1.0, 1.0));
+        let state = scene.add_state(State::default());
+        let bbox = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let mut cell = scene.add_node(Node {
+            group: None,
+            bbox: None,
+            ops: vec![Op::Fill {
+                path: cell_cover,
+                to_node: Matrix::identity(),
+                rule: FillRule::NonZero,
+                paint: Paint::Rgb([1.0, 0.0, 0.0]),
+                state,
+            }],
+        });
+        for _ in 1..300 {
+            let next = cell;
+            cell = scene.add_node(Node {
+                group: None,
+                bbox: None,
+                ops: vec![Op::Fill {
+                    path: cell_cover,
+                    to_node: Matrix::identity(),
+                    rule: FillRule::NonZero,
+                    paint: Paint::Tiling {
+                        cell: next,
+                        to_node: Matrix::identity(),
+                        bbox,
+                        x_step: 1.0,
+                        y_step: 1.0,
+                    },
+                    state,
+                }],
+            });
+        }
+        let first = cell;
+        let root = scene.root;
+        push_fill(
+            &mut scene,
+            root,
+            page,
+            Matrix::identity(),
+            FillRule::NonZero,
+            Paint::Tiling {
+                cell: first,
+                to_node: Matrix::identity(),
+                bbox,
+                x_step: 1.0,
+                y_step: 1.0,
+            },
+            state,
+        );
+        let image = render_identity(&scene, 4, 4, 1, 0);
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(pixel(&image, x, y), [255, 0, 0], "píxel ({x},{y})");
+            }
+        }
     }
 
     #[test]
