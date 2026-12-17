@@ -656,3 +656,251 @@ fn hostile_mesh_no_panic_or_huge_alloc() {
         }
     }
 }
+
+fn pdf_with_objects(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut all = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_vec(),
+    ];
+    all.extend_from_slice(objects);
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in all.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_off = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", all.len() + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+            all.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn reference(num: u32) -> Obj {
+    Obj::Ref(crate::syntax::ObjRef { num, r#gen: 0 })
+}
+
+fn check_rgb(shading: &Shading, x: f64, y: f64, expected: [f32; 3]) {
+    let got = shading
+        .color_at(Point::new(x, y))
+        .expect("color en el punto");
+    for (g, e) in got.into_iter().zip(expected) {
+        approx(g, e);
+    }
+}
+
+#[test]
+fn parse_type1_default_domain_and_matrix() {
+    let program = b"{ pop 0.25 0.5 0.75 }";
+    let mut function_body = format!(
+        "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] /Length {} >>\nstream\n",
+        program.len()
+    )
+    .into_bytes();
+    function_body.extend_from_slice(program);
+    function_body.extend_from_slice(b"\nendstream");
+    let objects = vec![
+        b"<< /ShadingType 1 /ColorSpace /DeviceRGB /Matrix [2 0 0 3 10 20] /Function 5 0 R >>"
+            .to_vec(),
+        function_body,
+    ];
+    let doc = crate::document::Document::from_bytes(pdf_with_objects(&objects)).unwrap();
+    let shading = Shading::parse(&doc, &reference(4)).unwrap();
+    let ShadingKind::FunctionBased {
+        domain,
+        matrix,
+        function,
+    } = &shading.kind
+    else {
+        panic!("se esperaba sombreado FunctionBased");
+    };
+    assert_eq!(*domain, [0.0, 1.0, 0.0, 1.0]);
+    assert_eq!(*matrix, Matrix::new(2.0, 0.0, 0.0, 3.0, 10.0, 20.0));
+    assert_eq!(function.inputs(), 2);
+    assert_eq!(function.outputs(), 3);
+    check_rgb(&shading, 0.5, 0.5, [0.25, 0.5, 0.75]);
+    assert!(shading.color_at(Point::new(-0.1, 0.5)).is_none());
+}
+
+#[test]
+fn parse_type3_gray_extend_and_referenced_function() {
+    let objects = vec![
+        b"<< /ShadingType 3 /ColorSpace /DeviceGray /Coords [0 0 0 0 0 1] /Function 5 0 R /Extend [true false] >>".to_vec(),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>".to_vec(),
+    ];
+    let doc = crate::document::Document::from_bytes(pdf_with_objects(&objects)).unwrap();
+    let shading = Shading::parse(&doc, &reference(4)).unwrap();
+    let ShadingKind::Radial {
+        coords,
+        domain,
+        function,
+        extend,
+    } = &shading.kind
+    else {
+        panic!("se esperaba sombreado Radial");
+    };
+    assert_eq!(*coords, [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(*domain, [0.0, 1.0]);
+    assert_eq!(*extend, [true, false]);
+    assert_eq!(function.inputs(), 1);
+    assert_eq!(function.outputs(), 3);
+    check_rgb(&shading, 0.5, 0.0, [0.5, 0.5, 0.5]);
+    check_rgb(&shading, 0.0, 0.0, [0.0, 0.0, 0.0]);
+    assert!(shading.color_at(Point::new(2.0, 0.0)).is_none());
+}
+
+#[test]
+fn parse_type3_array_of_three_functions() {
+    let objects = vec![
+        b"<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [0 0 0 0 0 1] /Function [5 0 R 6 0 R 7 0 R] >>".to_vec(),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0.5] /N 1 >>".to_vec(),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>".to_vec(),
+        b"<< /FunctionType 2 /Domain [0 1] /C0 [0.5] /C1 [1] /N 1 >>".to_vec(),
+    ];
+    let doc = crate::document::Document::from_bytes(pdf_with_objects(&objects)).unwrap();
+    let shading = Shading::parse(&doc, &reference(4)).unwrap();
+    let ShadingKind::Radial { function, .. } = &shading.kind else {
+        panic!("se esperaba sombreado Radial");
+    };
+    assert_eq!(function.inputs(), 1);
+    assert_eq!(function.outputs(), 3);
+    check_rgb(&shading, 0.5, 0.0, [0.25, 0.5, 0.75]);
+    check_rgb(&shading, 0.0, 0.0, [0.0, 0.0, 0.5]);
+}
+
+#[test]
+fn parse_type5_mesh_16_8_rgb() {
+    let vertices: [(u16, u16, u8, u8, u8); 6] = [
+        (0x0000, 0x0000, 0, 0, 0),
+        (0xffff, 0xffff, 255, 0, 128),
+        (0x8000, 0x4000, 255, 255, 255),
+        (0x4000, 0xc000, 10, 20, 30),
+        (0xc000, 0x2000, 40, 50, 60),
+        (0x2000, 0x8000, 70, 80, 90),
+    ];
+    let mut data = Vec::new();
+    for (x, y, r, g, b) in vertices {
+        data.extend_from_slice(&x.to_be_bytes());
+        data.extend_from_slice(&y.to_be_bytes());
+        data.push(r);
+        data.push(g);
+        data.push(b);
+    }
+    let mut body = format!(
+        "<< /ShadingType 5 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 /VerticesPerRow 3 /Decode [0 10 0 20 0 1 0 1 0 1] /Length {} >>\nstream\n",
+        data.len()
+    )
+    .into_bytes();
+    body.extend_from_slice(&data);
+    body.extend_from_slice(b"\nendstream");
+    let doc = crate::document::Document::from_bytes(pdf_with_objects(&[body])).unwrap();
+    let shading = Shading::parse(&doc, &reference(4)).unwrap();
+    let ShadingKind::LatticeMesh {
+        columns,
+        rows,
+        vertices,
+    } = &shading.kind
+    else {
+        panic!("se esperaba sombreado LatticeMesh");
+    };
+    assert_eq!((*columns, *rows), (3, 2));
+    assert_eq!(vertices.len(), 6);
+    assert_eq!(
+        vertices[0],
+        MeshVertex {
+            x: 0.0,
+            y: 0.0,
+            color: [0, 0, 0],
+        }
+    );
+    assert_eq!(
+        vertices[1],
+        MeshVertex {
+            x: 10.0,
+            y: 20.0,
+            color: [255, 0, 128],
+        }
+    );
+    let decode =
+        |raw: u16, lo: f64, hi: f64| -> f32 { (lo + raw as f64 * (hi - lo) / 65535.0) as f32 };
+    assert_eq!(vertices[2].color, [255, 255, 255]);
+    assert_eq!(vertices[2].x, decode(0x8000, 0.0, 10.0));
+    assert_eq!(vertices[2].y, decode(0x4000, 0.0, 20.0));
+    assert_eq!(
+        vertices[3],
+        MeshVertex {
+            x: decode(0x4000, 0.0, 10.0),
+            y: decode(0xc000, 0.0, 20.0),
+            color: [10, 20, 30],
+        }
+    );
+}
+
+#[test]
+fn reject_unsupported_shading_type_and_color_space() {
+    let objects = vec![
+        b"<< /ShadingType 2 >>".to_vec(),
+        b"<< /ShadingType 1 /ColorSpace /DeviceCMYK >>".to_vec(),
+    ];
+    let doc = crate::document::Document::from_bytes(pdf_with_objects(&objects)).unwrap();
+    assert!(matches!(
+        Shading::parse(&doc, &reference(4)),
+        Err(Error::Unsupported(ref m)) if m.contains("ShadingType 2")
+    ));
+    assert!(matches!(
+        Shading::parse(&doc, &reference(5)),
+        Err(Error::Unsupported(ref m)) if m.contains("ColorSpace")
+    ));
+}
+
+#[test]
+fn shading_null_values_are_treated_as_missing() {
+    let program = b"{ pop 0.1 0.2 0.3 }";
+    let mut function_body = format!(
+        "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] /Length {} >>\nstream\n",
+        program.len()
+    )
+    .into_bytes();
+    function_body.extend_from_slice(program);
+    function_body.extend_from_slice(b"\nendstream");
+    let objects = vec![
+        b"<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain null /Matrix null /Function 5 0 R >>"
+            .to_vec(),
+        function_body,
+        b"<< /ShadingType 1 /ColorSpace /DeviceRGB /Function null >>".to_vec(),
+        b"<< /ShadingType 1 /ColorSpace /DeviceRGB /Function 99 0 R >>".to_vec(),
+        b"<< /ShadingType null >>".to_vec(),
+    ];
+    let doc = crate::document::Document::from_bytes(pdf_with_objects(&objects)).unwrap();
+    let shading = Shading::parse(&doc, &reference(4)).unwrap();
+    let ShadingKind::FunctionBased { domain, matrix, .. } = &shading.kind else {
+        panic!("se esperaba sombreado FunctionBased");
+    };
+    assert_eq!(*domain, [0.0, 1.0, 0.0, 1.0]);
+    assert_eq!(*matrix, Matrix::identity());
+    check_rgb(&shading, 0.5, 0.5, [0.1, 0.2, 0.3]);
+    assert!(matches!(
+        Shading::parse(&doc, &reference(6)),
+        Err(Error::Missing("Function"))
+    ));
+    assert!(matches!(
+        Shading::parse(&doc, &reference(7)),
+        Err(Error::Missing("Function"))
+    ));
+    assert!(matches!(
+        Shading::parse(&doc, &reference(8)),
+        Err(Error::Missing("ShadingType"))
+    ));
+}
