@@ -313,12 +313,17 @@ fn eval_chunk(
                         let var = outer_var(g);
                         prefix[var as usize].block_bool(b)
                     });
+                    let num = compiled.vars[dest_usize] == Ty::Num;
                     match op {
                         IrOp::Unary(o, a) => {
                             let av = outer_var(*a);
                             let src = prefix[av as usize].block_src(b);
                             let dst = rest[0].block_dst(b);
-                            kernels::unary(*o, src, dst, Some(&mut *bad), guard_arr);
+                            if num && matches!(o, crate::function::Op::Neg) {
+                                kernels::unary::<true>(*o, src, dst, Some(&mut *bad), guard_arr);
+                            } else {
+                                kernels::unary::<false>(*o, src, dst, Some(&mut *bad), guard_arr);
+                            }
                         }
                         IrOp::Binary(o, a, bv) => {
                             let av = outer_var(*a);
@@ -326,7 +331,27 @@ fn eval_chunk(
                             let sa = prefix[av as usize].block_src(b);
                             let sb = prefix[bvar as usize].block_src(b);
                             let dst = rest[0].block_dst(b);
-                            kernels::binary(*o, sa, sb, dst, Some(&mut *bad), guard_arr);
+                            let square = matches!(o, crate::function::Op::Mul) && a == bv;
+                            let risk = num && !square;
+                            if risk {
+                                kernels::binary::<true>(
+                                    *o,
+                                    sa,
+                                    sb,
+                                    dst,
+                                    Some(&mut *bad),
+                                    guard_arr,
+                                );
+                            } else {
+                                kernels::binary::<false>(
+                                    *o,
+                                    sa,
+                                    sb,
+                                    dst,
+                                    Some(&mut *bad),
+                                    guard_arr,
+                                );
+                            }
                         }
                         IrOp::Fused {
                             outer,
@@ -343,17 +368,34 @@ fn eval_chunk(
                             let sb = prefix[ib as usize].block_src(b);
                             let so = prefix[ot as usize].block_src(b);
                             let dst = rest[0].block_dst(b);
-                            kernels::fused(
-                                *outer,
-                                *inner,
-                                sa,
-                                sb,
-                                so,
-                                *inner_left,
-                                dst,
-                                Some(&mut *bad),
-                                guard_arr,
-                            );
+                            let risk = num
+                                && (matches!(*outer, crate::function::Op::Mul)
+                                    || matches!(*inner, crate::function::Op::Mul));
+                            if risk {
+                                kernels::fused::<true>(
+                                    *outer,
+                                    *inner,
+                                    sa,
+                                    sb,
+                                    so,
+                                    *inner_left,
+                                    dst,
+                                    Some(&mut *bad),
+                                    guard_arr,
+                                );
+                            } else {
+                                kernels::fused::<false>(
+                                    *outer,
+                                    *inner,
+                                    sa,
+                                    sb,
+                                    so,
+                                    *inner_left,
+                                    dst,
+                                    Some(&mut *bad),
+                                    guard_arr,
+                                );
+                            }
                         }
                         IrOp::Fused3 {
                             outer,
@@ -373,18 +415,37 @@ fn eval_chunk(
                             let sz = prefix[zv as usize].block_src(b);
                             let sw = prefix[wv as usize].block_src(b);
                             let dst = rest[0].block_dst(b);
-                            kernels::fused3(
-                                *outer,
-                                *mid,
-                                *inner,
-                                sx,
-                                sy,
-                                sz,
-                                sw,
-                                dst,
-                                Some(&mut *bad),
-                                guard_arr,
-                            );
+                            let risk = num
+                                && (matches!(*outer, crate::function::Op::Mul)
+                                    || matches!(*mid, crate::function::Op::Mul)
+                                    || matches!(*inner, crate::function::Op::Mul));
+                            if risk {
+                                kernels::fused3::<true>(
+                                    *outer,
+                                    *mid,
+                                    *inner,
+                                    sx,
+                                    sy,
+                                    sz,
+                                    sw,
+                                    dst,
+                                    Some(&mut *bad),
+                                    guard_arr,
+                                );
+                            } else {
+                                kernels::fused3::<false>(
+                                    *outer,
+                                    *mid,
+                                    *inner,
+                                    sx,
+                                    sy,
+                                    sz,
+                                    sw,
+                                    dst,
+                                    Some(&mut *bad),
+                                    guard_arr,
+                                );
+                            }
                         }
                         IrOp::Select {
                             cond,
@@ -871,15 +932,26 @@ impl<'a> LoopRun<'a> {
                 } else {
                     None
                 };
+                let num = node.ty == Ty::Num;
                 match &node.op {
                     IrOp::Unary(o, a) => {
                         let sa = resolve_src(*a, state, prefix);
-                        kernels::unary(*o, sa, dest.as_dst(), bad, guard_arr);
+                        if num && matches!(o, crate::function::Op::Neg) {
+                            kernels::unary::<true>(*o, sa, dest.as_dst(), bad, guard_arr);
+                        } else {
+                            kernels::unary::<false>(*o, sa, dest.as_dst(), bad, guard_arr);
+                        }
                     }
                     IrOp::Binary(o, a, b) => {
                         let sa = resolve_src(*a, state, prefix);
                         let sb = resolve_src(*b, state, prefix);
-                        kernels::binary(*o, sa, sb, dest.as_dst(), bad, guard_arr);
+                        let square = matches!(o, crate::function::Op::Mul) && a == b;
+                        let risk = num && !square;
+                        if risk {
+                            kernels::binary::<true>(*o, sa, sb, dest.as_dst(), bad, guard_arr);
+                        } else {
+                            kernels::binary::<false>(*o, sa, sb, dest.as_dst(), bad, guard_arr);
+                        }
                     }
                     IrOp::Fused {
                         outer,
@@ -892,17 +964,34 @@ impl<'a> LoopRun<'a> {
                         let sa = resolve_src(*inner_a, state, prefix);
                         let sb = resolve_src(*inner_b, state, prefix);
                         let so = resolve_src(*other, state, prefix);
-                        kernels::fused(
-                            *outer,
-                            *inner,
-                            sa,
-                            sb,
-                            so,
-                            *inner_left,
-                            dest.as_dst(),
-                            bad,
-                            guard_arr,
-                        );
+                        let risk = num
+                            && (matches!(*outer, crate::function::Op::Mul)
+                                || matches!(*inner, crate::function::Op::Mul));
+                        if risk {
+                            kernels::fused::<true>(
+                                *outer,
+                                *inner,
+                                sa,
+                                sb,
+                                so,
+                                *inner_left,
+                                dest.as_dst(),
+                                bad,
+                                guard_arr,
+                            );
+                        } else {
+                            kernels::fused::<false>(
+                                *outer,
+                                *inner,
+                                sa,
+                                sb,
+                                so,
+                                *inner_left,
+                                dest.as_dst(),
+                                bad,
+                                guard_arr,
+                            );
+                        }
                     }
                     IrOp::Fused3 {
                         outer,
@@ -917,18 +1006,37 @@ impl<'a> LoopRun<'a> {
                         let sy = resolve_src(*y, state, prefix);
                         let sz = resolve_src(*mid_other, state, prefix);
                         let sw = resolve_src(*outer_other, state, prefix);
-                        kernels::fused3(
-                            *outer,
-                            *mid,
-                            *inner,
-                            sx,
-                            sy,
-                            sz,
-                            sw,
-                            dest.as_dst(),
-                            bad,
-                            guard_arr,
-                        );
+                        let risk = num
+                            && (matches!(*outer, crate::function::Op::Mul)
+                                || matches!(*mid, crate::function::Op::Mul)
+                                || matches!(*inner, crate::function::Op::Mul));
+                        if risk {
+                            kernels::fused3::<true>(
+                                *outer,
+                                *mid,
+                                *inner,
+                                sx,
+                                sy,
+                                sz,
+                                sw,
+                                dest.as_dst(),
+                                bad,
+                                guard_arr,
+                            );
+                        } else {
+                            kernels::fused3::<false>(
+                                *outer,
+                                *mid,
+                                *inner,
+                                sx,
+                                sy,
+                                sz,
+                                sw,
+                                dest.as_dst(),
+                                bad,
+                                guard_arr,
+                            );
+                        }
                     }
                     IrOp::Select {
                         cond,

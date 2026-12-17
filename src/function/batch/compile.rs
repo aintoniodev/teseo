@@ -489,12 +489,13 @@ fn compile_type4(
                 }
             }
         }
+        let mut looped = false;
         if let Some((p, count)) = rolled {
             let template = if p == 1 {
                 interner.templates[segs[idx].template_id as usize].clone()
             } else {
                 let start_item = segs[idx].start;
-                let end_item = segs[idx + count * p - 1].end;
+                let end_item = segs[idx + p - 1].end;
                 let input_types = interner.templates[segs[idx].template_id as usize]
                     .input_types
                     .clone();
@@ -502,35 +503,35 @@ fn compile_type4(
                 let id = interner.template_for_slice(slice, &input_types)?;
                 interner.templates[id as usize].clone()
             };
-            if template.input_types.len() != template.output_types.len()
-                || template.output_types != template.input_types
-                || template.input_types.len() != out.outer_stack.len()
+            if template.input_types.len() == template.output_types.len()
+                && template.output_types == template.input_types
+                && template.input_types.len() == out.outer_stack.len()
             {
-                idx += 1;
-                continue;
+                let body = make_loop_body(count as u32, template, options);
+                let body_len = body.input_types.len();
+                let input_vars = out.outer_stack.clone();
+                if input_vars.len() != body_len {
+                    return Err(Unsupported);
+                }
+                let dest = out.vars.len() as u32;
+                let input_types = body.input_types.clone();
+                out.ops.push(OuterOp::Loop {
+                    dest,
+                    input_vars,
+                    body,
+                });
+                let mut new_stack = Vec::with_capacity(body_len);
+                for (k, ty) in input_types.into_iter().enumerate() {
+                    let var = dest + k as u32;
+                    out.vars.push(ty);
+                    new_stack.push(var);
+                }
+                out.outer_stack = new_stack;
+                idx += count * p;
+                looped = true;
             }
-            let body = make_loop_body(count as u32, template, options);
-            let body_len = body.input_types.len();
-            let input_vars = out.outer_stack.clone();
-            if input_vars.len() != body_len {
-                return Err(Unsupported);
-            }
-            let dest = out.vars.len() as u32;
-            let input_types = body.input_types.clone();
-            out.ops.push(OuterOp::Loop {
-                dest,
-                input_vars,
-                body,
-            });
-            let mut new_stack = Vec::with_capacity(body_len);
-            for (k, ty) in input_types.into_iter().enumerate() {
-                let var = dest + k as u32;
-                out.vars.push(ty);
-                new_stack.push(var);
-            }
-            out.outer_stack = new_stack;
-            idx += count * p;
-        } else {
+        }
+        if !looped {
             let info = &segs[idx];
             let template = interner.templates[info.template_id as usize].clone();
             out.inline_template(&template)?;
@@ -954,14 +955,23 @@ fn compile_template(slice: &[Item], input_types: &[Ty]) -> Result<Template, Unsu
     }
     let fixed = if b.top_control_count == 1 {
         if let Some((cond, cont_vals)) = b.fixed_candidate.take() {
-            let mut continue_outs = Vec::with_capacity(cont_vals.len());
-            for v in cont_vals {
-                continue_outs.push(b.materialize(v));
+            if cont_vals.len() == b.input_types.len()
+                && cont_vals
+                    .iter()
+                    .zip(&b.input_types)
+                    .all(|(v, &ty)| v.ty == ty)
+            {
+                let mut continue_outs = Vec::with_capacity(cont_vals.len());
+                for v in cont_vals {
+                    continue_outs.push(b.materialize(v));
+                }
+                Some(FixedMeta {
+                    cond,
+                    continue_outs,
+                })
+            } else {
+                None
             }
-            Some(FixedMeta {
-                cond,
-                continue_outs,
-            })
         } else {
             None
         }
@@ -1200,12 +1210,12 @@ fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopB
     // salidas (y la condición o camino verdadero si hay punto fijo).
     let n = template.nodes.len();
     let mut needed = vec![false; n];
+    let mut work: Vec<Operand> = Vec::new();
     for (i, node) in template.nodes.iter().enumerate() {
         if node.can_error {
-            needed[i] = true;
+            work.push(Operand::Node(i as u32));
         }
     }
-    let mut work: Vec<Operand> = Vec::new();
     if let Some(f) = &fixed {
         work.push(f.cond);
         work.extend(f.continue_outs.iter().copied());
@@ -1217,6 +1227,9 @@ fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopB
             let idx = id as usize;
             if !needed[idx] {
                 needed[idx] = true;
+                if let Some(guard) = template.nodes[idx].guard {
+                    work.push(guard);
+                }
                 match &template.nodes[idx].op {
                     IrOp::ConstInt(_) | IrOp::ConstReal(_) | IrOp::ConstBool(_) => {}
                     IrOp::Unary(_, a) => work.push(*a),
@@ -2066,17 +2079,29 @@ impl TemplateBuilder {
                     let mut op = op;
                     let mut a = a;
                     let mut b = b;
+                    let mut rewritten_sub_zero = false;
                     if op == Op::Sub
                         && let Some(neg) = negated_const(b)
                     {
                         op = Op::Add;
-                        b = neg;
+                        if matches!(neg.kind, SymKind::ConstInt(0))
+                            && matches!(a.ty, Ty::Real | Ty::Num)
+                        {
+                            // `x - 0` conserva el -0.0 de `x`, pero `x + 0.0`
+                            // no: el cero negado por la constante es -0.0.
+                            b = const_real_val(-0.0);
+                            rewritten_sub_zero = true;
+                        } else {
+                            b = neg;
+                        }
                     }
                     if matches!(a.kind, SymKind::ConstInt(_)) && matches!(b.ty, Ty::Real | Ty::Num)
                     {
                         a = as_real_const(a);
                     }
-                    if matches!(b.kind, SymKind::ConstInt(_)) && matches!(a.ty, Ty::Real | Ty::Num)
+                    if !rewritten_sub_zero
+                        && matches!(b.kind, SymKind::ConstInt(_))
+                        && matches!(a.ty, Ty::Real | Ty::Num)
                     {
                         b = as_real_const(b);
                     }

@@ -147,6 +147,82 @@ macro_rules! bin_f64 {
     }};
 }
 
+/// Como `bin_f64`, pero marca también el cero negativo: en un carril `Num`
+/// puede venir de dos enteros, cuyo producto en `eval` es `0` y no `-0.0`.
+macro_rules! bin_f64_mul_num {
+    ($a:expr, $b:expr, $o:expr, $bad:expr, $guard:expr) => {{
+        let mut dummy = [false; BLOCK];
+        let bad: &mut ArrBool = match $bad {
+            Some(b) => b,
+            None => &mut dummy,
+        };
+        match $guard {
+            Some(g) => match ($a, $b, $o) {
+                (Src::F64(a), Src::F64(b), Dst::F64(o)) => {
+                    for i in 0..BLOCK {
+                        let v = a[i] * b[i];
+                        o[i] = v;
+                        bad[i] |= (!v.is_finite() | (v.to_bits() == 0x8000_0000_0000_0000)) & g[i];
+                    }
+                }
+                (Src::I32(a), Src::F64(b), Dst::F64(o)) => {
+                    for i in 0..BLOCK {
+                        let v = a[i] as f64 * b[i];
+                        o[i] = v;
+                        bad[i] |= (!v.is_finite() | (v.to_bits() == 0x8000_0000_0000_0000)) & g[i];
+                    }
+                }
+                (Src::F64(a), Src::I32(b), Dst::F64(o)) => {
+                    for i in 0..BLOCK {
+                        let v = a[i] * b[i] as f64;
+                        o[i] = v;
+                        bad[i] |= (!v.is_finite() | (v.to_bits() == 0x8000_0000_0000_0000)) & g[i];
+                    }
+                }
+                (Src::I32(a), Src::I32(b), Dst::F64(o)) => {
+                    for i in 0..BLOCK {
+                        let v = a[i] as f64 * b[i] as f64;
+                        o[i] = v;
+                        bad[i] |= (!v.is_finite() | (v.to_bits() == 0x8000_0000_0000_0000)) & g[i];
+                    }
+                }
+                _ => type_mismatch(),
+            },
+            None => match ($a, $b, $o) {
+                (Src::F64(a), Src::F64(b), Dst::F64(o)) => {
+                    for i in 0..BLOCK {
+                        let v = a[i] * b[i];
+                        o[i] = v;
+                        bad[i] |= !v.is_finite() | (v.to_bits() == 0x8000_0000_0000_0000);
+                    }
+                }
+                (Src::I32(a), Src::F64(b), Dst::F64(o)) => {
+                    for i in 0..BLOCK {
+                        let v = a[i] as f64 * b[i];
+                        o[i] = v;
+                        bad[i] |= !v.is_finite() | (v.to_bits() == 0x8000_0000_0000_0000);
+                    }
+                }
+                (Src::F64(a), Src::I32(b), Dst::F64(o)) => {
+                    for i in 0..BLOCK {
+                        let v = a[i] * b[i] as f64;
+                        o[i] = v;
+                        bad[i] |= !v.is_finite() | (v.to_bits() == 0x8000_0000_0000_0000);
+                    }
+                }
+                (Src::I32(a), Src::I32(b), Dst::F64(o)) => {
+                    for i in 0..BLOCK {
+                        let v = a[i] as f64 * b[i] as f64;
+                        o[i] = v;
+                        bad[i] |= !v.is_finite() | (v.to_bits() == 0x8000_0000_0000_0000);
+                    }
+                }
+                _ => type_mismatch(),
+            },
+        }
+    }};
+}
+
 /// Resultado booleano de comparar dos operandos numéricos como f64.
 macro_rules! bin_cmp {
     ($a:expr, $b:expr, $o:expr, |$x:ident, $y:ident| $expr:expr) => {
@@ -235,7 +311,7 @@ macro_rules! un_f64 {
     }};
 }
 
-pub(crate) fn unary(
+pub(crate) fn unary<const RISKY: bool>(
     op: Op,
     a: Src<'_>,
     out: Dst<'_>,
@@ -251,10 +327,17 @@ pub(crate) fn unary(
                 mark_bad!(bad, guard, |i| a[i] == i32::MIN);
             }
             (Src::F64(a), Dst::F64(o)) => {
-                for i in 0..BLOCK {
-                    o[i] = -a[i];
+                if RISKY {
+                    for i in 0..BLOCK {
+                        o[i] = -a[i];
+                    }
+                    mark_bad!(bad, guard, |i| !o[i].is_finite() || a[i] == 0.0);
+                } else {
+                    for i in 0..BLOCK {
+                        o[i] = -a[i];
+                    }
+                    mark_bad!(bad, guard, |i| !o[i].is_finite());
                 }
-                mark_bad!(bad, guard, |i| !o[i].is_finite());
             }
             _ => type_mismatch(),
         },
@@ -373,7 +456,7 @@ pub(crate) fn unary(
     }
 }
 
-pub(crate) fn binary(
+pub(crate) fn binary<const RISKY: bool>(
     op: Op,
     a: Src<'_>,
     b: Src<'_>,
@@ -458,7 +541,13 @@ pub(crate) fn binary(
                     }
                 }
             }
-            (a, b, out) => bin_f64!(a, b, out, bad, guard, |x, y| x * y),
+            (a, b, out) => {
+                if RISKY {
+                    bin_f64_mul_num!(a, b, out, bad, guard)
+                } else {
+                    bin_f64!(a, b, out, bad, guard, |x, y| x * y)
+                }
+            }
         },
         Op::Div => bin_f64!(a, b, out, bad, guard, |x, y| x / y),
         Op::Idiv => match (a, b, out) {
@@ -647,32 +736,60 @@ pub(crate) fn select(cond: Src<'_>, a: Src<'_>, b: Src<'_>, out: Dst<'_>) {
 }
 
 macro_rules! fused_arith_loop {
-    ($ia:ident, $ib:ident, $z:ident, $o:ident, $bad:ident, $guard:expr, $left:expr, $inner:tt, $outer:tt) => {
-        match $guard {
-            Some(g) => {
-                for i in 0..BLOCK {
-                    let a = $ia[i];
-                    let b = $ib[i];
-                    let z = $z[i];
-                    let iv = a $inner b;
-                    let v = if $left { iv $outer z } else { z $outer iv };
-                    $o[i] = v;
-                    $bad[i] |= (!iv.is_finite() || !v.is_finite()) & g[i];
+    ($ia:ident, $ib:ident, $z:ident, $o:ident, $bad:ident, $guard:expr, $left:expr, $cz:expr, $inner:tt, $outer:tt) => {{
+        let check_zero = $cz;
+        if check_zero {
+            match $guard {
+                Some(g) => {
+                    for i in 0..BLOCK {
+                        let a = $ia[i];
+                        let b = $ib[i];
+                        let z = $z[i];
+                        let iv = a $inner b;
+                        let v = if $left { iv $outer z } else { z $outer iv };
+                        $o[i] = v;
+                        $bad[i] |= (!iv.is_finite() || !v.is_finite() || v == 0.0) & g[i];
+                    }
+                }
+                None => {
+                    for i in 0..BLOCK {
+                        let a = $ia[i];
+                        let b = $ib[i];
+                        let z = $z[i];
+                        let iv = a $inner b;
+                        let v = if $left { iv $outer z } else { z $outer iv };
+                        $o[i] = v;
+                        $bad[i] |= !iv.is_finite() || !v.is_finite() || v == 0.0;
+                    }
                 }
             }
-            None => {
-                for i in 0..BLOCK {
-                    let a = $ia[i];
-                    let b = $ib[i];
-                    let z = $z[i];
-                    let iv = a $inner b;
-                    let v = if $left { iv $outer z } else { z $outer iv };
-                    $o[i] = v;
-                    $bad[i] |= !iv.is_finite() || !v.is_finite();
+        } else {
+            match $guard {
+                Some(g) => {
+                    for i in 0..BLOCK {
+                        let a = $ia[i];
+                        let b = $ib[i];
+                        let z = $z[i];
+                        let iv = a $inner b;
+                        let v = if $left { iv $outer z } else { z $outer iv };
+                        $o[i] = v;
+                        $bad[i] |= (!iv.is_finite() || !v.is_finite()) & g[i];
+                    }
+                }
+                None => {
+                    for i in 0..BLOCK {
+                        let a = $ia[i];
+                        let b = $ib[i];
+                        let z = $z[i];
+                        let iv = a $inner b;
+                        let v = if $left { iv $outer z } else { z $outer iv };
+                        $o[i] = v;
+                        $bad[i] |= !iv.is_finite() || !v.is_finite();
+                    }
                 }
             }
         }
-    };
+    }};
 }
 
 macro_rules! fused_cmp_loop {
@@ -706,7 +823,7 @@ macro_rules! fused_cmp_loop {
 
 /// Dos operadores binarios f64 fundidos en un solo recorrido de carriles.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fused(
+pub(crate) fn fused<const RISKY: bool>(
     outer: Op,
     inner: Op,
     ia: Src<'_>,
@@ -730,33 +847,34 @@ pub(crate) fn fused(
             let Dst::F64(o) = out else {
                 type_mismatch();
             };
+            let check_zero = RISKY;
             match (outer, inner) {
                 (Op::Add, Op::Add) => {
-                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, +, +)
+                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, check_zero, +, +)
                 }
                 (Op::Add, Op::Sub) => {
-                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, -, +)
+                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, check_zero, -, +)
                 }
                 (Op::Add, Op::Mul) => {
-                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, *, +)
+                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, check_zero, *, +)
                 }
                 (Op::Sub, Op::Add) => {
-                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, +, -)
+                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, check_zero, +, -)
                 }
                 (Op::Sub, Op::Sub) => {
-                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, -, -)
+                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, check_zero, -, -)
                 }
                 (Op::Sub, Op::Mul) => {
-                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, *, -)
+                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, check_zero, *, -)
                 }
                 (Op::Mul, Op::Add) => {
-                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, +, *)
+                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, check_zero, +, *)
                 }
                 (Op::Mul, Op::Sub) => {
-                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, -, *)
+                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, check_zero, -, *)
                 }
                 (Op::Mul, Op::Mul) => {
-                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, *, *)
+                    fused_arith_loop!(ia, ib, other, o, bad, guard, inner_left, check_zero, *, *)
                 }
                 _ => type_mismatch(),
             }
@@ -788,42 +906,74 @@ pub(crate) fn fused(
 }
 
 macro_rules! fused3_loop {
-    ($x:ident, $y:ident, $z:ident, $w:ident, $o:ident, $bad:ident, $guard:expr, $inner:tt, $mid:tt, $outer:tt) => {
-        match $guard {
-            Some(g) => {
-                for i in 0..BLOCK {
-                    let xv = $x[i];
-                    let yv = $y[i];
-                    let zv = $z[i];
-                    let wv = $w[i];
-                    let v0 = xv $inner yv;
-                    let v1 = v0 $mid zv;
-                    let v2 = v1 $outer wv;
-                    $o[i] = v2;
-                    $bad[i] |= (!v0.is_finite() || !v1.is_finite() || !v2.is_finite()) & g[i];
+    ($x:ident, $y:ident, $z:ident, $w:ident, $o:ident, $bad:ident, $guard:expr, $cz:expr, $inner:tt, $mid:tt, $outer:tt) => {{
+        let check_zero = $cz;
+        if check_zero {
+            match $guard {
+                Some(g) => {
+                    for i in 0..BLOCK {
+                        let xv = $x[i];
+                        let yv = $y[i];
+                        let zv = $z[i];
+                        let wv = $w[i];
+                        let v0 = xv $inner yv;
+                        let v1 = v0 $mid zv;
+                        let v2 = v1 $outer wv;
+                        $o[i] = v2;
+                        $bad[i] |= (!v0.is_finite() || !v1.is_finite() || !v2.is_finite() || v2 == 0.0) & g[i];
+                    }
+                }
+                None => {
+                    for i in 0..BLOCK {
+                        let xv = $x[i];
+                        let yv = $y[i];
+                        let zv = $z[i];
+                        let wv = $w[i];
+                        let v0 = xv $inner yv;
+                        let v1 = v0 $mid zv;
+                        let v2 = v1 $outer wv;
+                        $o[i] = v2;
+                        $bad[i] |= !v0.is_finite() || !v1.is_finite() || !v2.is_finite() || v2 == 0.0;
+                    }
                 }
             }
-            None => {
-                for i in 0..BLOCK {
-                    let xv = $x[i];
-                    let yv = $y[i];
-                    let zv = $z[i];
-                    let wv = $w[i];
-                    let v0 = xv $inner yv;
-                    let v1 = v0 $mid zv;
-                    let v2 = v1 $outer wv;
-                    $o[i] = v2;
-                    $bad[i] |= !v0.is_finite() || !v1.is_finite() || !v2.is_finite();
+        } else {
+            match $guard {
+                Some(g) => {
+                    for i in 0..BLOCK {
+                        let xv = $x[i];
+                        let yv = $y[i];
+                        let zv = $z[i];
+                        let wv = $w[i];
+                        let v0 = xv $inner yv;
+                        let v1 = v0 $mid zv;
+                        let v2 = v1 $outer wv;
+                        $o[i] = v2;
+                        $bad[i] |= (!v0.is_finite() || !v1.is_finite() || !v2.is_finite()) & g[i];
+                    }
+                }
+                None => {
+                    for i in 0..BLOCK {
+                        let xv = $x[i];
+                        let yv = $y[i];
+                        let zv = $z[i];
+                        let wv = $w[i];
+                        let v0 = xv $inner yv;
+                        let v1 = v0 $mid zv;
+                        let v2 = v1 $outer wv;
+                        $o[i] = v2;
+                        $bad[i] |= !v0.is_finite() || !v1.is_finite() || !v2.is_finite();
+                    }
                 }
             }
         }
-    };
+    }};
 }
 
 /// Tres operadores binarios f64 en cadena, cada resultado a la izquierda del
 /// siguiente, en un solo recorrido de carriles.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fused3(
+pub(crate) fn fused3<const RISKY: bool>(
     outer: Op,
     mid: Op,
     inner: Op,
@@ -846,87 +996,88 @@ pub(crate) fn fused3(
         Some(b) => b,
         None => &mut dummy,
     };
+    let check_zero = RISKY;
     match (outer, mid, inner) {
         (Op::Add, Op::Add, Op::Add) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, +, +, +)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, +, +, +)
         }
         (Op::Add, Op::Add, Op::Sub) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, -, +, +)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, -, +, +)
         }
         (Op::Add, Op::Add, Op::Mul) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, *, +, +)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, *, +, +)
         }
         (Op::Add, Op::Sub, Op::Add) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, +, -, +)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, +, -, +)
         }
         (Op::Add, Op::Sub, Op::Sub) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, -, -, +)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, -, -, +)
         }
         (Op::Add, Op::Sub, Op::Mul) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, *, -, +)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, *, -, +)
         }
         (Op::Add, Op::Mul, Op::Add) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, +, *, +)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, +, *, +)
         }
         (Op::Add, Op::Mul, Op::Sub) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, -, *, +)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, -, *, +)
         }
         (Op::Add, Op::Mul, Op::Mul) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, *, *, +)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, *, *, +)
         }
         (Op::Sub, Op::Add, Op::Add) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, +, +, -)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, +, +, -)
         }
         (Op::Sub, Op::Add, Op::Sub) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, -, +, -)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, -, +, -)
         }
         (Op::Sub, Op::Add, Op::Mul) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, *, +, -)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, *, +, -)
         }
         (Op::Sub, Op::Sub, Op::Add) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, +, -, -)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, +, -, -)
         }
         (Op::Sub, Op::Sub, Op::Sub) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, -, -, -)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, -, -, -)
         }
         (Op::Sub, Op::Sub, Op::Mul) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, *, -, -)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, *, -, -)
         }
         (Op::Sub, Op::Mul, Op::Add) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, +, *, -)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, +, *, -)
         }
         (Op::Sub, Op::Mul, Op::Sub) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, -, *, -)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, -, *, -)
         }
         (Op::Sub, Op::Mul, Op::Mul) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, *, *, -)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, *, *, -)
         }
         (Op::Mul, Op::Add, Op::Add) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, +, +, *)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, +, +, *)
         }
         (Op::Mul, Op::Add, Op::Sub) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, -, +, *)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, -, +, *)
         }
         (Op::Mul, Op::Add, Op::Mul) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, *, +, *)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, *, +, *)
         }
         (Op::Mul, Op::Sub, Op::Add) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, +, -, *)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, +, -, *)
         }
         (Op::Mul, Op::Sub, Op::Sub) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, -, -, *)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, -, -, *)
         }
         (Op::Mul, Op::Sub, Op::Mul) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, *, -, *)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, *, -, *)
         }
         (Op::Mul, Op::Mul, Op::Add) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, +, *, *)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, +, *, *)
         }
         (Op::Mul, Op::Mul, Op::Sub) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, -, *, *)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, -, *, *)
         }
         (Op::Mul, Op::Mul, Op::Mul) => {
-            fused3_loop!(x, y, z, w, o, bad, guard, *, *, *)
+            fused3_loop!(x, y, z, w, o, bad, guard, check_zero, *, *, *)
         }
         _ => type_mismatch(),
     }

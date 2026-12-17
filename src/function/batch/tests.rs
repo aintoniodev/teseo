@@ -97,6 +97,20 @@ fn oracle_matches_scalar() {
     let range = [[0.0, 1.0]; 3];
     let prog = oracle_program(10_000);
     let function = Function::from_type4(prog.as_bytes(), &dom, &range).unwrap();
+    for p in [
+        [-2.05, -1.0],
+        [-1.0, 0.5],
+        [0.0, 0.0],
+        [0.65, 1.35],
+        [-0.75, 0.1],
+    ] {
+        let mut out = [0.0f64; 3];
+        let r = function.eval(&p, &mut out);
+        eprintln!(
+            "p={p:?} r={r:?} out={out:?} bits={:?}",
+            out.map(f64::to_bits)
+        );
+    }
     let batch = function.batch();
     let c = batch.compiled.as_ref().expect("debe compilar el oráculo");
     let mut has_loop = false;
@@ -125,6 +139,20 @@ fn oracle_full_two_thousand_points() {
     let range = [[0.0, 1.0]; 3];
     let prog = oracle_program(10_000);
     let function = Function::from_type4(prog.as_bytes(), &dom, &range).unwrap();
+    for p in [
+        [-2.05, -1.0],
+        [-1.0, 0.5],
+        [0.0, 0.0],
+        [0.65, 1.35],
+        [-0.75, 0.1],
+    ] {
+        let mut out = [0.0f64; 3];
+        let r = function.eval(&p, &mut out);
+        eprintln!(
+            "p={p:?} r={r:?} out={out:?} bits={:?}",
+            out.map(f64::to_bits)
+        );
+    }
     let batch = function.batch();
     assert!(batch.compiled.is_some());
     let mut rng = Rng::new(0x0005_eed0_f0ac);
@@ -1205,4 +1233,296 @@ fn integer_and_real_mix_matches() {
         let batch = function.batch();
         check_points(&function, &batch, &points, code);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Regresiones de exactitud de bucles periódicos y ceros con signo
+// ---------------------------------------------------------------------------
+
+fn periodic_code(unit: &str, times: usize) -> String {
+    format!("{{ 0 {} }}", unit.repeat(times))
+}
+
+fn has_roll_loop(batch: &BatchFunction) -> bool {
+    batch.compiled.as_ref().is_some_and(|compiled| {
+        compiled
+            .ops
+            .iter()
+            .any(|op| matches!(op, compile::OuterOp::Loop { body, .. } if body.count >= 2))
+    })
+}
+
+#[test]
+fn rolling_period_is_not_multiplied_by_count() {
+    let unit = "0 index -1 lt {1 add} if  1 index 1e3 ne {1.5 add} {2 mul} ifelse ";
+    let code = periodic_code(unit, 3);
+    let function = Function::from_type4(
+        code.as_bytes(),
+        &[[-2.0, 2.0], [-2.0, 2.0]],
+        &[[-1e9, 1e9]; 3],
+    )
+    .unwrap();
+    let batch = function.batch();
+    assert!(
+        has_roll_loop(&batch),
+        "el programa periódico debe enrollarse"
+    );
+    check_points(&function, &batch, &[[-2.0, -0.0]], "periodo p=2");
+}
+
+#[test]
+fn rolling_loop_executes_dependencies_of_failing_nodes() {
+    let unit = "0 index 2 lt {neg} if  2 index 0.7 ne {0.25 add} if  -1 div ";
+    let code = periodic_code(unit, 4);
+    let function = Function::from_type4(
+        code.as_bytes(),
+        &[[-2.0, 2.0], [-2.0, 2.0]],
+        &[[-1e9, 1e9]; 3],
+    )
+    .unwrap();
+    let batch = function.batch();
+    assert!(
+        has_roll_loop(&batch),
+        "el programa periódico debe enrollarse"
+    );
+    check_points(
+        &function,
+        &batch,
+        &[[-2.0, -0.0], [0.5, 0.25], [-1.25, 1.5]],
+        "dependencias del bucle",
+    );
+
+    let unit = "1 add  2 index 1.5 lt {2 index add} if  0 index 2 gt {neg} if ";
+    let code = periodic_code(unit, 3);
+    let function = Function::from_type4(
+        code.as_bytes(),
+        &[[-2.0, 2.0], [-2.0, 2.0]],
+        &[[-1e9, 1e9]; 3],
+    )
+    .unwrap();
+    let batch = function.batch();
+    assert!(
+        has_roll_loop(&batch),
+        "el programa periódico debe enrollarse"
+    );
+    check_points(&function, &batch, &[[-2.0, -0.0]], "dependencias 2");
+}
+
+#[test]
+fn rolling_fixed_point_with_numeric_types_does_not_panic() {
+    let cond = "2 index 0.25 eq {round cvi 7 mod dup 2 lt {1 add} if} if ";
+    let code = format!("{{ 0 2 index add {} }}", cond.repeat(3));
+    let function = Function::from_type4(
+        code.as_bytes(),
+        &[[-2.0, 2.0], [-2.0, 2.0]],
+        &[[-1e9, 1e9]; 3],
+    )
+    .unwrap();
+    let batch = function.batch();
+    check_points(
+        &function,
+        &batch,
+        &[[-2.0, -0.0], [0.5, -0.25], [1.7, 1.3]],
+        "punto fijo con tipos numéricos",
+    );
+}
+
+#[test]
+fn repeated_blocks_with_types_that_cannot_roll_keep_their_code() {
+    // Un bloque inicial cambia la altura de la pila y los siguientes bloques
+    // repiten una forma que no puede ser la plantilla de un bucle.
+    let unit = "0 index 0.5 lt { 0.25 add } if  dup 2 index mul 3 1 roll ";
+    let code = periodic_code(unit, 3);
+    let function = Function::from_type4(
+        code.as_bytes(),
+        &[[-2.0, 2.0], [-2.0, 2.0]],
+        &[[-1e9, 1e9]; 3],
+    )
+    .unwrap();
+    let batch = function.batch();
+    check_points(
+        &function,
+        &batch,
+        &[[-2.0, -0.0], [0.5, 0.25], [-1.25, 1.5]],
+        "bloques no enrollables",
+    );
+}
+
+#[test]
+fn signed_zero_in_mixed_numeric_lanes_matches_scalar() {
+    let dom = [[-2.0, 2.0], [-2.0, 2.0]];
+    let range = [[-1e9, 1e9]; 3];
+    let points = [
+        [0.5, 1.0],
+        [0.5, -1.0],
+        [-0.5, 0.25],
+        [-0.5, -0.25],
+        [0.0, 0.0],
+    ];
+    let programs = [
+        "{ dup 0 gt { 0 } { 0.0 } ifelse neg }",
+        "{ dup 0 gt { 0 } { 0.0 } ifelse -1 mul }",
+        "{ dup 0 gt { 0 } { -0.0 } ifelse 0 sub }",
+        "{ 0.0 neg 0 sub dup dup }",
+        "{ 0 0 index 0.1 gt { 3 1 roll } if neg dup dup }",
+    ];
+    for code in programs {
+        let function = Function::from_type4(code.as_bytes(), &dom, &range).unwrap();
+        let batch = function.batch();
+        check_points(&function, &batch, &points, code);
+    }
+}
+
+#[test]
+fn large_integer_arithmetic_matches_scalar() {
+    let dom = [[-2.0, 2.0], [-2.0, 2.0]];
+    let range = [[-1e9, 1e9]; 3];
+    let points = [[0.5, 1.0], [-0.5, -1.0], [0.0, 0.0]];
+    let programs = [
+        "{ 2147483647 1 add dup dup }",
+        "{ -2147483648 1 sub dup dup }",
+        "{ 2147483647 2147483647 mul dup dup }",
+        "{ 65536 65536 mul dup dup }",
+        "{ -2147483648 neg dup dup }",
+        "{ dup 0 gt { 2147483647 } { 0.5 } ifelse 2147483647 mul dup dup }",
+        "{ dup 0 gt { 2147483647 } { 0.5 } ifelse 1 add dup dup }",
+    ];
+    for code in programs {
+        let function = Function::from_type4(code.as_bytes(), &dom, &range).unwrap();
+        let batch = function.batch();
+        check_points(&function, &batch, &points, code);
+    }
+}
+
+fn gen_periodic_step(rng: &mut Rng) -> String {
+    let base = vec![V::Real, V::Real, V::Int];
+    loop {
+        let mut code = String::new();
+        let mut stack = base.clone();
+        let count = 1 + rng.pick(2);
+        gen_preserve_body(rng, &mut code, &mut stack, 0, count);
+        if code.contains(" if ") || code.contains("ifelse") {
+            return code.trim().to_string();
+        }
+    }
+}
+
+fn gen_periodic_program(rng: &mut Rng, period_len: usize) -> String {
+    let base = vec![V::Real, V::Real, V::Int];
+    let period: Vec<String> = (0..period_len).map(|_| gen_periodic_step(rng)).collect();
+    let reps = 2 + rng.pick(5);
+    let (head, tail) = loop {
+        let head_count = 1 + rng.pick(2);
+        let mut head_code = String::new();
+        let mut head_stack = base.clone();
+        gen_preserve_body(rng, &mut head_code, &mut head_stack, 0, head_count);
+        let tail_count = 1 + rng.pick(2);
+        let mut tail_code = String::new();
+        let mut tail_stack = base.clone();
+        gen_preserve_body(rng, &mut tail_code, &mut tail_stack, 0, tail_count);
+        let head_code = head_code.trim().to_string();
+        let tail_code = tail_code.trim().to_string();
+        if head_code != tail_code && !period.contains(&head_code) && !period.contains(&tail_code) {
+            break (head_code, tail_code);
+        }
+    };
+    let mut code = format!("{{ 0 {head} ");
+    for _ in 0..reps {
+        for step in &period {
+            code.push_str(step);
+            code.push(' ');
+        }
+    }
+    code.push_str(&tail);
+    code.push_str(" }");
+    code
+}
+
+#[test]
+fn random_periodic_programs_match_scalar() {
+    let dom = [[-2.0, 2.0], [-2.0, 2.0]];
+    let range = [[-1e9, 1e9]; 3];
+    let points = [
+        [0.5, -0.25],
+        [-1.7, 1.3],
+        [0.0, 0.0],
+        [-2.0, -0.0],
+        [0.3, 0.5],
+        [-0.25, -1.75],
+    ];
+    let mut rng = Rng::new(0x5045_5249_4f44_4943);
+    let mut total = 0usize;
+    let mut rolled = 0usize;
+    for period_len in 1..=4 {
+        let mut accepted = 0usize;
+        let mut attempts = 0usize;
+        while accepted < 40 && attempts < 800 {
+            attempts += 1;
+            let code = gen_periodic_program(&mut rng, period_len);
+            let Ok(function) = Function::from_type4(code.as_bytes(), &dom, &range) else {
+                continue;
+            };
+            let batch = function.batch();
+            if batch.compiled.is_none() {
+                continue;
+            }
+            if has_roll_loop(&batch) {
+                rolled += 1;
+            }
+            check_points(
+                &function,
+                &batch,
+                &points,
+                &format!("periódico p={period_len} intento {attempts} {code}"),
+            );
+            let variants = [
+                Options {
+                    symbolic: true,
+                    rolling: true,
+                    fixed_point: false,
+                    cycles: false,
+                    fuse: true,
+                },
+                Options {
+                    symbolic: true,
+                    rolling: true,
+                    fixed_point: true,
+                    cycles: false,
+                    fuse: true,
+                },
+                Options {
+                    symbolic: true,
+                    rolling: true,
+                    fixed_point: true,
+                    cycles: true,
+                    fuse: false,
+                },
+            ];
+            let owned: Vec<Vec<f64>> = points.iter().map(|p| p.to_vec()).collect();
+            let refs: Vec<&[f64]> = owned.iter().map(|p| p.as_slice()).collect();
+            for options in variants {
+                let variant = batch_with(&function, options);
+                let mut out = vec![None; points.len()];
+                variant.eval_points(&refs, &mut out);
+                for (i, p) in points.iter().enumerate() {
+                    assert_same(
+                        out[i],
+                        scalar(&function, p),
+                        &format!("periódico opciones p={period_len} punto {i} {p:?} {code}"),
+                    );
+                }
+            }
+            accepted += 1;
+            total += 1;
+        }
+        assert!(
+            accepted >= 40,
+            "periodo {period_len}: sólo se aceptaron {accepted} de {attempts}"
+        );
+    }
+    assert!(total >= 160, "pocos programas periódicos: {total}");
+    assert!(
+        rolled > 40,
+        "pocos programas periódicos enrollados: {rolled}"
+    );
 }
