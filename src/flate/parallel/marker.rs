@@ -10,7 +10,7 @@ use super::super::{
     DIST_SUB_SIZE, DecodeTables, ENTRY_SHIFT, EOB, INVALID, LENGTH, LENGTH_EXTRA_SHIFT,
     LITLEN_PRIMARY_BITS, LITLEN_PRIMARY_SIZE, LITLEN_SUB_BITS, LITLEN_SUB_SIZE, SUBTABLE,
 };
-use super::{Pools, invalid};
+use super::invalid;
 use crate::error::Error;
 
 /// Ventana de historia que exige DEFLATE.
@@ -530,40 +530,6 @@ pub(super) fn resolve_values_into(
             }
         }
         Ok(())
-    }
-}
-
-pub(super) fn resolve_body_into(
-    body: ChunkBody,
-    window: &[u8],
-    dest: &mut [u8],
-    pools: &Pools,
-) -> Result<(), Error> {
-    match body {
-        ChunkBody::Plain(bytes) => {
-            dest.copy_from_slice(&bytes);
-            Ok(())
-        }
-        ChunkBody::U16 { values, len } => {
-            let result = resolve_values_into(&values[..len], window, dest);
-            let mut pool = pools.u16_pool.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < 32 {
-                pool.push(values);
-            }
-            result
-        }
-        ChunkBody::Split { old, tail } => {
-            let prefix_len = old.len();
-            if prefix_len > 0 {
-                resolve_values_into(&old, window, &mut dest[..prefix_len])?;
-            }
-            dest[prefix_len..].copy_from_slice(&tail);
-            let mut pool = pools.u16_pool.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < 32 {
-                pool.push(old);
-            }
-            Ok(())
-        }
     }
 }
 

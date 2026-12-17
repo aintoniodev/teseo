@@ -15,8 +15,8 @@ use super::super::{
     BitReader, DecodeTables, HUFFMAN_SLACK, adler32_update, decode_huffman_block, parse_zlib_header,
 };
 use super::marker::{
-    ChunkBody, HISTORY, U16Buf, body_len, decode_marker_huffman, needs_window, resolve_body_into,
-    resolve_values_into, should_switch, window_after_body,
+    ChunkBody, HISTORY, U16Buf, body_len, decode_marker_huffman, needs_window, resolve_values_into,
+    should_switch, window_after_body,
 };
 use super::search::find_candidate;
 use super::{
@@ -621,18 +621,13 @@ impl<'a> Shared<'a> {
     /// Crea el plan de continuación de un trozo que se ha parado en el límite
     /// de salida. El mismo hilo que decodificó el trozo lo decodificará justo
     /// después, sin esperar a que la cadena lo pida.
-    fn create_continuation(
-        &mut self,
-        plan_id: usize,
-        plan: Plan,
-        end_bit: u64,
-    ) -> Option<(usize, Plan)> {
+    fn create_continuation(&mut self, plan_id: usize, plan: Plan, end_bit: u64) -> Option<usize> {
         if self.abort || self.stream_finished {
             return None;
         }
         let new_id = self.plans.len();
         let old_next = self.plans[plan_id].next;
-        let continuation = Plan {
+        self.plans.push(Plan {
             next: old_next,
             kind: PlanKind::Continuation,
             candidate: Some(end_bit),
@@ -641,14 +636,13 @@ impl<'a> Shared<'a> {
             limit: plan.limit,
             exact: false,
             cancelled: false,
-            issued: true,
-        };
-        self.plans.push(continuation);
+            issued: false,
+        });
         self.plans[plan_id].next = Some(new_id);
         self.results.push(None);
-        self.live += 1;
+        self.decode_queue.push_front(new_id);
         self.stats.capped += 1;
-        Some((new_id, continuation))
+        Some(new_id)
     }
 
     /// Cancela las continuaciones especulativas colgadas de un plan y deja su
@@ -841,11 +835,7 @@ impl<'a> Shared<'a> {
         self.abort || (self.stream_finished && self.deliveries_pending == 0)
     }
 
-    fn select_work(
-        &mut self,
-        preferred: Option<usize>,
-        local: &mut Option<(usize, Plan)>,
-    ) -> Option<Work<'a>> {
+    fn select_work(&mut self, preferred: Option<usize>) -> Option<Work<'a>> {
         if let Some(plan_id) = preferred
             && let Some(pos) = self
                 .deliveries
@@ -858,21 +848,16 @@ impl<'a> Shared<'a> {
         if let Some(delivery) = self.deliveries.pop_front() {
             return Some(Work::Deliver(delivery, self.callback));
         }
-        if let Some((plan_id, plan)) = local.take() {
-            if self.plans[plan_id].cancelled || self.stream_finished || self.abort {
-                self.live = self.live.saturating_sub(1);
-            } else {
-                return Some(Work::Decode { plan_id, plan });
-            }
-        }
-        let can_decode = !self.stream_finished
-            && self.cursor.is_some()
-            && self.live < self.max_ahead
-            && !self.decode_queue.is_empty();
+        let can_decode =
+            !self.stream_finished && self.cursor.is_some() && !self.decode_queue.is_empty();
         if can_decode {
             while let Some(plan_id) = self.decode_queue.pop_front() {
                 if self.plans[plan_id].cancelled || self.plans[plan_id].issued {
                     continue;
+                }
+                if self.plans[plan_id].kind == PlanKind::Fixed && self.live >= self.max_ahead {
+                    self.decode_queue.push_front(plan_id);
+                    break;
                 }
                 self.plans[plan_id].issued = true;
                 self.live += 1;
@@ -897,14 +882,14 @@ fn return_u16(pools: &Pools, values: Vec<u16>) {
         return;
     }
     let mut pool = pools.u16_pool.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.len() < 32 {
+    if pool.len() < 16 {
         pool.push(values);
     }
 }
 
 fn return_u8(pools: &Pools, buf: Vec<u8>) {
     let mut pool = pools.u8_pool.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.len() < 32 {
+    if pool.len() < 16 {
         pool.push(buf);
     }
 }
@@ -975,8 +960,52 @@ fn perform_delivery(
         ..
     } = delivery;
     if let Some(dest) = dest {
-        resolve_body_into(body, &window_before, dest, pools)?;
-        return Ok(adler32_update(1, dest));
+        let mut adler = 1u32;
+        match body {
+            ChunkBody::Plain(bytes) => {
+                for (to, from) in dest
+                    .chunks_mut(DELIVERY_SLICE)
+                    .zip(bytes.chunks(DELIVERY_SLICE))
+                {
+                    to.copy_from_slice(from);
+                    adler = adler32_update(adler, to);
+                }
+            }
+            ChunkBody::U16 { values, len } => {
+                let mut values_left = &values[..len];
+                let mut rest = dest;
+                while !values_left.is_empty() {
+                    let n = values_left.len().min(DELIVERY_SLICE);
+                    let (to, tail) = rest.split_at_mut(n);
+                    resolve_values_into(&values_left[..n], &window_before, to)?;
+                    adler = adler32_update(adler, to);
+                    values_left = &values_left[n..];
+                    rest = tail;
+                }
+                return_u16(pools, values);
+            }
+            ChunkBody::Split { old, tail } => {
+                let mut rest = dest;
+                let mut old_left = &old[..];
+                while !old_left.is_empty() {
+                    let n = old_left.len().min(DELIVERY_SLICE);
+                    let (to, rest_tail) = rest.split_at_mut(n);
+                    resolve_values_into(&old_left[..n], &window_before, to)?;
+                    adler = adler32_update(adler, to);
+                    old_left = &old_left[n..];
+                    rest = rest_tail;
+                }
+                for (to, from) in rest
+                    .chunks_mut(DELIVERY_SLICE)
+                    .zip(tail.chunks(DELIVERY_SLICE))
+                {
+                    to.copy_from_slice(from);
+                    adler = adler32_update(adler, to);
+                }
+                return_u16(pools, old);
+            }
+        }
+        return Ok(adler);
     }
     let Some(callback) = callback else {
         return Err(invalid("flate: falta quien reciba la salida"));
@@ -1035,23 +1064,22 @@ fn store_decoded(
     plan_id: usize,
     plan: Plan,
     outcome: Outcome,
-) -> Option<(usize, Plan)> {
+) {
     let mut redo;
-    let next_continuation;
     {
         let mut state = lock(shared);
         if state.abort {
-            return None;
+            return;
         }
         if state.stream_finished {
             state.live = state.live.saturating_sub(1);
             cv.notify_all();
-            return None;
+            return;
         }
         if state.plans[plan_id].cancelled {
             state.live = state.live.saturating_sub(1);
             cv.notify_all();
-            return None;
+            return;
         }
         let end_bit = match &outcome {
             Outcome::Exact(Ok(chunk)) | Outcome::Spec(Ok(Some(chunk))) => {
@@ -1063,11 +1091,9 @@ fn store_decoded(
             }
             _ => None,
         };
-        next_continuation = if let Some(end_bit) = end_bit {
-            state.create_continuation(plan_id, plan, end_bit)
-        } else {
-            None
-        };
+        if let Some(end_bit) = end_bit {
+            let _ = state.create_continuation(plan_id, plan, end_bit);
+        }
         state.results[plan_id] = Some(outcome);
         redo = state.advance();
         cv.notify_all();
@@ -1078,13 +1104,11 @@ fn store_decoded(
         redo = state.advance();
         cv.notify_all();
     }
-    next_continuation
 }
 
 fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools: &Pools) {
     let _ = worker_id;
     let mut preferred: Option<usize> = None;
-    let mut local: Option<(usize, Plan)> = None;
     loop {
         let work = {
             let mut state = lock(shared);
@@ -1092,7 +1116,7 @@ fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools
                 if state.finished() {
                     return;
                 }
-                if let Some(work) = state.select_work(preferred.take(), &mut local) {
+                if let Some(work) = state.select_work(preferred.take()) {
                     break Some(work);
                 }
                 state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -1127,7 +1151,7 @@ fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools
                         pools,
                     ))
                 };
-                local = store_decoded(shared, cv, plan_id, plan, outcome);
+                store_decoded(shared, cv, plan_id, plan, outcome);
                 preferred = Some(plan_id);
             }
             Work::Deliver(delivery, callback) => {

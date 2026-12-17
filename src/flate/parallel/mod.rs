@@ -87,10 +87,10 @@ fn choose_chunk_bytes(payload_len: usize, threads: usize) -> usize {
     target.clamp(MIN_CHUNK, max_chunk)
 }
 
-/// Cuántos trozos pueden ir por delante de la cadena, además de las
-/// continuaciones locales de cada hilo.
+/// Cuántos trozos fijos pueden ir por delante de la cadena; las
+/// continuaciones de un trozo se atienden siempre que la cadena las necesita.
 pub(super) fn max_ahead_for(threads: usize) -> usize {
-    threads.max(1).saturating_add(2)
+    (threads.max(1) * 3).div_ceil(2).max(2)
 }
 
 /// Tamaño máximo de salida por trozo. Con más hilos entran más trozos en vuelo
