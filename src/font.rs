@@ -760,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn todos_los_codigos_winansi_tienen_glifo_y_ancho() {
+    fn all_winansi_codes_have_glyph_and_width() {
         for code in 32u8..=255 {
             let glyph = glyph_for_code(code);
             assert_ne!(glyph, GlyphId(0), "código {code:#x} sin glifo");
@@ -769,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn espacio_y_guion_winansi() {
+    fn winansi_space_and_hyphen() {
         assert_eq!(glyph_for_code(0xa0), glyph_for_code(0x20));
         assert_eq!(glyph_for_code(0xad), glyph_for_code(0x2d));
         assert_eq!(advance(glyph_for_code(0xa0)), 278.0);
@@ -777,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn codigos_sin_asignar_dan_bullet() {
+    fn unassigned_codes_give_bullet() {
         let bullet = glyph_for_code(0x95);
         for code in [0x7f, 0x81, 0x8d, 0x8f, 0x90, 0x9d] {
             assert_eq!(glyph_for_code(code), bullet, "código {code:#x}");
@@ -785,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn anchos_de_helvetica_para_ascii() {
+    fn helvetica_widths_for_ascii() {
         let ascii = concat!(
             " !\"#$%&'()*+,-./0123456789:;<=>?@",
             "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`",
@@ -806,7 +806,7 @@ mod tests {
         }
     }
 
-    fn contar_contornos(path: &PathData) -> (usize, bool) {
+    fn count_contours(path: &PathData) -> (usize, bool) {
         let mut contours = 0usize;
         let mut open = false;
         let mut closed = true;
@@ -839,9 +839,9 @@ mod tests {
     }
 
     #[test]
-    fn contornos_de_i_o_y_e_acentuada() {
+    fn contours_of_i_o_and_accented_e() {
         let i = outline(glyph_for_code(b'I')).unwrap();
-        let (n, closed) = contar_contornos(&i);
+        let (n, closed) = count_contours(&i);
         assert_eq!(n, 1);
         assert!(closed);
         let box_i = i.bbox().unwrap();
@@ -851,7 +851,7 @@ mod tests {
         assert!((0.65..0.72).contains(&box_i.y1()));
 
         let o = outline(glyph_for_code(b'o')).unwrap();
-        let (n, closed) = contar_contornos(&o);
+        let (n, closed) = count_contours(&o);
         assert_eq!(n, 2);
         assert!(closed);
         let box_o = o.bbox().unwrap();
@@ -861,7 +861,7 @@ mod tests {
         assert!((0.52..0.56).contains(&box_o.y1()));
 
         let e = outline(glyph_for_code(0xe9)).unwrap();
-        let (n, closed) = contar_contornos(&e);
+        let (n, closed) = count_contours(&e);
         assert_eq!(n, 3);
         assert!(closed);
         let box_e = e.bbox().unwrap();
@@ -872,19 +872,19 @@ mod tests {
     }
 
     #[test]
-    fn todos_los_contornos_winansi_cierran() {
+    fn all_winansi_contours_close() {
         for code in 32u8..=255 {
             let path = outline(glyph_for_code(code)).unwrap();
             if path.is_empty() {
                 continue;
             }
-            let (_, closed) = contar_contornos(&path);
+            let (_, closed) = count_contours(&path);
             assert!(closed, "código {code:#x} con contorno abierto");
         }
     }
 
     #[test]
-    fn ttf_truncado_o_alterado_no_panica() {
+    fn truncated_or_altered_ttf_does_not_panic() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         for case in 0..4000u64 {
             let mut data = FONT_BYTES.to_vec();
