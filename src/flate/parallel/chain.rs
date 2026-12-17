@@ -259,6 +259,14 @@ fn decode_speculative_from(
     let mut tables = Box::new(DecodeTables::default());
     let est_entries =
         span_estimate(payload.len(), start_bit, limit).min(max_output.saturating_add(64 << 10));
+    // Cuando la estimación por expansión pide varios MiB por hilo en `u16`,
+    // se empieza por 512 KiB y se crece solo si de verdad hacen falta. Así
+    // baja la memoria con 10 hilos en los flujos que más reservan.
+    let est_entries = if est_entries >= 4 << 20 {
+        est_entries.min(1 << 18)
+    } else {
+        est_entries
+    };
     let mut out = U16Buf::new(scratch, est_entries)?;
 
     loop {
@@ -519,6 +527,19 @@ pub(super) fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
     ((sum2 as u32) << 16) | sum1 as u32
 }
 
+fn read_payload_bits(payload: &[u8], start: u64, count: u32) -> Option<u32> {
+    if start.checked_add(u64::from(count))? > payload.len() as u64 * 8 {
+        return None;
+    }
+    let mut value = 0u32;
+    for i in 0..count {
+        let bit = start + u64::from(i);
+        let byte = (bit >> 3) as usize;
+        value |= u32::from((payload[byte] >> (bit & 7)) & 1) << i;
+    }
+    Some(value)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlanKind {
     Fixed,
@@ -536,6 +557,8 @@ struct Plan {
     exact: bool,
     cancelled: bool,
     issued: bool,
+    /// Plan que se prueba a especular durante una recuperación.
+    probe: bool,
 }
 
 enum Outcome {
@@ -572,8 +595,11 @@ pub(super) struct Stats {
     /// Máximo de bytes decodificados y aún sin entregar, contando `u16`
     /// como dos bytes.
     pub(super) max_in_flight_bytes: usize,
-    /// Veces que se ha abandonado la especulación y se ha seguido en serie.
-    pub(super) fallbacks: usize,
+    /// Veces que se ha reanudado la especulación con un trozo de prueba tras
+    /// un tramo en serie.
+    pub(super) resumes: usize,
+    /// Trozos de prueba aceptados por la cadena al volver a especular.
+    pub(super) resumed_spec_chunks: usize,
 }
 
 /// Bytes que ocupa el cuerpo de un trozo ya decodificado.
@@ -596,7 +622,7 @@ fn outcome_memory(outcome: &Outcome) -> usize {
 
 /// Devuelve los búferes de un cuerpo descartado al grupo compartido para que
 /// no queden retenidos en las arenas del hilo que lo decodificó.
-fn recycle_body(body: ChunkBody, pools: &'static Pools) {
+fn recycle_body(body: ChunkBody, pools: &Pools) {
     match body {
         ChunkBody::U16 { values, .. } => return_u16(pools, values),
         ChunkBody::Split { old, tail } => {
@@ -607,7 +633,7 @@ fn recycle_body(body: ChunkBody, pools: &'static Pools) {
     }
 }
 
-fn recycle_outcome(outcome: Outcome, pools: &'static Pools) {
+fn recycle_outcome(outcome: Outcome, pools: &Pools) {
     match outcome {
         Outcome::Exact(Ok(chunk)) | Outcome::Redone(Ok(chunk)) | Outcome::Spec(Ok(Some(chunk))) => {
             recycle_body(chunk.body, pools)
@@ -618,14 +644,12 @@ fn recycle_outcome(outcome: Outcome, pools: &'static Pools) {
 
 type Callback<'a> = &'a (dyn Fn(u64, &[u8]) + Sync + 'a);
 
-/// Fallos de especulación (rehacer o saltar por falta de candidato) que se
-/// toleran antes de abandonar y seguir en serie. Medido con los flujos de la
-/// tabla: `fijo` (56 rehechos y 23 saltos) y `guardado` (44 rehechos) fallan
-/// desde los primeros trozos y con un fallo pasan al decodificador de bytes
-/// en 292 ms y 15 ms; `abismo9`, `malla4`, `gigapixel500` y `ceros2g` no
-/// tienen ningún fallo, así que nunca abandonan.
-const FALLBACK_AFTER: usize = 1;
-
+/// Tras un fallo de especulación, el plan actual se decodifica exacto y el
+/// siguiente tramo en serie lo absorbe el plan con un límite más lejano. El
+/// tramo en serie empieza en un segmento y se duplica con cada fallo seguido
+/// de una prueba; con un acierto vuelve a un segmento. Mientras dura la
+/// recuperación solo se especula el trozo de prueba, que es el primer plan
+/// fijo que queda tras el tramo en serie.
 struct Shared<'a> {
     payload: &'a [u8],
     cfg: Config,
@@ -649,7 +673,8 @@ struct Shared<'a> {
     in_flight_bytes: usize,
     decode_reserve: usize,
     in_flight_limit: usize,
-    fail_streak: usize,
+    recovering: bool,
+    serial_span: usize,
     abort: bool,
     overflow: bool,
     error: Option<Error>,
@@ -712,6 +737,7 @@ impl<'a> Shared<'a> {
             exact: false,
             cancelled: false,
             issued: false,
+            probe: plan.probe,
         });
         self.plans[plan_id].next = Some(new_id);
         self.results.push(None);
@@ -753,36 +779,113 @@ impl<'a> Shared<'a> {
         self.plans[plan_id].next = first_fixed;
     }
 
-    /// Cancela en cascada todos los planes que siguen a `plan_id`.
-    fn cancel_all_after(&mut self, plan_id: usize) {
-        let mut next = self.plans[plan_id].next.take();
-        while let Some(id) = next {
-            let plan = self.plans[id];
-            self.plans[id].cancelled = true;
-            if let Some(outcome) = self.results[id].take() {
-                let bytes = outcome_memory(&outcome);
-                self.drop_in_flight(bytes);
-                recycle_outcome(outcome, self.pools);
-            }
-            next = plan.next;
+    /// Cancela un plan y suelta su resultado y su memoria si ya lo tenía.
+    fn cancel_plan_node(&mut self, id: usize) {
+        self.plans[id].cancelled = true;
+        if let Some(outcome) = self.results[id].take() {
+            let bytes = outcome_memory(&outcome);
+            self.drop_in_flight(bytes);
+            recycle_outcome(outcome, self.pools);
         }
     }
 
-    /// Abandona la especulación y pasa a decodificar el resto en serie con el
-    /// decodificador de bytes desde la posición ya verificada de la cadena.
-    fn enter_serial_tail(&mut self, plan_id: usize) -> RedoRequest {
-        self.stats.fallbacks += 1;
-        self.cancel_all_after(plan_id);
-        self.plans[plan_id].limit = None;
-        self.plans[plan_id].next = None;
-        self.fail_streak = 0;
+    /// Alarga el plan actual para que absorba `segments` segmentos fijos
+    /// seguidos y cancela los planes intermedios. Devuelve el nuevo límite y
+    /// el primer plan fijo que queda después, que será el trozo de prueba.
+    #[cold]
+    #[inline(never)]
+    fn absorb_serial_stretch(
+        &mut self,
+        plan_id: usize,
+        segments: usize,
+    ) -> (Option<u64>, Option<usize>) {
+        let mut new_limit = self.plans[plan_id].limit;
+        let probe = if segments <= 1 {
+            self.plans[plan_id].next
+        } else {
+            let mut remaining = segments - 1;
+            let mut next = self.plans[plan_id].next;
+            let mut found = None;
+            while let Some(id) = next {
+                let plan = self.plans[id];
+                if plan.kind == PlanKind::Continuation {
+                    self.cancel_plan_node(id);
+                    next = plan.next;
+                    continue;
+                }
+                if remaining > 0 {
+                    new_limit = plan.limit;
+                    remaining -= 1;
+                    self.cancel_plan_node(id);
+                    next = plan.next;
+                    continue;
+                }
+                found = Some(id);
+                break;
+            }
+            found
+        };
+        self.plans[plan_id].limit = new_limit;
+        self.plans[plan_id].next = probe;
+        self.plans[plan_id].probe = false;
+        if let Some(probe_id) = probe {
+            self.plans[probe_id].probe = true;
+            self.stats.resumes += 1;
+        }
+        (new_limit, probe)
+    }
+
+    /// Tras un fallo de especulación programa un rehecho exacto desde la
+    /// posición verificada de la cadena. El rehecho cubre el tramo en serie
+    /// actual y deja marcado un trozo de prueba para reanudar después.
+    #[cold]
+    #[inline(never)]
+    fn schedule_failure_redo(&mut self, plan_id: usize, no_candidate: bool) -> RedoRequest {
+        if no_candidate {
+            self.stats.skipped += 1;
+        } else {
+            self.stats.redone += 1;
+        }
+        self.cancel_continuations_after(plan_id);
+        let segments = if self.recovering {
+            self.serial_span = self.serial_span.saturating_mul(2);
+            self.serial_span
+        } else {
+            self.recovering = true;
+            self.serial_span = 1;
+            1
+        };
+        let (limit, _) = self.absorb_serial_stretch(plan_id, segments);
         self.redo_plan = Some(plan_id);
         RedoRequest {
             plan_id,
             start_bit: self.prev_end_bit,
-            limit: None,
+            limit,
             window: self.window.clone(),
         }
+    }
+
+    /// Un bloque guardado se lee por su cabecera `LEN/NLEN`. Si la cadena
+    /// espera un comienzo en `prev` y el trozo se decodificó desde unos bits
+    /// antes dentro de la misma alineación de byte, sus bits extra de cabecera
+    /// caen en lo que el bloque real ignora al alinear y leen el mismo
+    /// `LEN/NLEN`. Si en `prev` hay un bloque guardado no final (los tres bits
+    /// de cabecera valen cero), ambos trozos decodifican lo mismo y el
+    /// desplazado vale.
+    #[cold]
+    #[inline(never)]
+    fn stored_shift_equivalent(&self, chunk: &DecodedChunk) -> bool {
+        if chunk.finished || chunk.start_bit >= self.prev_end_bit {
+            return false;
+        }
+        if (chunk.start_bit + 10) >> 3 != (self.prev_end_bit + 10) >> 3 {
+            return false;
+        }
+        // El candidato tiene que haberse leído como bloque guardado (tipo 0)
+        // y en la posición esperada tiene que haber otro bloque guardado no
+        // final (last = 0 y tipo = 0).
+        read_payload_bits(self.payload, chunk.start_bit + 1, 2) == Some(0)
+            && read_payload_bits(self.payload, self.prev_end_bit, 3) == Some(0)
     }
 
     /// Avanza la cadena todo lo que pueda. Devuelve una petición de rehacer
@@ -802,7 +905,6 @@ impl<'a> Shared<'a> {
             let chunk = match outcome {
                 Outcome::Exact(Ok(chunk)) => {
                     self.stats.exact_chunks += 1;
-                    self.fail_streak = 0;
                     chunk
                 }
                 Outcome::Exact(Err(e)) => {
@@ -823,37 +925,26 @@ impl<'a> Shared<'a> {
                     self.fail(e);
                     return None;
                 }
-                Outcome::Spec(Ok(Some(chunk))) if chunk.start_bit == self.prev_end_bit => {
+                Outcome::Spec(Ok(Some(chunk)))
+                    if chunk.start_bit == self.prev_end_bit
+                        || self.stored_shift_equivalent(&chunk) =>
+                {
                     self.stats.spec_chunks += 1;
-                    self.fail_streak = 0;
+                    if self.recovering {
+                        self.stats.resumed_spec_chunks += 1;
+                        self.recovering = false;
+                        self.serial_span = 1;
+                    }
                     chunk
                 }
-                Outcome::Spec(Ok(None)) if plan.next.is_some() => {
-                    self.stats.skipped += 1;
-                    self.fail_streak += 1;
-                    if self.fail_streak >= FALLBACK_AFTER {
-                        return Some(self.enter_serial_tail(plan_id));
-                    }
-                    self.cursor = plan.next;
-                    continue;
+                Outcome::Spec(Ok(None)) => {
+                    return Some(self.schedule_failure_redo(plan_id, true));
                 }
                 other => {
                     let bytes = outcome_memory(&other);
                     self.drop_in_flight(bytes);
                     recycle_outcome(other, self.pools);
-                    self.stats.redone += 1;
-                    self.fail_streak += 1;
-                    if self.fail_streak >= FALLBACK_AFTER {
-                        return Some(self.enter_serial_tail(plan_id));
-                    }
-                    self.cancel_continuations_after(plan_id);
-                    self.redo_plan = Some(plan_id);
-                    return Some(RedoRequest {
-                        plan_id,
-                        start_bit: self.prev_end_bit,
-                        limit: plan.limit,
-                        window: self.window.clone(),
-                    });
+                    return Some(self.schedule_failure_redo(plan_id, false));
                 }
             };
             if let Some(req) = self.process_chunk(plan_id, plan, chunk, false) {
@@ -1010,6 +1101,20 @@ impl<'a> Shared<'a> {
             .saturating_add(self.active_decodes.saturating_mul(self.decode_reserve));
         if projected.saturating_add(self.decode_reserve) > self.in_flight_limit {
             return None;
+        }
+        if self.recovering {
+            let pos = self.decode_queue.iter().position(|&plan_id| {
+                !self.plans[plan_id].cancelled
+                    && !self.plans[plan_id].issued
+                    && self.plans[plan_id].probe
+            })?;
+            let plan_id = self.decode_queue.remove(pos)?;
+            self.plans[plan_id].issued = true;
+            self.active_decodes += 1;
+            return Some(Work::Decode {
+                plan_id,
+                plan: self.plans[plan_id],
+            });
         }
         while let Some(plan_id) = self.decode_queue.pop_front() {
             if self.plans[plan_id].cancelled || self.plans[plan_id].issued {
@@ -1433,6 +1538,7 @@ fn build_shared<'a>(
             exact: seg == 0,
             cancelled: false,
             issued: false,
+            probe: false,
         });
     }
     let mut decode_queue = VecDeque::with_capacity(segments);
@@ -1461,8 +1567,13 @@ fn build_shared<'a>(
         active_decodes: 0,
         in_flight_bytes: 0,
         decode_reserve: decode_reserve(cfg.max_output),
-        in_flight_limit: IN_FLIGHT_BUDGET,
-        fail_streak: 0,
+        in_flight_limit: if payload_len > 208 << 20 {
+            128 << 20
+        } else {
+            IN_FLIGHT_BUDGET
+        },
+        recovering: false,
+        serial_span: 1,
         abort: false,
         overflow: false,
         error: None,

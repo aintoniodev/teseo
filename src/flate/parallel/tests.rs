@@ -1409,7 +1409,7 @@ fn fixed_huffman_flow_abandons_speculation() {
         }
     })
     .unwrap_or_else(|e| panic!("abandono de Huffman fijo: {e}"));
-    assert!(stats.fallbacks >= 1, "no se ha abandonado: {stats:?}");
+    assert!(stats.resumes >= 1, "no se ha abandonado: {stats:?}");
     let mut pieces = std::mem::take(&mut *pieces.lock().unwrap());
     pieces.sort_by_key(|(offset, _)| *offset);
     let mut out = Vec::new();
@@ -1452,4 +1452,114 @@ fn error_in_middle_of_serial_tail_propagates_without_hanging() {
             .map_err(|e| e.to_string())
     });
     assert!(result.is_err(), "el error del tramo en serie no se propaga");
+}
+
+impl TestBits {
+    fn align(&mut self) {
+        if self.bits > 0 {
+            self.write(0, 8 - self.bits);
+        }
+    }
+}
+
+fn write_stored_block(bits: &mut TestBits, last: bool, data: &[u8]) {
+    bits.write(u32::from(last), 1);
+    bits.write(0, 2);
+    bits.align();
+    bits.write(data.len() as u32, 16);
+    bits.write((!(data.len() as u16)) as u32, 16);
+    for &byte in data {
+        bits.write(byte as u32, 8);
+    }
+}
+
+fn mixed_incompressible_zone_stream(
+    before: usize,
+    zone_len: usize,
+    after: usize,
+    matches: usize,
+    literals: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut bits = TestBits::new();
+    let mut expected = Vec::new();
+    let block_len = literals + matches * 258;
+    for _ in 0..before {
+        dynamic_zero_block(&mut bits, false, matches, literals);
+        expected.resize(expected.len() + block_len, 0);
+    }
+    let zone: Vec<u8> = (0..zone_len)
+        .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+        .collect();
+    write_stored_block(&mut bits, false, &zone);
+    expected.extend_from_slice(&zone);
+    for block in 0..after {
+        dynamic_zero_block(&mut bits, block + 1 == after, matches, literals);
+        expected.resize(expected.len() + block_len, 0);
+    }
+    let payload = bits.finish();
+    let mut zlib = vec![0x78, 0x01];
+    zlib.extend_from_slice(&payload);
+    zlib.extend_from_slice(&adler32_bytes(&expected).to_be_bytes());
+    (zlib, expected)
+}
+
+#[test]
+fn small_incompressible_zone_resumes_speculation_with_tiny_chunks() {
+    let (stream, expected) = mixed_incompressible_zone_stream(16, 256, 16, 2, 4);
+    assert_eq!(
+        require_ok(super::super::inflate(&stream, None), "serial"),
+        expected
+    );
+    let cfg = config(4, 64);
+    let pieces = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let (total, stats) = with_timeout("zona incompresible con trozos diminutos", {
+        let stream = stream.clone();
+        let pieces = std::sync::Arc::clone(&pieces);
+        move || {
+            inflate_chunks_with_config_stats(&stream, cfg, &|offset, bytes| {
+                pieces.lock().unwrap().push((offset, bytes.to_vec()));
+            })
+        }
+    })
+    .unwrap_or_else(|e| panic!("zona incompresible con trozos diminutos: {e}"));
+    let mut pieces = std::mem::take(&mut *pieces.lock().unwrap());
+    pieces.sort_by_key(|(offset, _)| *offset);
+    let mut out = Vec::new();
+    for (offset, bytes) in pieces {
+        assert_eq!(offset as usize, out.len());
+        out.extend_from_slice(&bytes);
+    }
+    assert_eq!(out.len() as u64, total);
+    assert_eq!(out, expected);
+    assert!(
+        stats.skipped + stats.redone > 0,
+        "la zona tenía que costar algún intento: {stats:?}"
+    );
+    assert!(stats.resumes > 0, "no se ha reanudado: {stats:?}");
+    assert!(
+        stats.resumed_spec_chunks > 0,
+        "después de la zona no se ha aceptado ningún trozo especulativo: {stats:?}"
+    );
+}
+
+#[test]
+fn whole_bad_flow_bounds_speculative_attempts() {
+    let (stream, expected) = fixed_huffman_stream(24, 300);
+    let cfg = config(4, 64);
+    let (total, stats) = with_timeout("flujo malo entero acotado", {
+        let stream = stream.clone();
+        move || inflate_chunks_with_config_stats(&stream, cfg, &|_, _| {})
+    })
+    .unwrap_or_else(|e| panic!("flujo malo entero acotado: {e}"));
+    assert_eq!(total as usize, expected.len());
+    let segments = stream.len().div_ceil(64);
+    let attempts = stats.skipped + stats.redone;
+    assert!(
+        attempts <= 16,
+        "demasiados intentos especulativos ({attempts}) en {segments} trozos: {stats:?}"
+    );
+    assert!(
+        attempts * 4 < segments,
+        "los intentos especulativos no quedan acotados: {stats:?}"
+    );
 }

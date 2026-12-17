@@ -20,7 +20,6 @@
 
 use crate::error::Error;
 use std::sync::{Mutex, OnceLock};
-use std::thread;
 
 mod chain;
 mod marker;
@@ -53,9 +52,9 @@ const MIN_CHUNK_OUTPUT_CAP: usize = 1 << 20;
 pub(super) const IN_FLIGHT_BUDGET: usize = 192 << 20;
 /// Reserva mínima de memoria por decodificación en curso.
 const MIN_DECODE_RESERVE: usize = 9 << 20;
-/// Memoria que conservan los grupos de búferes reutilizables. Se comparten
-/// entre llamadas para que las arenas del asignador de los hilos no acumulen
-/// reservas nuevas en cada flujo.
+/// Memoria que conservan los grupos de búferes reutilizables entre llamadas
+/// para que las arenas del asignador de los hilos no acumulen reservas nuevas
+/// en cada flujo.
 pub(super) const U16_POOL_BUDGET: usize = 300 << 20;
 pub(super) const U8_POOL_BUDGET: usize = 16 << 20;
 
@@ -92,18 +91,6 @@ pub(super) struct Config {
     pub(super) max_output: usize,
 }
 
-pub(super) fn env_threads() -> usize {
-    if let Ok(text) = std::env::var("TESEO_THREADS")
-        && let Ok(n) = text.trim().parse::<usize>()
-        && n > 0
-    {
-        return n;
-    }
-    thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-}
-
 fn choose_chunk_bytes(payload_len: usize, threads: usize) -> usize {
     let target = payload_len.div_ceil(threads.saturating_mul(8).max(1));
     // Con un solo hilo no hay reparto que equilibrar y trozos algo mayores
@@ -120,7 +107,7 @@ pub(super) fn default_max_output(threads: usize) -> usize {
 }
 
 pub(super) fn default_config(payload_len: usize) -> Config {
-    let threads = env_threads();
+    let threads = crate::pool::thread_count();
     Config {
         chunk_bytes: choose_chunk_bytes(payload_len, threads),
         threads,
