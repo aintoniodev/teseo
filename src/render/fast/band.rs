@@ -425,6 +425,7 @@ fn run_band(
     view: &View,
     band_index: usize,
     st: &mut BandState,
+    background: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
     st.clip_cache.clear();
     st.mask_cache.clear();
@@ -444,6 +445,9 @@ fn run_band(
     let result = (|| -> Result<Vec<u8>, Error> {
         let mut root = st.free.pop().unwrap_or_default();
         root.init_isolated(band_region);
+        if let Some(bg) = background {
+            root.init_background(band_region, bg, view.width as usize);
+        }
         st.stack.push(root);
         {
             let mut worker = BandWorker::new(scene, plan, view, band_index, st);
@@ -484,6 +488,16 @@ fn run_band(
 }
 
 pub(super) fn render_bands(scene: &Scene, plan: &Plan, view: &View) -> Result<Image, Error> {
+    render_bands_with_background(scene, plan, view, None)
+}
+
+/// Como `render_bands`, pero si hay fondo RGB opaco parte de esa imagen.
+pub(super) fn render_bands_with_background(
+    scene: &Scene,
+    plan: &Plan,
+    view: &View,
+    background: Option<&[u8]>,
+) -> Result<Image, Error> {
     let band_count = plan.bands.len();
     if band_count == 0 {
         return Image::new(view.width, view.height, Vec::new());
@@ -496,7 +510,7 @@ pub(super) fn render_bands(scene: &Scene, plan: &Plan, view: &View) -> Result<Im
     pool::parallel_chunks(band_count, 1, |worker, range| {
         let band = range.start;
         let mut st = slots[worker].lock().unwrap();
-        let res = run_band(scene, plan, view, band, &mut st);
+        let res = run_band(scene, plan, view, band, &mut st, background);
         *results[band].lock().unwrap() = Some(res);
     });
     let mut rgb = Vec::with_capacity((view.width as usize) * (view.height as usize) * 3);

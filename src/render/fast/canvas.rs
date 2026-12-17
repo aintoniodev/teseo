@@ -74,6 +74,36 @@ impl Layer {
         self.track_own = false;
     }
 
+    /// Capa opaca inicializada con una imagen RGB de partida.
+    pub fn init_background(&mut self, rect: Region, background: &[u8], image_width: usize) {
+        self.rect = rect;
+        let w = (rect.x1 - rect.x0).max(0) as usize;
+        let h = (rect.y1 - rect.y0).max(0) as usize;
+        let n = w * h;
+        self.rgba.clear();
+        self.rgba.resize(n * 4, 0.0);
+        self.own_alpha.clear();
+        self.track_own = false;
+        for row in 0..h {
+            let abs_y = (rect.y0 as usize) + row;
+            for col in 0..w {
+                let abs_x = (rect.x0 as usize) + col;
+                let src = (abs_y * image_width + abs_x) * 3;
+                let dst = (row * w + col) * 4;
+                if src + 2 < background.len() {
+                    self.rgba[dst] = f32::from(background[src]) / 255.0;
+                    self.rgba[dst + 1] = f32::from(background[src + 1]) / 255.0;
+                    self.rgba[dst + 2] = f32::from(background[src + 2]) / 255.0;
+                } else {
+                    self.rgba[dst] = 1.0;
+                    self.rgba[dst + 1] = 1.0;
+                    self.rgba[dst + 2] = 1.0;
+                }
+                self.rgba[dst + 3] = 1.0;
+            }
+        }
+    }
+
     /// Capa no aislada que empieza con el fondo de `parent` en `rect`.
     ///
     /// `rect` debe estar contenido en `parent.rect`.
