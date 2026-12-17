@@ -1,7 +1,6 @@
 //! Modo exacto: evalúa la página punto a punto sin aceleraciones.
 
 mod blend;
-mod geometry;
 
 pub mod geometry;
 
