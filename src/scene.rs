@@ -358,6 +358,11 @@ pub enum Op {
         to_node: Matrix,
         state: StateId,
     },
+    /// Pinta una imagen sobre el cuadrado unidad en coordenadas de la imagen.
+    ///
+    /// La primera fila de la imagen está arriba, junto a `y = 1` (ISO 32000,
+    /// 8.9.5), de modo que un punto `(x, y)` del cuadrado unidad toma la fila
+    /// `floor((1 - y) * alto)` y la columna `floor(x * ancho)`.
     Image {
         image: ImageId,
         to_node: Matrix,

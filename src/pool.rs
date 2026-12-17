@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
+use std::thread::{self, Builder};
 
 fn thread_count() -> usize {
     if let Ok(text) = std::env::var("TESEO_THREADS")
@@ -14,6 +14,30 @@ fn thread_count() -> usize {
     thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
+}
+
+/// Pila de cada hilo del pool.
+///
+/// El modo exacto admite hasta 300 niveles de nodos anidados (grupos, celdas
+/// de patrón y máscaras). En depuración cada nivel encadena varias llamadas
+/// (`eval_node`, `eval_node_ops`, `eval_op`, `eval_shape`, `eval_child` o
+/// `paint_tiling`) con marcos grandes por las variables locales, así que la
+/// pila por defecto de 2 MiB no basta. 64 MiB dejan más de 200 KiB por nivel;
+/// la reserva es virtual y solo se toca lo que se usa.
+const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
+
+fn spawn_worker<'scope, 'env, F, T>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    work: F,
+) -> thread::ScopedJoinHandle<'scope, T>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    Builder::new()
+        .stack_size(WORKER_STACK_SIZE)
+        .spawn_scoped(scope, work)
+        .expect("no se pudo crear un hilo del pool")
 }
 
 fn join_handles<T>(handles: Vec<thread::ScopedJoinHandle<'_, T>>) {
@@ -67,12 +91,11 @@ pub fn parallel_chunks(len: usize, chunk: usize, f: impl Fn(usize, Range<usize>)
         return;
     }
     thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers - 1);
-        for worker in 1..workers {
+        let mut handles = Vec::with_capacity(workers);
+        for worker in 0..workers {
             let work = &work;
-            handles.push(scope.spawn(move || work(worker)));
+            handles.push(spawn_worker(scope, move || work(worker)));
         }
-        work(0);
         join_handles(handles);
     });
 }
@@ -118,12 +141,11 @@ pub fn parallel_map<T: Send>(len: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T
             }
         };
         thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers - 1);
-            for worker in 1..workers {
+            let mut handles = Vec::with_capacity(workers);
+            for worker in 0..workers {
                 let work = &work;
-                handles.push(scope.spawn(move || work(worker)));
+                handles.push(spawn_worker(scope, move || work(worker)));
             }
-            work(0);
             join_handles(handles);
         });
     }
