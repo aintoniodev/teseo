@@ -3,6 +3,7 @@
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::shading::Shading;
+use crate::source::Source;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -421,16 +422,24 @@ pub struct SoftMask {
     pub to_node: Matrix,
 }
 
-/// Imagen ya decodificada a RGB de 8 bits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Datos de una imagen: RGB ya decodificado o un rango Flate del archivo.
+#[derive(Clone)]
+pub enum ImageData {
+    Rgb(Arc<[u8]>),
+    Flate { source: Source, range: Range<usize> },
+}
+
+/// Imagen de la escena, siempre RGB de 8 bits por canal.
+#[derive(Clone)]
 pub struct ImageSource {
     pub width: u32,
     pub height: u32,
-    pub rgb: Arc<[u8]>,
+    pub interpolate: bool,
+    pub data: ImageData,
 }
 
 /// Grafo sin ciclos que describe una página.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Scene {
     pub root: NodeId,
     pub nodes: Vec<Node>,
@@ -580,13 +589,13 @@ impl Scene {
         Ok(())
     }
 
-    fn check_id<T>(&self, id: T, len: usize, nombre: &str) -> Result<(), Error>
+    fn check_id<T>(&self, id: T, len: usize, name: &str) -> Result<(), Error>
     where
         T: IdIndex,
     {
         if id.index() >= len {
             return Err(Error::Invalid(format!(
-                "el identificador de {nombre} {} no existe",
+                "el identificador de {name} {} no existe",
                 id.index()
             )));
         }
@@ -638,7 +647,7 @@ impl_id_index!(
     NodeId, PathId, StateId, ClipId, ShadingId, ImageId, StrokeId, GlyphId
 );
 
-fn check_cycles(edges: &[Vec<usize>], mensaje: &str) -> Result<(), Error> {
+fn check_cycles(edges: &[Vec<usize>], message: &str) -> Result<(), Error> {
     let mut color = vec![0u8; edges.len()];
     for start in 0..edges.len() {
         if color[start] != 0 {
@@ -655,7 +664,7 @@ fn check_cycles(edges: &[Vec<usize>], mensaje: &str) -> Result<(), Error> {
                         color[v] = 1;
                         stack.push((v, 0));
                     }
-                    1 => return Err(Error::Invalid(mensaje.into())),
+                    1 => return Err(Error::Invalid(message.into())),
                     _ => {}
                 }
             } else {
@@ -673,20 +682,20 @@ fn check_clip_cycles(clips: &[Clip]) -> Result<(), Error> {
         if color[start] != 0 {
             continue;
         }
-        let mut camino = Vec::new();
-        let mut actual = Some(start);
-        while let Some(i) = actual {
+        let mut path = Vec::new();
+        let mut current = Some(start);
+        while let Some(i) = current {
             match color[i] {
                 0 => {
                     color[i] = 1;
-                    camino.push(i);
-                    actual = clips[i].parent.map(|p| p.index());
+                    path.push(i);
+                    current = clips[i].parent.map(|p| p.index());
                 }
                 1 => return Err(Error::Invalid("ciclo en los recortes".into())),
                 _ => break,
             }
         }
-        for i in camino {
+        for i in path {
             color[i] = 2;
         }
     }
@@ -697,25 +706,25 @@ fn check_clip_cycles(clips: &[Clip]) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    fn punto(x: f64, y: f64) -> Point {
+    fn point(x: f64, y: f64) -> Point {
         Point::new(x, y)
     }
 
     #[test]
-    fn constructor_y_segmentos() {
+    fn builder_and_segments() {
         let mut b = PathBuilder::new();
-        b.move_to(punto(1.0, 2.0));
-        b.line_to(punto(3.0, 4.0));
-        b.cubic_to(punto(5.0, 6.0), punto(7.0, 8.0), punto(9.0, 10.0));
+        b.move_to(point(1.0, 2.0));
+        b.line_to(point(3.0, 4.0));
+        b.cubic_to(point(5.0, 6.0), point(7.0, 8.0), point(9.0, 10.0));
         b.close();
         let data = b.finish();
         let segs: Vec<Segment> = data.segments().collect();
         assert_eq!(
             segs,
             vec![
-                Segment::Move(punto(1.0, 2.0)),
-                Segment::Line(punto(3.0, 4.0)),
-                Segment::Cubic(punto(5.0, 6.0), punto(7.0, 8.0), punto(9.0, 10.0)),
+                Segment::Move(point(1.0, 2.0)),
+                Segment::Line(point(3.0, 4.0)),
+                Segment::Cubic(point(5.0, 6.0), point(7.0, 8.0), point(9.0, 10.0)),
                 Segment::Close,
             ]
         );
@@ -723,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn rect_y_store() {
+    fn rect_and_store() {
         let mut b = PathBuilder::new();
         b.rect(Rect::new(10.0, 20.0, 0.0, 5.0));
         let mut store = PathStore::new();
@@ -733,12 +742,12 @@ mod tests {
         assert_eq!(p.segments().count(), 5);
         assert_eq!(p.bbox(), Some(Rect::new(0.0, 5.0, 10.0, 20.0)));
         assert!(store.get(PathId(9)).is_none());
-        let mut vacio = PathBuilder::new();
-        vacio.close();
-        assert!(vacio.finish().is_empty());
+        let mut empty = PathBuilder::new();
+        empty.close();
+        assert!(empty.finish().is_empty());
     }
 
-    fn escena_con_fill() -> Scene {
+    fn scene_with_fill() -> Scene {
         let mut scene = Scene::new();
         let mut b = PathBuilder::new();
         b.rect(Rect::new(0.0, 0.0, 1.0, 1.0));
@@ -756,14 +765,14 @@ mod tests {
     }
 
     #[test]
-    fn valida_escena_correcta() {
-        let scene = escena_con_fill();
+    fn validates_correct_scene() {
+        let scene = scene_with_fill();
         assert!(scene.validate().is_ok());
     }
 
     #[test]
-    fn detecta_ids_inexistentes() {
-        let mut scene = escena_con_fill();
+    fn detects_missing_ids() {
+        let mut scene = scene_with_fill();
         scene.nodes[0].ops.push(Op::Child {
             node: NodeId(77),
             to_node: Matrix::identity(),
@@ -771,11 +780,11 @@ mod tests {
         });
         assert!(scene.validate().is_err());
 
-        let mut scene = escena_con_fill();
+        let mut scene = scene_with_fill();
         scene.states.clear();
         assert!(scene.validate().is_err());
 
-        let mut scene = escena_con_fill();
+        let mut scene = scene_with_fill();
         scene.strokes.clear();
         scene.nodes[0].ops.push(Op::Stroke {
             path: PathId(0),
@@ -788,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn detecta_ciclo_de_nodos_sin_recursion() {
+    fn detects_node_cycle_without_recursion() {
         let mut scene = Scene::new();
         let state = scene.add_state(State::default());
         let a = scene.add_node(Node::default());
@@ -805,29 +814,29 @@ mod tests {
         });
         assert!(scene.validate().is_err());
 
-        let mut largo = Scene::new();
-        let state = largo.add_state(State::default());
-        let mut anterior = largo.root;
+        let mut large = Scene::new();
+        let state = large.add_state(State::default());
+        let mut previous = large.root;
         for _ in 0..20_000 {
-            let n = largo.add_node(Node::default());
-            largo.nodes[anterior.index()].ops.push(Op::Child {
+            let n = large.add_node(Node::default());
+            large.nodes[previous.index()].ops.push(Op::Child {
                 node: n,
                 to_node: Matrix::identity(),
                 state,
             });
-            anterior = n;
+            previous = n;
         }
-        assert!(largo.validate().is_ok());
-        largo.nodes[anterior.index()].ops.push(Op::Child {
-            node: largo.root,
+        assert!(large.validate().is_ok());
+        large.nodes[previous.index()].ops.push(Op::Child {
+            node: large.root,
             to_node: Matrix::identity(),
             state,
         });
-        assert!(largo.validate().is_err());
+        assert!(large.validate().is_err());
     }
 
     #[test]
-    fn detecta_ciclo_de_patron_y_recorte() {
+    fn detects_pattern_and_clip_cycle() {
         let mut scene = Scene::new();
         let state = scene.add_state(State::default());
         let a = scene.add_node(Node::default());
@@ -882,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn detecta_mascara_inexistente() {
+    fn detects_missing_mask() {
         let mut scene = Scene::new();
         let a = scene.add_node(Node::default());
         let mask_node = scene.add_node(Node::default());

@@ -24,9 +24,9 @@ impl fmt::Display for Error {
             Error::Syntax { offset, what } => {
                 write!(f, "error de sintaxis en el byte {offset}: {what}")
             }
-            Error::Unsupported(nombre) => write!(f, "no admitido: {nombre}"),
-            Error::Missing(que) => write!(f, "falta {que}"),
-            Error::Invalid(detalle) => write!(f, "valor no válido: {detalle}"),
+            Error::Unsupported(name) => write!(f, "no admitido: {name}"),
+            Error::Missing(what) => write!(f, "falta {what}"),
+            Error::Invalid(detail) => write!(f, "valor no válido: {detail}"),
         }
     }
 }
@@ -51,7 +51,7 @@ mod tests {
     use super::Error;
 
     #[test]
-    fn muestra_texto_en_espanol() {
+    fn shows_text_in_spanish() {
         let e = Error::Syntax {
             offset: 12,
             what: "falta endobj",
