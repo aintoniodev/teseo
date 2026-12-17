@@ -712,6 +712,69 @@ fn model_dashed(subpaths: &[(Vec<Point>, bool)], style: &StrokeStyle, p: Point) 
 }
 
 #[test]
+fn stroke_thin_far_from_origin_with_and_without_dashes() {
+    let points = vec![Point::new(1e6, 0.0), Point::new(1e6, 10.0)];
+    let segments = make_segments(&[ (points, false) ]);
+    let solid = style_with(1e-9, LineCap::Butt, LineJoin::Miter, 10.0, Vec::new(), 0.0);
+    let shape = StrokeShape::new(segments.clone().into_iter(), &solid).expect("trazo fino");
+    assert!(point_covered(&shape, Point::new(1e6, 5.0)));
+    assert!(!point_covered(&shape, Point::new(1e6 + 1e-8, 5.0)));
+
+    let dashed = style_with(
+        1e-9,
+        LineCap::Butt,
+        LineJoin::Miter,
+        10.0,
+        vec![4.0, 2.0],
+        0.0,
+    );
+    let shape = StrokeShape::new(segments.into_iter(), &dashed).expect("trazo fino con guiones");
+    assert!(point_covered(&shape, Point::new(1e6, 1.0)));
+    assert!(!point_covered(&shape, Point::new(1e6, 5.0)));
+}
+
+#[test]
+fn stroke_extreme_coordinates_do_not_panic() {
+    let huge = make_segments(&[(
+        vec![
+            Point::new(1e150, 1e150),
+            Point::new(1e150 + 1e140, 1e150),
+        ],
+        false,
+    )]);
+    let style = style_with(4e139, LineCap::Butt, LineJoin::Miter, 10.0, Vec::new(), 0.0);
+    let shape = StrokeShape::new(huge.into_iter(), &style).expect("trazo enorme");
+    assert!(point_covered(&shape, Point::new(1e150 + 5e139, 1e150)));
+
+    let tiny = make_segments(&[(
+        vec![
+            Point::new(1e-150, 1e-150),
+            Point::new(2e-150, 1e-150),
+        ],
+        false,
+    )]);
+    let style = style_with(4e-151, LineCap::Butt, LineJoin::Miter, 10.0, Vec::new(), 0.0);
+    let shape = StrokeShape::new(tiny.into_iter(), &style).expect("trazo diminuto");
+    assert!(point_covered(&shape, Point::new(1.5e-150, 1e-150)));
+
+    // Ancho por debajo del ulp en x = 1e6: el rectángulo degenera y no pinta.
+    let degenerate = make_segments(&[(
+        vec![Point::new(1e6, 0.0), Point::new(1e6, 10.0)],
+        false,
+    )]);
+    let style = style_with(
+        1e-12,
+        LineCap::Square,
+        LineJoin::Miter,
+        10.0,
+        vec![2.0, 1.0],
+        0.0,
+    );
+    let shape = StrokeShape::new(degenerate.into_iter(), &style).expect("trazo degenerado");
+    assert!(!point_covered(&shape, Point::new(1e6, 1.0)));
+}
+
+#[test]
 fn stroke_caps_and_lateral_extent() {
     let path = [(vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false)];
     let segments = make_segments(&path);

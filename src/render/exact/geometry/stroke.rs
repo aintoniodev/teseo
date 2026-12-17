@@ -28,11 +28,16 @@ impl Poly {
         if !(3..=4).contains(&len) {
             return None;
         }
+        let origin = points[0];
         let mut area = 0.0;
         for i in 0..len {
             let a = points[i];
             let b = points[(i + 1) % len];
-            area += a.x * b.y - a.y * b.x;
+            let ax = a.x - origin.x;
+            let ay = a.y - origin.y;
+            let bx = b.x - origin.x;
+            let by = b.y - origin.y;
+            area += ax * by - ay * bx;
         }
         if area == 0.0 || !area.is_finite() {
             return None;
@@ -1007,7 +1012,7 @@ fn segment_bbox(seg: &DashSegment, r: f64, ext: f64) -> Rect {
     )
 }
 
-fn segment_polygon(seg: &DashSegment, r: f64, ext: f64) -> Poly {
+fn segment_polygon(seg: &DashSegment, r: f64, ext: f64) -> Option<Poly> {
     let nx = -seg.dir.y * r;
     let ny = seg.dir.x * r;
     let back_x = seg.a.x - seg.dir.x * ext;
@@ -1020,7 +1025,7 @@ fn segment_polygon(seg: &DashSegment, r: f64, ext: f64) -> Poly {
         Point::new(front_x - nx, front_y - ny),
         Point::new(front_x + nx, front_y + ny),
     ];
-    Poly::new(&pts).expect("rectángulo no degenerado")
+    Poly::new(&pts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1035,7 +1040,7 @@ fn clip_segment_extended(
     t_min: f64,
     t_max: f64,
 ) -> Option<(f64, f64)> {
-    let poly = segment_polygon(seg, r, ext);
+    let poly = segment_polygon(seg, r, ext)?;
     clip_polygon(&poly, ox, oy, dx, dy, t_min, t_max)
 }
 
