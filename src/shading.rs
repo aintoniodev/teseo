@@ -16,7 +16,7 @@
 
 use crate::document::Document;
 use crate::error::Error;
-use crate::function::Function;
+use crate::function::{BatchFunction, Function};
 use crate::geom::{Matrix, Point, Rect};
 use crate::syntax::{Dict, Obj};
 use std::sync::Arc;
@@ -180,6 +180,67 @@ impl Shading {
                 Some([tmp[0] as f32, tmp[1] as f32, tmp[2] as f32])
             }
             ShadingKind::LatticeMesh { .. } => None,
+        }
+    }
+
+    /// Lo mismo que `color_at` en cada punto.
+    pub fn colors_at(&self, batch: &BatchFunction, points: &[Point], out: &mut [Option<[f32; 3]>]) {
+        assert_eq!(
+            points.len(),
+            out.len(),
+            "colors_at necesita un resultado por punto"
+        );
+        match &self.kind {
+            ShadingKind::FunctionBased { domain, .. } => {
+                let mut coords = Vec::with_capacity(points.len() * 2);
+                let mut indices = Vec::with_capacity(points.len());
+                for (i, p) in points.iter().enumerate() {
+                    out[i] = None;
+                    if p.x < domain[0] || p.x > domain[1] || p.y < domain[2] || p.y > domain[3] {
+                        continue;
+                    }
+                    indices.push(i);
+                    coords.push(p.x);
+                    coords.push(p.y);
+                }
+                if indices.is_empty() {
+                    return;
+                }
+                let mut tmp = vec![None; indices.len()];
+                batch.eval_flat(&coords, &mut tmp);
+                for (k, &i) in indices.iter().enumerate() {
+                    out[i] = tmp[k];
+                }
+            }
+            ShadingKind::Radial {
+                coords,
+                domain,
+                extend,
+                ..
+            } => {
+                let mut values = Vec::with_capacity(points.len());
+                let mut indices = Vec::with_capacity(points.len());
+                for (i, p) in points.iter().enumerate() {
+                    out[i] = None;
+                    if let Some(t) = radial_parameter(*p, *coords, *domain, *extend) {
+                        indices.push(i);
+                        values.push(t);
+                    }
+                }
+                if indices.is_empty() {
+                    return;
+                }
+                let mut tmp = vec![None; indices.len()];
+                batch.eval_flat(&values, &mut tmp);
+                for (k, &i) in indices.iter().enumerate() {
+                    out[i] = tmp[k];
+                }
+            }
+            ShadingKind::LatticeMesh { .. } => {
+                for slot in out.iter_mut() {
+                    *slot = None;
+                }
+            }
         }
     }
 }

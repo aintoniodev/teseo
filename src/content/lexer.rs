@@ -6,7 +6,6 @@
 
 use crate::error::Error;
 use std::borrow::Cow;
-use std::sync::Arc;
 
 const POW10: [f64; 16] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
@@ -58,20 +57,88 @@ pub struct Token<'a> {
 
 /// Concatena varios flujos como si fueran uno solo, con un espacio virtual en
 /// cada frontera.
-pub struct Lexer<'a> {
-    chunks: &'a [Arc<[u8]>],
+///
+/// Con `B = true` recorre solo el rango global `[start, end)` de los flujos y
+/// detecta si una pieza quedaría cortada por el límite artificial `end`. Los
+/// flujos en serie usan `B = false`, sin ninguna comprobación extra.
+pub struct Lexer<'a, const B: bool = false> {
+    chunks: &'a [Vec<u8>],
     chunk: usize,
     pos: usize,
     offset_base: u64,
+    limit: u64,
+    total_len: u64,
+    boundary_bad: bool,
 }
 
-impl<'a> Lexer<'a> {
-    pub fn new(chunks: &'a [Arc<[u8]>]) -> Self {
+impl<'a> Lexer<'a, false> {
+    pub fn new(chunks: &'a [Vec<u8>]) -> Self {
         Self {
             chunks,
             chunk: 0,
             pos: 0,
             offset_base: 0,
+            limit: u64::MAX,
+            total_len: u64::MAX,
+            boundary_bad: false,
+        }
+    }
+}
+
+impl<'a> Lexer<'a, true> {
+    /// Léxico acotado al rango global `[start, end)`.
+    pub fn new_range(chunks: &'a [Vec<u8>], start: u64, end: u64) -> Self {
+        assert!(start <= end, "rango léxico invertido");
+        let mut chunk = 0usize;
+        let mut base = 0u64;
+        for (index, data) in chunks.iter().enumerate() {
+            let next = base + data.len() as u64;
+            if start < next {
+                chunk = index;
+                break;
+            }
+            base = next;
+            chunk = index + 1;
+        }
+        let mut pos = 0usize;
+        if chunk < chunks.len() {
+            let data = &chunks[chunk];
+            let next = base + data.len() as u64;
+            if start >= next {
+                chunk += 1;
+                base = next;
+                pos = 0;
+            } else {
+                pos = (start - base) as usize;
+            }
+        }
+        let total_len: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+        Self {
+            chunks,
+            chunk,
+            pos,
+            offset_base: base,
+            limit: end,
+            total_len,
+            boundary_bad: false,
+        }
+    }
+}
+
+impl<'a, const B: bool> Lexer<'a, B> {
+    /// Indica si un token, cadena, comentario o array cruzaba el límite
+    /// artificial y quedó cortado por él.
+    pub fn boundary_bad(&self) -> bool {
+        self.boundary_bad
+    }
+
+    pub fn at_limit(&self) -> bool {
+        B && self.offset() >= self.limit
+    }
+
+    pub fn mark_limit_bad(&mut self) {
+        if B && self.limit < self.total_len {
+            self.boundary_bad = true;
         }
     }
 
@@ -80,13 +147,16 @@ impl<'a> Lexer<'a> {
     }
 
     fn current_chunk(&self) -> Option<&'a [u8]> {
-        let chunks: &'a [Arc<[u8]>] = self.chunks;
+        let chunks: &'a [Vec<u8>] = self.chunks;
         let item = chunks.get(self.chunk)?;
         Some(item)
     }
 
     fn skip_white_and_comments(&mut self) {
         loop {
+            if B && self.offset() >= self.limit {
+                return;
+            }
             let Some(data) = self.current_chunk() else {
                 return;
             };
@@ -103,8 +173,21 @@ impl<'a> Lexer<'a> {
             }
             if b == b'%' {
                 self.pos += 1;
-                while self.pos < data.len() && !matches!(data[self.pos], b'\r' | b'\n') {
+                while self.pos < data.len() {
+                    if B && self.offset_base + self.pos as u64 >= self.limit {
+                        break;
+                    }
+                    if matches!(data[self.pos], b'\r' | b'\n') {
+                        break;
+                    }
                     self.pos += 1;
+                }
+                if B && self.offset_base + self.pos as u64 >= self.limit
+                    && self.pos < data.len()
+                    && !matches!(data[self.pos], b'\r' | b'\n')
+                {
+                    self.boundary_bad = true;
+                    return;
                 }
                 continue;
             }
@@ -115,26 +198,36 @@ impl<'a> Lexer<'a> {
     /// Devuelve la siguiente pieza léxica, o `None` al agotar todos los flujos.
     pub fn next(&mut self) -> Result<Option<Token<'a>>, Error> {
         self.skip_white_and_comments();
+        if B && (self.boundary_bad || self.offset() >= self.limit) {
+            return Ok(None);
+        }
         let Some(data) = self.current_chunk() else {
             return Ok(None);
         };
         if self.pos >= data.len() {
             return Ok(None);
         }
+        let allowed = if B {
+            ((self.limit - self.offset_base) as usize).min(data.len())
+        } else {
+            data.len()
+        };
+        let view: &'a [u8] = &data[..allowed];
+        let artificial = allowed < data.len();
         let start = self.pos;
         let offset = self.offset_base + start as u64;
-        let b = data[start];
+        let b = view[start];
         let kind = match b {
             b'(' => {
                 self.pos = start + 1;
                 let inside = start + 1;
                 let mut depth = 1usize;
-                while self.pos < data.len() {
-                    let c = data[self.pos];
+                while self.pos < view.len() {
+                    let c = view[self.pos];
                     self.pos += 1;
                     match c {
                         b'\\' => {
-                            if self.pos < data.len() {
+                            if self.pos < view.len() {
                                 self.pos += 1;
                             }
                         }
@@ -144,7 +237,7 @@ impl<'a> Lexer<'a> {
                             if depth == 0 {
                                 let end = self.pos - 1;
                                 return Ok(Some(Token {
-                                    kind: TokenKind::Literal(&data[inside..end]),
+                                    kind: TokenKind::Literal(&view[inside..end]),
                                     offset,
                                 }));
                             }
@@ -152,21 +245,25 @@ impl<'a> Lexer<'a> {
                         _ => {}
                     }
                 }
+                if artificial {
+                    self.boundary_bad = true;
+                    return Ok(None);
+                }
                 return Err(syntax(offset, "cadena literal sin cerrar"));
             }
             b'<' => {
-                if data.get(start + 1) == Some(&b'<') {
+                if view.get(start + 1) == Some(&b'<') {
                     self.pos = start + 2;
                     TokenKind::DictStart
                 } else {
                     self.pos = start + 1;
                     let inside = self.pos;
-                    while self.pos < data.len() {
-                        let c = data[self.pos];
+                    while self.pos < view.len() {
+                        let c = view[self.pos];
                         if c == b'>' {
                             let end = self.pos;
                             self.pos += 1;
-                            let raw = &data[inside..end];
+                            let raw = &view[inside..end];
                             for &h in raw {
                                 if !is_white(h) && hex_val(h).is_none() {
                                     return Err(syntax(offset, "dígito hexadecimal no válido"));
@@ -179,13 +276,20 @@ impl<'a> Lexer<'a> {
                         }
                         self.pos += 1;
                     }
+                    if artificial {
+                        self.boundary_bad = true;
+                        return Ok(None);
+                    }
                     return Err(syntax(offset, "cadena hexadecimal sin cerrar"));
                 }
             }
             b'>' => {
-                if data.get(start + 1) == Some(&b'>') {
+                if view.get(start + 1) == Some(&b'>') {
                     self.pos = start + 2;
                     TokenKind::DictEnd
+                } else if artificial && start + 1 == allowed && data.get(allowed) == Some(&b'>') {
+                    self.boundary_bad = true;
+                    return Ok(None);
                 } else {
                     return Err(syntax(offset, "signo > inesperado"));
                 }
@@ -202,30 +306,48 @@ impl<'a> Lexer<'a> {
             b'/' => {
                 self.pos = start + 1;
                 let name_start = self.pos;
-                while self.pos < data.len() {
-                    let c = data[self.pos];
+                while self.pos < view.len() {
+                    let c = view[self.pos];
                     if is_white(c) || is_delimiter(c) {
                         break;
                     }
                     self.pos += 1;
                 }
-                TokenKind::Name(&data[name_start..self.pos])
+                if artificial
+                    && self.pos == view.len()
+                    && let Some(&next) = data.get(allowed)
+                    && !is_white(next)
+                    && !is_delimiter(next)
+                {
+                    self.boundary_bad = true;
+                    return Ok(None);
+                }
+                TokenKind::Name(&view[name_start..self.pos])
             }
             b'{' | b'}' => {
                 self.pos = start + 1;
-                TokenKind::Keyword(&data[start..self.pos])
+                TokenKind::Keyword(&view[start..self.pos])
             }
             _ => {
                 let mut i = start;
-                while i < data.len() {
-                    let c = data[i];
+                while i < view.len() {
+                    let c = view[i];
                     if is_white(c) || is_delimiter(c) {
                         break;
                     }
                     i += 1;
                 }
+                if artificial
+                    && i == view.len()
+                    && let Some(&next) = data.get(allowed)
+                    && !is_white(next)
+                    && !is_delimiter(next)
+                {
+                    self.boundary_bad = true;
+                    return Ok(None);
+                }
                 self.pos = i;
-                let word = &data[start..i];
+                let word = &view[start..i];
                 match word {
                     b"true" | b"false" | b"null" => TokenKind::Keyword(word),
                     _ => {
@@ -418,8 +540,8 @@ pub fn decode_string(raw: &[u8], kind: StringKind, out: &mut Vec<u8>) {
 mod tests {
     use super::*;
 
-    fn chunks(parts: &[&[u8]]) -> Vec<Arc<[u8]>> {
-        parts.iter().map(|p| Arc::from(*p)).collect()
+    fn chunks(parts: &[&[u8]]) -> Vec<Vec<u8>> {
+        parts.iter().map(|p| p.to_vec()).collect()
     }
 
     #[test]

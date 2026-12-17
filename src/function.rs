@@ -8,6 +8,10 @@
 //! Lo que se puede comprobar al compilar (tipos y profundidad de pila) se rechaza en
 //! `Program::analyze`. `atan` de `0 0` devuelve 0.
 
+pub mod batch;
+
+pub use batch::BatchFunction;
+
 use crate::document::Document;
 use crate::error::Error;
 use crate::syntax::{Dict, Obj};
