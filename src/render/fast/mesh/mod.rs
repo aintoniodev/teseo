@@ -1,6 +1,12 @@
 //! Mallas de sombreado tipo 5: reparto de triángulos por banda y rasterizado
 //! con 8×8 submuestras por píxel.
 
+mod accel;
+mod geometry;
+mod program;
+#[cfg(test)]
+mod tests;
+
 use super::band::BandWorker;
 use super::canvas::intersect;
 use super::flatten::Region;
@@ -12,6 +18,36 @@ use crate::pool;
 use crate::scene::{Blend, Scene, ShadingId, State};
 use crate::shading::{MeshVertex, ShadingKind};
 use std::sync::Arc;
+
+use crate::image::Image;
+use crate::view::View;
+
+/// Si la página es solo de mallas, la dibuja con el búfer de visibilidad.
+pub(super) fn try_render(scene: &Scene, view: &View) -> Result<Option<Image>, Error> {
+    match accel::recognize(scene, view)? {
+        Some(mesh) => mesh.render(scene, view).map(|(image, _)| Some(image)),
+        None => Ok(None),
+    }
+}
+
+pub use accel::MeshTimings;
+
+/// Igual que el camino rápido, y además devuelve los tiempos por fase.
+/// Devuelve `None` si la escena no se reconoce como solo de mallas.
+pub fn render_timed(
+    scene: &Scene,
+    view: &View,
+    times: &mut MeshTimings,
+) -> Result<Option<Image>, Error> {
+    match accel::recognize(scene, view)? {
+        Some(mesh) => {
+            let (image, collected) = mesh.render(scene, view)?;
+            *times = collected;
+            Ok(Some(image))
+        }
+        None => Ok(None),
+    }
+}
 
 /// Submuestras por lado de cada píxel de la malla.
 const MESH_SS: i64 = 8;

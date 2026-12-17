@@ -737,7 +737,7 @@ fn image_averages_area_minifies_and_handles_edges() {
 }
 
 #[test]
-fn image_rejects_flate_and_enlarged_interpolated() {
+fn image_rejects_invalid_flate_and_enlarged_interpolated() {
     let mut scene = Scene::new();
     let image = scene.add_image(ImageSource {
         width: 1,
@@ -756,7 +756,7 @@ fn image_rejects_flate_and_enlarged_interpolated() {
         state,
     });
     scene.validate().unwrap();
-    assert!(matches!(fast(&scene, 1, 1), Err(Error::Unsupported(ref m)) if m.contains("Flate")));
+    assert!(matches!(fast(&scene, 1, 1), Err(Error::Invalid(_))));
 
     // Imagen de 1x1 ampliada mucho con interpolación: 0.001 imagen/píxel × 1 < 1.
     let scene = image_scene(1, 1, vec![0, 0, 0], true, Matrix::scale(1000.0, 1000.0));

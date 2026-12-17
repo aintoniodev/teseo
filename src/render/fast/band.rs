@@ -18,6 +18,73 @@ use crate::view::View;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+/// Lote de marcas del mismo color: suma su cobertura por píxel y compone una
+/// sola vez al cambiar de color o de estado.
+pub(super) struct Batch {
+    pub active: bool,
+    pub multi: bool,
+    pub subpixel_ink: bool,
+    pub color: [f32; 3],
+    pub alpha: f32,
+    pub blend: Blend,
+    pub buf: Vec<f32>,
+    pub color_buf: Vec<f32>,
+    pub f_sub: Vec<f32>,
+    pub touched: Vec<u32>,
+}
+
+impl Default for Batch {
+    fn default() -> Self {
+        Self {
+            active: false,
+            multi: false,
+            subpixel_ink: false,
+            color: [0.0; 3],
+            alpha: 1.0,
+            blend: Blend::Normal,
+            buf: Vec::new(),
+            color_buf: Vec::new(),
+            f_sub: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+}
+
+impl Batch {
+    fn ensure(&mut self, len: usize) {
+        if self.buf.len() < len {
+            self.buf.resize(len, 0.0);
+        }
+    }
+
+    fn ensure_multi(&mut self, len: usize) {
+        if self.color_buf.len() < len * 3 {
+            self.color_buf.resize(len * 3, 0.0);
+        }
+        if self.f_sub.len() < len * 4 {
+            self.f_sub.resize(len * 4, 0.0);
+        }
+    }
+
+    fn reset(&mut self) {
+        for &idx in &self.touched {
+            let i = idx as usize;
+            self.buf[i] = 0.0;
+            if self.multi {
+                self.color_buf[i * 3] = 0.0;
+                self.color_buf[i * 3 + 1] = 0.0;
+                self.color_buf[i * 3 + 2] = 0.0;
+                self.f_sub[i * 4] = 0.0;
+                self.f_sub[i * 4 + 1] = 0.0;
+                self.f_sub[i * 4 + 2] = 0.0;
+                self.f_sub[i * 4 + 3] = 0.0;
+            }
+        }
+        self.touched.clear();
+        self.active = false;
+    }
+}
+
 pub(super) struct BandState {
     pub stack: Vec<Layer>,
     pub free: Vec<Layer>,
@@ -34,6 +101,12 @@ pub(super) struct BandState {
     pub mesh_colors: Vec<[f32; 3]>,
     pub mesh_cover: Vec<u8>,
     pub cell_cov: Vec<u16>,
+    pub batch: Batch,
+    pub base: Vec<f32>,
+    pub base_flag: Vec<u8>,
+    pub ink_sub: Vec<f32>,
+    pub multi_cells: Vec<u64>,
+    pub multi_broken: bool,
 }
 
 impl Default for BandState {
@@ -54,6 +127,12 @@ impl Default for BandState {
             mesh_colors: Vec::new(),
             mesh_cover: Vec::new(),
             cell_cov: Vec::new(),
+            batch: Batch::default(),
+            base: Vec::new(),
+            base_flag: Vec::new(),
+            ink_sub: Vec::new(),
+            multi_cells: Vec::new(),
+            multi_broken: false,
         }
     }
 }
@@ -63,6 +142,7 @@ pub(super) struct BandWorker<'a> {
     pub plan: &'a Plan,
     pub width: usize,
     pub height: usize,
+    pub band_index: usize,
     pub band_top: i32,
     pub band_h: usize,
     pub band_region: Region,
@@ -92,6 +172,7 @@ impl<'a> BandWorker<'a> {
             plan,
             width: view.width as usize,
             height: view.height as usize,
+            band_index,
             band_top,
             band_h,
             band_region,
@@ -410,6 +491,7 @@ impl<'a> BandWorker<'a> {
                         in_cell,
                         depth,
                         hint: None,
+                        stroke_fast: None,
                     };
                     self.draw_op(op, &dctx)?;
                 }
@@ -425,9 +507,29 @@ fn run_band(
     view: &View,
     band_index: usize,
     st: &mut BandState,
+    base: Option<&[f32]>,
 ) -> Result<Vec<u8>, Error> {
     st.clip_cache.clear();
     st.mask_cache.clear();
+    st.batch.reset();
+    st.batch.ensure((view.width as usize) * plan.band_height);
+    st.batch
+        .ensure_multi((view.width as usize) * plan.band_height);
+    let pixels = (view.width as usize) * plan.band_height;
+    if st.base_flag.len() < pixels {
+        st.base_flag.resize(pixels, 0);
+        st.base.resize(pixels * 4, 0.0);
+        st.ink_sub.resize(pixels * 4, 0.0);
+    }
+    st.base_flag[..pixels].fill(0);
+    st.ink_sub[..pixels * 4].fill(0.0);
+    st.multi_broken = false;
+    let word_rows = plan.band_height * 8;
+    let words_per_row = (view.width as usize * 8).div_ceil(64);
+    let cells_len = word_rows * words_per_row;
+    if st.multi_cells.len() < cells_len {
+        st.multi_cells.resize(cells_len, 0);
+    }
     while let Some(layer) = st.stack.pop() {
         st.free.push(layer);
     }
@@ -444,6 +546,12 @@ fn run_band(
     let result = (|| -> Result<Vec<u8>, Error> {
         let mut root = st.free.pop().unwrap_or_default();
         root.init_isolated(band_region);
+        if let Some(base) = base {
+            let width = view.width as usize;
+            let start = band_top as usize * width * 4;
+            let len = width * band_h * 4;
+            root.rgba.copy_from_slice(&base[start..start + len]);
+        }
         st.stack.push(root);
         {
             let mut worker = BandWorker::new(scene, plan, view, band_index, st);
@@ -452,24 +560,34 @@ fn run_band(
                 match plan.steps[step_index as usize] {
                     Step::Draw { op, ctx, clip } => {
                         let context = &plan.contexts[ctx as usize];
+                        let stroke_fast = if matches!(op, crate::scene::Op::Stroke { .. }) {
+                            plan.stroke_fast.get(&step_index).map(|s| s.as_ref())
+                        } else {
+                            None
+                        };
                         let dctx = DrawCtx {
                             node_to_device: context.node_to_device,
                             clips: ClipInput::Plan(clip),
                             in_cell: context.in_cell,
                             depth: context.depth as usize,
                             hint: Some(plan.boxes[step_index as usize]),
+                            stroke_fast,
                         };
                         worker.draw_op(&op, &dctx)?;
                     }
                     Step::GroupStart { group } => {
+                        worker.flush_batch();
+                        worker.break_multi();
                         let gp = plan.groups[group as usize];
                         worker.push_group_plan(&gp);
                     }
                     Step::GroupEnd { group } => {
+                        worker.flush_batch();
                         worker.pop_group_plan(group)?;
                     }
                 }
             }
+            worker.flush_batch();
         }
         let root = st.stack.pop().expect("capa raíz");
         let mut out = Vec::with_capacity((view.width as usize) * band_h * 3);
@@ -483,7 +601,12 @@ fn run_band(
     result
 }
 
-pub(super) fn render_bands(scene: &Scene, plan: &Plan, view: &View) -> Result<Image, Error> {
+pub(super) fn render_bands(
+    scene: &Scene,
+    plan: &Plan,
+    view: &View,
+    base: Option<&[f32]>,
+) -> Result<Image, Error> {
     let band_count = plan.bands.len();
     if band_count == 0 {
         return Image::new(view.width, view.height, Vec::new());
@@ -496,7 +619,7 @@ pub(super) fn render_bands(scene: &Scene, plan: &Plan, view: &View) -> Result<Im
     pool::parallel_chunks(band_count, 1, |worker, range| {
         let band = range.start;
         let mut st = slots[worker].lock().unwrap();
-        let res = run_band(scene, plan, view, band, &mut st);
+        let res = run_band(scene, plan, view, band, &mut st, base);
         *results[band].lock().unwrap() = Some(res);
     });
     let mut rgb = Vec::with_capacity((view.width as usize) * (view.height as usize) * 3);
