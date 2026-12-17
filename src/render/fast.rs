@@ -78,7 +78,7 @@ pub fn render_timed(
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
     let prepare = start.elapsed();
     let start = Instant::now();
-    let image = band::render_bands(scene, &plan, view)?;
+    let image = band::render_bands(scene, &plan, view, None)?;
     Ok((
         image,
         PhaseTimes {
