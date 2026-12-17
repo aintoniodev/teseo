@@ -17,6 +17,7 @@ mod glyphs;
 mod image;
 mod mask;
 mod mesh;
+pub use mesh::{MeshTimings, render_timed};
 mod plan;
 mod shade;
 mod tiling;
@@ -42,6 +43,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     }
     if let Some(hatch) = hatch::recognize(scene, view) {
         return Ok(hatch.render());
+    }
+    if let Some(image) = mesh::try_render(scene, view)? {
+        return Ok(image);
     }
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
     band::render_bands(scene, &plan, view)
