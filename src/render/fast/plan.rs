@@ -6,10 +6,13 @@ use super::clip::{CLIP_EMPTY, CLIP_NONE, ClipLink, ClipSource, ResolvedClip};
 use super::flatten::Region;
 use super::glyphs::GlyphBBoxes;
 use super::mesh::{self, MeshKey, MeshPartition};
+use super::rect_stroke::{self, RectStroke};
+use super::tiny::invertible;
 use crate::error::Error;
 use crate::function::BatchFunction;
 use crate::geom::{Matrix, Rect};
-use crate::scene::{Blend, ClipId, FillRule, NodeId, Op, Paint, Scene, State, StateId, TilingId};
+use crate::pool;
+use crate::scene::{Blend, ClipId, FillRule, NodeId, Op, Paint, Scene, StateId, TilingId};
 use crate::view::View;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -75,6 +78,7 @@ pub(super) struct Plan {
     pub glyph_bbox: GlyphBBoxes,
     pub batches: Vec<Option<BatchFunction>>,
     pub mesh_cache: Mutex<HashMap<MeshKey, Arc<MeshPartition>>>,
+    pub stroke_fast: HashMap<u32, Arc<RectStroke>>,
 }
 
 pub(super) fn matrix_bits(m: &Matrix) -> [u64; 6] {
@@ -190,6 +194,7 @@ struct Expander<'a> {
     state_clip_cache: HashMap<(u32, u32, [u64; 6]), u32>,
     rect_clip_cache: HashMap<(u32, [u64; 4], [u64; 6]), u32>,
     tiling_steps: Vec<u32>,
+    stroke_steps: Vec<u32>,
     draw_count: u64,
 }
 
@@ -256,11 +261,11 @@ impl<'a> Expander<'a> {
         id
     }
 
-    fn add_state_clip(&mut self, head: u32, state: &State, node_to_device: &Matrix) -> u32 {
+    fn add_state_clip(&mut self, head: u32, clip: Option<ClipId>, node_to_device: &Matrix) -> u32 {
         if head == CLIP_EMPTY {
             return CLIP_EMPTY;
         }
-        let Some(cid) = state.clip else {
+        let Some(cid) = clip else {
             return head;
         };
         let key = (head, cid.0, matrix_bits(node_to_device));
@@ -371,16 +376,16 @@ impl<'a> Expander<'a> {
         outer_bounds: Option<Rect>,
     ) -> Result<(), Error> {
         let scene = self.scene;
-        let state = scene
+        let state_ref = scene
             .states
             .get(op_state(&op).index())
-            .ok_or_else(|| Error::Invalid("estado inexistente".into()))?
-            .clone();
-        if in_cell && state.blend != Blend::Normal {
+            .ok_or_else(|| Error::Invalid("estado inexistente".into()))?;
+        if in_cell && state_ref.blend != Blend::Normal {
             return Err(Error::Unsupported(
                 "mezcla dentro de celda de patrón".into(),
             ));
         }
+        let state_clip = state_ref.clip;
         match op {
             Op::Child {
                 node: child,
@@ -396,6 +401,11 @@ impl<'a> Expander<'a> {
                     .nodes
                     .get(child.index())
                     .ok_or_else(|| Error::Invalid("nodo hijo inexistente".into()))?;
+                let state = scene
+                    .states
+                    .get(op_state(&op).index())
+                    .expect("estado ya comprobado")
+                    .clone();
                 match child_node.group {
                     None => {
                         if state.blend != Blend::Normal
@@ -407,7 +417,7 @@ impl<'a> Expander<'a> {
                                 "hijo sin grupo con mezcla, alfa o máscara".into(),
                             ));
                         }
-                        let child_clips = self.add_state_clip(clips, &state, &node_to_device);
+                        let child_clips = self.add_state_clip(clips, state.clip, &node_to_device);
                         if child_clips != CLIP_EMPTY {
                             self.expand_node(
                                 child,
@@ -428,7 +438,7 @@ impl<'a> Expander<'a> {
                         if base_alpha <= 0.0 {
                             return Ok(());
                         }
-                        let base = self.add_state_clip(clips, &state, &node_to_device);
+                        let base = self.add_state_clip(clips, state.clip, &node_to_device);
                         let pop_clip = self.add_rect_clip(base, child_node.bbox, &child_m);
                         if pop_clip == CLIP_EMPTY {
                             return Ok(());
@@ -475,7 +485,7 @@ impl<'a> Expander<'a> {
                 Ok(())
             }
             _ => {
-                self.op_leaf(op, node_to_device, &state, ctx, clips)?;
+                self.op_leaf(op, node_to_device, state_clip, ctx, clips)?;
                 Ok(())
             }
         }
@@ -485,12 +495,12 @@ impl<'a> Expander<'a> {
         &mut self,
         op: Op,
         node_to_device: Matrix,
-        state: &State,
+        state_clip: Option<ClipId>,
         ctx: u32,
         clips: u32,
     ) -> Result<bool, Error> {
         let scene = self.scene;
-        let effective = self.add_state_clip(clips, state, &node_to_device);
+        let effective = self.add_state_clip(clips, state_clip, &node_to_device);
         if effective == CLIP_EMPTY {
             return Ok(false);
         }
@@ -498,8 +508,8 @@ impl<'a> Expander<'a> {
             Op::Fill { to_node, .. }
             | Op::Stroke { to_node, .. }
             | Op::Shade { to_node, .. }
-            | Op::Image { to_node, .. } => scene.matrices[to_node.index()].invert().is_none(),
-            Op::Glyphs { run, .. } => scene.runs[run.index()].to_node.invert().is_none(),
+            | Op::Image { to_node, .. } => !invertible(&scene.matrices[to_node.index()]),
+            Op::Glyphs { run, .. } => !invertible(&scene.runs[run.index()].to_node),
             Op::Child { .. } => true,
         };
         if skip {
@@ -508,6 +518,9 @@ impl<'a> Expander<'a> {
         let index = self.steps.len() as u32;
         if op_is_tiling(scene, &op).is_some() {
             self.tiling_steps.push(index);
+        }
+        if matches!(op, Op::Stroke { .. }) {
+            self.stroke_steps.push(index);
         }
         self.steps.push(Step::Draw {
             op,
@@ -639,32 +652,69 @@ fn layout_bands(plan: &mut Plan) {
     let height = plan.height;
     let bh = plan.band_height.max(1);
     let band_count = (height as usize).div_ceil(bh);
+    if plan.groups.is_empty() && plan.steps.len() > 50_000 && pool::thread_count() > 1 {
+        let threads = pool::thread_count();
+        let chunks = (threads * 4).min(plan.steps.len().div_ceil(10_000)).max(1);
+        if chunks > 1 {
+            let chunk_len = plan.steps.len().div_ceil(chunks);
+            let boxes = &plan.boxes;
+            let parts: Vec<Vec<Vec<u32>>> = pool::parallel_map(chunks, |ci| {
+                let mut local: Vec<Vec<u32>> = (0..band_count).map(|_| Vec::new()).collect();
+                let start = ci * chunk_len;
+                if start >= boxes.len() {
+                    return local;
+                }
+                let end = (start + chunk_len).min(boxes.len());
+                for (i, b) in boxes[start..end].iter().enumerate() {
+                    if b.is_empty() {
+                        continue;
+                    }
+                    let b0 = (b.y0.max(0) as usize) / bh;
+                    let b1 = (((b.y1.max(1) as usize) - 1) / bh).min(band_count - 1);
+                    for slot in &mut local[b0..=b1] {
+                        slot.push((start + i) as u32);
+                    }
+                }
+                local
+            });
+            let mut bands: Vec<Vec<u32>> = (0..band_count).map(|_| Vec::new()).collect();
+            for part in parts {
+                for (band, values) in bands.iter_mut().zip(part) {
+                    band.extend_from_slice(&values);
+                }
+            }
+            plan.bands = bands;
+            return;
+        }
+    }
     let words = band_count.div_ceil(64).max(1);
     let mut group_bands: Vec<Vec<u64>> = vec![vec![0u64; words]; plan.groups.len()];
     let mut stack: Vec<u32> = Vec::new();
-    for (i, step) in plan.steps.iter().enumerate() {
-        match *step {
-            Step::Draw { .. } => {
-                if stack.is_empty() {
-                    continue;
-                }
-                let b = plan.boxes[i];
-                if b.is_empty() {
-                    continue;
-                }
-                let b0 = (b.y0.max(0) as usize) / bh;
-                let b1 = ((b.y1.max(1) as usize) - 1) / bh;
-                for band in b0..=b1.min(band_count.saturating_sub(1)) {
-                    let word = band / 64;
-                    let bit = 1u64 << (band % 64);
-                    for &gid in &stack {
-                        group_bands[gid as usize][word] |= bit;
+    if !plan.groups.is_empty() {
+        for (i, step) in plan.steps.iter().enumerate() {
+            match *step {
+                Step::Draw { .. } => {
+                    if stack.is_empty() {
+                        continue;
+                    }
+                    let b = plan.boxes[i];
+                    if b.is_empty() {
+                        continue;
+                    }
+                    let b0 = (b.y0.max(0) as usize) / bh;
+                    let b1 = ((b.y1.max(1) as usize) - 1) / bh;
+                    for band in b0..=b1.min(band_count.saturating_sub(1)) {
+                        let word = band / 64;
+                        let bit = 1u64 << (band % 64);
+                        for &gid in &stack {
+                            group_bands[gid as usize][word] |= bit;
+                        }
                     }
                 }
-            }
-            Step::GroupStart { group } => stack.push(group),
-            Step::GroupEnd { .. } => {
-                stack.pop();
+                Step::GroupStart { group } => stack.push(group),
+                Step::GroupEnd { .. } => {
+                    stack.pop();
+                }
             }
         }
     }
@@ -708,7 +758,16 @@ pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<
     {
         return Err(Error::Unsupported("grupo knockout".into()));
     }
-    let glyph_bbox = GlyphBBoxes::from_scene(scene)?;
+    let mut want_areas = false;
+    for run in &scene.runs {
+        let r = run.to_node.then(view.page_to_pixel);
+        let scale = r.a.abs().max(r.b.abs()).max(r.c.abs()).max(r.d.abs());
+        if scale > 0.0 && scale < super::glyphs::TINY_GLYPH_MAX {
+            want_areas = true;
+            break;
+        }
+    }
+    let glyph_bbox = GlyphBBoxes::from_scene(scene, want_areas)?;
     let batches: Vec<Option<BatchFunction>> = scene
         .shadings
         .iter()
@@ -718,9 +777,11 @@ pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<
             crate::shading::ShadingKind::LatticeMesh { .. } => None,
         })
         .collect();
+    let base_ops: usize = scene.nodes.iter().map(|n| n.ops.len()).sum();
+    let reserved = base_ops.min(OP_BUDGET as usize);
     let mut expander = Expander {
         scene,
-        steps: Vec::new(),
+        steps: Vec::with_capacity(reserved),
         contexts: Vec::new(),
         context_map: HashMap::new(),
         groups: Vec::new(),
@@ -728,6 +789,7 @@ pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<
         state_clip_cache: HashMap::new(),
         rect_clip_cache: HashMap::new(),
         tiling_steps: Vec::new(),
+        stroke_steps: Vec::new(),
         draw_count: 0,
     };
     expander.expand_node(
@@ -745,6 +807,7 @@ pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<
         groups,
         clip_links,
         tiling_steps,
+        stroke_steps,
         draw_count,
         ..
     } = expander;
@@ -761,9 +824,102 @@ pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<
         glyph_bbox,
         batches,
         mesh_cache: Mutex::new(HashMap::new()),
+        stroke_fast: HashMap::new(),
     };
     plan.boxes = bbox::compute_boxes(&plan, scene, view);
+    plan.stroke_fast = prepare_stroke_fast(&plan, scene, &stroke_steps);
     check_tilings(&plan, scene, &tiling_steps, &weights, draw_count)?;
     layout_bands(&mut plan);
     Ok(plan)
+}
+
+/// Prepara los trazos que son rejillas de rectángulos alineados con los ejes.
+fn prepare_stroke_fast(
+    plan: &Plan,
+    scene: &Scene,
+    stroke_steps: &[u32],
+) -> HashMap<u32, Arc<RectStroke>> {
+    let mut out = HashMap::new();
+    let band_count = (plan.height as usize).div_ceil(plan.band_height);
+    for &step_index in stroke_steps {
+        let Step::Draw {
+            op:
+                Op::Stroke {
+                    path,
+                    to_node,
+                    style,
+                    paint,
+                    state,
+                },
+            ctx,
+            clip,
+        } = plan.steps[step_index as usize]
+        else {
+            continue;
+        };
+        if clip != CLIP_NONE {
+            continue;
+        }
+        let Some(state) = scene.states.get(state.index()) else {
+            continue;
+        };
+        if state.soft_mask.is_some() {
+            continue;
+        }
+        if !matches!(scene.paints.get(paint.index()), Some(Paint::Rgb(_))) {
+            continue;
+        }
+        let context = &plan.contexts[ctx as usize];
+        if context.in_cell || context.bounds.is_some() {
+            continue;
+        }
+        let Some(style) = scene.strokes.get(style.index()) else {
+            continue;
+        };
+        if !style.dash.is_empty()
+            || !style.width.is_finite()
+            || style.width <= 0.0
+            || !style.dash_phase.is_finite()
+        {
+            continue;
+        }
+        let to_mat = scene.matrices[to_node.index()];
+        if !invertible(&to_mat) {
+            continue;
+        }
+        let m = to_mat.then(context.node_to_device);
+        if m.b != 0.0 || m.c != 0.0 || m.a == 0.0 || m.a.abs() != m.d.abs() {
+            continue;
+        }
+        if !m.e.is_finite() || !m.f.is_finite() {
+            continue;
+        }
+        let half_width = style.width * 0.5 * m.a.abs();
+        if !half_width.is_finite() {
+            continue;
+        }
+        let Some(data) = scene.paths.get(path) else {
+            continue;
+        };
+        let Some(bands) = rect_stroke::parse_grid(
+            data,
+            &m,
+            half_width,
+            band_count,
+            plan.band_height,
+            plan.width,
+            plan.height,
+        ) else {
+            continue;
+        };
+        out.insert(
+            step_index,
+            Arc::new(RectStroke {
+                half_width,
+                corner: rect_stroke::corner_for(style),
+                bands,
+            }),
+        );
+    }
+    out
 }

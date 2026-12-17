@@ -25,7 +25,7 @@ LaminaPDF no está compilado aquí (pide cmake). En las páginas hondas de `infi
 
 ## Los rivales frente a nuestra tolerancia
 
-Diferencia sobre 255 con el modo exacto de Teseo (64 muestras, media de dos semillas) o con las referencias de la arena. Nuestra tolerancia es media ≤ 1 y p99 ≤ 8.
+Diferencia sobre 255 con el modo exacto de Teseo (64 muestras, media de dos semillas). En `gigapixel`, `babel`, `guiones`, `oraculo` y `ovillo`, con las referencias de la arena: la sección siguiente dice cuánto se alejan de la verdad. Nuestra tolerancia es media ≤ 1 y p99 ≤ 8.
 
 | Prueba | kret-pdf-engine | Quijote |
 | --- | --- | --- |
@@ -44,6 +44,27 @@ Diferencia sobre 255 con el modo exacto de Teseo (64 muestras, media de dos semi
 - En `infinito` la diferencia está en el detalle fino del fractal. Con un filtro de caja de 4 píxeles baja a 1,1 de media: los dos rivales reparten bien la tinta, pero no dibujan el detalle de cada píxel.
 - En `abismo` los dos salen más claros, en todos los canales y en toda la página: +4,5 kret-pdf-engine, +2 Quijote. Es el error de *conflation* al componer una tras otra las coberturas de figuras que se tocan. El modo exacto a 64 muestras tiene aquí un ruido propio de 3,6 de media entre semillas, así que la cifra de Quijote está en el límite de lo que se puede medir.
 - `fractal` aún no tiene referencia exacta a 1000 px. Entre ellos, los dos rivales difieren 3,3 de media (p99 11).
+
+## Error real, sin el ruido de la referencia
+
+El modo exacto tiene ruido propio, y las referencias de la arena son también aproximaciones. Para separar las dos cosas, el error real de una imagen r se estima con dos pasadas exactas de semillas independientes, x e y: rms = √media((r−x)(r−y)). El ruido de x y el de y no se correlacionan, así que se cancela. Es el «error propio rms» de `sesgo`.
+
+| Prueba | Teseo | kret-pdf-engine | Quijote | Referencia de la arena |
+| --- | --- | --- | --- | --- |
+| `babel` | 3,95 (rama de mosaicos) | 4,01 | 3,95 | 3,95 |
+| `babel`, zoom | 3,81 (rama de mosaicos) | 4,15 | 3,81 | 3,81 |
+| `ovillo` | 3,59 | 13,2 | 13,2 | 13,3 |
+| `guiones` | 0 | 2,04 | 2,04 | 2,04 |
+| `malla` | 1,66 | 4,79 | 5,29 | |
+| `abismo` | 4,03 | 10,65 | 5,81 | |
+| `infinito`, página 1 | 2,37 | 9,0 | 9,6 | |
+| `infinito`, página 982.335 | 2,53 | 10,0 | 10,7 | |
+| `infinito`, página 999.999 | 2,09 | 9,4 | 9,7 | |
+
+- `babel`: la referencia de la arena toma 4×4 puntos por píxel y el color medio de las casillas menores de 0,6 celdas. Quijote la copia byte a byte y kret-pdf-engine casi. En los bordes de las casillas del tamaño de un píxel falta el área cubierta: Teseo a 4000 px, reducido 4× por caja, queda a 0,54 del modo exacto. El modo exacto tiene razón, y coincidir con la referencia no basta.
+- `ovillo`: la referencia, kret-pdf-engine y Quijote salen 5,6 más claros en toda la envolvente, porque estiman el solapamiento con un modelo estadístico (`1-exp(-área)`). Teseo dibuja la geometría real: sesgo −0,09.
+- `guiones`: nadie tiene sesgo; la diferencia está en el detalle de cada píxel.
+- El camino rápido de Teseo en `abismo` sale 2,2 más claro que el modo exacto: la misma *conflation* que los rivales, en menor grado. Está en arreglo.
 
 ## Qué significa «correcto» para la arena
 
