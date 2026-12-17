@@ -3,7 +3,7 @@
 //! Uso: `scene_stats [FICHERO:PAGINA ...]`. Sin argumentos mide la página 1 de
 //! los nueve PDF y las páginas 2 y 1000 de `infinito`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 use teseo::content::build_scene;
 use teseo::document::Document;
@@ -14,8 +14,17 @@ struct Target {
     page: u32,
 }
 
+fn arena_out_dir() -> PathBuf {
+    match std::env::var_os("TESEO_ARENA_OUT") {
+        Some(value) => PathBuf::from(value),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".arena")
+            .join("out"),
+    }
+}
+
 fn default_targets() -> Vec<Target> {
-    let dir = Path::new("/Users/antonio/Documents/teseo/.arena/out");
+    let dir = arena_out_dir();
     let names = [
         "fractal",
         "babel",

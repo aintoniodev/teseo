@@ -591,7 +591,12 @@ mod tests {
     #[test]
     #[ignore = "requiere los PDFs reales de pdf-arena"]
     fn real_pdfs_against_mupdf() {
-        let dir = std::path::Path::new("/Users/antonio/Documents/teseo/.arena/out");
+        let dir = match std::env::var_os("TESEO_ARENA_OUT") {
+            Some(value) => std::path::PathBuf::from(value),
+            None => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(".arena")
+                .join("out"),
+        };
         if !dir.exists() {
             return;
         }
