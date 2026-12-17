@@ -32,20 +32,22 @@ const DIST_SUB_SIZE: usize = 1 << 12;
 const CODE_LEN_BITS: u32 = 7;
 const CODE_LEN_SIZE: usize = 1 << CODE_LEN_BITS;
 
-// Entrada de tabla:
-// - literal: bit31=0, valor en bits 4..12, longitud de código en bits 0..4.
-// - longitud: bit31=1, bit30=0, base en bits 4..13, extra en bits 13..16.
-// - especial: bit31=1, bit30=1; EOB si bit29=0 y longitud de código > 0;
-//   subtabla si bit29=1 (desplazamiento en bits bajos); inválida si todo 0xC0000000.
-// Distancias: bit31=0, base en bits 4..20, extra en bits 20..24.
-const NONLIT: u32 = 1 << 31;
-const BIT30: u32 = 1 << 30;
-const SUB_BIT: u32 = 1 << 29;
-const INVALID: u32 = NONLIT | BIT30;
-const SUB_MARKER: u32 = NONLIT | BIT30 | SUB_BIT;
+// Entrada de tabla de literal/longitud y de distancia:
+// - bits 0..7: bits totales que hay que consumir del flujo, código más extra.
+// - bit31: entrada inválida.
+// - bit30: puntero a subtabla; el desplazamiento va en bits 8.. y no se consume.
+// - bit29: fin de bloque (solo literal/longitud).
+// - bit28: longitud (solo literal/longitud); si no, literal en bits 8..15.
+// - longitud: base en bits 8..16, número de bits extra en bits 17..20.
+// - distancia: base en bits 8..22, número de bits extra en bits 23..26.
+const INVALID: u32 = 1 << 31;
+const SUBTABLE: u32 = 1 << 30;
+const EOB: u32 = 1 << 29;
+const LENGTH: u32 = 1 << 28;
+const ENTRY_SHIFT: u32 = 8;
 const CODE_LEN_MASK: u32 = 0xF;
-const LITLEN_EXTRA_SHIFT: u32 = 13;
-const DIST_EXTRA_SHIFT: u32 = 20;
+const LENGTH_EXTRA_SHIFT: u32 = 17;
+const DIST_EXTRA_SHIFT: u32 = 23;
 
 const LEN_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -171,12 +173,8 @@ enum TableKind {
 pub(crate) struct DecodeTables {
     cl: [u32; CODE_LEN_SIZE],
     litlen: [u32; LITLEN_PRIMARY_SIZE],
-    litlen_len: [u8; LITLEN_PRIMARY_SIZE],
-    litlen_info: [u16; LITLEN_PRIMARY_SIZE],
     litlen_sub: [u32; LITLEN_SUB_SIZE],
     dist: [u32; DIST_PRIMARY_SIZE],
-    dist_len: [u8; DIST_PRIMARY_SIZE],
-    dist_info: [u32; DIST_PRIMARY_SIZE],
     dist_sub: [u32; DIST_SUB_SIZE],
 }
 
@@ -185,12 +183,8 @@ impl Default for DecodeTables {
         Self {
             cl: [0; CODE_LEN_SIZE],
             litlen: [INVALID; LITLEN_PRIMARY_SIZE],
-            litlen_len: [0; LITLEN_PRIMARY_SIZE],
-            litlen_info: [0; LITLEN_PRIMARY_SIZE],
             litlen_sub: [INVALID; LITLEN_SUB_SIZE],
             dist: [INVALID; DIST_PRIMARY_SIZE],
-            dist_len: [0; DIST_PRIMARY_SIZE],
-            dist_info: [0; DIST_PRIMARY_SIZE],
             dist_sub: [INVALID; DIST_SUB_SIZE],
         }
     }
@@ -217,22 +211,24 @@ fn make_entry(kind: TableKind, sym: usize, code_len: u8) -> u32 {
     let len = code_len as u32;
     match kind {
         TableKind::LitLen => match sym {
-            0..=255 => ((sym as u32) << 4) | len,
-            256 => NONLIT | BIT30 | len,
+            0..=255 => ((sym as u32) << ENTRY_SHIFT) | len,
+            256 => EOB | len,
             257..=285 => {
                 let i = sym - 257;
-                NONLIT
-                    | ((LEN_BASE[i] as u32) << 4)
-                    | ((LEN_EXTRA[i] as u32) << LITLEN_EXTRA_SHIFT)
-                    | len
+                let extra = LEN_EXTRA[i] as u32;
+                LENGTH
+                    | ((LEN_BASE[i] as u32) << ENTRY_SHIFT)
+                    | (extra << LENGTH_EXTRA_SHIFT)
+                    | (len + extra)
             }
             _ => INVALID,
         },
         TableKind::Dist => {
             if sym < 30 {
-                ((DIST_BASE[sym] as u32) << 4)
-                    | ((DIST_EXTRA[sym] as u32) << DIST_EXTRA_SHIFT)
-                    | len
+                let extra = DIST_EXTRA[sym] as u32;
+                ((DIST_BASE[sym] as u32) << ENTRY_SHIFT)
+                    | (extra << DIST_EXTRA_SHIFT)
+                    | (len + extra)
             } else {
                 INVALID
             }
@@ -326,8 +322,8 @@ fn build_table(
             let prefix_mask = (1u32 << primary_bits) - 1;
             let prefix = rev & prefix_mask;
             let ptr = table[prefix as usize];
-            let offset = if ptr & SUB_MARKER == SUB_MARKER {
-                (ptr as usize) & (sub.len() - 1)
+            let offset = if ptr & SUBTABLE != 0 {
+                (ptr >> ENTRY_SHIFT) as usize & (sub.len() - 1)
             } else if ptr == empty {
                 if sub_next + sub_entries > sub.len() {
                     return Err(invalid("flate: demasiadas subtablas Huffman"));
@@ -337,7 +333,7 @@ fn build_table(
                 let stride = 1usize << primary_bits;
                 let mut idx = prefix as usize;
                 while idx < table.len() {
-                    table[idx] = SUB_MARKER | off as u32;
+                    table[idx] = SUBTABLE | ((off as u32) << ENTRY_SHIFT);
                     idx += stride;
                 }
                 sub_next += sub_entries;
@@ -359,39 +355,6 @@ fn build_table(
 }
 
 impl DecodeTables {
-    fn refresh_litlen_fast(&mut self) {
-        for i in 0..LITLEN_PRIMARY_SIZE {
-            let e = self.litlen[i];
-            let nbits = e & CODE_LEN_MASK;
-            if e & NONLIT != 0 && e & BIT30 != 0 && e & SUB_BIT != 0 || nbits == 0 {
-                self.litlen_len[i] = 0;
-            } else {
-                self.litlen_len[i] = nbits as u8;
-                if e & NONLIT == 0 {
-                    self.litlen_info[i] = 0x8000 | ((e >> 4) as u16);
-                } else if e & BIT30 != 0 {
-                    self.litlen_info[i] = 0x4000;
-                } else {
-                    let base = ((e >> 4) & 0x1FF) as u16;
-                    let extra = ((e >> LITLEN_EXTRA_SHIFT) & 0x7) as u16;
-                    self.litlen_info[i] = (base << 3) | extra;
-                }
-            }
-        }
-    }
-
-    fn refresh_dist_fast(&mut self) {
-        for i in 0..DIST_PRIMARY_SIZE {
-            let e = self.dist[i];
-            if e & (NONLIT | BIT30) == 0 && e & CODE_LEN_MASK != 0 {
-                self.dist_len[i] = (e & CODE_LEN_MASK) as u8;
-                self.dist_info[i] = e & !CODE_LEN_MASK;
-            } else {
-                self.dist_len[i] = 0;
-            }
-        }
-    }
-
     fn build_fixed(&mut self) {
         let mut litlens = [0u8; 288];
         litlens[0..144].fill(8);
@@ -406,7 +369,6 @@ impl DecodeTables {
             15,
             LITLEN_PRIMARY_BITS,
         );
-        self.refresh_litlen_fast();
         let distlens = [5u8; 32];
         let _ = build_table(
             &mut self.dist,
@@ -416,7 +378,6 @@ impl DecodeTables {
             15,
             DIST_PRIMARY_BITS,
         );
-        self.refresh_dist_fast();
     }
 
     /// Lee la cabecera de un bloque dinámico y construye sus tablas.
@@ -495,7 +456,6 @@ impl DecodeTables {
             15,
             LITLEN_PRIMARY_BITS,
         )?;
-        self.refresh_litlen_fast();
         build_table(
             &mut self.dist,
             &mut self.dist_sub,
@@ -504,7 +464,6 @@ impl DecodeTables {
             15,
             DIST_PRIMARY_BITS,
         )?;
-        self.refresh_dist_fast();
         Ok(())
     }
 }
@@ -622,124 +581,70 @@ fn decode_fast(
             bitcount += loaded;
         }
 
-        let idx = (bitbuf & (LITLEN_PRIMARY_SIZE as u64 - 1)) as usize;
-        let nbits = tables.litlen_len[idx] as u32;
-        let (base, extra) = if nbits != 0 {
-            let info = tables.litlen_info[idx];
-            if info & 0x8000 != 0 {
-                bitbuf >>= nbits;
-                bitcount -= nbits;
-                buf[out_pos & (BUF_SIZE - 1)] = info as u8;
-                out_pos += 1;
-                continue;
-            }
-            if bitcount < 48 {
-                if inp.len() < 8 {
-                    let new_pos = input.len() - inp.len();
-                    return Ok((out_pos, new_pos, bitbuf, bitcount, None));
-                }
-                let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
-                let advance = ((63 - bitcount) >> 3) as usize;
-                let loaded = (advance * 8) as u32;
-                bitbuf |= (word & ((1u64 << loaded) - 1)) << bitcount;
-                inp = &inp[advance..];
-                bitcount += loaded;
-            }
-            bitbuf >>= nbits;
-            bitcount -= nbits;
-            if info == 0x4000 {
-                let new_pos = input.len() - inp.len();
-                return Ok((out_pos, new_pos, bitbuf, bitcount, Some(out_pos)));
-            }
-            (((info >> 3) & 0x1FF) as usize, (info & 0x7) as u32)
-        } else {
-            let mut entry = tables.litlen[idx];
-            if bitcount < 48 {
-                if inp.len() < 8 {
-                    let new_pos = input.len() - inp.len();
-                    return Ok((out_pos, new_pos, bitbuf, bitcount, None));
-                }
-                let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
-                let advance = ((63 - bitcount) >> 3) as usize;
-                let loaded = (advance * 8) as u32;
-                bitbuf |= (word & ((1u64 << loaded) - 1)) << bitcount;
-                inp = &inp[advance..];
-                bitcount += loaded;
-            }
-            if entry & BIT30 != 0 {
-                if entry & SUB_BIT != 0 {
-                    let offset = (entry as usize) & (LITLEN_SUB_SIZE - 1);
-                    let sub_idx = ((bitbuf >> LITLEN_PRIMARY_BITS)
-                        & ((1u64 << LITLEN_SUB_BITS) - 1))
-                        as usize;
-                    entry = tables.litlen_sub[(offset + sub_idx) & (LITLEN_SUB_SIZE - 1)];
-                    if entry & CODE_LEN_MASK == 0 {
-                        return Err(invalid("flate: código literal/longitud no válido"));
-                    }
-                    if entry & NONLIT == 0 {
-                        let nb = entry & CODE_LEN_MASK;
-                        bitbuf >>= nb;
-                        bitcount -= nb;
-                        buf[out_pos & (BUF_SIZE - 1)] = (entry >> 4) as u8;
-                        out_pos += 1;
-                        continue;
-                    }
-                    if entry & BIT30 != 0 {
-                        let nb = entry & CODE_LEN_MASK;
-                        bitbuf >>= nb;
-                        bitcount -= nb;
-                        let new_pos = input.len() - inp.len();
-                        return Ok((out_pos, new_pos, bitbuf, bitcount, Some(out_pos)));
-                    }
-                } else {
-                    if entry & CODE_LEN_MASK == 0 {
-                        return Err(invalid("flate: código literal/longitud no válido"));
-                    }
-                    let nb = entry & CODE_LEN_MASK;
-                    bitbuf >>= nb;
-                    bitcount -= nb;
-                    let new_pos = input.len() - inp.len();
-                    return Ok((out_pos, new_pos, bitbuf, bitcount, Some(out_pos)));
-                }
-            }
-            let nb = entry & CODE_LEN_MASK;
+        let mut entry = tables.litlen[(bitbuf & (LITLEN_PRIMARY_SIZE as u64 - 1)) as usize];
+        if entry & SUBTABLE != 0 {
+            let offset = ((entry >> ENTRY_SHIFT) as usize) & (LITLEN_SUB_SIZE - 1);
+            let sub_idx =
+                ((bitbuf >> LITLEN_PRIMARY_BITS) & ((1u64 << LITLEN_SUB_BITS) - 1)) as usize;
+            entry = tables.litlen_sub[(offset + sub_idx) & (LITLEN_SUB_SIZE - 1)];
+        }
+        if entry & INVALID != 0 {
+            return Err(invalid("flate: código literal/longitud no válido"));
+        }
+        if entry & EOB != 0 {
+            let nb = entry as u8 as u32;
             bitbuf >>= nb;
             bitcount -= nb;
-            let extra = (entry >> LITLEN_EXTRA_SHIFT) & 0x7;
-            let base = ((entry >> 4) & 0x1FF) as usize;
-            (base, extra)
-        };
+            let new_pos = input.len() - inp.len();
+            return Ok((out_pos, new_pos, bitbuf, bitcount, Some(out_pos)));
+        }
+        if entry & LENGTH == 0 {
+            let nb = entry as u8 as u32;
+            bitbuf >>= nb;
+            bitcount -= nb;
+            buf[out_pos & (BUF_SIZE - 1)] = (entry >> ENTRY_SHIFT) as u8;
+            out_pos += 1;
+            continue;
+        }
+        if bitcount < 48 {
+            if inp.len() < 8 {
+                let new_pos = input.len() - inp.len();
+                return Ok((out_pos, new_pos, bitbuf, bitcount, None));
+            }
+            let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
+            let advance = ((63 - bitcount) >> 3) as usize;
+            let loaded = (advance * 8) as u32;
+            bitbuf |= (word & ((1u64 << loaded) - 1)) << bitcount;
+            inp = &inp[advance..];
+            bitcount += loaded;
+        }
+        let total = entry as u8 as u32;
+        let extra = (entry >> LENGTH_EXTRA_SHIFT) & 0xF;
+        let code_len = total - extra;
+        let base = ((entry >> ENTRY_SHIFT) & 0x1FF) as usize;
         let mask = (1u64 << extra) - 1;
-        let length = base + (bitbuf & mask) as usize;
-        bitbuf >>= extra;
-        bitcount -= extra;
+        let length = base + ((bitbuf >> code_len) & mask) as usize;
+        bitbuf >>= total;
+        bitcount -= total;
 
         let d_idx = (bitbuf & (DIST_PRIMARY_SIZE as u64 - 1)) as usize;
-        let mut dbits = tables.dist_len[d_idx] as u32;
-        let d_entry;
-        if dbits == 0 {
-            let d = tables.dist[d_idx];
-            if d & SUB_BIT == 0 {
-                return Err(invalid("flate: código de distancia no válido"));
-            }
-            let offset = (d as usize) & (DIST_SUB_SIZE - 1);
+        let mut d_entry = tables.dist[d_idx];
+        if d_entry & SUBTABLE != 0 {
+            let offset = ((d_entry >> ENTRY_SHIFT) as usize) & (DIST_SUB_SIZE - 1);
             let sub_idx = ((bitbuf >> DIST_PRIMARY_BITS) & ((1u64 << DIST_SUB_BITS) - 1)) as usize;
             d_entry = tables.dist_sub[(offset + sub_idx) & (DIST_SUB_SIZE - 1)];
-            dbits = d_entry & CODE_LEN_MASK;
-            if dbits == 0 {
-                return Err(invalid("flate: código de distancia no válido"));
-            }
-        } else {
-            d_entry = tables.dist_info[d_idx];
         }
-        bitbuf >>= dbits;
-        bitcount -= dbits;
+        if d_entry & INVALID != 0 {
+            return Err(invalid("flate: código de distancia no válido"));
+        }
+        let dtotal = d_entry as u8 as u32;
         let dextra = (d_entry >> DIST_EXTRA_SHIFT) & 0xF;
-        let dbase = ((d_entry >> 4) & 0xFFFF) as usize;
+        let dcode_len = dtotal - dextra;
+        let dbase = ((d_entry >> ENTRY_SHIFT) & 0x7FFF) as usize;
         let dmask = (1u64 << dextra) - 1;
-        let dist = dbase + (bitbuf & dmask) as usize;
-        bitbuf >>= dextra;
-        bitcount -= dextra;
+        let dist = dbase + ((bitbuf >> dcode_len) & dmask) as usize;
+        bitbuf >>= dtotal;
+        bitcount -= dtotal;
         if dist > out_pos {
             return Err(invalid("flate: distancia mayor que lo escrito"));
         }
@@ -810,54 +715,34 @@ pub(crate) fn decode_huffman_block(
         }
         bits.ensure_bits(15)?;
         let mut entry = tables.litlen[(bits.bitbuf & (LITLEN_PRIMARY_SIZE as u64 - 1)) as usize];
-        if entry & NONLIT == 0 {
-            let nbits = entry & CODE_LEN_MASK;
-            bits.consume(nbits);
-            buf[out_pos] = (entry >> 4) as u8;
+        if entry & SUBTABLE != 0 {
+            let offset = ((entry >> ENTRY_SHIFT) as usize) & (LITLEN_SUB_SIZE - 1);
+            let sub_idx =
+                ((bits.bitbuf >> LITLEN_PRIMARY_BITS) & ((1u64 << LITLEN_SUB_BITS) - 1)) as usize;
+            entry = tables.litlen_sub[(offset + sub_idx) & (LITLEN_SUB_SIZE - 1)];
+        }
+        if entry & INVALID != 0 {
+            return Err(invalid("flate: código literal/longitud no válido"));
+        }
+        if entry & EOB != 0 {
+            bits.consume(entry as u8 as u32);
+            return Ok(HuffmanOutcome {
+                end: out_pos,
+                eob: true,
+            });
+        }
+        if entry & LENGTH == 0 {
+            bits.consume(entry as u8 as u32);
+            buf[out_pos] = (entry >> ENTRY_SHIFT) as u8;
             out_pos += 1;
             continue;
         }
-        if entry & BIT30 != 0 {
-            if entry & SUB_BIT != 0 {
-                let offset = (entry as usize) & (LITLEN_SUB_SIZE - 1);
-                let sub_idx = ((bits.bitbuf >> LITLEN_PRIMARY_BITS)
-                    & ((1u64 << LITLEN_SUB_BITS) - 1)) as usize;
-                entry = tables.litlen_sub[(offset + sub_idx) & (LITLEN_SUB_SIZE - 1)];
-                if entry & CODE_LEN_MASK == 0 {
-                    return Err(invalid("flate: código literal/longitud no válido"));
-                }
-                if entry & NONLIT == 0 {
-                    let nbits = entry & CODE_LEN_MASK;
-                    bits.consume(nbits);
-                    buf[out_pos] = (entry >> 4) as u8;
-                    out_pos += 1;
-                    continue;
-                }
-                if entry & BIT30 != 0 {
-                    let nbits = entry & CODE_LEN_MASK;
-                    bits.consume(nbits);
-                    return Ok(HuffmanOutcome {
-                        end: out_pos,
-                        eob: true,
-                    });
-                }
-            } else {
-                if entry & CODE_LEN_MASK == 0 {
-                    return Err(invalid("flate: código literal/longitud no válido"));
-                }
-                let nbits = entry & CODE_LEN_MASK;
-                bits.consume(nbits);
-                return Ok(HuffmanOutcome {
-                    end: out_pos,
-                    eob: true,
-                });
-            }
-        }
 
-        let nbits = entry & CODE_LEN_MASK;
-        bits.consume(nbits);
-        let extra = (entry >> LITLEN_EXTRA_SHIFT) & 0x7;
-        let base = ((entry >> 4) & 0x1FF) as usize;
+        let total = entry as u8 as u32;
+        let extra = (entry >> LENGTH_EXTRA_SHIFT) & 0xF;
+        let code_len = total - extra;
+        bits.consume(code_len);
+        let base = ((entry >> ENTRY_SHIFT) & 0x1FF) as usize;
         let length = base
             + if extra > 0 {
                 bits.read_bits(extra)? as usize
@@ -867,21 +752,20 @@ pub(crate) fn decode_huffman_block(
 
         bits.ensure_bits(15)?;
         let mut d_entry = tables.dist[(bits.bitbuf & (DIST_PRIMARY_SIZE as u64 - 1)) as usize];
-        if d_entry & (NONLIT | BIT30) != 0 {
-            if d_entry & SUB_BIT == 0 {
-                return Err(invalid("flate: código de distancia no válido"));
-            }
-            let offset = (d_entry as usize) & (DIST_SUB_SIZE - 1);
+        if d_entry & SUBTABLE != 0 {
+            let offset = ((d_entry >> ENTRY_SHIFT) as usize) & (DIST_SUB_SIZE - 1);
             let sub_idx =
                 ((bits.bitbuf >> DIST_PRIMARY_BITS) & ((1u64 << DIST_SUB_BITS) - 1)) as usize;
             d_entry = tables.dist_sub[(offset + sub_idx) & (DIST_SUB_SIZE - 1)];
-            if d_entry & CODE_LEN_MASK == 0 {
-                return Err(invalid("flate: código de distancia no válido"));
-            }
         }
-        bits.consume(d_entry & CODE_LEN_MASK);
+        if d_entry & INVALID != 0 {
+            return Err(invalid("flate: código de distancia no válido"));
+        }
+        let dtotal = d_entry as u8 as u32;
         let dextra = (d_entry >> DIST_EXTRA_SHIFT) & 0xF;
-        let base = ((d_entry >> 4) & 0xFFFF) as usize;
+        let dcode_len = dtotal - dextra;
+        bits.consume(dcode_len);
+        let base = ((d_entry >> ENTRY_SHIFT) & 0x7FFF) as usize;
         let dist = base
             + if dextra > 0 {
                 bits.read_bits(dextra)? as usize
