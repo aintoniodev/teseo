@@ -1281,3 +1281,95 @@ fn build_dashed(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Point;
+    use crate::scene::{LineCap, LineJoin, Segment, StrokeStyle};
+
+    fn style(width: f64, cap: LineCap, join: LineJoin, dash: Vec<f64>, phase: f64) -> StrokeStyle {
+        StrokeStyle {
+            width,
+            cap,
+            join,
+            miter_limit: 10.0,
+            dash,
+            dash_phase: phase,
+        }
+    }
+
+    fn segments(points: &[Point], closed: bool) -> Vec<Segment> {
+        let mut out = vec![Segment::Move(points[0])];
+        for &p in &points[1..] {
+            out.push(Segment::Line(p));
+        }
+        if closed {
+            out.push(Segment::Close);
+        }
+        out
+    }
+
+    fn covered(shape: &StrokeShape, p: Point) -> bool {
+        let run = Run {
+            origin: p,
+            dir: Point::new(1.0, 0.0),
+            t: &[0.0],
+        };
+        let mut scratch = Scratch::default();
+        let mut ranges = Vec::new();
+        shape.cover(&run, &mut scratch, &mut ranges);
+        !ranges.is_empty()
+    }
+
+    #[test]
+    fn round_join_is_the_outer_sector_only() {
+        // Tramo entrante muy corto (0.2) y saliente más largo, con extremos
+        // Butt y unión redonda de radio 1.
+        let path = segments(
+            &[
+                Point::new(0.0, 0.0),
+                Point::new(0.2, 0.0),
+                Point::new(2.1, 1.0),
+            ],
+            false,
+        );
+        let shape = StrokeShape::new(
+            path.into_iter(),
+            &style(2.0, LineCap::Butt, LineJoin::Round, vec![], 0.0),
+        )
+        .expect("trazo");
+        // Detrás del extremo Butt, dentro del disco de la unión pero fuera
+        // del sector exterior: no debe pintarse.
+        assert!(!covered(&shape, Point::new(-0.3, 0.2)));
+        // Dentro del sector exterior de la unión redonda: debe pintarse.
+        assert!(covered(&shape, Point::new(0.45, -0.6)));
+    }
+
+    #[test]
+    fn dash_endpoints_at_closed_closure_have_caps() {
+        let square = [
+            Point::new(0.0, 0.0),
+            Point::new(4.0, 0.0),
+            Point::new(4.0, 4.0),
+            Point::new(0.0, 4.0),
+        ];
+        // Perímetro 16, periodo 7 con guion [3, 4].
+        // Fase 1.5: encendido en el arco 0 y apagado justo antes del final:
+        // el guion empieza en el cierre y lleva extremo cuadrado.
+        let start_cap = StrokeShape::new(
+            segments(&square, true).into_iter(),
+            &style(1.0, LineCap::Square, LineJoin::Miter, vec![3.0, 4.0], 1.5),
+        )
+        .expect("trazo");
+        assert!(covered(&start_cap, Point::new(-0.25, 0.1)));
+
+        // Fase 6.5: apagado en el arco 0 y encendido justo antes del final:
+        // el guion termina en el cierre y lleva extremo cuadrado.
+        let end_cap = StrokeShape::new(
+            segments(&square, true).into_iter(),
+            &style(1.0, LineCap::Square, LineJoin::Miter, vec![3.0, 4.0], 6.5),
+        )
+        .expect("trazo");
+        assert!(covered(&end_cap, Point::new(0.1, -0.25)));
+    }
+}

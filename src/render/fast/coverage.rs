@@ -3233,4 +3233,68 @@ mod tests {
             assert!(mean < 0.03, "regla {rule:?}: media {mean}, peor {worst}");
         }
     }
+
+    fn bowtie_path() -> PathBuilder {
+        // Lazo simétrico en área: dos triángulos de área 42/325 cada uno;
+        // las dos diagonales se cruzan en y = 5.5/13, no en un cuarto ni en
+        // la mitad de la fila.
+        let mut b = PathBuilder::new();
+        b.move_to(Point::new(0.1, 0.1));
+        b.line_to(Point::new(0.9, 0.8));
+        b.line_to(Point::new(0.1, 0.7));
+        b.line_to(Point::new(0.9, 0.1));
+        b.close();
+        b
+    }
+
+    #[test]
+    fn small_row_crossings_are_cut_exactly() {
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 1,
+            y1: 1,
+        };
+        let grid = fill_path(
+            bowtie_path(),
+            &Matrix::identity(),
+            &region,
+            FillRule::EvenOdd,
+        );
+        let expected = quantize(84.0 / 325.0);
+        assert!(
+            grid[0].abs_diff(expected) <= 1,
+            "cobertura {} contra {}",
+            grid[0],
+            expected
+        );
+    }
+
+    #[test]
+    fn general_column_crossings_are_cut_exactly() {
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 120,
+            y1: 1,
+        };
+        let mut b = bowtie_path();
+        // 35 triángulos lejanos en la misma fila: fuerzan el camino general
+        // de filas grandes sin tocar el píxel (0,0).
+        for k in 0..35 {
+            let x = 10.0 + k as f64 * 3.0;
+            b.move_to(Point::new(x, 0.1));
+            b.line_to(Point::new(x + 0.5, 0.1));
+            b.line_to(Point::new(x + 0.25, 0.9));
+            b.close();
+        }
+        let grid = fill_path(b, &Matrix::identity(), &region, FillRule::EvenOdd);
+        let expected = quantize(84.0 / 325.0);
+        assert!(
+            grid[0].abs_diff(expected) <= 1,
+            "cobertura {} contra {}",
+            grid[0],
+            expected
+        );
+    }
 }

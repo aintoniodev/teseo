@@ -1509,7 +1509,7 @@ mod tests {
         let inv = matrix.invert().expect("invertible");
         let width = region.width() as usize;
         let height = region.height() as usize;
-        let samples = 512usize;
+        let samples = 1024usize;
         let mut counts = vec![0u32; width * height];
         let mut scratch = Scratch::default();
         let mut ranges = Vec::new();
@@ -1555,12 +1555,19 @@ mod tests {
         let ours = render_stroke(builder, style, matrix, region).expect("trazo");
         let reference = sample_stroke_exact(builder, style, matrix, region);
         let mut total = 0.0;
-        let max_diff = 0.0f64;
+        let mut max_diff = 0.0f64;
         for (&g, &r) in ours.iter().zip(reference.iter()) {
-            total += (f64::from(g) / 65535.0 - r).abs();
+            let diff = (f64::from(g) / 65535.0 - r).abs();
+            total += diff;
+            max_diff = max_diff.max(diff);
         }
         let mean = total / reference.len() as f64;
-        assert!(mean < 0.02, "{label}: media {mean}, máximo {max_diff}");
+        assert!(
+            mean * 255.0 <= 0.5 && max_diff * 255.0 <= 3.0,
+            "{label}: media {} máximo {} (sobre 255)",
+            mean * 255.0,
+            max_diff * 255.0
+        );
     }
 
     #[test]
@@ -1862,18 +1869,23 @@ mod tests {
             let ours = render_stroke(&builder, &style, &matrix, &region).expect("trazo");
             let reference = sample_stroke_exact(&builder, &style, &matrix, &region);
             let mut sum = 0.0;
+            let mut max_diff = 0.0f64;
             for (&g, &r) in ours.iter().zip(reference.iter()) {
-                sum += (f64::from(g) / 65535.0 - r).abs();
+                let diff = (f64::from(g) / 65535.0 - r).abs();
+                sum += diff;
+                max_diff = max_diff.max(diff);
             }
             let mean = sum / reference.len() as f64;
             means.push(mean);
             assert!(
-                mean < 0.05,
-                "caso {case}: media {mean}, estilo {style:?}, matriz {matrix:?}"
+                mean * 255.0 <= 0.5 && max_diff * 255.0 <= 3.0,
+                "caso {case}: media {} máximo {} (sobre 255), estilo {style:?}, matriz {matrix:?}",
+                mean * 255.0,
+                max_diff * 255.0
             );
         }
         let overall: f64 = means.iter().sum::<f64>() / means.len() as f64;
-        assert!(overall < 0.02, "media global {overall}");
+        assert!(overall * 255.0 <= 0.5, "media global {}", overall * 255.0);
     }
 
     #[test]
@@ -2093,5 +2105,171 @@ mod tests {
             &mut out,
         );
         assert!(res.is_ok());
+    }
+
+    fn alpha(value: f64) -> u16 {
+        (value * 65535.0 + 0.5) as u16
+    }
+
+    #[test]
+    fn closed_inner_join_passes_through_vertex() {
+        // Cuadrado diminuto con trazo ancho: la intersección de las dos
+        // rectas interiores de cada vértice cae fuera de los tramos.
+        let b = make_path(
+            &[vec![
+                Point::new(0.0, 0.0),
+                Point::new(0.5, 0.0),
+                Point::new(0.5, 0.5),
+                Point::new(0.0, 0.5),
+            ]],
+            true,
+        );
+        let st = style(2.0, LineCap::Butt, LineJoin::Miter, 10.0, vec![], 0.0);
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 2,
+            y1: 2,
+        };
+        let grid = render_stroke(&b, &st, &Matrix::identity(), &region).expect("trazo");
+        // El cuadrado exterior [-1, 1.5]² cubre por completo el centro:
+        // el píxel (1,1) tiene 0.25 de área dentro de la región.
+        assert!(grid[3].abs_diff(alpha(0.25)) <= 1, "centro {}", grid[3]);
+        let total: f64 = grid.iter().map(|&v| f64::from(v)).sum::<f64>() / 65535.0;
+        assert!((total - 2.25).abs() < 0.01, "área {total}");
+    }
+
+    #[test]
+    fn closed_side_keeps_first_piece_end() {
+        // Cuadrado de lado 2 con trazo de ancho 1: anillo entre [-0.5, 2.5]²
+        // y [0.5, 1.5]²; dentro de la región [0,3]² queda 5.25.
+        let b = make_path(
+            &[vec![
+                Point::new(0.0, 0.0),
+                Point::new(2.0, 0.0),
+                Point::new(2.0, 2.0),
+                Point::new(0.0, 2.0),
+            ]],
+            true,
+        );
+        let st = style(1.0, LineCap::Butt, LineJoin::Miter, 10.0, vec![], 0.0);
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 3,
+            y1: 3,
+        };
+        let grid = render_stroke(&b, &st, &Matrix::identity(), &region).expect("trazo");
+        assert!(grid[0].abs_diff(alpha(0.75)) <= 1, "esquina {}", grid[0]);
+        assert!(grid[4].abs_diff(alpha(0.75)) <= 1, "hueco {}", grid[4]);
+        let total: f64 = grid.iter().map(|&v| f64::from(v)).sum::<f64>() / 65535.0;
+        // Dentro de la región [0,3]²: [0,2.5]² menos el hueco [0.5,1.5]².
+        assert!((total - 5.25).abs() < 0.01, "área {total}");
+    }
+
+    #[test]
+    fn closed_dash_crossing_closure_joins_without_caps() {
+        let b = make_path(
+            &[vec![
+                Point::new(0.0, 0.0),
+                Point::new(4.0, 0.0),
+                Point::new(4.0, 4.0),
+                Point::new(0.0, 4.0),
+            ]],
+            true,
+        );
+        // Perímetro 16: un guion de longitud 10 cruza el cierre en (0,0).
+        let st = style(
+            1.0,
+            LineCap::Butt,
+            LineJoin::Miter,
+            10.0,
+            vec![10.0, 6.0],
+            8.0,
+        );
+        let region = Region {
+            x0: -1,
+            y0: -1,
+            x1: 1,
+            y1: 1,
+        };
+        let grid = render_stroke(&b, &st, &Matrix::identity(), &region).expect("trazo");
+        // La esquina exterior del inglete cubre [-0.5, 0]² dentro del píxel.
+        assert!(grid[0].abs_diff(alpha(0.25)) <= 1, "inglete {}", grid[0]);
+    }
+
+    #[test]
+    fn closed_dash_covering_perimeter_is_stroked_closed() {
+        let b = make_path(
+            &[vec![
+                Point::new(0.0, 0.0),
+                Point::new(4.0, 0.0),
+                Point::new(4.0, 4.0),
+                Point::new(0.0, 4.0),
+            ]],
+            true,
+        );
+        let st = style(
+            1.0,
+            LineCap::Butt,
+            LineJoin::Miter,
+            10.0,
+            vec![20.0, 4.0],
+            0.0,
+        );
+        let region = Region {
+            x0: -1,
+            y0: -1,
+            x1: 1,
+            y1: 1,
+        };
+        let grid = render_stroke(&b, &st, &Matrix::identity(), &region).expect("trazo");
+        assert!(grid[0].abs_diff(alpha(0.25)) <= 1, "inglete {}", grid[0]);
+    }
+
+    #[test]
+    fn cubic_tangents_skip_repeated_control_points() {
+        let start = cubic_start_dir(
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 3.0),
+            Point::new(4.0, 3.0),
+        )
+        .expect("tangente inicial");
+        assert!(start.x.abs() < 1e-12 && (start.y - 1.0).abs() < 1e-12);
+        let end = cubic_end_dir(
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 0.0),
+            Point::new(0.0, 3.0),
+            Point::new(4.0, 3.0),
+        )
+        .expect("tangente final");
+        assert!((end.x - 1.0).abs() < 1e-12 && end.y.abs() < 1e-12);
+    }
+
+    #[test]
+    fn sharp_cubic_stroke_matches_exact() {
+        let mut b = PathBuilder::new();
+        b.move_to(Point::new(1.0, 1.0));
+        b.cubic_to(
+            Point::new(12.0, 12.0),
+            Point::new(-5.0, 9.0),
+            Point::new(6.0, 1.0),
+        );
+        let region = Region {
+            x0: -2,
+            y0: -2,
+            x1: 13,
+            y1: 13,
+        };
+        let st = style(
+            1.5,
+            LineCap::Round,
+            LineJoin::Round,
+            10.0,
+            vec![2.0, 1.5],
+            0.3,
+        );
+        compare_with_exact(&b, &st, &Matrix::identity(), &region, "curva aguda");
     }
 }
