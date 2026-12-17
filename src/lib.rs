@@ -13,6 +13,7 @@ pub mod pool;
 pub mod render;
 pub mod scene;
 pub mod shading;
+pub mod source;
 pub mod syntax;
 pub mod sys;
 pub mod view;

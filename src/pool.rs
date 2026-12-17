@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 fn thread_count() -> usize {
-    if let Ok(texto) = std::env::var("TESEO_THREADS")
-        && let Ok(n) = texto.trim().parse::<usize>()
+    if let Ok(text) = std::env::var("TESEO_THREADS")
+        && let Ok(n) = text.trim().parse::<usize>()
         && n > 0
     {
         return n;
@@ -95,14 +95,14 @@ pub fn parallel_map<T: Send>(len: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T
     let chunk = len.div_ceil(threads * 4).max(1);
     let total = len.div_ceil(chunk);
     let next = AtomicUsize::new(0);
-    let partes = std::sync::Mutex::new(Vec::with_capacity(total));
+    let parts = std::sync::Mutex::new(Vec::with_capacity(total));
     let workers = threads.min(total);
     if workers == 1 {
         for i in 0..total {
             let start = i * chunk;
             let end = (start + chunk).min(len);
-            let valores: Vec<T> = (start..end).map(&f).collect();
-            partes.lock().unwrap().push((start, valores));
+            let values: Vec<T> = (start..end).map(&f).collect();
+            parts.lock().unwrap().push((start, values));
         }
     } else {
         let work = |_worker: usize| {
@@ -113,8 +113,8 @@ pub fn parallel_map<T: Send>(len: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T
                 }
                 let start = i * chunk;
                 let end = (start + chunk).min(len);
-                let valores: Vec<T> = (start..end).map(&f).collect();
-                partes.lock().unwrap().push((start, valores));
+                let values: Vec<T> = (start..end).map(&f).collect();
+                parts.lock().unwrap().push((start, values));
             }
         };
         thread::scope(|scope| {
@@ -127,11 +127,11 @@ pub fn parallel_map<T: Send>(len: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T
             join_handles(handles);
         });
     }
-    let mut partes = partes.into_inner().unwrap();
-    partes.sort_unstable_by_key(|(start, _)| *start);
+    let mut parts = parts.into_inner().unwrap();
+    parts.sort_unstable_by_key(|(start, _)| *start);
     let mut out = Vec::with_capacity(len);
-    for (_, valores) in partes {
-        out.extend(valores);
+    for (_, values) in parts {
+        out.extend(values);
     }
     out
 }
@@ -142,46 +142,46 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn chunks_cubren_todo_una_vez() {
-        let vistas = Mutex::new(Vec::new());
-        parallel_chunks(1000, 37, |worker, rango| {
-            vistas.lock().unwrap().push((worker, rango));
+    fn chunks_cover_everything_once() {
+        let views = Mutex::new(Vec::new());
+        parallel_chunks(1000, 37, |worker, range| {
+            views.lock().unwrap().push((worker, range));
         });
-        let mut vistas = vistas.into_inner().unwrap();
-        vistas.sort_by_key(|(_, r)| r.start);
-        let mut esperado = 0;
-        for (_, r) in &vistas {
-            assert_eq!(r.start, esperado);
-            esperado = r.end;
+        let mut views = views.into_inner().unwrap();
+        views.sort_by_key(|(_, r)| r.start);
+        let mut expected = 0;
+        for (_, r) in &views {
+            assert_eq!(r.start, expected);
+            expected = r.end;
         }
-        assert_eq!(esperado, 1000);
-        assert_eq!(vistas.len(), 1000usize.div_ceil(37));
+        assert_eq!(expected, 1000);
+        assert_eq!(views.len(), 1000usize.div_ceil(37));
     }
 
     #[test]
-    fn un_solo_trozo_no_crea_hilos() {
-        let visto = Mutex::new(None);
-        parallel_chunks(10, 10, |worker, rango| {
-            *visto.lock().unwrap() = Some((worker, rango));
+    fn single_chunk_creates_no_threads() {
+        let seen = Mutex::new(None);
+        parallel_chunks(10, 10, |worker, range| {
+            *seen.lock().unwrap() = Some((worker, range));
         });
-        assert_eq!(*visto.lock().unwrap(), Some((0, 0..10)));
+        assert_eq!(*seen.lock().unwrap(), Some((0, 0..10)));
         parallel_chunks(0, 4, |_, _| panic!("no debe llamar"));
     }
 
     #[test]
-    fn map_conserva_el_orden() {
-        let valores: Vec<usize> = parallel_map(5000, |i| i * i % 97);
-        let esperado: Vec<usize> = (0..5000).map(|i| i * i % 97).collect();
-        assert_eq!(valores, esperado);
+    fn map_preserves_order() {
+        let values: Vec<usize> = parallel_map(5000, |i| i * i % 97);
+        let expected: Vec<usize> = (0..5000).map(|i| i * i % 97).collect();
+        assert_eq!(values, expected);
         assert!(parallel_map(0, |_| 1u8).is_empty());
         assert_eq!(parallel_map(1, |i| i + 3), vec![3]);
     }
 
     #[test]
-    fn propaga_panico_de_chunks() {
+    fn propagates_panic_from_chunks() {
         let res = std::panic::catch_unwind(|| {
-            parallel_chunks(100, 1, |_, rango| {
-                if rango.start == 50 {
+            parallel_chunks(100, 1, |_, range| {
+                if range.start == 50 {
                     panic!("fallo en el trozo 50");
                 }
             });
@@ -190,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn propaga_panico_de_map() {
+    fn propagates_panic_from_map() {
         let res = std::panic::catch_unwind(|| {
             parallel_map(1000, |i| {
                 if i == 700 {

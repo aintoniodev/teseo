@@ -3,16 +3,23 @@
 //! Solo firmas. La implementación llegará en otra tarea.
 
 use crate::error::Error;
+use crate::source::Source;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 use std::path::Path;
 use std::sync::Arc;
 
 /// Documento PDF abierto y listo para resolver objetos.
 pub struct Document {
+    source: Source,
     _private: (),
 }
 
 impl Document {
+    /// Bytes inmutables del archivo del documento.
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
     /// Abre un documento desde un archivo mapeado en memoria.
     pub fn open(_path: &Path) -> Result<Self, Error> {
         Err(Error::Unsupported("document sin implementar".into()))

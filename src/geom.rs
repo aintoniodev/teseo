@@ -172,13 +172,13 @@ impl Matrix {
     /// ```
     /// use teseo::geom::{Matrix, Point};
     ///
-    /// let mover = Matrix::translate(10.0, 0.0);
-    /// let doblar = Matrix::scale(2.0, 1.0);
+    /// let translate = Matrix::translate(10.0, 0.0);
+    /// let double = Matrix::scale(2.0, 1.0);
     /// let p = Point::new(1.0, 2.0);
     /// // Primero se suma 10 y luego se multiplica por 2.
-    /// assert_eq!(mover.then(doblar).apply(p), Point::new(22.0, 2.0));
+    /// assert_eq!(translate.then(double).apply(p), Point::new(22.0, 2.0));
     /// // El orden contrario da otro resultado.
-    /// assert_eq!(doblar.then(mover).apply(p), Point::new(12.0, 2.0));
+    /// assert_eq!(double.then(translate).apply(p), Point::new(12.0, 2.0));
     /// ```
     pub fn then(self, next: Matrix) -> Matrix {
         Matrix {
@@ -233,7 +233,7 @@ impl Matrix {
 mod tests {
     use super::{Matrix, Point, Rect};
 
-    fn cerca(a: f64, b: f64) {
+    fn near(a: f64, b: f64) {
         assert!(
             (a - b).abs() <= 1e-9 * (1.0 + a.abs() + b.abs()),
             "{a} != {b}"
@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn rect_normaliza() {
+    fn rect_normalizes() {
         let r = Rect::new(10.0, 20.0, -5.0, 3.0);
         assert_eq!((r.x0(), r.y0(), r.x1(), r.y1()), (-5.0, 3.0, 10.0, 20.0));
         assert_eq!(r.width(), 15.0);
@@ -249,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn rect_operaciones() {
+    fn rect_operations() {
         let a = Rect::new(0.0, 0.0, 10.0, 10.0);
         let b = Rect::new(5.0, 5.0, 15.0, 8.0);
         assert_eq!(a.intersect(&b), Some(Rect::new(5.0, 5.0, 10.0, 8.0)));
@@ -260,14 +260,14 @@ mod tests {
     }
 
     #[test]
-    fn rect_transform_bbox_gira() {
+    fn rect_transform_bbox_rotates() {
         let r = Rect::new(0.0, 0.0, 10.0, 20.0);
         let m = Matrix::new(0.0, 1.0, -1.0, 0.0, 0.0, 0.0);
         assert_eq!(r.transform_bbox(&m), Rect::new(-20.0, 0.0, 0.0, 10.0));
     }
 
     #[test]
-    fn matriz_aplica_e_invierte() {
+    fn matrix_applies_and_inverts() {
         let m = Matrix::new(2.0, 1.0, -3.0, 4.0, 5.0, -6.0);
         let p = Point::new(1.5, -2.0);
         let q = m.apply(p);
@@ -279,42 +279,42 @@ mod tests {
         assert_eq!(v, Point::new(q.x - 5.0, q.y + 6.0));
         let inv = m.invert().expect("invertible");
         let back = inv.apply(q);
-        cerca(back.x, p.x);
-        cerca(back.y, p.y);
+        near(back.x, p.x);
+        near(back.y, p.y);
         let id = m.then(inv);
-        cerca(id.a, 1.0);
-        cerca(id.b, 0.0);
-        cerca(id.c, 0.0);
-        cerca(id.d, 1.0);
-        cerca(id.e, 0.0);
-        cerca(id.f, 0.0);
+        near(id.a, 1.0);
+        near(id.b, 0.0);
+        near(id.c, 0.0);
+        near(id.d, 1.0);
+        near(id.e, 0.0);
+        near(id.f, 0.0);
     }
 
     #[test]
-    fn invert_sin_epsilon() {
+    fn invert_without_epsilon() {
         for s in [1e-40, 1e20] {
             let m = Matrix::scale(s, s);
             let inv = m.invert().expect("escala válida");
-            cerca(inv.a * s, 1.0);
-            cerca(inv.d * s, 1.0);
+            near(inv.a * s, 1.0);
+            near(inv.d * s, 1.0);
         }
         assert!(Matrix::scale(0.0, 1.0).invert().is_none());
-        let infinito = Matrix::new(f64::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0);
-        assert!(infinito.invert().is_none());
+        let infinite = Matrix::new(f64::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0);
+        assert!(infinite.invert().is_none());
         let nan = Matrix::new(f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0);
         assert!(nan.invert().is_none());
-        let desborda = Matrix::new(1e308, 0.0, 0.0, 1e308, 0.0, 0.0);
-        assert!(desborda.invert().is_none());
+        let overflows = Matrix::new(1e308, 0.0, 0.0, 1e308, 0.0, 0.0);
+        assert!(overflows.invert().is_none());
     }
 
     #[test]
-    fn then_compone() {
+    fn then_composes() {
         let a = Matrix::new(1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
         let b = Matrix::new(-1.0, 0.5, 2.0, 3.0, -4.0, 7.0);
         let p = Point::new(0.3, -1.2);
-        let directo = b.apply(a.apply(p));
-        let compuesto = a.then(b).apply(p);
-        cerca(compuesto.x, directo.x);
-        cerca(compuesto.y, directo.y);
+        let direct = b.apply(a.apply(p));
+        let composed = a.then(b).apply(p);
+        near(composed.x, direct.x);
+        near(composed.y, direct.y);
     }
 }
