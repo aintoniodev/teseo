@@ -598,7 +598,7 @@ mod tests {
     use crate::error::Error;
 
     #[test]
-    fn diccionario_y_conversiones() {
+    fn dictionary_and_conversions() {
         let mut d = Dict::new();
         d.insert(&b"Type"[..], Obj::Name(b"Page".to_vec().into()));
         d.insert(&b"Count"[..], Obj::Int(3));
@@ -625,13 +625,13 @@ mod tests {
     }
 
     #[test]
-    fn blancos_y_comentarios() {
+    fn whitespace_and_comments() {
         let t = tokens(b"  % comentario\n 1\t2%otro\r\n3");
         assert_eq!(t, vec![Token::Int(1), Token::Int(2), Token::Int(3)]);
     }
 
     #[test]
-    fn numeros_validos() {
+    fn valid_numbers() {
         let t = tokens(b"0 +.5 4. -.002 -0.0 .5 +4 -12");
         assert_eq!(t[0], Token::Int(0));
         assert_eq!(t[1], Token::Real(0.5));
@@ -652,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn reales_bits_igual_a_parse() {
+    fn reals_bits_equal_parse() {
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next = || {
             state = state
@@ -699,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn cadenas_literales() {
+    fn literal_strings() {
         let t = tokens(b"(hola (mundo) \\(x\\) \\101\\n\\\r\nfin)");
         assert_eq!(
             t,
@@ -714,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn cadenas_hexadecimales() {
+    fn hex_strings() {
         let t = tokens(b"<48 65 6C 6C 6f> <> <4>");
         assert_eq!(t[0], Token::Str(b"Hello".to_vec().into()));
         assert_eq!(t[1], Token::Str(Vec::new().into()));
@@ -724,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn nombres_con_escapes() {
+    fn names_with_escapes() {
         let t = tokens(b"/Name /A#20B /");
         assert_eq!(t[0], Token::Name(b"Name".to_vec().into()));
         assert_eq!(t[1], Token::Name(b"A B".to_vec().into()));
@@ -734,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn arrays_diccionarios_y_referencias() {
+    fn arrays_dictionaries_and_references() {
         let mut lex = Lexer::new(b"[1 2 0 R << /A (x) /B true /C null >> 3.5]", 0);
         let obj = lex.parse_object().unwrap();
         let arr = obj.as_array().unwrap();
@@ -749,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn referencia_solo_si_hay_tres_tokens() {
+    fn reference_only_with_three_tokens() {
         let mut lex = Lexer::new(b"1 0 obj", 0);
         assert_eq!(lex.parse_object().unwrap(), Obj::Int(1));
         assert_eq!(lex.next().unwrap(), Token::Int(0));
@@ -760,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn limite_de_anidamiento() {
+    fn nesting_limit() {
         let mut ok = vec![b'['; 256];
         ok.extend(vec![b']'; 256]);
         let mut lex = Lexer::new(&ok, 0);
@@ -772,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn palabras_son_operadores() {
+    fn words_are_operators() {
         let t = tokens(b"q 1 0 0 1 0 0 cm /X Do Q --5");
         assert_eq!(t[0], Token::Keyword(b"q".to_vec().into()));
         assert_eq!(t[10], Token::Keyword(b"Q".to_vec().into()));
@@ -780,7 +780,7 @@ mod tests {
     }
 
     #[test]
-    fn entero_fuera_de_rango_es_error() {
+    fn integer_out_of_range_is_error() {
         let mut lex = Lexer::new(b"999999999999999999999999999999", 0);
         assert!(lex.next().is_err());
     }

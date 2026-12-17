@@ -87,7 +87,6 @@ fn parse_resources(doc: &Document, value: &Obj) -> Result<Arc<Dict>, Error> {
     let obj = doc.deref(value)?;
     match obj {
         Obj::Dict(d) => Ok(d),
-        Obj::Null => Ok(Arc::new(Dict::new())),
         _ => Err(Error::Invalid("Resources no es diccionario".into())),
     }
 }
@@ -97,6 +96,9 @@ fn parse_user_unit(doc: &Document, dict: &Dict) -> Result<f64, Error> {
         return Ok(1.0);
     };
     let obj = doc.deref(value)?;
+    if matches!(obj, Obj::Null) {
+        return Ok(1.0);
+    }
     let n = obj
         .as_f64()
         .ok_or_else(|| Error::Invalid("UserUnit no es numérico".into()))?;
@@ -133,6 +135,7 @@ fn parse_contents(doc: &Document, dict: &Dict) -> Result<Vec<ObjRef>, Error> {
         Obj::Ref(r) => match doc.resolve(*r)? {
             Obj::Stream(_) => Ok(vec![*r]),
             Obj::Array(a) => collect_contents(doc, &a),
+            Obj::Null => Ok(Vec::new()),
             _ => Err(Error::Invalid("Contents no es flujo ni array".into())),
         },
         Obj::Array(a) => collect_contents(doc, a),
@@ -210,17 +213,27 @@ impl PageTree {
             let node_dict = node_obj.as_dict().ok_or_else(|| {
                 Error::Invalid("nodo del árbol de páginas no es diccionario".into())
             })?;
-            if let Some(v) = node_dict.get(b"MediaBox") {
+            if let Some(v) = node_dict.get(b"MediaBox")
+                && !matches!(doc.deref(v)?, Obj::Null)
+            {
                 inherited_media = Some(parse_rect(doc, v)?);
             }
-            if let Some(v) = node_dict.get(b"Rotate") {
+            if let Some(v) = node_dict.get(b"Rotate")
+                && !matches!(doc.deref(v)?, Obj::Null)
+            {
                 inherited_rotate = Some(parse_rotate(doc, v)?);
             }
-            if let Some(v) = node_dict.get(b"Resources") {
+            if let Some(v) = node_dict.get(b"Resources")
+                && !matches!(doc.deref(v)?, Obj::Null)
+            {
                 inherited_resources = Some(parse_resources(doc, v)?);
             }
 
-            let Some(kids_value) = node_dict.get(b"Kids") else {
+            let kids_value = match node_dict.get(b"Kids") {
+                Some(v) if !matches!(doc.deref(v)?, Obj::Null) => Some(v),
+                _ => None,
+            };
+            let Some(kids_value) = kids_value else {
                 if remaining != 1 {
                     return Err(Error::Invalid("Count no coincide con el árbol".into()));
                 }
@@ -253,7 +266,9 @@ impl PageTree {
                 let kid_dict = kid_obj
                     .as_dict()
                     .ok_or_else(|| Error::Invalid("kid no es diccionario".into()))?;
-                let kid_count = if kid_dict.get(b"Kids").is_some() {
+                let kid_count = if let Some(kids) = kid_dict.get(b"Kids")
+                    && !matches!(doc.deref(kids)?, Obj::Null)
+                {
                     let count_obj = kid_dict.get(b"Count").ok_or(Error::Missing("Count"))?;
                     let count_val = doc.deref(count_obj)?;
                     count_val
@@ -314,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn herencia_en_tres_niveles_y_sin_contents() {
+    fn inheritance_three_levels_and_missing_contents() {
         let objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 2 /MediaBox [0 0 500 600] /Rotate 90 /Resources << /Font << >> >> /UserUnit 3 >>".to_vec(),
@@ -344,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn rotacion_mayor_de_360_y_negativa() {
+    fn rotation_over_360_and_negative() {
         let objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 10 10] >>".to_vec(),
@@ -358,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn contents_en_array() {
+    fn contents_in_array() {
         let objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -376,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn ciclo_en_kids_es_error() {
+    fn cycle_in_kids_is_error() {
         let objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [2 0 R] /Count 1 /MediaBox [0 0 10 10] >>".to_vec(),
@@ -387,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn arbol_profundo_sin_recursion() {
+    fn deep_tree_without_recursion() {
         let depth = 5000u32;
         let total = 1 + depth as usize * 2;
         let mut objects = vec![Vec::new(); total];
@@ -422,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn entradas_hostiles_paginas() {
+    fn hostile_inputs_pages() {
         let objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -457,8 +472,37 @@ mod tests {
         }
     }
     #[test]
+    fn null_values_are_treated_as_missing() {
+        let objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 500 600] /Rotate 90 /Resources << /Font << >> >> >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox null /Rotate null /Resources null /UserUnit null /Kids null /Contents null >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox 99 0 R /Rotate 98 0 R /Resources 97 0 R /UserUnit 96 0 R /Contents 95 0 R >>".to_vec(),
+        ];
+        let doc = Document::from_bytes(build_classic(&objects, "")).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        assert_eq!(tree.len(), 2);
+        for number in 1..=2 {
+            let page = tree.page(&doc, number).unwrap();
+            assert_eq!(
+                (
+                    page.media_box.x0(),
+                    page.media_box.y0(),
+                    page.media_box.x1(),
+                    page.media_box.y1()
+                ),
+                (0.0, 0.0, 500.0, 600.0)
+            );
+            assert_eq!(page.rotate, Rotate::Deg90);
+            assert!(page.resources.get(b"Font").is_some());
+            assert_eq!(page.user_unit, 1.0);
+            assert!(page.contents.is_empty());
+        }
+    }
+
+    #[test]
     #[ignore = "requiere los PDFs reales de pdf-arena"]
-    fn pdfs_reales_contra_mupdf() {
+    fn real_pdfs_against_mupdf() {
         let dir = std::path::Path::new("/Users/antonio/Documents/teseo/.arena/out");
         if !dir.exists() {
             return;
@@ -517,7 +561,7 @@ mod tests {
                 ),
             }
             if name == "singularidad_infinito.pdf" {
-                let pages = std::env::var("TESEO_INFINITO_PAGES")
+                let pages = std::env::var("TESEO_INFINITY_PAGES")
                     .unwrap_or_else(|_| "1,2,1000,982335,999999".into());
                 for text in pages.split(',') {
                     let Ok(n) = text.trim().parse::<u32>() else {

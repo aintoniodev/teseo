@@ -135,14 +135,14 @@ impl Mmap {
         } else {
             4096
         };
-        let redondear = |x: usize| x.saturating_add(page - 1) & !(page - 1);
-        let inicio = range.start & !(page - 1);
-        let fin = redondear(range.end).min(redondear(self.len));
-        let longitud = fin.saturating_sub(inicio);
-        if longitud == 0 {
+        let round_up = |x: usize| x.saturating_add(page - 1) & !(page - 1);
+        let start = range.start & !(page - 1);
+        let end = round_up(range.end).min(round_up(self.len));
+        let length = end.saturating_sub(start);
+        if length == 0 {
             return Ok(());
         }
-        let valor = match advice {
+        let value = match advice {
             Advice::Sequential => MADV_SEQUENTIAL,
             Advice::Random => MADV_RANDOM,
             Advice::WillNeed => MADV_WILLNEED,
@@ -152,9 +152,9 @@ impl Mmap {
         // `longitud` no sale de las páginas del mapeo vivo devuelto por mmap.
         let rc = unsafe {
             madvise(
-                self.ptr.cast::<u8>().add(inicio).cast::<c_void>(),
-                longitud,
-                valor,
+                self.ptr.cast::<u8>().add(start).cast::<c_void>(),
+                length,
+                value,
             )
         };
         if rc != 0 {
@@ -196,51 +196,51 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
-    fn ruta(nombre: &str) -> std::path::PathBuf {
+    fn path(name: &str) -> std::path::PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("teseo-sys-{}-{}-{nombre}", std::process::id(), n))
+        std::env::temp_dir().join(format!("teseo-sys-{}-{}-{name}", std::process::id(), n))
     }
 
     #[test]
-    fn mmap_es_send_y_sync() {
+    fn mmap_is_send_and_sync() {
         assert_send_sync::<Mmap>();
     }
 
     #[test]
-    fn archivo_vacio() {
-        let ruta = ruta("vacio");
-        std::fs::write(&ruta, b"").unwrap();
-        let m = Mmap::open(&ruta).unwrap();
+    fn empty_file() {
+        let path = path("vacio");
+        std::fs::write(&path, b"").unwrap();
+        let m = Mmap::open(&path).unwrap();
         assert!(m.is_empty());
         assert_eq!(&*m, b"");
         assert!(m.advise(Advice::Sequential, 0..0).is_ok());
         assert!(m.advise(Advice::Random, 0..1).is_err());
-        std::fs::remove_file(&ruta).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
-    fn lee_contenido_y_aconceja() {
-        let ruta = ruta("datos");
-        let datos: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
-        std::fs::write(&ruta, &datos).unwrap();
-        let m = Mmap::open(&ruta).unwrap();
-        assert_eq!(&*m, &datos[..]);
-        assert_eq!(&m[100..110], &datos[100..110]);
+    fn reads_content_and_advises() {
+        let path = path("datos");
+        let data: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let m = Mmap::open(&path).unwrap();
+        assert_eq!(&*m, &data[..]);
+        assert_eq!(&m[100..110], &data[100..110]);
         assert!(m.advise(Advice::Sequential, 0..m.len()).is_ok());
         assert!(m.advise(Advice::Random, 1..5000).is_ok());
         assert!(m.advise(Advice::WillNeed, 0..100).is_ok());
         assert!(m.advise(Advice::DontNeed, 0..m.len()).is_ok());
-        let malo = std::ops::Range { start: 10, end: 5 };
-        assert!(m.advise(Advice::Sequential, malo).is_err());
+        let bad = std::ops::Range { start: 10, end: 5 };
+        assert!(m.advise(Advice::Sequential, bad).is_err());
         assert!(m.advise(Advice::Sequential, 0..m.len() + 1).is_err());
         drop(m);
-        std::fs::remove_file(&ruta).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
-    fn archivo_inexistente() {
-        let ruta = ruta("no-existe");
-        assert!(Mmap::open(&ruta).is_err());
+    fn missing_file() {
+        let path = path("no-existe");
+        assert!(Mmap::open(&path).is_err());
     }
 }

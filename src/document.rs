@@ -1,28 +1,14 @@
 //! Documento PDF: tabla de referencias cruzadas, flujos de objetos y caché.
 
 use crate::error::Error;
+use crate::source::Source;
 use crate::syntax::{Dict, Lexer, Obj, ObjRef, Stream, Token};
-use crate::sys::Mmap;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 const MAX_OBJSTM_CACHE: usize = 256 * 1024 * 1024;
 const MAX_RESOLVE_DEPTH: usize = 256;
-
-enum Bytes {
-    Owned(Vec<u8>),
-    Mapped(Mmap),
-}
-
-impl Bytes {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Bytes::Owned(v) => v,
-            Bytes::Mapped(m) => m,
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 enum XrefEntry {
@@ -52,7 +38,7 @@ struct ObjStreamCache {
 
 /// Documento PDF abierto y listo para resolver objetos.
 pub struct Document {
-    bytes: Bytes,
+    source: Source,
     xref: HashMap<u32, XrefEntry>,
     trailer: Dict,
     objstm_cache: Mutex<ObjStreamCache>,
@@ -510,19 +496,23 @@ where
 }
 
 impl Document {
+    /// Bytes inmutables del archivo del documento.
+    pub fn source(&self) -> &Source {
+        &self.source
+    }
+
     /// Abre un documento desde un archivo mapeado en memoria.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let map = Mmap::open(path)?;
-        Self::from_parts(Bytes::Mapped(map))
+        Self::from_parts(Source::open(path)?)
     }
 
     /// Abre un documento desde bytes ya leídos.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
-        Self::from_parts(Bytes::Owned(bytes))
+        Self::from_parts(Source::from(bytes))
     }
 
-    fn from_parts(bytes: Bytes) -> Result<Self, Error> {
-        let data = bytes.as_slice();
+    fn from_parts(source: Source) -> Result<Self, Error> {
+        let data: &[u8] = &source;
         let startxref = find_startxref(data)?;
         let mut xref: HashMap<u32, XrefEntry> = HashMap::new();
         let mut trailer = Dict::new();
@@ -561,7 +551,7 @@ impl Document {
             return Err(Error::Missing("Root"));
         }
         Ok(Self {
-            bytes,
+            source,
             xref,
             trailer,
             objstm_cache: Mutex::new(ObjStreamCache {
@@ -672,7 +662,7 @@ impl Document {
         stack: &mut Vec<ObjRef>,
         depth: usize,
     ) -> Result<Obj, Error> {
-        let data = self.bytes.as_slice();
+        let data: &[u8] = &self.source;
         let start =
             usize::try_from(offset).map_err(|_| syntax(0, "offset de objeto demasiado grande"))?;
         if start >= data.len() {
@@ -883,7 +873,7 @@ impl Document {
 
     /// Bytes en bruto de un flujo, sin descomprimir, dentro del archivo.
     pub fn raw_stream<'a>(&'a self, stream: &Stream) -> Result<&'a [u8], Error> {
-        let data = self.bytes.as_slice();
+        let data: &[u8] = &self.source;
         let start =
             usize::try_from(stream.range.start).map_err(|_| Error::Invalid("range".into()))?;
         let end = usize::try_from(stream.range.end).map_err(|_| Error::Invalid("range".into()))?;
@@ -1434,14 +1424,14 @@ mod tests {
     }
 
     #[test]
-    fn documento_sin_paginas_no_panica() {
+    fn document_without_pages_does_not_panic() {
         assert!(Document::from_bytes(Vec::new()).is_err());
         assert!(Document::from_bytes(b"%PDF-1.4\n".to_vec()).is_err());
         assert!(Document::from_bytes(b"startxref\n0\n%%EOF".to_vec()).is_err());
     }
 
     #[test]
-    fn xref_clasica_y_length_indirecto() {
+    fn classic_xref_and_indirect_length() {
         let doc = Document::from_bytes(pdf_classic()).unwrap();
         assert_eq!(
             doc.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap(),
@@ -1465,7 +1455,7 @@ mod tests {
     }
 
     #[test]
-    fn xref_en_flujo_con_campo_de_seis_bytes() {
+    fn xref_stream_with_six_byte_field() {
         let doc = Document::from_bytes(pdf_xref_stream()).unwrap();
         assert_eq!(
             doc.resolve(ObjRef { num: 1, r#gen: 0 })
@@ -1491,7 +1481,7 @@ mod tests {
     }
 
     #[test]
-    fn object_stream_lee_solo_el_objeto_pedido() {
+    fn object_stream_reads_only_requested_object() {
         let doc = Document::from_bytes(pdf_object_stream()).unwrap();
         let second = doc.resolve(ObjRef { num: 11, r#gen: 0 }).unwrap();
         assert_eq!(
@@ -1513,7 +1503,7 @@ mod tests {
     }
 
     #[test]
-    fn numeros_gigantes_no_reservan_memoria() {
+    fn giant_numbers_do_not_reserve_memory() {
         let classic = b"%PDF-1.4\nxref\n0 4000000000\ntrailer\n<< /Size 1 /Root 1 0 R >>\nstartxref\n9\n%%EOF\n";
         assert!(Document::from_bytes(classic.to_vec()).is_err());
         let mut out = b"%PDF-1.5\n".to_vec();
@@ -1526,13 +1516,13 @@ mod tests {
     }
 
     #[test]
-    fn documento_es_send_sync() {
+    fn document_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Document>();
     }
 
     #[test]
-    fn ciclo_en_prev_es_error() {
+    fn cycle_in_prev_is_error() {
         let objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
@@ -1551,7 +1541,7 @@ mod tests {
     }
 
     #[test]
-    fn referencias_circulares_son_error() {
+    fn circular_references_are_error() {
         let objects = vec![b"2 0 R".to_vec(), b"1 0 R".to_vec()];
         let pdf = build_classic(&objects, "");
         let doc = Document::from_bytes(pdf).unwrap();
@@ -1566,7 +1556,7 @@ mod tests {
     }
 
     #[test]
-    fn xref_con_prev_y_objeto_libre() {
+    fn xref_with_prev_and_free_object() {
         let mut objects = classic_objects();
         objects[3] = b"<< /Length 3 >>\nstream\nq Q\nendstream".to_vec();
         objects.push(b"42".to_vec());
@@ -1608,7 +1598,7 @@ mod tests {
     }
 
     #[test]
-    fn filtros_no_admitidos_y_flate() {
+    fn unsupported_filters_and_flate() {
         let doc = Document::from_bytes(pdf_flate()).unwrap();
         let s = doc.resolve(ObjRef { num: 4, r#gen: 0 }).unwrap();
         assert_eq!(&*doc.stream_data(s.as_stream().unwrap()).unwrap(), b"hola");
@@ -1640,7 +1630,7 @@ mod tests {
     }
 
     #[test]
-    fn cifrado_no_admitido() {
+    fn encryption_unsupported() {
         let objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
@@ -1653,13 +1643,13 @@ mod tests {
     }
 
     #[test]
-    fn zlib_basico() {
+    fn basic_zlib() {
         let comp = hex_bytes("789ccbc8cf490400042a01a5");
         assert_eq!(test_inflate::inflate(&comp).unwrap(), b"hola");
     }
 
     #[test]
-    fn entradas_hostiles_no_panican() {
+    fn hostile_inputs_do_not_panic() {
         let bases = vec![
             pdf_classic(),
             pdf_xref_stream(),

@@ -25,6 +25,9 @@ pub struct Options {
 }
 
 /// Dibuja la escena y devuelve la imagen de la vista.
-pub fn render(_scene: &Scene, _view: &View, _options: &Options) -> Result<Image, Error> {
-    Err(Error::Unsupported("render sin implementar".into()))
+pub fn render(scene: &Scene, view: &View, options: &Options) -> Result<Image, Error> {
+    match options.mode {
+        Mode::Exact { .. } => exact::render(scene, view, options),
+        Mode::Fast => fast::render(scene, view, options),
+    }
 }
