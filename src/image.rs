@@ -21,13 +21,13 @@ impl Default for Image {
 impl Image {
     /// Crea una imagen comprobando que `rgb` mide `width * height * 3`.
     pub fn new(width: u32, height: u32, rgb: Vec<u8>) -> Result<Self, Error> {
-        let esperado = (width as usize)
+        let expected = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(3))
             .ok_or_else(|| Error::Invalid("dimensiones de imagen desbordadas".into()))?;
-        if rgb.len() != esperado {
+        if rgb.len() != expected {
             return Err(Error::Invalid(format!(
-                "la imagen mide {} bytes y se esperaban {esperado}",
+                "la imagen mide {} bytes y se esperaban {expected}",
                 rgb.len()
             )));
         }
@@ -36,14 +36,14 @@ impl Image {
 
     /// Indica si todos los píxeles tienen el mismo color.
     pub fn is_uniform(&self) -> bool {
-        let Some(primero) = self.rgb.get(..3) else {
+        let Some(first) = self.rgb.get(..3) else {
             return true;
         };
         self.rgb
             .as_chunks::<3>()
             .0
             .iter()
-            .all(|p| p.as_slice() == primero)
+            .all(|p| p.as_slice() == first)
     }
 }
 
@@ -54,84 +54,84 @@ pub fn is_uniform(image: &Image) -> bool {
 
 /// Escribe una imagen en PPM binario P6 con valor máximo 255.
 pub fn write_ppm(path: impl AsRef<Path>, image: &Image) -> Result<(), Error> {
-    let esperado = (image.width as usize)
+    let expected = (image.width as usize)
         .checked_mul(image.height as usize)
         .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| Error::Invalid("dimensiones de imagen desbordadas".into()))?;
-    if image.rgb.len() != esperado {
+    if image.rgb.len() != expected {
         return Err(Error::Invalid(format!(
-            "la imagen mide {} bytes y se esperaban {esperado}",
+            "la imagen mide {} bytes y se esperaban {expected}",
             image.rgb.len()
         )));
     }
-    let mut datos = Vec::with_capacity(esperado + 32);
-    datos.extend_from_slice(format!("P6\n{} {}\n255\n", image.width, image.height).as_bytes());
-    datos.extend_from_slice(&image.rgb);
-    fs::write(path.as_ref(), datos)?;
+    let mut data = Vec::with_capacity(expected + 32);
+    data.extend_from_slice(format!("P6\n{} {}\n255\n", image.width, image.height).as_bytes());
+    data.extend_from_slice(&image.rgb);
+    fs::write(path.as_ref(), data)?;
     Ok(())
 }
 
 /// Lee un PPM binario P6 con valor máximo 255. Admite comentarios con `#`.
 pub fn read_ppm(path: impl AsRef<Path>) -> Result<Image, Error> {
-    let datos = fs::read(path.as_ref())?;
-    read_ppm_bytes(&datos)
+    let data = fs::read(path.as_ref())?;
+    read_ppm_bytes(&data)
 }
 
-fn read_ppm_bytes(datos: &[u8]) -> Result<Image, Error> {
+fn read_ppm_bytes(data: &[u8]) -> Result<Image, Error> {
     let mut pos = 0usize;
-    let mut campos: Vec<&[u8]> = Vec::with_capacity(4);
-    while campos.len() < 4 {
-        pos = saltar_blancos_y_comentarios(datos, pos)?;
-        if pos >= datos.len() {
+    let mut fields: Vec<&[u8]> = Vec::with_capacity(4);
+    while fields.len() < 4 {
+        pos = skip_whitespace_and_comments(data, pos)?;
+        if pos >= data.len() {
             return Err(Error::Invalid("cabecera PPM incompleta".into()));
         }
-        let inicio = pos;
-        while pos < datos.len() && !datos[pos].is_ascii_whitespace() && datos[pos] != b'#' {
+        let start = pos;
+        while pos < data.len() && !data[pos].is_ascii_whitespace() && data[pos] != b'#' {
             pos += 1;
         }
-        campos.push(&datos[inicio..pos]);
+        fields.push(&data[start..pos]);
     }
-    if campos[0] != b"P6" {
+    if fields[0] != b"P6" {
         return Err(Error::Invalid("el archivo no es PPM P6".into()));
     }
-    let width = parse_campo(campos[1], "ancho")?;
-    let height = parse_campo(campos[2], "alto")?;
-    let maxval = parse_campo(campos[3], "valor máximo")?;
+    let width = parse_field(fields[1], "ancho")?;
+    let height = parse_field(fields[2], "alto")?;
+    let maxval = parse_field(fields[3], "valor máximo")?;
     if maxval != 255 {
         return Err(Error::Invalid(format!(
             "valor máximo PPM no admitido: {maxval}"
         )));
     }
-    if pos >= datos.len() || !datos[pos].is_ascii_whitespace() {
+    if pos >= data.len() || !data[pos].is_ascii_whitespace() {
         return Err(Error::Invalid(
             "falta el separador de la cabecera PPM".into(),
         ));
     }
-    if datos[pos] == b'\r' && datos.get(pos + 1) == Some(&b'\n') {
+    if data[pos] == b'\r' && data.get(pos + 1) == Some(&b'\n') {
         pos += 2;
     } else {
         pos += 1;
     }
-    let esperado = (width as usize)
+    let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| Error::Invalid("dimensiones de imagen desbordadas".into()))?;
-    if datos.len().saturating_sub(pos) != esperado {
+    if data.len().saturating_sub(pos) != expected {
         return Err(Error::Invalid(format!(
-            "el PPM tiene {} bytes de datos y se esperaban {esperado}",
-            datos.len().saturating_sub(pos)
+            "el PPM tiene {} bytes de datos y se esperaban {expected}",
+            data.len().saturating_sub(pos)
         )));
     }
-    Image::new(width, height, datos[pos..].to_vec())
+    Image::new(width, height, data[pos..].to_vec())
 }
 
-fn saltar_blancos_y_comentarios(datos: &[u8], mut pos: usize) -> Result<usize, Error> {
+fn skip_whitespace_and_comments(data: &[u8], mut pos: usize) -> Result<usize, Error> {
     loop {
-        while pos < datos.len() && datos[pos].is_ascii_whitespace() {
+        while pos < data.len() && data[pos].is_ascii_whitespace() {
             pos += 1;
         }
-        if pos < datos.len() && datos[pos] == b'#' {
-            while pos < datos.len() && datos[pos] != b'\n' {
+        if pos < data.len() && data[pos] == b'#' {
+            while pos < data.len() && data[pos] != b'\n' {
                 pos += 1;
             }
             continue;
@@ -140,16 +140,16 @@ fn saltar_blancos_y_comentarios(datos: &[u8], mut pos: usize) -> Result<usize, E
     }
 }
 
-fn parse_campo(campo: &[u8], nombre: &str) -> Result<u32, Error> {
-    let texto = std::str::from_utf8(campo)
-        .map_err(|_| Error::Invalid(format!("{nombre} del PPM no es texto")))?;
-    let valor: u32 = texto
+fn parse_field(field: &[u8], name: &str) -> Result<u32, Error> {
+    let text = std::str::from_utf8(field)
+        .map_err(|_| Error::Invalid(format!("{name} del PPM no es texto")))?;
+    let value: u32 = text
         .parse()
-        .map_err(|_| Error::Invalid(format!("{nombre} del PPM no es un entero")))?;
-    if valor == 0 {
-        return Err(Error::Invalid(format!("{nombre} del PPM es cero")));
+        .map_err(|_| Error::Invalid(format!("{name} del PPM no es un entero")))?;
+    if value == 0 {
+        return Err(Error::Invalid(format!("{name} del PPM es cero")));
     }
-    Ok(valor)
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -158,75 +158,75 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn ruta(nombre: &str) -> PathBuf {
+    fn path(name: &str) -> PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "teseo-image-{}-{}-{nombre}.ppm",
+            "teseo-image-{}-{}-{name}.ppm",
             std::process::id(),
             n
         ))
     }
 
     #[test]
-    fn ida_y_vuelta_con_comentarios() {
+    fn round_trip_with_comments() {
         let img = Image {
             width: 2,
             height: 1,
             rgb: vec![1, 2, 3, 250, 251, 252],
         };
-        let ruta = ruta("ida");
-        write_ppm(&ruta, &img).unwrap();
-        assert_eq!(read_ppm(&ruta).unwrap(), img);
+        let path = path("ida");
+        write_ppm(&path, &img).unwrap();
+        assert_eq!(read_ppm(&path).unwrap(), img);
         std::fs::write(
-            &ruta,
+            &path,
             b"P6\n# comentario\n2 1\n# otro\n255\n\x01\x02\x03\xfa\xfb\xfc",
         )
         .unwrap();
-        assert_eq!(read_ppm(&ruta).unwrap(), img);
-        std::fs::remove_file(&ruta).unwrap();
+        assert_eq!(read_ppm(&path).unwrap(), img);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
-    fn detecta_uniforme() {
-        let uniforme = Image {
+    fn detects_uniform() {
+        let uniform = Image {
             width: 2,
             height: 2,
             rgb: vec![7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
         };
-        assert!(uniforme.is_uniform());
+        assert!(uniform.is_uniform());
         assert!(Image::default().is_uniform());
-        let distinta = Image {
+        let different = Image {
             width: 2,
             height: 1,
             rgb: vec![7, 7, 7, 8, 7, 7],
         };
-        assert!(!distinta.is_uniform());
+        assert!(!different.is_uniform());
     }
 
     #[test]
-    fn rechaza_ppm_invalido() {
-        let ruta = ruta("malo");
-        for datos in [
+    fn rejects_invalid_ppm() {
+        let path = path("malo");
+        for data in [
             &b"P3\n1 1\n255\n1 2 3"[..],
             &b"P6\n1 1\n65535\n\0\0\0\0\0\0"[..],
             &b"P6\n1 1\n255\n\0\0"[..],
             &b"P6\n0 1\n255\n"[..],
         ] {
-            std::fs::write(&ruta, datos).unwrap();
-            assert!(read_ppm(&ruta).is_err(), "datos aceptados: {datos:?}");
+            std::fs::write(&path, data).unwrap();
+            assert!(read_ppm(&path).is_err(), "datos aceptados: {data:?}");
         }
-        std::fs::remove_file(&ruta).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
-    fn write_ppm_comprueba_longitud() {
-        let mala = Image {
+    fn write_ppm_checks_length() {
+        let bad = Image {
             width: 2,
             height: 2,
             rgb: vec![0; 3],
         };
-        let ruta = ruta("longitud");
-        assert!(write_ppm(&ruta, &mala).is_err());
+        let path = path("longitud");
+        assert!(write_ppm(&path, &bad).is_err());
     }
 }

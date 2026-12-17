@@ -5,7 +5,7 @@ Este documento fija los tipos que comparten los módulos y quién es dueño de c
 ## El recorrido
 
 ```text
-archivo ─ mmap ─> Document ─> PageTree ─> PageInfo
+archivo ─ Source ─> Document ─> PageTree ─> PageInfo
                      │                        │
                      └──── content ───────────┴─> Scene ─> render ─> Image ─> PPM
                                                             ├ exact
@@ -19,6 +19,7 @@ archivo ─ mmap ─> Document ─> PageTree ─> PageInfo
 | Módulo | Dueño de | No puede |
 | --- | --- | --- |
 | `sys` | `mmap` y NEON. Es el único con `unsafe` (ADR 0004) | Saber nada de PDF |
+| `source` | Los bytes inmutables del archivo, mapeados o en memoria, baratos de clonar | Copiar el archivo |
 | `pool` | Los hilos, sobre `std::thread::scope` | Tener hilos vivos entre páginas |
 | `geom` | `Point`, `Matrix`, `Rect`, en `f64` | |
 | `flate` | Descomprimir, en serie y en paralelo | Conocer predictores: v1 da error |
@@ -91,6 +92,21 @@ pub struct SoftMask { pub node: NodeId, pub to_node: Matrix }
 
 pub fn render(scene: &Scene, view: &View, options: &Options) -> Result<Image, Error>;
 ```
+
+`Source` es un `Arc` sobre `Mmap` o `Vec<u8>` con `Deref<Target = [u8]>`. `Document::source()` devuelve el `Source` del archivo. `Scene`, `ImageSource` e `ImageData` derivan solo `Clone`, porque `Source` no se compara ni se formatea.
+
+```rust
+pub enum ImageData {
+	Rgb(Arc<[u8]>),
+	Flate { source: Source, range: Range<usize> },
+}
+
+pub struct ImageSource {
+	pub width: u32, pub height: u32, pub interpolate: bool, pub data: ImageData,
+}
+```
+
+`ImageSource` siempre es RGB de 8 bits por canal. `render::render` reparte según `options.mode` entre `exact::render` y `fast::render`.
 
 `View` lleva de la página a los píxeles e incluye `/Rotate`. El lado mayor mide los píxeles pedidos, con el mismo redondeo que `encajar` en el `comun.h` de la arena.
 

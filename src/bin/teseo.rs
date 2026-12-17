@@ -25,7 +25,7 @@ fn parse_args() -> Result<Args, String> {
         .map(|v| v.trim().eq_ignore_ascii_case("exact"))
         .unwrap_or(false);
     let mut exact = env_exact;
-    let mut samples = 4u32;
+    let mut samples = 256u32;
     let mut samples_flag = false;
     let mut i = 0usize;
     while i < raw.len() && raw[i].starts_with("--") {
@@ -51,16 +51,16 @@ fn parse_args() -> Result<Args, String> {
     if samples_flag {
         exact = true;
     }
-    let resto = &raw[i..];
-    if resto.len() < 4 {
+    let rest = &raw[i..];
+    if rest.len() < 4 {
         return Err("uso: teseo [--exact] [--samples N] FICHERO LADO_PX PREFIJO PAGINA...".into());
     }
-    let file = PathBuf::from(&resto[0]);
-    let side: u32 = resto[1]
+    let file = PathBuf::from(&rest[0]);
+    let side: u32 = rest[1]
         .parse()
-        .map_err(|_| format!("lado no válido: {}", resto[1]))?;
-    let prefix = resto[2].clone();
-    let pages = resto[3..]
+        .map_err(|_| format!("lado no válido: {}", rest[1]))?;
+    let prefix = rest[2].clone();
+    let pages = rest[3..]
         .iter()
         .map(|p| {
             p.parse::<u32>()
@@ -118,26 +118,26 @@ fn emit_motor() {
     ));
 }
 
-fn emit_abrir_ok(s: f64, paginas: u32) {
+fn emit_open_ok(s: f64, pages: u32) {
     emit(&format!(
-        "{{\"paso\":\"abrir\",\"s\":{s:.6},\"paginas\":{paginas}}}"
+        "{{\"paso\":\"abrir\",\"s\":{s:.6},\"paginas\":{pages}}}"
     ));
 }
 
-fn emit_error(paso: &str, n: Option<u32>, mensaje: &str) {
+fn emit_error(step: &str, n: Option<u32>, message: &str) {
     match n {
         Some(n) => emit(&format!(
-            "{{\"paso\":\"{paso}\",\"n\":{n},\"error\":{}}}",
-            json_str(mensaje)
+            "{{\"paso\":\"{step}\",\"n\":{n},\"error\":{}}}",
+            json_str(message)
         )),
         None => emit(&format!(
-            "{{\"paso\":\"{paso}\",\"error\":{}}}",
-            json_str(mensaje)
+            "{{\"paso\":\"{step}\",\"error\":{}}}",
+            json_str(message)
         )),
     }
 }
 
-fn emit_pagina(n: u32, s: f64, wpt: f64, hpt: f64, wpx: u32, hpx: u32) {
+fn emit_page(n: u32, s: f64, wpt: f64, hpt: f64, wpx: u32, hpx: u32) {
     emit(&format!(
         "{{\"paso\":\"pagina\",\"n\":{n},\"s\":{s:.6},\"pt\":[{wpt:.3},{hpt:.3}],\"px\":[{wpx},{hpx}]}}"
     ));
@@ -162,26 +162,26 @@ struct PageOk {
     image: Image,
 }
 
-fn dibujar_pagina(
+fn draw_page(
     doc: &Document,
     tree: &PageTree,
     page_number: u32,
     side: u32,
     options: &Options,
 ) -> Result<PageOk, teseo::Error> {
-    let inicio = Instant::now();
+    let start = Instant::now();
     let page = tree.page(doc, page_number)?;
-    let vista = View::new(&page, side);
-    let escena = build_scene(doc, &page)?;
-    let image = render::render(&escena, &vista, options)?;
-    let s = inicio.elapsed().as_secs_f64();
+    let view = View::new(&page, side);
+    let scene = build_scene(doc, &page)?;
+    let image = render::render(&scene, &view, options)?;
+    let s = start.elapsed().as_secs_f64();
     let (wpt, hpt) = view::page_size_pt(&page);
     Ok(PageOk {
         s,
         wpt,
         hpt,
-        wpx: vista.width,
-        hpx: vista.height,
+        wpx: view.width,
+        hpx: view.height,
         image,
     })
 }
@@ -205,7 +205,7 @@ fn run() -> i32 {
         },
     };
 
-    let inicio = Instant::now();
+    let start = Instant::now();
     let doc = match Document::open(&args.file) {
         Ok(d) => d,
         Err(e) => {
@@ -220,46 +220,46 @@ fn run() -> i32 {
             return 1;
         }
     };
-    emit_abrir_ok(inicio.elapsed().as_secs_f64(), tree.len());
+    emit_open_ok(start.elapsed().as_secs_f64(), tree.len());
 
-    let mut fallos = 0u32;
+    let mut failures = 0u32;
     for &n in &args.pages {
-        let resultado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            dibujar_pagina(&doc, &tree, n, args.side, &options)
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            draw_page(&doc, &tree, n, args.side, &options)
         }));
-        match resultado {
-            Ok(Ok(pagina)) => {
-                let ruta = format!("{}_p{n}.ppm", args.prefix);
-                let guardado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    image::write_ppm(Path::new(&ruta), &pagina.image)
+        match result {
+            Ok(Ok(page)) => {
+                let path = format!("{}_p{n}.ppm", args.prefix);
+                let saved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    image::write_ppm(Path::new(&path), &page.image)
                 }));
-                match guardado {
+                match saved {
                     Ok(Ok(())) => {
-                        emit_pagina(n, pagina.s, pagina.wpt, pagina.hpt, pagina.wpx, pagina.hpx);
+                        emit_page(n, page.s, page.wpt, page.hpt, page.wpx, page.hpx);
                     }
                     Ok(Err(e)) => {
                         emit_error("pagina", Some(n), &e.to_string());
-                        fallos += 1;
+                        failures += 1;
                     }
                     Err(payload) => {
                         let msg = panic_message(payload.as_ref());
                         emit_error("pagina", Some(n), &msg);
-                        fallos += 1;
+                        failures += 1;
                     }
                 }
             }
             Ok(Err(e)) => {
                 emit_error("pagina", Some(n), &e.to_string());
-                fallos += 1;
+                failures += 1;
             }
             Err(payload) => {
                 let msg = panic_message(payload.as_ref());
                 emit_error("pagina", Some(n), &msg);
-                fallos += 1;
+                failures += 1;
             }
         }
     }
-    if fallos == 0 { 0 } else { 1 }
+    if failures == 0 { 0 } else { 1 }
 }
 
 fn main() {
