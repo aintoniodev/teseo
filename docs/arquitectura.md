@@ -60,25 +60,38 @@ pub struct Scene {
 	pub root: NodeId,
 	pub nodes: Vec<Node>, pub paths: PathStore, pub states: Vec<State>, pub clips: Vec<Clip>,
 	pub shadings: Vec<Shading>, pub images: Vec<ImageSource>, pub strokes: Vec<StrokeStyle>,
+	pub matrices: Vec<Matrix>, pub paints: Vec<Paint>, pub tilings: Vec<Tiling>,
+	pub runs: Vec<GlyphRun>, pub glyphs: Vec<RunGlyph>,
 }
 
 pub struct Node { pub bbox: Option<Rect>, pub group: Option<Group>, pub ops: Vec<Op> }
 pub struct Group { pub isolated: bool, pub knockout: bool }
 
+/// Cada `MatrixId` apunta a la tabla de matrices; el índice 0 es la identidad.
 /// Cada `Matrix` lleva de las coordenadas del objeto a las del nodo que lo contiene.
 pub enum Op {
-	Fill { path: PathId, to_node: Matrix, rule: FillRule, paint: Paint, state: StateId },
-	Stroke { path: PathId, to_node: Matrix, style: StrokeId, paint: Paint, state: StateId },
-	Shade { shading: ShadingId, to_node: Matrix, state: StateId },
-	Image { image: ImageId, to_node: Matrix, state: StateId },
-	Glyph { glyph: GlyphId, to_node: Matrix, paint: Paint, state: StateId },
-	Child { node: NodeId, to_node: Matrix, state: StateId },
+	Fill { path: PathId, to_node: MatrixId, rule: FillRule, paint: PaintId, state: StateId },
+	Stroke { path: PathId, to_node: MatrixId, style: StrokeId, paint: PaintId, state: StateId },
+	Shade { shading: ShadingId, to_node: MatrixId, state: StateId },
+	Image { image: ImageId, to_node: MatrixId, state: StateId },
+	Glyphs { run: RunId, state: StateId },
+	Child { node: NodeId, to_node: MatrixId, state: StateId },
 }
 
 pub enum Paint {
 	Rgb([f32; 3]),
-	Tiling { cell: NodeId, to_node: Matrix, bbox: Rect, x_step: f64, y_step: f64 },
+	Tiling(TilingId),
 }
+
+pub struct Tiling {
+	pub cell: NodeId, pub to_node: Matrix, pub bbox: Rect,
+	pub x_step: f64, pub y_step: f64,
+}
+
+/// Una serie por cada `Tj`, `TJ`, `'` o `"`. `RunGlyph.x` está en unidades de em
+/// del contorno, en el espacio de entrada de `to_node` y desde el origen de la serie.
+pub struct GlyphRun { pub to_node: Matrix, pub paint: PaintId, pub glyphs: Range<u32> }
+pub struct RunGlyph { pub glyph: GlyphId, pub x: f32 }
 
 pub struct State {
 	pub clip: Option<ClipId>, pub blend: Blend,

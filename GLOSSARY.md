@@ -61,3 +61,6 @@ _Evita_: display list, árbol de dibujo
 
 **Nodo** (`node`):
 Un formulario, una celda de patrón o una máscara dentro de la escena. Se guarda una vez aunque se use muchas.
+
+**Serie** (`glyph run`):
+Un `Tj`, `TJ`, `'` o `"` ya convertido en glifos con una matriz y una pintura comunes. Cada glifo guarda su identificador y su posición horizontal desde el origen de la serie.

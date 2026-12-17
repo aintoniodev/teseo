@@ -16,8 +16,8 @@ use crate::error::Error;
 use crate::geom::{Matrix, Rect};
 use crate::pages::PageInfo;
 use crate::scene::{
-    Blend, Clip, ClipId, ImageId, ImageSource, Node, NodeId, Op, PathId, Scene, ShadingId,
-    SoftMask, State, StateId, StrokeId, StrokeStyle,
+    Blend, Clip, ClipId, ImageId, ImageSource, MatrixId, Node, NodeId, Op, Paint, PaintId, PathId,
+    Scene, ShadingId, SoftMask, State, StateId, StrokeId, StrokeStyle, Tiling, TilingId,
 };
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 use std::collections::HashMap;
@@ -152,6 +152,10 @@ pub struct Builder<'d> {
     resource_tables: HashMap<ResourceScopeId, ResourceTable>,
     node_cache: HashMap<NodeKey, NodeId>,
     state_cache: HashMap<StateKey, StateId>,
+    last_matrix: Option<(Matrix, MatrixId)>,
+    last_paint: Option<(Paint, PaintId)>,
+    last_tiling: Option<(Tiling, TilingId)>,
+    last_state: Option<(State, StateId)>,
     clip_cache: HashMap<crate::content::state::ClipKey, ClipId>,
     stroke_cache: HashMap<StrokeKey, StrokeId>,
     active: Vec<ObjRef>,
@@ -171,6 +175,10 @@ impl<'d> Builder<'d> {
             resource_tables: HashMap::new(),
             node_cache: HashMap::new(),
             state_cache: HashMap::new(),
+            last_matrix: Some((Matrix::identity(), MatrixId(0))),
+            last_paint: None,
+            last_tiling: None,
+            last_state: None,
             clip_cache: HashMap::new(),
             stroke_cache: HashMap::new(),
             active: Vec::new(),
@@ -212,13 +220,53 @@ impl<'d> Builder<'d> {
         }
     }
 
+    pub fn intern_matrix(&mut self, matrix: Matrix) -> MatrixId {
+        if let Some((last, id)) = &self.last_matrix
+            && *last == matrix
+        {
+            return *id;
+        }
+        let id = self.scene.add_matrix(matrix);
+        self.last_matrix = Some((matrix, id));
+        id
+    }
+
+    pub fn intern_paint(&mut self, paint: Paint) -> PaintId {
+        if let Some((last, id)) = &self.last_paint
+            && *last == paint
+        {
+            return *id;
+        }
+        let id = self.scene.add_paint(paint.clone());
+        self.last_paint = Some((paint, id));
+        id
+    }
+
+    pub fn intern_tiling(&mut self, tiling: Tiling) -> TilingId {
+        if let Some((last, id)) = &self.last_tiling
+            && *last == tiling
+        {
+            return *id;
+        }
+        let id = self.scene.add_tiling(tiling.clone());
+        self.last_tiling = Some((tiling, id));
+        id
+    }
+
     pub fn intern_state(&mut self, state: State) -> StateId {
+        if let Some((last, id)) = &self.last_state
+            && *last == state
+        {
+            return *id;
+        }
         let key = state_key(&state);
         if let Some(&id) = self.state_cache.get(&key) {
+            self.last_state = Some((state, id));
             return id;
         }
-        let id = self.scene.add_state(state);
+        let id = self.scene.add_state(state.clone());
         self.state_cache.insert(key, id);
+        self.last_state = Some((state, id));
         id
     }
 
