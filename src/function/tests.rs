@@ -671,3 +671,92 @@ fn hostile_inputs_no_panic_or_huge_alloc() {
     f.eval(&[0.0], &mut out).unwrap();
     assert_eq!(out[0], 1.0);
 }
+
+fn pdf_with_objects(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut all = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>".to_vec(),
+    ];
+    all.extend_from_slice(objects);
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in all.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_off = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n", all.len() + 1).as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for off in offsets {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+            all.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn reference(num: u32) -> crate::syntax::Obj {
+    crate::syntax::Obj::Ref(crate::syntax::ObjRef { num, r#gen: 0 })
+}
+
+#[test]
+fn parse_type2_from_document() {
+    let objects = vec![b"<< /FunctionType 2 /Domain [0 1] /C0 [0.2] /C1 [0.8] /N 2 >>".to_vec()];
+    let doc = crate::document::Document::from_bytes(pdf_with_objects(&objects)).unwrap();
+    let f = Function::parse(&doc, &reference(4)).unwrap();
+    assert_eq!(f.inputs(), 1);
+    assert_eq!(f.outputs(), 1);
+    let mut out = [0.0];
+    f.eval(&[0.5], &mut out).unwrap();
+    approx(out[0], 0.35);
+}
+
+#[test]
+fn parse_type4_from_document() {
+    let program = b"{ 2 mul 1 add }";
+    let mut body = format!(
+        "<< /FunctionType 4 /Domain [0 2] /Range [0 10] /Length {} >>\nstream\n",
+        program.len()
+    )
+    .into_bytes();
+    body.extend_from_slice(program);
+    body.extend_from_slice(b"\nendstream");
+    let objects = vec![body];
+    let doc = crate::document::Document::from_bytes(pdf_with_objects(&objects)).unwrap();
+    let f = Function::parse(&doc, &reference(4)).unwrap();
+    assert_eq!(f.inputs(), 1);
+    assert_eq!(f.outputs(), 1);
+    let mut out = [0.0];
+    f.eval(&[1.5], &mut out).unwrap();
+    approx(out[0], 4.0);
+}
+
+#[test]
+fn null_values_are_treated_as_missing() {
+    let objects = vec![
+        b"<< /FunctionType 2 /Domain [0 1] /C0 99 0 R /C1 null /N 1 >>".to_vec(),
+        b"<< /FunctionType 2 /Domain 99 0 R /C0 [0] /C1 [1] /N 1 >>".to_vec(),
+        b"<< /FunctionType null /Domain [0 1] >>".to_vec(),
+    ];
+    let doc = crate::document::Document::from_bytes(pdf_with_objects(&objects)).unwrap();
+    let f = Function::parse(&doc, &reference(4)).unwrap();
+    let mut out = [0.0];
+    f.eval(&[0.25], &mut out).unwrap();
+    approx(out[0], 0.25);
+    assert!(matches!(
+        Function::parse(&doc, &reference(5)),
+        Err(Error::Missing("Domain"))
+    ));
+    assert!(matches!(
+        Function::parse(&doc, &reference(6)),
+        Err(Error::Missing("FunctionType"))
+    ));
+}

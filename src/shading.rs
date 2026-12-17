@@ -466,12 +466,23 @@ impl ColorSpace {
 
 fn required(doc: &Document, dict: &Dict, key: &[u8], what: &'static str) -> Result<Obj, Error> {
     let v = dict.get(key).ok_or(Error::Missing(what))?;
-    doc.deref(v)
+    let obj = doc.deref(v)?;
+    if matches!(obj, Obj::Null) {
+        return Err(Error::Missing(what));
+    }
+    Ok(obj)
 }
 
 fn optional(doc: &Document, dict: &Dict, key: &[u8]) -> Result<Option<Obj>, Error> {
     match dict.get(key) {
-        Some(v) => Ok(Some(doc.deref(v)?)),
+        Some(v) => {
+            let obj = doc.deref(v)?;
+            if matches!(obj, Obj::Null) {
+                Ok(None)
+            } else {
+                Ok(Some(obj))
+            }
+        }
         None => Ok(None),
     }
 }
