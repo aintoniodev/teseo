@@ -4,6 +4,7 @@
 
 pub mod coverage;
 pub mod flatten;
+pub mod hatch;
 pub mod stroke;
 
 use crate::error::Error;

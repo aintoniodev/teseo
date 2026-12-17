@@ -1,0 +1,772 @@
+use super::cache::ColorCache;
+use super::torus::{torus_covariation_primitive, torus_intersection};
+use super::*;
+use crate::geom::{Matrix, Point};
+use crate::image::Image;
+use crate::render::{Mode, Options};
+use crate::scene::{
+    FillRule, LineCap, LineJoin, MatrixId, PaintId, PathBuilder, PathId, PathStore, Scene,
+    SoftMask, State, StateId, StrokeStyle, TilingId,
+};
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn range(&mut self, low: f64, high: f64) -> f64 {
+        low + (high - low) * self.unit()
+    }
+}
+
+fn metrics(a: &Image, b: &Image) -> (f64, u8, u8) {
+    assert_eq!(a.width, b.width);
+    assert_eq!(a.height, b.height);
+    let mut sum = 0u64;
+    let mut histogram = [0u64; 256];
+    for (pa, pb) in a
+        .rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(b.rgb.as_chunks::<3>().0.iter())
+    {
+        let mut largest = 0u8;
+        for channel in 0..3 {
+            let diff = pa[channel].abs_diff(pb[channel]);
+            sum += u64::from(diff);
+            largest = largest.max(diff);
+        }
+        histogram[usize::from(largest)] += 1;
+    }
+    let samples = a.rgb.len() as f64;
+    let pixels = (a.rgb.len() / 3) as u128;
+    let cutoff = (pixels * 99).div_ceil(100).max(1);
+    let mut accumulated = 0u128;
+    let mut p99 = 0u8;
+    for (value, &count) in histogram.iter().enumerate() {
+        accumulated += u128::from(count);
+        if accumulated >= cutoff {
+            p99 = value as u8;
+            break;
+        }
+    }
+    let max = histogram.iter().rposition(|&count| count > 0).unwrap_or(0) as u8;
+    (sum as f64 / samples, p99, max)
+}
+
+fn grid_radius(p: f64, n: usize) -> usize {
+    let count = (p * n as f64 - 0.5).ceil();
+    count.clamp(0.0, n as f64) as usize
+}
+
+fn grid_intersection(p0: f64, p1: f64, p2: f64, delta: f64, n: usize) -> f64 {
+    let step = 1.0 / n as f64;
+    let count0 = grid_radius(p0, n);
+    let count1 = grid_radius(p1, n);
+    let mut count = 0u64;
+    for row in 0..count0 {
+        let y = (row as f64 + 0.5) * step;
+        for col in 0..count1 {
+            let x = (col as f64 + 0.5) * step;
+            let value = delta - y - x;
+            let z = value - value.floor();
+            if z < p2 {
+                count += 1;
+            }
+        }
+    }
+    count as f64 / (n * n) as f64
+}
+
+#[test]
+fn torus_area_matches_fine_grid() {
+    const N: usize = 2000;
+    let mut rng = Random(0x51_A7_00_01);
+    let mut cases = vec![
+        ([0.0, 0.5, 0.5], 0.0),
+        ([1.0, 0.5, 0.5], 0.999_999),
+        ([0.5, 0.5, 0.5], 0.0),
+        ([0.5, 0.5, 0.5], 0.999_999),
+        ([1.0, 1.0, 1.0], 0.0),
+        ([0.0, 0.0, 0.0], 0.5),
+        ([0.75, 0.75, 0.75], 0.0),
+    ];
+    while cases.len() < 200 {
+        let p = [
+            rng.range(0.0, 1.0),
+            rng.range(0.0, 1.0),
+            rng.range(0.0, 1.0),
+        ];
+        let delta = if rng.unit() < 0.1 {
+            1.0 - 1e-9
+        } else if rng.unit() < 0.1 {
+            0.0
+        } else {
+            rng.range(0.0, 1.0)
+        };
+        cases.push((p, delta));
+    }
+    for (index, (p, delta)) in cases.into_iter().enumerate() {
+        let closed = torus_intersection(p[0], p[1], p[2], delta);
+        let grid = grid_intersection(p[0], p[1], p[2], delta, N);
+        let difference = (closed - grid).abs();
+        assert!(
+            difference <= 1e-3,
+            "caso {index}: p={p:?} delta={delta} cerrada={closed} rejilla={grid} dif={difference}"
+        );
+    }
+}
+
+#[test]
+fn torus_primitive_and_average_are_consistent() {
+    let p = [0.73, 0.31, 0.58];
+    let at_one = torus_covariation_primitive(p[0], p[1], p[2], 1.0);
+    assert!(
+        at_one.abs() < 1e-9,
+        "la primitiva periódica no cierra: {at_one}"
+    );
+    let delta = 0.37;
+    let h = 1e-6;
+    let difference = (torus_covariation_primitive(p[0], p[1], p[2], delta + h)
+        - torus_covariation_primitive(p[0], p[1], p[2], delta - h))
+        / (2.0 * h);
+    let covariation = torus_intersection(p[0], p[1], p[2], delta) - p[0] * p[1] * p[2];
+    assert!((difference - covariation).abs() < 1e-4);
+    let mean = torus_covariation_average(p[0], p[1], p[2], 0.1, 1.0);
+    assert!(mean.abs() < 1e-9);
+}
+
+struct FamilyLine {
+    center: Point,
+    dir: Point,
+    period: f64,
+    phase: f64,
+    ink: f64,
+}
+
+fn sample_corners(width: f64, height: f64) -> [Point; 4] {
+    [
+        Point::new(0.0, 0.0),
+        Point::new(width, 0.0),
+        Point::new(width, height),
+        Point::new(0.0, height),
+    ]
+}
+
+fn family_line(
+    rng: &mut Random,
+    normal: Point,
+    offset: f64,
+    dir: Point,
+    period: f64,
+) -> FamilyLine {
+    FamilyLine {
+        center: Point::new(normal.x * offset, normal.y * offset),
+        dir,
+        period,
+        phase: rng.range(0.0, 1.0),
+        ink: rng.range(0.2, 0.8),
+    }
+}
+
+fn append_family(
+    scene: &mut Scene,
+    lines: &[FamilyLine],
+    width: f64,
+    paint: PaintId,
+    state: StateId,
+) {
+    for line in lines {
+        let a = line.center - line.dir * 100.0;
+        let b = line.center + line.dir * 100.0;
+        let mut path = PathBuilder::new();
+        path.move_to(a);
+        path.line_to(b);
+        let path_id = scene.add_path(path.finish());
+        let period = line.period;
+        let style = scene.add_stroke(StrokeStyle {
+            width,
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            miter_limit: 10.0,
+            dash: vec![line.ink * period, (1.0 - line.ink) * period],
+            dash_phase: line.phase,
+        });
+        scene.nodes[0].ops.push(Op::Stroke {
+            path: path_id,
+            to_node: MatrixId(0),
+            style,
+            paint,
+            state,
+        });
+    }
+}
+
+fn random_directions_periods(
+    rng: &mut Random,
+    families: usize,
+    relation: bool,
+) -> Option<(Vec<Point>, Vec<f64>)> {
+    if relation && families == 3 {
+        let theta0 = rng.range(0.15, 2.95);
+        let theta1 = rng.range(0.15, 2.95);
+        let p0 = rng.range(0.0005, 0.0015);
+        let p1 = rng.range(0.0005, 0.0015);
+        let d0 = Point::new(theta0.cos(), theta0.sin());
+        let d1 = Point::new(theta1.cos(), theta1.sin());
+        let g0 = Point::new(d0.x / p0, d0.y / p0);
+        let g1 = Point::new(d1.x / p1, d1.y / p1);
+        let sign1 = if rng.unit() < 0.5 { 1.0 } else { -1.0 };
+        let sign2 = if rng.unit() < 0.5 { 1.0 } else { -1.0 };
+        let g2 = Point::new(
+            -(g0.x + sign1 * g1.x) / sign2,
+            -(g0.y + sign1 * g1.y) / sign2,
+        );
+        let mag = g2.x.hypot(g2.y);
+        let p2 = 1.0 / mag;
+        if !(0.00005..0.0018).contains(&p2) {
+            return None;
+        }
+        let d2 = Point::new(g2.x / mag, g2.y / mag);
+        let dirs = vec![d0, d1, d2];
+        for first in 0..3 {
+            for second in first + 1..3 {
+                let cross = dirs[first].x * dirs[second].y - dirs[first].y * dirs[second].x;
+                if cross.abs() < 0.05 {
+                    return None;
+                }
+            }
+        }
+        return Some((dirs, vec![p0, p1, p2]));
+    }
+    let mut dirs = Vec::with_capacity(families);
+    let mut periods = Vec::with_capacity(families);
+    for _ in 0..families {
+        let theta = rng.range(0.0, std::f64::consts::PI);
+        dirs.push(Point::new(theta.cos(), theta.sin()));
+        periods.push(rng.range(0.0004, 0.0016));
+    }
+    Some((dirs, periods))
+}
+
+fn family_specs(
+    rng: &mut Random,
+    dirs: &[Point],
+    periods: &[f64],
+    width: f64,
+    w: f64,
+    h: f64,
+) -> Vec<Vec<FamilyLine>> {
+    let corners = sample_corners(w, h);
+    let mut all = Vec::new();
+    for (family, dir) in dirs.iter().enumerate() {
+        let normal = Point::new(-dir.y, dir.x);
+        let mut min_n = f64::INFINITY;
+        let mut max_n = f64::NEG_INFINITY;
+        for &corner in &corners {
+            let value = normal.x * corner.x + normal.y * corner.y;
+            min_n = min_n.min(value);
+            max_n = max_n.max(value);
+        }
+        let spacing = width + rng.range(0.6, 1.8);
+        let base = min_n - spacing * rng.range(0.2, 1.2);
+        let count = ((max_n - base) / spacing).floor() as usize + 2;
+        let mut lines = Vec::with_capacity(count);
+        for index in 0..count {
+            let offset = base + index as f64 * spacing;
+            lines.push(family_line(rng, normal, offset, *dir, periods[family]));
+        }
+        for index in (1..lines.len()).rev() {
+            let swap = (rng.next() as usize) % (index + 1);
+            lines.swap(index, swap);
+        }
+        all.push(lines);
+    }
+    all
+}
+
+fn random_scene(
+    rng: &mut Random,
+    families: usize,
+    relation: bool,
+    w: f64,
+    h: f64,
+) -> Option<Scene> {
+    let (dirs, periods) = random_directions_periods(rng, families, relation)?;
+    let width = rng.range(1.4, 2.8);
+    let specs = family_specs(rng, &dirs, &periods, width, w, h);
+    let mut scene = Scene::new();
+    let state = scene.add_state(State::default());
+    let palette = [[0.95, 0.68, 0.68], [0.68, 0.95, 0.68], [0.68, 0.68, 0.95]];
+    for family in 0..families {
+        let paint = scene.add_paint(Paint::Rgb(palette[family]));
+        append_family(&mut scene, &specs[family], width, paint, state);
+    }
+    Some(scene)
+}
+
+fn identity_view(width: u32, height: u32) -> View {
+    View {
+        width,
+        height,
+        page_to_pixel: Matrix::identity(),
+    }
+}
+
+#[test]
+fn synthetic_families_match_exact_mode() {
+    let view = identity_view(12, 12);
+    let mut rng = Random(0x1234_5678);
+    let cases = [
+        (1, false, 12),
+        (2, false, 12),
+        (3, true, 18),
+        (3, false, 18),
+    ];
+    let mut checked = 0usize;
+    for (families, relation, wanted) in cases {
+        let mut done = 0usize;
+        while done < wanted {
+            let Some(scene) = random_scene(&mut rng, families, relation, 12.0, 12.0) else {
+                continue;
+            };
+            let Some(hatch) = recognize(&scene, &view) else {
+                continue;
+            };
+            let image = hatch.render();
+            let exact = crate::render::render(
+                &scene,
+                &view,
+                &Options {
+                    mode: Mode::Exact {
+                        samples: 8_192,
+                        seed: 7,
+                    },
+                },
+            )
+            .unwrap();
+            let (mean, p99, max) = metrics(&image, &exact);
+            assert!(
+                mean <= 1.0 && p99 <= 8,
+                "familias={families} relacion={relation} caso={checked}: mean={mean} p99={p99} max={max}"
+            );
+            done += 1;
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 60);
+}
+
+fn product_scene(rng: &mut Random) -> Scene {
+    let w = 32.0;
+    let h = 32.0;
+    let angle0 = 0.0f64;
+    let angle1 = std::f64::consts::PI / 3.0;
+    let angle2 = 2.0 * std::f64::consts::PI / 3.0;
+    let dirs = [
+        Point::new(angle0.cos(), angle0.sin()),
+        Point::new(angle1.cos(), angle1.sin()),
+        Point::new(angle2.cos(), angle2.sin()),
+    ];
+    let width = 4.0;
+    let period = 0.001;
+    let corners = sample_corners(w, h);
+    let mut scene = Scene::new();
+    let state = scene.add_state(State::default());
+    let palette = [[0.95, 0.05, 0.05], [0.05, 0.95, 0.05], [0.05, 0.05, 0.95]];
+    for family in 0..3 {
+        let dir = dirs[family];
+        let normal = Point::new(-dir.y, dir.x);
+        let mut min_n = f64::INFINITY;
+        let mut max_n = f64::NEG_INFINITY;
+        for corner in corners {
+            let value = normal.x * corner.x + normal.y * corner.y;
+            min_n = min_n.min(value);
+            max_n = max_n.max(value);
+        }
+        let spacing = width;
+        let base = min_n - spacing * 0.5 - 0.1 * spacing;
+        let count = ((max_n - base) / spacing).floor() as usize + 2;
+        let mut lines = Vec::with_capacity(count);
+        for index in 0..count {
+            let offset = base + index as f64 * spacing;
+            let center = Point::new(normal.x * offset, normal.y * offset);
+            lines.push(FamilyLine {
+                center,
+                dir,
+                period,
+                phase: rng.range(0.0, 1.0),
+                ink: rng.range(0.48, 0.52),
+            });
+        }
+        let paint = scene.add_paint(Paint::Rgb(palette[family]));
+        append_family(&mut scene, &lines, width, paint, state);
+    }
+    scene
+}
+
+#[test]
+fn product_of_inks_fails_equilateral_check() {
+    let view = identity_view(32, 32);
+    let mut rng = Random(0xABC0_1234);
+    let scene = product_scene(&mut rng);
+    let hatch = recognize(&scene, &view).expect("trama de 0, 60 y 120 grados");
+    let exact = crate::render::render(
+        &scene,
+        &view,
+        &Options {
+            mode: Mode::Exact {
+                samples: 16_384,
+                seed: 11,
+            },
+        },
+    )
+    .unwrap();
+    let image = hatch.render();
+    let (mean, p99, max) = metrics(&image, &exact);
+    assert!(
+        mean <= 1.0 && p99 <= 8,
+        "trama: mean={mean} p99={p99} max={max}"
+    );
+    let mut product = recognize(&scene, &view).expect("trama");
+    product.relation = None;
+    let product_image = product.render();
+    let (pmean, pp99, pmax) = metrics(&product_image, &exact);
+    assert!(
+        pmean > 1.0 || pp99 > 8,
+        "el producto de tintas pasó el filtro: mean={pmean} p99={pp99} max={pmax}"
+    );
+}
+
+fn dash_style(width: f64, dash: Vec<f64>, phase: f64) -> StrokeStyle {
+    StrokeStyle {
+        width,
+        cap: LineCap::Butt,
+        join: LineJoin::Miter,
+        miter_limit: 10.0,
+        dash,
+        dash_phase: phase,
+    }
+}
+
+fn push_line(
+    scene: &mut Scene,
+    from: Point,
+    to: Point,
+    style: StrokeStyle,
+    paint: PaintId,
+    state: StateId,
+) {
+    let mut path = PathBuilder::new();
+    path.move_to(from);
+    path.line_to(to);
+    let path_id = scene.add_path(path.finish());
+    let style_id = scene.add_stroke(style);
+    let root = scene.root;
+    scene.nodes[root.index()].ops.push(Op::Stroke {
+        path: path_id,
+        to_node: MatrixId(0),
+        style: style_id,
+        paint,
+        state,
+    });
+}
+
+fn base_scene() -> Scene {
+    let mut scene = Scene::new();
+    let state = scene.add_state(State::default());
+    let paint = scene.add_paint(Paint::Rgb([0.8, 0.2, 0.1]));
+    push_line(
+        &mut scene,
+        Point::new(-50.0, 10.0),
+        Point::new(50.0, 10.0),
+        dash_style(2.0, vec![0.0005, 0.0005], 0.0),
+        paint,
+        state,
+    );
+    scene
+}
+
+fn base_view() -> View {
+    identity_view(32, 32)
+}
+
+#[test]
+fn recognition_accepts_base_variants() {
+    let view = base_view();
+    assert!(recognize(&base_scene(), &view).is_some());
+
+    let mut solid = base_scene();
+    solid.strokes[0].dash.clear();
+    assert!(recognize(&solid, &view).is_some());
+
+    let mut odd = base_scene();
+    odd.strokes[0].dash = vec![0.0008];
+    assert!(recognize(&odd, &view).is_some());
+
+    let mut capped = base_scene();
+    capped.strokes[0].cap = LineCap::Round;
+    assert!(recognize(&capped, &view).is_some());
+}
+
+#[test]
+fn recognition_rejects_broken_conditions() {
+    let view = base_view();
+    assert!(recognize(&Scene::new(), &view).is_none());
+
+    let mut non_stroke = base_scene();
+    let root = non_stroke.root;
+    let state = StateId(0);
+    let paint = PaintId(0);
+    let path = PathId(0);
+    non_stroke.nodes[root.index()].ops.push(Op::Fill {
+        path,
+        to_node: MatrixId(0),
+        rule: FillRule::NonZero,
+        paint,
+        state,
+    });
+    assert!(recognize(&non_stroke, &view).is_none());
+
+    let mut multi = base_scene();
+    let mut path = PathBuilder::new();
+    path.move_to(Point::new(-50.0, 10.0));
+    path.line_to(Point::new(0.0, 10.0));
+    path.line_to(Point::new(50.0, 10.0));
+    let new_path = multi.add_path(path.finish());
+    if let Op::Stroke { path, .. } = &mut multi.nodes[0].ops[0] {
+        *path = new_path;
+    }
+    assert!(recognize(&multi, &view).is_none());
+
+    let mut alpha = base_scene();
+    alpha.states[0].stroke_alpha = 0.5;
+    assert!(recognize(&alpha, &view).is_none());
+
+    let mut blend = base_scene();
+    blend.states[0].blend = Blend::Multiply;
+    assert!(recognize(&blend, &view).is_none());
+
+    let mut mask = base_scene();
+    mask.states[0].soft_mask = Some(SoftMask {
+        node: mask.root,
+        to_node: Matrix::identity(),
+    });
+    assert!(recognize(&mask, &view).is_none());
+
+    let mut tiling = base_scene();
+    let bad_paint = tiling.add_paint(Paint::Tiling(TilingId(0)));
+    if let Op::Stroke { paint, .. } = &mut tiling.nodes[0].ops[0] {
+        *paint = bad_paint;
+    }
+    assert!(recognize(&tiling, &view).is_none());
+
+    let mut bbox_scene = base_scene();
+    bbox_scene.nodes[0].bbox = Some(crate::geom::Rect::new(0.0, 0.0, 1.0, 1.0));
+    assert!(recognize(&bbox_scene, &view).is_none());
+}
+
+#[test]
+fn recognition_checks_endpoints_and_caps() {
+    let view = base_view();
+    let mut visible = base_scene();
+    visible.paths = PathStore::new();
+    let mut path = PathBuilder::new();
+    path.move_to(Point::new(-50.0, 10.0));
+    path.line_to(Point::new(10.0, 10.0));
+    let new_path = visible.add_path(path.finish());
+    if let Op::Stroke { path, .. } = &mut visible.nodes[0].ops[0] {
+        *path = new_path;
+    }
+    assert!(recognize(&visible, &view).is_none());
+
+    let mut capped = base_scene();
+    capped.strokes[0].cap = LineCap::Square;
+    let mut short = PathBuilder::new();
+    short.move_to(Point::new(-50.0, 10.0));
+    short.line_to(Point::new(5.0, 10.0));
+    let short_path = capped.add_path(short.finish());
+    if let Op::Stroke { path, .. } = &mut capped.nodes[0].ops[0] {
+        *path = short_path;
+    }
+    assert!(recognize(&capped, &view).is_none());
+}
+
+#[test]
+fn recognition_checks_dash_and_period() {
+    let view = base_view();
+    let mut bad_dash = base_scene();
+    bad_dash.strokes[0].dash = vec![0.0004, 0.0003, 0.0002, 0.0001];
+    assert!(recognize(&bad_dash, &view).is_none());
+
+    let mut zero_gap = base_scene();
+    zero_gap.strokes[0].dash = vec![0.001, 0.0];
+    assert!(recognize(&zero_gap, &view).is_none());
+
+    let mut negative = base_scene();
+    negative.strokes[0].dash = vec![-0.001, 0.001];
+    assert!(recognize(&negative, &view).is_none());
+
+    let mut long_period = base_scene();
+    long_period.strokes[0].dash = vec![0.001, 0.001];
+    assert!(recognize(&long_period, &view).is_none());
+
+    let mut short_period = base_scene();
+    short_period.strokes[0].dash = vec![0.0009, 0.0009];
+    assert!(recognize(&short_period, &view).is_some());
+}
+
+#[test]
+fn recognition_checks_clips() {
+    let view = base_view();
+    let mut covering = base_scene();
+    let mut path = PathBuilder::new();
+    path.rect(crate::geom::Rect::new(-2.0, -2.0, 34.0, 34.0));
+    let clip_path = covering.add_path(path.finish());
+    let clip = covering.add_clip(crate::scene::Clip {
+        parent: None,
+        path: clip_path,
+        to_node: Matrix::identity(),
+        rule: FillRule::NonZero,
+    });
+    covering.states[0].clip = Some(clip);
+    assert!(recognize(&covering, &view).is_some());
+
+    let mut small = base_scene();
+    let mut path = PathBuilder::new();
+    path.rect(crate::geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let clip_path = small.add_path(path.finish());
+    let clip = small.add_clip(crate::scene::Clip {
+        parent: None,
+        path: clip_path,
+        to_node: Matrix::identity(),
+        rule: FillRule::NonZero,
+    });
+    small.states[0].clip = Some(clip);
+    assert!(recognize(&small, &view).is_none());
+
+    let mut triangle = base_scene();
+    let mut path = PathBuilder::new();
+    path.move_to(Point::new(-2.0, -2.0));
+    path.line_to(Point::new(34.0, -2.0));
+    path.line_to(Point::new(0.0, 34.0));
+    path.close();
+    let clip_path = triangle.add_path(path.finish());
+    let clip = triangle.add_clip(crate::scene::Clip {
+        parent: None,
+        path: clip_path,
+        to_node: Matrix::identity(),
+        rule: FillRule::NonZero,
+    });
+    triangle.states[0].clip = Some(clip);
+    assert!(recognize(&triangle, &view).is_none());
+}
+
+fn add_parallel_line(scene: &mut Scene, y: f64, width: f64) {
+    let paint = PaintId(0);
+    let state = StateId(0);
+    push_line(
+        scene,
+        Point::new(-50.0, y),
+        Point::new(50.0, y),
+        dash_style(width, vec![0.0005, 0.0005], 0.0),
+        paint,
+        state,
+    );
+}
+
+#[test]
+fn recognition_checks_families_and_overlap() {
+    let view = base_view();
+    let mut too_many = base_scene();
+    let paint = PaintId(0);
+    let state = StateId(0);
+    for angle in [0.4f64, 0.9, 1.4] {
+        let dir = Point::new(angle.cos(), angle.sin());
+        let normal = Point::new(-dir.y, dir.x);
+        let center = Point::new(normal.x * 12.0, normal.y * 12.0);
+        push_line(
+            &mut too_many,
+            center - dir * 100.0,
+            center + dir * 100.0,
+            dash_style(2.0, vec![0.0005, 0.0005], 0.0),
+            paint,
+            state,
+        );
+    }
+    assert!(recognize(&too_many, &view).is_none());
+
+    let mut interleaved = base_scene();
+    push_line(
+        &mut interleaved,
+        Point::new(10.0, -50.0),
+        Point::new(10.0, 50.0),
+        dash_style(2.0, vec![0.0005, 0.0005], 0.0),
+        paint,
+        state,
+    );
+    add_parallel_line(&mut interleaved, 14.0, 2.0);
+    assert!(recognize(&interleaved, &view).is_none());
+
+    let mut overlap = base_scene();
+    add_parallel_line(&mut overlap, 10.5, 2.0);
+    assert!(recognize(&overlap, &view).is_none());
+
+    let mut touch = base_scene();
+    add_parallel_line(&mut touch, 12.001, 2.0);
+    assert!(recognize(&touch, &view).is_some());
+
+    let mut overlap_tiny = base_scene();
+    add_parallel_line(&mut overlap_tiny, 11.999, 2.0);
+    assert!(recognize(&overlap_tiny, &view).is_some());
+
+    let mut bad_width = base_scene();
+    bad_width.strokes[0].width = 0.0;
+    assert!(recognize(&bad_width, &view).is_none());
+}
+
+fn render_single_thread(hatch: &Hatch) -> Image {
+    let width = hatch.width as usize;
+    let height = hatch.height as usize;
+    let mut rgb = vec![0u8; width * height * 3];
+    let mut cache = ColorCache::with_capacity((height * width / 3).max(256));
+    let mut sums = vec![0.0f32; width * 3];
+    let mut row = vec![0u8; width * 3];
+    for y in 0..height {
+        hatch.render_row(y as u32, &mut sums, &mut cache);
+        finish_row(&sums, &mut row);
+        let start = y * width * 3;
+        rgb[start..start + width * 3].copy_from_slice(&row);
+    }
+    Image {
+        width: hatch.width,
+        height: hatch.height,
+        rgb,
+    }
+}
+
+#[test]
+fn byte_identical_with_one_thread_and_all() {
+    let view = identity_view(32, 32);
+    let mut rng = Random(0x7777_1111);
+    let scene = product_scene(&mut rng);
+    let hatch = recognize(&scene, &view).expect("trama");
+    let all = hatch.render();
+    let one = render_single_thread(&hatch);
+    assert_eq!(all, one);
+    let synthesized = base_scene();
+    let hatch = recognize(&synthesized, &base_view()).expect("trama");
+    assert_eq!(hatch.render(), render_single_thread(&hatch));
+}
