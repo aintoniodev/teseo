@@ -1,11 +1,18 @@
 //! Árbol de páginas y herencia de atributos de página.
 
+mod index;
+
 use crate::document::Document;
 use crate::error::Error;
 use crate::geom::Rect;
 use crate::scene::Group;
 use crate::syntax::{Dict, Obj, ObjRef};
-use std::sync::Arc;
+use index::{Indexed, PageIndex};
+use std::sync::{Arc, OnceLock};
+
+/// Secuencias de objetos distintas que el recorrido sin índice puede tocar antes
+/// de construir el índice estructural. Justificado en docs/medidas si cambia.
+const INDEX_STREAM_THRESHOLD: usize = 128;
 
 /// Giro de la página en sentido horario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -44,6 +51,7 @@ pub struct PageInfo {
 pub struct PageTree {
     root: ObjRef,
     count: u32,
+    index: OnceLock<Option<Arc<PageIndex>>>,
 }
 
 fn parse_rect(doc: &Document, value: &Obj) -> Result<Rect, Error> {
@@ -224,7 +232,11 @@ impl PageTree {
             .as_i64()
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| Error::Invalid("Count no válido".into()))?;
-        Ok(Self { root, count })
+        Ok(Self {
+            root,
+            count,
+            index: OnceLock::new(),
+        })
     }
 
     /// Número de páginas del documento.
@@ -245,6 +257,39 @@ impl PageTree {
                 self.count
             )));
         }
+        if let Some(slot) = self.index.get() {
+            return match slot {
+                Some(index) => self.page_indexed(doc, number, index),
+                None => self.page_plain(doc, number),
+            };
+        }
+        let mut tracker = StreamTracker::new(INDEX_STREAM_THRESHOLD);
+        match self.page_normal(doc, number, Some(&mut tracker))? {
+            WalkResult::Page(page) => Ok(page),
+            WalkResult::Build => {
+                let built = PageIndex::build(doc).map(Arc::new);
+                let slot = self.index.get_or_init(|| built);
+                match slot {
+                    Some(index) => self.page_indexed(doc, number, index),
+                    None => self.page_plain(doc, number),
+                }
+            }
+        }
+    }
+
+    fn page_plain(&self, doc: &Document, number: u32) -> Result<PageInfo, Error> {
+        match self.page_normal(doc, number, None)? {
+            WalkResult::Page(page) => Ok(page),
+            WalkResult::Build => unreachable!("sin rastreador no se construye el índice"),
+        }
+    }
+
+    fn page_normal(
+        &self,
+        doc: &Document,
+        number: u32,
+        mut tracker: Option<&mut StreamTracker>,
+    ) -> Result<WalkResult, Error> {
         let limit = doc.object_count().max(1);
         let mut steps = 0usize;
         let mut current_ref = self.root;
@@ -259,6 +304,137 @@ impl PageTree {
             if steps > limit {
                 return Err(Error::Invalid("ciclo en el árbol de páginas".into()));
             }
+            let node_obj = match current_obj.take() {
+                Some(obj) => obj,
+                None => {
+                    if let Some(active) = tracker.as_deref_mut()
+                        && active.touch(doc, current_ref)
+                    {
+                        return Ok(WalkResult::Build);
+                    }
+                    doc.resolve(current_ref)?
+                }
+            };
+            let node_dict = node_obj.as_dict().ok_or_else(|| {
+                Error::Invalid("nodo del árbol de páginas no es diccionario".into())
+            })?;
+            if let Some(v) = node_dict.get(b"MediaBox")
+                && !matches!(doc.deref(v)?, Obj::Null)
+            {
+                inherited_media = Some(parse_rect(doc, v)?);
+            }
+            if let Some(v) = node_dict.get(b"Rotate")
+                && !matches!(doc.deref(v)?, Obj::Null)
+            {
+                inherited_rotate = Some(parse_rotate(doc, v)?);
+            }
+            if let Some(v) = node_dict.get(b"Resources")
+                && !matches!(doc.deref(v)?, Obj::Null)
+            {
+                inherited_resources = Some(parse_resources(doc, v)?);
+            }
+
+            let kids_value = match node_dict.get(b"Kids") {
+                Some(v) if !matches!(doc.deref(v)?, Obj::Null) => Some(v),
+                _ => None,
+            };
+            let Some(kids_value) = kids_value else {
+                if remaining != 1 {
+                    return Err(Error::Invalid("Count no coincide con el árbol".into()));
+                }
+                let media_box = inherited_media.ok_or(Error::Missing("MediaBox"))?;
+                let rotate = inherited_rotate.unwrap_or(Rotate::Deg0);
+                let resources = inherited_resources
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(Dict::new()));
+                let user_unit = parse_user_unit(doc, node_dict)?;
+                let contents = parse_contents(doc, node_dict)?;
+                let group = parse_group_value(doc, node_dict.get(b"Group"))?;
+                return Ok(WalkResult::Page(PageInfo {
+                    media_box,
+                    rotate,
+                    user_unit,
+                    resources,
+                    contents,
+                    group,
+                }));
+            };
+
+            let kids_obj = doc.deref(kids_value)?;
+            let kids = kids_obj
+                .as_array()
+                .ok_or_else(|| Error::Invalid("Kids no es array".into()))?;
+            let mut chosen: Option<Chosen> = None;
+            for kid in kids.iter() {
+                let kid_ref = kid
+                    .as_ref()
+                    .ok_or_else(|| Error::Invalid("kid no es referencia".into()))?;
+                if let Some(active) = tracker.as_deref_mut()
+                    && active.touch(doc, kid_ref)
+                {
+                    return Ok(WalkResult::Build);
+                }
+                let kid_obj = doc.resolve(kid_ref)?;
+                let kid_count = kid_count_normal(doc, &kid_obj)?;
+                if remaining > kid_count {
+                    remaining -= kid_count;
+                    continue;
+                }
+                chosen = Some((kid_ref, Some(kid_obj)));
+                break;
+            }
+            let Some((next_ref, next_obj)) = chosen else {
+                return Err(Error::Invalid("Count no coincide con el árbol".into()));
+            };
+            current_ref = next_ref;
+            current_obj = next_obj;
+        }
+    }
+
+    fn page_indexed(
+        &self,
+        doc: &Document,
+        number: u32,
+        index: &PageIndex,
+    ) -> Result<PageInfo, Error> {
+        let limit = doc.object_count().max(1);
+        let mut steps = 0usize;
+        let mut current_ref = self.root;
+        let mut current_obj: Option<Obj> = None;
+        let mut remaining = number;
+        let mut inherited_media: Option<Rect> = None;
+        let mut inherited_rotate: Option<Rotate> = None;
+        let mut inherited_resources: Option<Arc<Dict>> = None;
+
+        loop {
+            steps += 1;
+            if steps > limit {
+                return Err(Error::Invalid("ciclo en el árbol de páginas".into()));
+            }
+            if current_obj.is_none()
+                && let Some(Indexed::Node(node)) = indexed_lookup(index, current_ref)
+            {
+                if let Some(attrs) = node.attrs {
+                    if let Some(media) = attrs.media {
+                        inherited_media = Some(media);
+                    }
+                    if let Some(rotate) = attrs.rotate {
+                        inherited_rotate = Some(rotate);
+                    }
+                    if let Some(resources) = &attrs.resources {
+                        inherited_resources = Some(Arc::clone(resources));
+                    }
+                }
+                let Some((next_ref, next_obj)) =
+                    choose_kids_record(index, doc, node.kids, &mut remaining)?
+                else {
+                    return Err(Error::Invalid("Count no coincide con el árbol".into()));
+                };
+                current_ref = next_ref;
+                current_obj = next_obj;
+                continue;
+            }
+
             let node_obj = match current_obj.take() {
                 Some(obj) => obj,
                 None => doc.resolve(current_ref)?,
@@ -312,49 +488,389 @@ impl PageTree {
             let kids = kids_obj
                 .as_array()
                 .ok_or_else(|| Error::Invalid("Kids no es array".into()))?;
-            let mut chosen: Option<(ObjRef, Obj)> = None;
-            for kid in kids.iter() {
-                let kid_ref = kid
-                    .as_ref()
-                    .ok_or_else(|| Error::Invalid("kid no es referencia".into()))?;
-                let kid_obj = doc.resolve(kid_ref)?;
-                let kid_dict = kid_obj
-                    .as_dict()
-                    .ok_or_else(|| Error::Invalid("kid no es diccionario".into()))?;
-                let kid_count = if let Some(kids) = kid_dict.get(b"Kids")
-                    && !matches!(doc.deref(kids)?, Obj::Null)
-                {
-                    let count_obj = kid_dict.get(b"Count").ok_or(Error::Missing("Count"))?;
-                    let count_val = doc.deref(count_obj)?;
-                    count_val
-                        .as_i64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(|| Error::Invalid("Count no válido".into()))?
-                } else {
-                    1
-                };
-                if remaining > kid_count {
-                    remaining -= kid_count;
-                    continue;
-                }
-                chosen = Some((kid_ref, kid_obj));
-                break;
-            }
-            let Some((next_ref, next_obj)) = chosen else {
+            let Some((next_ref, next_obj)) =
+                choose_kids_obj(Some(index), doc, kids, &mut remaining)?
+            else {
                 return Err(Error::Invalid("Count no coincide con el árbol".into()));
             };
             current_ref = next_ref;
-            current_obj = Some(next_obj);
+            current_obj = next_obj;
         }
     }
 }
 
+struct StreamTracker {
+    seen: Vec<u32>,
+    limit: usize,
+}
+
+impl StreamTracker {
+    fn new(limit: usize) -> Self {
+        Self {
+            seen: Vec::new(),
+            limit,
+        }
+    }
+
+    /// Anota la secuencia de objetos que resolvería `reference`; devuelve
+    /// `true` cuando se supera el límite y conviene construir el índice.
+    fn touch(&mut self, doc: &Document, reference: ObjRef) -> bool {
+        let Some(stream) = doc.compressed_stream_of(reference) else {
+            return false;
+        };
+        if self.seen.contains(&stream) {
+            return false;
+        }
+        self.seen.push(stream);
+        self.seen.len() > self.limit
+    }
+}
+
+enum WalkResult {
+    Page(PageInfo),
+    Build,
+}
+
+type Chosen = (ObjRef, Option<Obj>);
+
+fn indexed_lookup<'a>(index: &'a PageIndex, reference: ObjRef) -> Option<Indexed<'a>> {
+    if reference.r#gen != 0 {
+        return None;
+    }
+    index.lookup(reference.num)
+}
+
+fn kid_count_normal(doc: &Document, kid_obj: &Obj) -> Result<u32, Error> {
+    let kid_dict = kid_obj
+        .as_dict()
+        .ok_or_else(|| Error::Invalid("kid no es diccionario".into()))?;
+    if let Some(kids) = kid_dict.get(b"Kids")
+        && !matches!(doc.deref(kids)?, Obj::Null)
+    {
+        let count_obj = kid_dict.get(b"Count").ok_or(Error::Missing("Count"))?;
+        let count_val = doc.deref(count_obj)?;
+        count_val
+            .as_i64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| Error::Invalid("Count no válido".into()))
+    } else {
+        Ok(1)
+    }
+}
+
+fn choose_kids_record(
+    index: &PageIndex,
+    doc: &Document,
+    kids: &[ObjRef],
+    remaining: &mut u32,
+) -> Result<Option<Chosen>, Error> {
+    for &kid_ref in kids {
+        if let Some(indexed) = indexed_lookup(index, kid_ref) {
+            let kid_count = match indexed {
+                Indexed::Leaf => 1,
+                Indexed::Node(node) => node.count,
+            };
+            if *remaining > kid_count {
+                *remaining -= kid_count;
+                continue;
+            }
+            return Ok(Some((kid_ref, None)));
+        }
+        let kid_obj = doc.resolve(kid_ref)?;
+        let kid_count = kid_count_normal(doc, &kid_obj)?;
+        if *remaining > kid_count {
+            *remaining -= kid_count;
+            continue;
+        }
+        return Ok(Some((kid_ref, Some(kid_obj))));
+    }
+    Ok(None)
+}
+
+fn choose_kids_obj(
+    index: Option<&PageIndex>,
+    doc: &Document,
+    kids: &[Obj],
+    remaining: &mut u32,
+) -> Result<Option<Chosen>, Error> {
+    for kid in kids {
+        let kid_ref = kid
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("kid no es referencia".into()))?;
+        if let Some(index) = index
+            && let Some(indexed) = indexed_lookup(index, kid_ref)
+        {
+            let kid_count = match indexed {
+                Indexed::Leaf => 1,
+                Indexed::Node(node) => node.count,
+            };
+            if *remaining > kid_count {
+                *remaining -= kid_count;
+                continue;
+            }
+            return Ok(Some((kid_ref, None)));
+        }
+        let kid_obj = doc.resolve(kid_ref)?;
+        let kid_count = kid_count_normal(doc, &kid_obj)?;
+        if *remaining > kid_count {
+            *remaining -= kid_count;
+            continue;
+        }
+        return Ok(Some((kid_ref, Some(kid_obj))));
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PageTree, Rotate};
+    use super::index::{Indexed, PageIndex};
+    use super::{PageInfo, PageTree, Rotate};
     use crate::document::Document;
+    use crate::error::Error;
+    use crate::geom::Rect;
     use crate::syntax::{Dict, ObjRef};
     use std::sync::Arc;
+
+    #[derive(Clone, Copy)]
+    enum Place {
+        Direct,
+        Stream(usize),
+    }
+
+    struct Spec {
+        num: u32,
+        body: String,
+        place: Place,
+    }
+
+    fn spec(num: u32, body: &str, place: Place) -> Spec {
+        Spec {
+            num,
+            body: body.to_string(),
+            place,
+        }
+    }
+
+    struct Built {
+        bytes: Vec<u8>,
+        xref_offset: u64,
+        xref_num: u32,
+    }
+
+    fn zlib_stored(input: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        let mut pos = 0usize;
+        loop {
+            let end = (pos + 65_535).min(input.len());
+            let last = end == input.len();
+            let len = (end - pos) as u16;
+            out.push(if last { 1 } else { 0 });
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(&input[pos..end]);
+            pos = end;
+            if last {
+                break;
+            }
+        }
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in input {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        let adler = (b << 16) | a;
+        out.extend_from_slice(&adler.to_be_bytes());
+        out
+    }
+
+    fn write_direct(out: &mut Vec<u8>, num: u32, body: &[u8]) -> u64 {
+        let offset = out.len() as u64;
+        out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+        offset
+    }
+
+    fn write_object_stream(
+        out: &mut Vec<u8>,
+        stream_num: u32,
+        items: &[(u32, String)],
+    ) -> (u64, Vec<(u32, u32)>) {
+        let mut header = String::new();
+        let mut pos = 0usize;
+        let mut locations = Vec::new();
+        for (index, (num, body)) in items.iter().enumerate() {
+            header.push_str(&format!("{num} {pos} "));
+            pos += body.len() + 1;
+            locations.push((*num, index as u32));
+        }
+        header.push('\n');
+        let first = header.len();
+        let mut data = header.into_bytes();
+        for (index, (_, body)) in items.iter().enumerate() {
+            if index > 0 {
+                data.push(b'\n');
+            }
+            data.extend_from_slice(body.as_bytes());
+        }
+        let compressed = zlib_stored(&data);
+        let mut body = format!(
+            "<< /Type /ObjStm /N {} /First {first} /Filter /FlateDecode /Length {} >>\nstream\n",
+            items.len(),
+            compressed.len()
+        )
+        .into_bytes();
+        body.extend_from_slice(&compressed);
+        body.extend_from_slice(b"\nendstream");
+        let offset = write_direct(out, stream_num, &body);
+        (offset, locations)
+    }
+
+    #[derive(Clone, Copy)]
+    enum TestEntry {
+        Absent,
+        Free,
+        Direct(u64),
+        Compressed(u32, u32),
+        Here,
+    }
+
+    fn write_xref_stream(
+        out: &mut Vec<u8>,
+        xref_num: u32,
+        size: u32,
+        root: u32,
+        ranges: &[(u32, Vec<TestEntry>)],
+        prev: Option<u64>,
+    ) -> u64 {
+        let offset = out.len() as u64;
+        let mut index = Vec::new();
+        let mut data = Vec::new();
+        for (first, entries) in ranges {
+            index.push(first.to_string());
+            index.push(entries.len().to_string());
+            for entry in entries {
+                let (ty, f2, f3) = match *entry {
+                    TestEntry::Absent => (3u8, 0u64, 0u64),
+                    TestEntry::Free => (0, 0, 0),
+                    TestEntry::Direct(offset) => (1, offset, 0),
+                    TestEntry::Compressed(stream, index) => {
+                        (2, u64::from(stream), u64::from(index))
+                    }
+                    TestEntry::Here => (1, offset, 0),
+                };
+                data.push(ty);
+                data.extend_from_slice(&f2.to_be_bytes()[2..]);
+                data.extend_from_slice(&f3.to_be_bytes()[6..]);
+            }
+        }
+        let compressed = zlib_stored(&data);
+        let prev_text = prev.map(|p| format!(" /Prev {p}")).unwrap_or_default();
+        let dict = format!(
+            "<< /Type /XRef /Size {size} /Root {root} 0 R{prev_text} /W [1 6 2] /Index [{}] /Filter /FlateDecode /Length {} >>\nstream\n",
+            index.join(" "),
+            compressed.len()
+        );
+        let mut body = dict.into_bytes();
+        body.extend_from_slice(&compressed);
+        body.extend_from_slice(b"\nendstream");
+        let written = write_direct(out, xref_num, &body);
+        assert_eq!(written, offset);
+        out.extend_from_slice(format!("startxref\n{offset}\n%%EOF\n").as_bytes());
+        offset
+    }
+
+    fn build_stream_pdf(specs: &[Spec]) -> Built {
+        let max_num = specs.iter().map(|s| s.num).max().unwrap();
+        let group_count = specs
+            .iter()
+            .filter_map(|s| match s.place {
+                Place::Direct => None,
+                Place::Stream(group) => Some(group + 1),
+            })
+            .max()
+            .unwrap_or(0);
+        let mut groups: Vec<Vec<(u32, String)>> = vec![Vec::new(); group_count];
+        for item in specs {
+            if let Place::Stream(group) = item.place {
+                groups[group].push((item.num, item.body.clone()));
+            }
+        }
+        let stream_base = max_num + 1;
+        let xref_num = stream_base + group_count as u32;
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut table = vec![TestEntry::Absent; xref_num as usize + 1];
+        table[0] = TestEntry::Free;
+        for item in specs {
+            if matches!(item.place, Place::Direct) {
+                let offset = write_direct(&mut out, item.num, item.body.as_bytes());
+                table[item.num as usize] = TestEntry::Direct(offset);
+            }
+        }
+        for (group, items) in groups.iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let stream_num = stream_base + group as u32;
+            let (offset, locations) = write_object_stream(&mut out, stream_num, items);
+            table[stream_num as usize] = TestEntry::Direct(offset);
+            for (num, index) in locations {
+                table[num as usize] = TestEntry::Compressed(stream_num, index);
+            }
+        }
+        table[xref_num as usize] = TestEntry::Here;
+        let xref_offset =
+            write_xref_stream(&mut out, xref_num, xref_num + 1, 1, &[(0, table)], None);
+        Built {
+            bytes: out,
+            xref_offset,
+            xref_num,
+        }
+    }
+
+    fn error_kind(error: &Error) -> u8 {
+        match error {
+            Error::Io(_) => 0,
+            Error::Syntax { .. } => 1,
+            Error::Unsupported(_) => 2,
+            Error::Missing(_) => 3,
+            Error::Invalid(_) => 4,
+        }
+    }
+
+    fn assert_same_page(left: &Result<PageInfo, Error>, right: &Result<PageInfo, Error>) {
+        match (left, right) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a.media_box, b.media_box);
+                assert_eq!(a.rotate, b.rotate);
+                assert_eq!(a.user_unit.to_bits(), b.user_unit.to_bits());
+                assert_eq!(a.resources, b.resources);
+                assert_eq!(a.contents, b.contents);
+                assert_eq!(a.group, b.group);
+            }
+            (Err(a), Err(b)) => assert_eq!(error_kind(a), error_kind(b), "{a} frente a {b}"),
+            _ => panic!("caminos distintos: {left:?} frente a {right:?}"),
+        }
+    }
+
+    fn check_both_paths(doc: &Document, tree: &PageTree, number: u32) -> Result<PageInfo, Error> {
+        let plain = tree.page_plain(doc, number);
+        let index = PageIndex::build(doc).expect("índice construido");
+        let indexed = tree.page_indexed(doc, number, &index);
+        assert_same_page(&plain, &indexed);
+        plain
+    }
+
+    fn check_both_error(doc: &Document, tree: &PageTree, number: u32) -> Error {
+        let plain = tree.page_plain(doc, number);
+        let index = PageIndex::build(doc).expect("índice construido");
+        let indexed = tree.page_indexed(doc, number, &index);
+        assert_same_page(&plain, &indexed);
+        match (plain, indexed) {
+            (Err(a), Err(_)) => a,
+            _ => panic!("se esperaba error en los dos caminos"),
+        }
+    }
 
     fn build_classic(objects: &[Vec<u8>], trailer_extra: &str) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
@@ -677,5 +1193,327 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requiere los PDFs reales de pdf-arena"]
+    fn real_infinito_index_matches_plain_and_generator() {
+        let dir = match std::env::var_os("TESEO_ARENA_OUT") {
+            Some(value) => std::path::PathBuf::from(value),
+            None => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(".arena")
+                .join("out"),
+        };
+        let path = dir.join("singularidad_infinito.pdf");
+        if !path.exists() {
+            return;
+        }
+        let doc = Document::open(&path).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        assert_eq!(tree.len(), 1_000_000);
+        let index = PageIndex::build(&doc).expect("índice de infinito");
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..200 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let number = 1 + (state % 3000) as u32;
+            let plain = tree.page_plain(&doc, number);
+            let indexed = tree.page_indexed(&doc, number, &index);
+            assert_same_page(&plain, &indexed);
+        }
+        for (number, expected_box, expected_rotate) in [
+            (982_335u32, Rect::new(0.0, 0.0, 612.0, 792.0), Rotate::Deg0),
+            (999_999, Rect::new(0.0, 0.0, 595.0, 842.0), Rotate::Deg90),
+        ] {
+            let plain = tree.page_plain(&doc, number);
+            let indexed = tree.page_indexed(&doc, number, &index);
+            assert_same_page(&plain, &indexed);
+            let page = plain.unwrap();
+            assert_eq!(page.media_box, expected_box, "MediaBox de {number}");
+            assert_eq!(page.rotate, expected_rotate, "Rotate de {number}");
+            assert_eq!(page.user_unit, 1.0);
+            assert!(page.resources.get(b"Font").is_some());
+            assert!(page.resources.get(b"XObject").is_some());
+            assert_eq!(page.contents.len(), 1);
+            let content = doc.resolve(page.contents[0]).unwrap();
+            let bytes = doc.stream_data(content.as_stream().unwrap()).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            let needle = format!("(Pagina {number} de 1000000)");
+            assert!(
+                text.contains(&needle),
+                "el contenido de {number} no cita su página"
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_chain_mixed_and_inherited_matches_plain() {
+        let pdf = build_stream_pdf(&[
+            spec(1, "<< /Type /Catalog /Pages 2 0 R >>", Place::Direct),
+            spec(
+                2,
+                "<< /Type /Pages /Kids [10 0 R 3 0 R] /Count 4 /MediaBox [0 0 500 600] /Rotate 90 /Resources << /Font << >> >> /UserUnit 3 >>",
+                Place::Direct,
+            ),
+            spec(
+                3,
+                "<< /Type /Pages /Kids [11 0 R 4 0 R] /Count 3 /Rotate 270 /Resources << /XObject << >> >> >>",
+                Place::Stream(0),
+            ),
+            spec(
+                4,
+                "<< /Type /Pages /Kids [12 0 R 5 0 R] /Count 2 /MediaBox [0 0 100 200] >>",
+                Place::Stream(1),
+            ),
+            spec(
+                5,
+                "<< /Type /Pages /Kids [13 0 R] /Count 1 /Rotate null >>",
+                Place::Stream(0),
+            ),
+            spec(
+                10,
+                "<< /Type /Page /Parent 2 0 R /UserUnit 2 >>",
+                Place::Stream(1),
+            ),
+            spec(
+                11,
+                "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 300 400] >>",
+                Place::Direct,
+            ),
+            spec(
+                12,
+                "<< /Type /Page /Parent 4 0 R /MediaBox [0 0 50 60] /Rotate 180 >>",
+                Place::Stream(0),
+            ),
+            spec(
+                13,
+                "<< /Type /Page /Parent 5 0 R /Rotate null >>",
+                Place::Stream(1),
+            ),
+        ]);
+        let doc = Document::from_bytes(pdf.bytes).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        assert_eq!(tree.len(), 4);
+        let index = PageIndex::build(&doc).expect("índice");
+        assert!(matches!(index.lookup(3), Some(Indexed::Node(_))));
+        assert!(matches!(index.lookup(10), Some(Indexed::Leaf)));
+        assert!(index.lookup(2).is_none(), "objeto directo fuera del índice");
+
+        let p1 = check_both_paths(&doc, &tree, 1).unwrap();
+        assert_eq!(p1.media_box, Rect::new(0.0, 0.0, 500.0, 600.0));
+        assert_eq!(p1.rotate, Rotate::Deg90);
+        assert_eq!(p1.user_unit, 2.0);
+        assert!(p1.resources.get(b"Font").is_some());
+        assert!(p1.resources.get(b"XObject").is_none());
+
+        let p2 = check_both_paths(&doc, &tree, 2).unwrap();
+        assert_eq!(p2.media_box, Rect::new(0.0, 0.0, 300.0, 400.0));
+        assert_eq!(p2.rotate, Rotate::Deg270);
+        assert_eq!(p2.user_unit, 1.0);
+        assert!(p2.resources.get(b"XObject").is_some());
+        assert!(p2.resources.get(b"Font").is_none());
+
+        let p3 = check_both_paths(&doc, &tree, 3).unwrap();
+        assert_eq!(p3.media_box, Rect::new(0.0, 0.0, 50.0, 60.0));
+        assert_eq!(p3.rotate, Rotate::Deg180);
+        assert!(p3.resources.get(b"XObject").is_some());
+
+        let p4 = check_both_paths(&doc, &tree, 4).unwrap();
+        assert_eq!(p4.media_box, Rect::new(0.0, 0.0, 100.0, 200.0));
+        assert_eq!(p4.rotate, Rotate::Deg270);
+        assert_eq!(p4.user_unit, 1.0);
+        assert!(p4.resources.get(b"XObject").is_some());
+    }
+
+    #[test]
+    fn indexed_balanced_tree_matches_plain() {
+        let pdf = build_stream_pdf(&[
+            spec(1, "<< /Type /Catalog /Pages 2 0 R >>", Place::Direct),
+            spec(
+                2,
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 8 /MediaBox [0 0 40 50] >>",
+                Place::Stream(0),
+            ),
+            spec(
+                3,
+                "<< /Type /Pages /Kids [5 0 R 6 0 R] /Count 4 >>",
+                Place::Stream(1),
+            ),
+            spec(
+                4,
+                "<< /Type /Pages /Kids [7 0 R 8 0 R] /Count 4 >>",
+                Place::Stream(0),
+            ),
+            spec(
+                5,
+                "<< /Type /Pages /Kids [20 0 R 21 0 R] /Count 2 /Rotate 90 >>",
+                Place::Stream(1),
+            ),
+            spec(
+                6,
+                "<< /Type /Pages /Kids [22 0 R 23 0 R] /Count 2 >>",
+                Place::Stream(0),
+            ),
+            spec(
+                7,
+                "<< /Type /Pages /Kids [24 0 R 25 0 R] /Count 2 >>",
+                Place::Stream(1),
+            ),
+            spec(
+                8,
+                "<< /Type /Pages /Kids [26 0 R 27 0 R] /Count 2 >>",
+                Place::Stream(0),
+            ),
+            spec(20, "<< /Type /Page /Parent 5 0 R >>", Place::Stream(0)),
+            spec(
+                21,
+                "<< /Type /Page /Parent 5 0 R /UserUnit 2 >>",
+                Place::Direct,
+            ),
+            spec(22, "<< /Type /Page /Parent 6 0 R >>", Place::Stream(1)),
+            spec(23, "<< /Type /Page /Parent 6 0 R >>", Place::Stream(0)),
+            spec(24, "<< /Type /Page /Parent 7 0 R >>", Place::Stream(1)),
+            spec(25, "<< /Type /Page /Parent 7 0 R >>", Place::Direct),
+            spec(26, "<< /Type /Page /Parent 8 0 R >>", Place::Stream(0)),
+            spec(27, "<< /Type /Page /Parent 8 0 R >>", Place::Stream(1)),
+        ]);
+        let doc = Document::from_bytes(pdf.bytes).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        assert_eq!(tree.len(), 8);
+        let index = PageIndex::build(&doc).expect("índice");
+        assert!(matches!(
+            index.lookup(2),
+            Some(Indexed::Node(node)) if node.count == 8
+        ));
+        for number in 1..=8 {
+            let page = check_both_paths(&doc, &tree, number).unwrap();
+            assert_eq!(page.media_box, Rect::new(0.0, 0.0, 40.0, 50.0));
+            let expected_rotate = if number <= 2 {
+                Rotate::Deg90
+            } else {
+                Rotate::Deg0
+            };
+            assert_eq!(page.rotate, expected_rotate, "página {number}");
+            let expected_unit = if number == 2 { 2.0 } else { 1.0 };
+            assert_eq!(page.user_unit, expected_unit);
+        }
+    }
+
+    #[test]
+    fn incremental_update_ignores_old_node_copy_in_stream() {
+        let base = build_stream_pdf(&[
+            spec(1, "<< /Type /Catalog /Pages 2 0 R >>", Place::Direct),
+            spec(
+                2,
+                "<< /Type /Pages /Kids [3 0 R] /Count 2 /MediaBox [0 0 600 700] >>",
+                Place::Direct,
+            ),
+            spec(
+                3,
+                "<< /Type /Pages /Kids [10 0 R 11 0 R] /Count 2 /Rotate 90 >>",
+                Place::Stream(0),
+            ),
+            spec(10, "<< /Type /Page /Parent 3 0 R >>", Place::Stream(0)),
+            spec(11, "<< /Type /Page /Parent 3 0 R >>", Place::Stream(1)),
+        ]);
+        let old_body = b"<< /Type /Pages /Kids [10 0 R 11 0 R] /Count 2 /Rotate 90 >>";
+        let old_doc = Document::from_bytes(base.bytes.clone()).unwrap();
+        let old_tree = PageTree::open(&old_doc).unwrap();
+        let old_page = check_both_paths(&old_doc, &old_tree, 1).unwrap();
+        assert_eq!(old_page.rotate, Rotate::Deg90);
+
+        let mut bytes = base.bytes.clone();
+        let new_node =
+            "<< /Type /Pages /Kids [10 0 R 11 0 R] /Count 2 /Rotate 0 /MediaBox [0 0 111 222] >>"
+                .to_string();
+        let new_stream_num = base.xref_num + 1;
+        let new_xref_num = new_stream_num + 1;
+        let (stream_offset, locations) =
+            write_object_stream(&mut bytes, new_stream_num, &[(3, new_node)]);
+        assert_eq!(locations, vec![(3, 0)]);
+        let ranges = vec![
+            (3, vec![TestEntry::Compressed(new_stream_num, 0)]),
+            (new_stream_num, vec![TestEntry::Direct(stream_offset)]),
+            (new_xref_num, vec![TestEntry::Here]),
+        ];
+        write_xref_stream(
+            &mut bytes,
+            new_xref_num,
+            new_xref_num + 1,
+            1,
+            &ranges,
+            Some(base.xref_offset),
+        );
+        assert!(bytes.starts_with(&base.bytes), "la actualización se añade");
+        assert!(
+            bytes.windows(old_body.len()).any(|w| w == old_body),
+            "la copia vieja sigue físicamente en su secuencia"
+        );
+        let doc = Document::from_bytes(bytes).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        assert_eq!(tree.len(), 2);
+        let index = PageIndex::build(&doc).expect("índice");
+        match index.lookup(3) {
+            Some(Indexed::Node(node)) => {
+                assert_eq!(node.count, 2);
+                let attrs = node.attrs.expect("atributos del nodo nuevo");
+                assert_eq!(attrs.rotate, Some(Rotate::Deg0));
+                assert_eq!(attrs.media, Some(Rect::new(0.0, 0.0, 111.0, 222.0)));
+            }
+            _ => panic!("falta el registro del nodo actualizado"),
+        }
+        for number in 1..=2 {
+            let page = check_both_paths(&doc, &tree, number).unwrap();
+            assert_eq!(page.media_box, Rect::new(0.0, 0.0, 111.0, 222.0));
+            assert_eq!(page.rotate, Rotate::Deg0);
+        }
+    }
+
+    #[test]
+    fn cycles_false_counts_and_missing_children_match() {
+        let cycle_pdf = build_stream_pdf(&[
+            spec(1, "<< /Type /Catalog /Pages 2 0 R >>", Place::Direct),
+            spec(
+                2,
+                "<< /Type /Pages /Kids [2 0 R] /Count 1 /MediaBox [0 0 10 10] >>",
+                Place::Stream(0),
+            ),
+        ]);
+        let cycle_doc = Document::from_bytes(cycle_pdf.bytes).unwrap();
+        let cycle_tree = PageTree::open(&cycle_doc).unwrap();
+        let error = check_both_error(&cycle_doc, &cycle_tree, 1);
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
+
+        let count_pdf = build_stream_pdf(&[
+            spec(1, "<< /Type /Catalog /Pages 2 0 R >>", Place::Direct),
+            spec(
+                2,
+                "<< /Type /Pages /Kids [10 0 R 11 0 R] /Count 5 /MediaBox [0 0 10 10] >>",
+                Place::Stream(0),
+            ),
+            spec(10, "<< /Type /Page /Parent 2 0 R >>", Place::Stream(0)),
+            spec(11, "<< /Type /Page /Parent 2 0 R >>", Place::Stream(0)),
+        ]);
+        let count_doc = Document::from_bytes(count_pdf.bytes).unwrap();
+        let count_tree = PageTree::open(&count_doc).unwrap();
+        assert_eq!(count_tree.len(), 5);
+        let error = check_both_error(&count_doc, &count_tree, 3);
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
+        let page = check_both_paths(&count_doc, &count_tree, 1).unwrap();
+        assert_eq!(page.rotate, Rotate::Deg0);
+
+        let missing_pdf = build_stream_pdf(&[
+            spec(1, "<< /Type /Catalog /Pages 2 0 R >>", Place::Direct),
+            spec(
+                2,
+                "<< /Type /Pages /Kids [99 0 R] /Count 1 /MediaBox [0 0 10 10] >>",
+                Place::Stream(0),
+            ),
+        ]);
+        let missing_doc = Document::from_bytes(missing_pdf.bytes).unwrap();
+        let missing_tree = PageTree::open(&missing_doc).unwrap();
+        let error = check_both_error(&missing_doc, &missing_tree, 1);
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
     }
 }
