@@ -1,0 +1,110 @@
+//! Descompresión Flate especulativa en paralelo.
+//!
+//! El flujo comprimido se parte en trozos por posición comprimida. Cada hilo
+//! busca en su trozo un comienzo de bloque creíble y decodifica desde ahí sin
+//! conocer los 32 KiB anteriores: en esa primera fase la salida se guarda en
+//! `u16`, con marcas para los bytes de la ventana desconocida. Cuando los
+//! últimos 32 KiB ya no tienen marcas, se pasa al decodificador normal de
+//! bytes. Al encadenar los trozos en orden, un trozo vale solo si empieza en
+//! el bit exacto en que acaba el anterior; si no, se rehace desde la posición
+//! correcta con la ventana ya conocida.
+//!
+//! Los hilos viven de principio a fin de la llamada. La cadena avanza en orden
+//! y solo calcula la ventana de 32 KiB de cada trozo; la entrega (resolver
+//! marcas, Adler y llamar a `f`) la hace preferentemente el hilo que acaba de
+//! decodificar su trozo. La memoria en vuelo se acota limitando cuántos trozos
+//! van por delante de la cadena y el tamaño máximo de salida de cada trozo:
+//! al pasar ese límite, el trozo para en la siguiente frontera de bloque y su
+//! continuación la decodifica el mismo hilo especulativamente, en paralelo
+//! con las demás cadenas de segmentos.
+
+use crate::error::Error;
+use std::sync::Mutex;
+use std::thread;
+
+mod chain;
+mod marker;
+mod search;
+#[cfg(test)]
+mod tests;
+
+pub use chain::{inflate_chunks, inflate_parallel};
+
+/// Flujos menores que esto van por el camino en serie.
+pub(super) const SERIAL_THRESHOLD: usize = 1 << 10;
+/// Tamaño mínimo de trozo cuando se elige de forma adaptativa.
+const MIN_CHUNK: usize = 64;
+/// Tamaño máximo de trozo cuando se elige de forma adaptativa.
+const MAX_CHUNK: usize = 2 << 20;
+/// Estimación inicial de expansión al reservar la salida de un trozo.
+const EXPANSION_ESTIMATE: usize = 3;
+/// Tope de la reserva inicial por trozo para no inflar la memoria con datos basura.
+const MAX_INITIAL_CHUNK_OUTPUT: usize = 16 << 20;
+/// Presupuesto de memoria propia con 10 hilos: cuerpos en `u16`, buffers de
+/// entrega y copias de ventana. Se reparte entre los trozos en vuelo.
+const MEMORY_BUDGET: usize = 300 << 20;
+/// Tope absoluto de salida por trozo, para flujos que se expanden muchísimo.
+const MAX_CHUNK_OUTPUT_CAP: usize = 32 << 20;
+/// Mínimo de salida por trozo para no trocear en exceso con muchos hilos.
+const MIN_CHUNK_OUTPUT_CAP: usize = 1 << 20;
+
+pub(super) fn invalid(what: &'static str) -> Error {
+    Error::Invalid(what.into())
+}
+
+/// Grupos de buffers reutilizables; los trozos son grandes y el coste de
+/// reservar de nuevo no compensa.
+#[derive(Default)]
+pub(super) struct Pools {
+    pub(super) u16_pool: Mutex<Vec<Vec<u16>>>,
+    pub(super) u8_pool: Mutex<Vec<Vec<u8>>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Config {
+    pub(super) chunk_bytes: usize,
+    pub(super) threads: usize,
+    pub(super) max_output: usize,
+}
+
+pub(super) fn env_threads() -> usize {
+    if let Ok(text) = std::env::var("TESEO_THREADS")
+        && let Ok(n) = text.trim().parse::<usize>()
+        && n > 0
+    {
+        return n;
+    }
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+fn choose_chunk_bytes(payload_len: usize, threads: usize) -> usize {
+    let target = payload_len.div_ceil(threads.saturating_mul(8).max(1));
+    // Con un solo hilo no hay reparto que equilibrar y trozos algo mayores
+    // ahorran búsquedas; con más hilos se prioriza que quepan en caché.
+    let max_chunk = if threads == 1 { 3 << 20 } else { MAX_CHUNK };
+    target.clamp(MIN_CHUNK, max_chunk)
+}
+
+/// Cuántos trozos pueden ir por delante de la cadena, además de las
+/// continuaciones locales de cada hilo.
+pub(super) fn max_ahead_for(threads: usize) -> usize {
+    threads.max(1).saturating_add(2)
+}
+
+/// Tamaño máximo de salida por trozo. Con más hilos entran más trozos en vuelo
+/// y el cupo por trozo baja para que la suma quede dentro del presupuesto.
+pub(super) fn default_max_output(threads: usize) -> usize {
+    let per_chunk = MEMORY_BUDGET / threads.max(1).saturating_mul(5).max(1);
+    per_chunk.clamp(MIN_CHUNK_OUTPUT_CAP, MAX_CHUNK_OUTPUT_CAP)
+}
+
+pub(super) fn default_config(payload_len: usize) -> Config {
+    let threads = env_threads();
+    Config {
+        chunk_bytes: choose_chunk_bytes(payload_len, threads),
+        threads,
+        max_output: default_max_output(threads),
+    }
+}
