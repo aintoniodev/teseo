@@ -1,5 +1,6 @@
 //! Dibujo de una `Scene` sobre una `View`.
 
+pub mod blend;
 pub mod exact;
 pub mod fast;
 

@@ -1,7 +1,5 @@
 //! Modo exacto: evalúa la página punto a punto sin aceleraciones.
 
-mod blend;
-
 pub mod geometry;
 
 use crate::error::Error;
@@ -10,6 +8,7 @@ use crate::geom::{Matrix, Point, Rect};
 use crate::image::Image;
 use crate::pool;
 use crate::render::Options;
+use crate::render::blend;
 use crate::scene::{
     Blend, ClipId, FillRule, GlyphId, ImageData, ImageId, Node, NodeId, Op, Paint, PaintId, PathId,
     RunId, Scene, ShadingId, StateId, StrokeId,
