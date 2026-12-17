@@ -1033,6 +1033,56 @@ fn extgstate_fields_and_blend_array() {
 }
 
 #[test]
+fn fill_stroke_with_transparency_is_unsupported() {
+    // Con estado trivial, B sigue dando relleno y trazo sucesivos.
+    let trivial = scene("0 0 m 10 0 l 10 10 l B", "<< >>", &[]).unwrap();
+    assert_eq!(trivial.nodes[0].ops.len(), 2);
+    assert!(matches!(trivial.nodes[0].ops[0], Op::Fill { .. }));
+    assert!(matches!(trivial.nodes[0].ops[1], Op::Stroke { .. }));
+
+    let resources = "<< /ExtGState << /G0 5 0 R /G1 6 0 R /G2 7 0 R >> >>";
+    let mask = stream_body(
+        "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Group << /S /Transparency >>",
+        "0 0 1 1 re f",
+    );
+    let gs_alpha = "<< /Type /ExtGState /ca 0.5 >>";
+    let gs_blend = "<< /Type /ExtGState /BM /Multiply >>";
+    let gs_mask = "<< /Type /ExtGState /SMask << /S /Luminosity /G 8 0 R >> >>";
+    for op in ["B", "B*", "b", "b*"] {
+        for prefix in ["/G0 gs", "/G1 gs", "/G2 gs"] {
+            let content = format!("{prefix} 0 0 m 10 0 l 10 10 l {op}");
+            let result = scene(
+                content.as_str(),
+                resources,
+                &[gs_alpha, gs_blend, gs_mask, &mask],
+            );
+            assert!(
+                matches!(result, Err(Error::Unsupported(_))),
+                "{prefix} {op}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compatible_blend_name_is_normal() {
+    let resources = "<< /ExtGState << /G0 5 0 R /G1 6 0 R >> >>";
+    let s = scene(
+        "/G0 gs 0 0 1 1 re f /G1 gs 0 0 1 1 re f",
+        resources,
+        &[
+            "<< /Type /ExtGState /BM /Compatible >>",
+            "<< /Type /ExtGState /BM [/Compatible] >>",
+        ],
+    )
+    .unwrap();
+    for op in &s.nodes[0].ops {
+        let Op::Fill { state, .. } = op else { panic!() };
+        assert_eq!(s.states[state.index()].blend, Blend::Normal);
+    }
+}
+
+#[test]
 fn extgstate_font_requires_indirect_reference() {
     let resources = "<< /ExtGState << /G0 5 0 R >> /Font << /F1 6 0 R >> >>";
     let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";

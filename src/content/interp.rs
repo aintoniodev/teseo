@@ -12,7 +12,7 @@ use crate::content::text;
 use crate::error::Error;
 use crate::font;
 use crate::geom::{Matrix, Point};
-use crate::scene::{FillRule, Op, Paint, PathBuilder, ShadingId, State, StateId};
+use crate::scene::{Blend, FillRule, Op, Paint, PathBuilder, ShadingId, State, StateId};
 use std::sync::Arc;
 
 struct PathState {
@@ -992,6 +992,16 @@ impl<'d> Builder<'d> {
                     });
                 }
                 PaintMode::Both => {
+                    if exec.state.fill_alpha != 1.0
+                        || exec.state.stroke_alpha != 1.0
+                        || exec.state.blend != Blend::Normal
+                        || exec.state.soft_mask.is_some()
+                    {
+                        return Err(Error::Unsupported(
+                            "B/b con transparencia: ISO 32000 11.7.4.4 forma un grupo knockout"
+                                .into(),
+                        ));
+                    }
                     let fill_paint = match self.resolve_paint(exec.state.fill_color, exec.depth)? {
                         ResolvedPaint::Paint(p) => p,
                         ResolvedPaint::Shading { .. } => {

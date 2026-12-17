@@ -174,7 +174,7 @@ pub fn blend_code(blend: Blend) -> u8 {
 
 pub fn parse_blend_name(name: &[u8]) -> Option<Blend> {
     Some(match name {
-        b"Normal" => Blend::Normal,
+        b"Normal" | b"Compatible" => Blend::Normal,
         b"Multiply" => Blend::Multiply,
         b"Screen" => Blend::Screen,
         b"Overlay" => Blend::Overlay,
