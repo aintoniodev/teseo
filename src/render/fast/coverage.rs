@@ -1270,6 +1270,28 @@ impl Work {
             min_x = min_x.min(edge.xmin);
             max_x = max_x.max(edge.xmax);
         }
+        // Los cruces entre aristas dentro de la fila también parten las franjas:
+        // así el orden de las aristas no cambia dentro de ninguna franja.
+        for i in 0..self.row_edges.len() {
+            let a = &self.row_edges[i];
+            let ba = a.xa - a.ya * a.slope;
+            for b in &self.row_edges[i + 1..] {
+                let lo = a.ya.max(b.ya);
+                let hi = a.yb.min(b.yb);
+                if hi <= lo {
+                    continue;
+                }
+                let denom = a.slope - b.slope;
+                if denom == 0.0 || !denom.is_finite() {
+                    continue;
+                }
+                let bb = b.xa - b.ya * b.slope;
+                let y = (bb - ba) / denom;
+                if y > lo && y < hi && y.is_finite() {
+                    breaks.push(y);
+                }
+            }
+        }
         insertion_sort(&mut breaks);
         breaks.dedup();
         let mut right_open = false;
@@ -1349,13 +1371,10 @@ impl Work {
                     break;
                 }
             }
-            if crossing && depth < 2 {
-                let step = h * 0.25;
-                for k in 0..4 {
-                    let a = v0 + step * k as f64;
-                    let b = if k == 3 { v1 } else { a + step };
-                    stack.push((a, b, depth + 1));
-                }
+            if crossing && depth < 8 {
+                let mid = 0.5 * (v0 + v1);
+                stack.push((mid, v1, depth + 1));
+                stack.push((v0, mid, depth + 1));
                 continue;
             }
             let mut winding = 0i32;
@@ -1931,6 +1950,9 @@ impl Work {
         crit.dedup();
 
         let mut area = 0.0f64;
+        let mut base_lines: Vec<ColumnLine> = Vec::new();
+        let mut scratch: Vec<OrderedLine> = Vec::new();
+        let mut cuts: Vec<f64> = Vec::new();
         for pair in crit.windows(2) {
             let v0 = pair[0];
             let v1 = pair[1];
@@ -1939,13 +1961,13 @@ impl Work {
             }
             let h = v1 - v0;
             let mid = 0.5 * (v0 + v1);
-            let mut winding = self.tree.point_value(mid);
+            let mut base_winding = self.tree.point_value(mid);
             for &ei in col_edges {
                 let edge = &self.row_edges[ei as usize];
                 if mid >= edge.ya && mid <= edge.yb {
                     let x = edge.x_at(mid);
                     if x <= c0 {
-                        winding += edge.dir;
+                        base_winding += edge.dir;
                     }
                 }
             }
@@ -1967,22 +1989,66 @@ impl Work {
                 }
             }
             lines.sort_by(|a, b| a.x_mid.total_cmp(&b.x_mid));
-            let mut prev0 = c0;
-            let mut prev1 = c0;
-            for line in &lines {
-                if rule_inside(rule, winding) {
-                    let w0 = line.x0 - prev0;
-                    let w1 = line.x1 - prev1;
-                    area += 0.5 * h * (w0 + w1);
+            let mut crossing = false;
+            for i in 1..lines.len() {
+                if lines[i - 1].x0 > lines[i].x0 + 1e-12 || lines[i - 1].x1 > lines[i].x1 + 1e-12 {
+                    crossing = true;
+                    break;
                 }
-                winding += line.dir;
-                prev0 = line.x0;
-                prev1 = line.x1;
             }
-            if rule_inside(rule, winding) {
-                let w0 = c1 - prev0;
-                let w1 = c1 - prev1;
-                area += 0.5 * h * (w0 + w1);
+            if !crossing {
+                let mut winding = base_winding;
+                let mut prev0 = c0;
+                let mut prev1 = c0;
+                for line in &lines {
+                    if rule_inside(rule, winding) {
+                        area += 0.5 * h * ((line.x0 - prev0) + (line.x1 - prev1));
+                    }
+                    winding += line.dir;
+                    prev0 = line.x0;
+                    prev1 = line.x1;
+                }
+                if rule_inside(rule, winding) {
+                    area += 0.5 * h * ((c1 - prev0) + (c1 - prev1));
+                }
+                continue;
+            }
+            // Con cruces, si hay pocas aristas se corta por todos sus cruces
+            // exactos; si hay muchísimas, se parte por la mitad mientras la
+            // cobertura cambie más de 1/255, hasta 1/256 de subdivisión.
+            if lines.len() <= 96 {
+                area += column_exact_area(
+                    &lines,
+                    base_winding,
+                    rule,
+                    c0,
+                    c1,
+                    v0,
+                    v1,
+                    &mut cuts,
+                    &mut scratch,
+                );
+            } else {
+                base_lines.clear();
+                for line in &lines {
+                    base_lines.push(ColumnLine {
+                        x0: line.x0,
+                        slope: (line.x1 - line.x0) / h,
+                        dir: line.dir,
+                    });
+                }
+                area += column_slab_area(
+                    &base_lines,
+                    v0,
+                    base_winding,
+                    rule,
+                    c0,
+                    c1,
+                    v0,
+                    v1,
+                    0,
+                    &mut scratch,
+                );
             }
         }
 
@@ -1991,6 +2057,203 @@ impl Work {
         self.strip_lines = lines;
         area.clamp(0.0, 1.0)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ColumnLine {
+    x0: f64,
+    slope: f64,
+    dir: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OrderedLine {
+    x0: f64,
+    x1: f64,
+    dir: i32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn column_exact_area(
+    lines: &[StripLine],
+    base_winding: i32,
+    rule: FillRule,
+    c0: f64,
+    c1: f64,
+    v0: f64,
+    v1: f64,
+    cuts: &mut Vec<f64>,
+    scratch: &mut Vec<OrderedLine>,
+) -> f64 {
+    let h = v1 - v0;
+    cuts.clear();
+    cuts.push(v0);
+    cuts.push(v1);
+    for i in 0..lines.len() {
+        let a = lines[i];
+        for b in &lines[i + 1..] {
+            let d0 = b.x0 - a.x0;
+            let d1 = b.x1 - a.x1;
+            if (d0 > 0.0 && d1 < 0.0) || (d0 < 0.0 && d1 > 0.0) {
+                let t = d0 / (d0 - d1);
+                if t > 0.0 && t < 1.0 {
+                    cuts.push(v0 + t * h);
+                }
+            }
+        }
+    }
+    cuts.sort_by(|a, b| a.total_cmp(b));
+    cuts.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+    let mut area = 0.0;
+    for sub in cuts.windows(2) {
+        let a = sub[0];
+        let b = sub[1];
+        let hh = b - a;
+        if hh <= 0.0 {
+            continue;
+        }
+        scratch.clear();
+        let inv = 1.0 / h;
+        for line in lines {
+            let xa = line.x0 + (a - v0) * inv * (line.x1 - line.x0);
+            let xb = line.x0 + (b - v0) * inv * (line.x1 - line.x0);
+            scratch.push(OrderedLine {
+                x0: xa,
+                x1: xb,
+                dir: line.dir,
+            });
+        }
+        scratch.sort_by(|p, q| (p.x0 + p.x1).total_cmp(&(q.x0 + q.x1)));
+        let mut winding = base_winding;
+        let mut prev0 = c0;
+        let mut prev1 = c0;
+        for line in scratch.iter() {
+            if rule_inside(rule, winding) {
+                area += 0.5 * hh * ((line.x0 - prev0) + (line.x1 - prev1));
+            }
+            winding += line.dir;
+            prev0 = line.x0;
+            prev1 = line.x1;
+        }
+        if rule_inside(rule, winding) {
+            area += 0.5 * hh * ((c1 - prev0) + (c1 - prev1));
+        }
+    }
+    area
+}
+
+#[allow(clippy::too_many_arguments)]
+fn column_slab_area(
+    base: &[ColumnLine],
+    base_v0: f64,
+    base_winding: i32,
+    rule: FillRule,
+    c0: f64,
+    c1: f64,
+    v0: f64,
+    v1: f64,
+    depth: u8,
+    scratch: &mut Vec<OrderedLine>,
+) -> f64 {
+    let h = v1 - v0;
+    if h <= 0.0 {
+        return 0.0;
+    }
+    let (area, crossing) =
+        column_base_area(base, base_v0, base_winding, rule, c0, c1, v0, v1, scratch);
+    if !crossing || depth >= 8 {
+        return area;
+    }
+    let mid = 0.5 * (v0 + v1);
+    let (left_approx, left_cross) =
+        column_base_area(base, base_v0, base_winding, rule, c0, c1, v0, mid, scratch);
+    let (right_approx, right_cross) =
+        column_base_area(base, base_v0, base_winding, rule, c0, c1, mid, v1, scratch);
+    if (area - (left_approx + right_approx)).abs() <= h / 255.0 {
+        return left_approx + right_approx;
+    }
+    let left = if left_cross {
+        column_slab_area(
+            base,
+            base_v0,
+            base_winding,
+            rule,
+            c0,
+            c1,
+            v0,
+            mid,
+            depth + 1,
+            scratch,
+        )
+    } else {
+        left_approx
+    };
+    let right = if right_cross {
+        column_slab_area(
+            base,
+            base_v0,
+            base_winding,
+            rule,
+            c0,
+            c1,
+            mid,
+            v1,
+            depth + 1,
+            scratch,
+        )
+    } else {
+        right_approx
+    };
+    left + right
+}
+
+#[allow(clippy::too_many_arguments)]
+fn column_base_area(
+    base: &[ColumnLine],
+    base_v0: f64,
+    base_winding: i32,
+    rule: FillRule,
+    c0: f64,
+    c1: f64,
+    v0: f64,
+    v1: f64,
+    scratch: &mut Vec<OrderedLine>,
+) -> (f64, bool) {
+    scratch.clear();
+    for line in base {
+        let x0 = line.x0 + (v0 - base_v0) * line.slope;
+        let x1 = line.x0 + (v1 - base_v0) * line.slope;
+        scratch.push(OrderedLine {
+            x0,
+            x1,
+            dir: line.dir,
+        });
+    }
+    scratch.sort_by(|a, b| (a.x0 + a.x1).total_cmp(&(b.x0 + b.x1)));
+    let mut crossing = false;
+    for i in 1..scratch.len() {
+        if scratch[i - 1].x0 > scratch[i].x0 + 1e-12 || scratch[i - 1].x1 > scratch[i].x1 + 1e-12 {
+            crossing = true;
+            break;
+        }
+    }
+    let h = v1 - v0;
+    let mut winding = base_winding;
+    let mut area = 0.0;
+    let mut prev0 = c0;
+    let mut prev1 = c0;
+    for line in scratch.iter() {
+        if rule_inside(rule, winding) {
+            area += 0.5 * h * ((line.x0 - prev0) + (line.x1 - prev1));
+        }
+        winding += line.dir;
+        prev0 = line.x0;
+        prev1 = line.x1;
+    }
+    if rule_inside(rule, winding) {
+        area += 0.5 * h * ((c1 - prev0) + (c1 - prev1));
+    }
+    (area, crossing)
 }
 
 #[allow(clippy::too_many_arguments)]
