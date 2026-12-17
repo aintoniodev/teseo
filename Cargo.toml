@@ -1,0 +1,30 @@
+[package]
+name = "teseo"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Lector de PDF en Rust sin dependencias para pdf-arena"
+
+[lib]
+name = "teseo"
+path = "src/lib.rs"
+
+[[bin]]
+name = "teseo"
+path = "src/bin/teseo.rs"
+
+[[bin]]
+name = "teseo-verify"
+path = "src/bin/teseo-verify.rs"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[profile.test]
+opt-level = 2

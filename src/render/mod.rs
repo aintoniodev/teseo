@@ -1,0 +1,30 @@
+//! Dibujo de una `Scene` sobre una `View`.
+
+pub mod exact;
+pub mod fast;
+
+use crate::error::Error;
+use crate::image::Image;
+use crate::scene::Scene;
+use crate::view::View;
+
+/// Modo de dibujo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Modo exacto por muestras dentro de cada píxel (ADR 0005).
+    Exact { samples: u32 },
+    /// Camino general rápido con aceleraciones.
+    #[default]
+    Fast,
+}
+
+/// Opciones del dibujante.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Options {
+    pub mode: Mode,
+}
+
+/// Dibuja la escena y devuelve la imagen de la vista.
+pub fn render(_scene: &Scene, _view: &View, _options: &Options) -> Result<Image, Error> {
+    Err(Error::Unsupported("render sin implementar".into()))
+}

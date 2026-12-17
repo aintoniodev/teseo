@@ -39,7 +39,7 @@ El paquete tiene dos ejecutables. `teseo` cumple el protocolo de los adaptadores
 ## Tipos compartidos
 
 ```rust
-pub struct ObjRef { pub num: u32, pub gen: u16 }
+pub struct ObjRef { pub num: u32, pub r#gen: u16 }
 
 pub enum Obj {
 	Null, Bool(bool), Int(i64), Real(f64),
