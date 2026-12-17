@@ -531,7 +531,7 @@ enum PatternBuild {
     Dashed(DashPattern),
 }
 
-fn build_pattern(style: &StrokeStyle) -> Result<PatternBuild, Error> {
+fn build_pattern(style: &StrokeStyle, cap: LineCap) -> Result<PatternBuild, Error> {
     let width = style.width;
     if width == 0.0 {
         return Err(Error::Unsupported("trazo de ancho cero".into()));
@@ -563,6 +563,17 @@ fn build_pattern(style: &StrokeStyle) -> Result<PatternBuild, Error> {
     let period: f64 = values.iter().sum();
     if !period.is_finite() || period <= 0.0 {
         return Err(Error::Invalid("periodo de guiones no válido".into()));
+    }
+    if cap != LineCap::Butt
+        && values
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[0] == 0.0)
+    {
+        return Err(Error::Unsupported(
+            "guion de longitud cero con extremo redondo o cuadrado".into(),
+        ));
     }
     let mut intervals: Vec<(f64, f64)> = Vec::new();
     let mut cursor = 0.0;
@@ -779,7 +790,7 @@ impl StrokeShape {
         segments: impl Iterator<Item = Segment>,
         style: &StrokeStyle,
     ) -> Result<Self, Error> {
-        let pattern_build = build_pattern(style)?;
+        let pattern_build = build_pattern(style, style.cap)?;
         let segments: Vec<Segment> = segments.collect();
         let bbox = path_bbox(&segments);
         let tolerance = flatten_tolerance(bbox);

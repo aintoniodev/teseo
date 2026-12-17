@@ -1016,6 +1016,63 @@ fn stroke_errors() {
 }
 
 #[test]
+fn stroke_zero_length_dashes_depend_on_cap() {
+    let segments = || {
+        make_segments(&[(
+            vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)],
+            false,
+        )])
+    };
+    let butt = style_with(
+        2.0,
+        LineCap::Butt,
+        LineJoin::Miter,
+        10.0,
+        vec![0.0, 2.0],
+        0.0,
+    );
+    let shape = StrokeShape::new(segments().into_iter(), &butt).expect("butt con guion cero");
+    assert!(!point_covered(&shape, Point::new(1.0, 0.0)));
+
+    for cap in [LineCap::Round, LineCap::Square] {
+        let style = style_with(
+            2.0,
+            cap,
+            LineJoin::Miter,
+            10.0,
+            vec![0.0, 2.0],
+            0.0,
+        );
+        assert!(matches!(
+            StrokeShape::new(segments().into_iter(), &style),
+            Err(crate::error::Error::Unsupported(_))
+        ));
+        let style = style_with(
+            2.0,
+            cap,
+            LineJoin::Miter,
+            10.0,
+            vec![1.0, 1.0, 0.0, 1.0],
+            0.0,
+        );
+        assert!(matches!(
+            StrokeShape::new(segments().into_iter(), &style),
+            Err(crate::error::Error::Unsupported(_))
+        ));
+        let solid = style_with(
+            2.0,
+            cap,
+            LineJoin::Miter,
+            10.0,
+            vec![1.0, 0.0],
+            0.0,
+        );
+        let shape = StrokeShape::new(segments().into_iter(), &solid).expect("hueco cero");
+        assert!(point_covered(&shape, Point::new(5.0, 0.0)));
+    }
+}
+
+#[test]
 fn stroke_matches_point_model_random() {
     let mut rng = XorShift(0x2545_f491_4f6c_dd1d);
     let caps = [LineCap::Butt, LineCap::Round, LineCap::Square];
