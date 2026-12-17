@@ -517,10 +517,9 @@ fn copy_match(buf: &mut [u8], out_pos: usize, dist: usize, length: usize) {
             let chunk = [byte; 16];
             buf[out_pos..out_pos + 16].copy_from_slice(&chunk);
         } else {
-            let mask = BUF_SIZE - 1;
             let mut i = 0usize;
             while i < length {
-                buf[(out_pos + i) & mask] = buf[(out_pos + i - dist) & mask];
+                buf[out_pos + i] = buf[out_pos + i - dist];
                 i += 1;
             }
         }
@@ -566,10 +565,10 @@ fn decode_fast(
     mut bitbuf: u64,
     mut bitcount: u32,
 ) -> Result<(usize, usize, u64, u32, Option<usize>), Error> {
-    if buf.len() < BUF_SIZE {
+    if buf.len() < HUFFMAN_SLACK {
         return Ok((out_pos, pos, bitbuf, bitcount, None));
     }
-    let out_limit = BUF_SIZE - HUFFMAN_SLACK;
+    let out_limit = buf.len() - HUFFMAN_SLACK;
     let mut inp = &input[pos..];
     while inp.len() >= 8 && out_pos <= out_limit {
         if bitcount < 15 {
@@ -592,7 +591,7 @@ fn decode_fast(
                 } else {
                     INVALID
                 };
-                buf[out_pos & (BUF_SIZE - 1)] = (entry >> ENTRY_SHIFT) as u8;
+                buf[out_pos] = (entry >> ENTRY_SHIFT) as u8;
                 out_pos += 1;
                 entry = next;
                 if entry & (INVALID | SUBTABLE | EOB | LENGTH) != 0 {
@@ -622,7 +621,7 @@ fn decode_fast(
                 let nb = entry as u8 as u32;
                 bitbuf >>= nb;
                 bitcount -= nb;
-                buf[out_pos & (BUF_SIZE - 1)] = (entry >> ENTRY_SHIFT) as u8;
+                buf[out_pos] = (entry >> ENTRY_SHIFT) as u8;
                 out_pos += 1;
                 continue;
             }
@@ -705,8 +704,9 @@ fn copy_match_generic(buf: &mut [u8], out_pos: usize, dist: usize, length: usize
 }
 
 /// Decodifica símbolos de un bloque Huffman hasta el fin de bloque o hasta
-/// que queden menos de 258 bytes libres en `buf[out_pos..]`. El camino rápido
-/// se activa cuando `buf.len() == BUF_SIZE`; con otros tamaños usa el lento.
+/// que queden menos de `HUFFMAN_SLACK` bytes libres en `buf[out_pos..]`.
+/// El camino rápido se activa cuando hay 8 bytes de entrada y holgura
+/// suficiente; el índice de salida es absoluto dentro de `buf`.
 pub(crate) fn decode_huffman_block(
     bits: &mut BitReader<'_>,
     tables: &DecodeTables,
@@ -716,7 +716,7 @@ pub(crate) fn decode_huffman_block(
     if buf.len() < HUFFMAN_SLACK {
         return Err(invalid("flate: búfer de salida demasiado pequeño"));
     }
-    if bits.input.len() >= 8 && buf.len() == BUF_SIZE {
+    if bits.input.len() >= 8 {
         let (new_out, new_pos, new_buf, new_count, eob) = decode_fast(
             bits.input,
             tables,
@@ -1015,37 +1015,58 @@ impl<'a> InflateCore<'a> {
     }
 }
 
-/// Descomprime un flujo zlib completo. `size_hint` reserva capacidad inicial.
+fn reserve_output(output: &mut Vec<u8>, needed: usize) -> Result<(), Error> {
+    if needed > output.capacity() {
+        output
+            .try_reserve(needed - output.len())
+            .map_err(|_| invalid("flate: sin memoria"))?;
+    }
+    Ok(())
+}
+
+/// Descomprime un flujo zlib completo directamente sobre `output`.
+/// `size_hint` reserva capacidad inicial; un valor enorme se recorta a
+/// `MAX_INITIAL_RESERVE` para que una pista falsa no infle la memoria.
 pub fn inflate(input: &[u8], size_hint: Option<usize>) -> Result<Vec<u8>, Error> {
     let payload = parse_zlib_header(input)?;
-    let initial = size_hint.unwrap_or(0).min(MAX_INITIAL_RESERVE);
+    let exact = size_hint.and_then(|hint| {
+        hint.checked_add(HUFFMAN_SLACK)
+            .filter(|&needed| needed <= MAX_INITIAL_RESERVE)
+    });
+    let initial = match size_hint {
+        Some(hint) => exact.unwrap_or(hint.min(MAX_INITIAL_RESERVE)),
+        None => 0,
+    };
     let mut output = Vec::new();
     output
         .try_reserve(initial)
         .map_err(|_| invalid("flate: sin memoria"))?;
     let mut core = InflateCore::new(payload);
-    let mut buf = vec![0u8; BUF_SIZE];
     let mut adler = 1u32;
-    let mut hist_len = 0usize;
     loop {
-        let chunk = core.decode_chunk(&mut buf, hist_len)?;
+        let start = output.len();
+        let desired = match exact {
+            Some(target) if target > start.saturating_add(HUFFMAN_SLACK) => target,
+            _ => start
+                .checked_add(BUF_SIZE)
+                .ok_or_else(|| invalid("flate: sin memoria"))?,
+        };
+        reserve_output(&mut output, desired)?;
+        output.resize(desired, 0);
+        let chunk = core.decode_chunk(&mut output, start)?;
         let end = chunk.end;
-        if end > hist_len {
-            output.extend_from_slice(&buf[hist_len..end]);
-            adler = adler32_update(adler, &buf[hist_len..end]);
+        if end > start {
+            adler = adler32_update(adler, &output[start..end]);
         }
         if chunk.finished {
             let expected = core.read_adler()?;
             if expected != adler {
                 return Err(invalid("flate: Adler-32 incorrecto"));
             }
+            output.truncate(end);
             return Ok(output);
         }
-        let keep = end.min(HISTORY_SIZE);
-        if end > keep {
-            buf.copy_within(end - keep..end, 0);
-        }
-        hist_len = keep;
+        output.truncate(end);
     }
 }
 
@@ -1390,6 +1411,27 @@ mod tests {
         for chunk in [1usize, 7, 65_536] {
             assert_eq!(decode_chunks(&mixed, chunk).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn long_stream_crosses_chunks_and_uses_exact_hint_without_growth() {
+        let long = from_hex(
+            "78daedc1010d000000c2a06cef5fca1e0e28000000000000000000000000000000000000000000000000000000000000\
+             000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+             000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+             000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+             000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+             000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+             0000000000000000000000000000000000000000f8312d479d48",
+        );
+        let expected = vec![b'A'; 300_000];
+        let out = inflate(&long, Some(expected.len())).unwrap();
+        assert_eq!(out, expected);
+        assert!(out.capacity() >= expected.len());
+        assert!(out.capacity() <= expected.len() + HUFFMAN_SLACK);
+        assert_eq!(inflate(&long, None).unwrap(), expected);
+        assert_eq!(inflate(&long, Some(7)).unwrap(), expected);
+        assert_eq!(decode_chunks(&long, 65_536).unwrap(), expected);
     }
 
     #[test]
