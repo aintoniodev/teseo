@@ -1,0 +1,1201 @@
+//! Trazo analítico de un trazado, con extremos, uniones y guiones.
+
+use super::index::BoxIndex;
+use super::path::{flatten_cubic_points, flatten_tolerance, path_bbox};
+use super::{Run, Scratch, cross, dot};
+use crate::error::Error;
+use crate::geom::{Point, Rect};
+use crate::scene::{LineCap, LineJoin, Segment, StrokeStyle};
+use std::ops::Range;
+
+/// Puntos de control de una unión o extremo cuadrangular; el máximo es 4.
+#[derive(Debug, Clone, Copy)]
+struct Poly {
+    points: [Point; 4],
+    len: u8,
+}
+
+/// Primitiva convexa del trazo sólido.
+#[derive(Debug, Clone, Copy)]
+enum Primitive {
+    Poly(Poly),
+    Circle { center: Point, radius: f64 },
+}
+
+impl Poly {
+    fn new(points: &[Point]) -> Option<Self> {
+        let len = points.len();
+        if !(3..=4).contains(&len) {
+            return None;
+        }
+        let mut area = 0.0;
+        for i in 0..len {
+            let a = points[i];
+            let b = points[(i + 1) % len];
+            area += a.x * b.y - a.y * b.x;
+        }
+        if area == 0.0 || !area.is_finite() {
+            return None;
+        }
+        let mut out = [Point::default(); 4];
+        if area > 0.0 {
+            out[..len].copy_from_slice(&points[..len]);
+        } else {
+            for i in 0..len {
+                out[i] = points[len - 1 - i];
+            }
+        }
+        Some(Poly {
+            points: out,
+            len: len as u8,
+        })
+    }
+}
+
+impl Primitive {
+    fn poly(points: &[Point]) -> Option<Self> {
+        Poly::new(points).map(Primitive::Poly)
+    }
+
+    fn bbox(&self) -> Rect {
+        match *self {
+            Primitive::Poly(poly) => {
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for p in &poly.points[..poly.len as usize] {
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
+                }
+                Rect::new(min_x, min_y, max_x, max_y)
+            }
+            Primitive::Circle { center, radius } => Rect::new(
+                center.x - radius,
+                center.y - radius,
+                center.x + radius,
+                center.y + radius,
+            ),
+        }
+    }
+
+    /// Intervalo de `t` en el que la recta cae dentro de la primitiva.
+    fn clip(
+        &self,
+        ox: f64,
+        oy: f64,
+        dx: f64,
+        dy: f64,
+        t_min: f64,
+        t_max: f64,
+    ) -> Option<(f64, f64)> {
+        match *self {
+            Primitive::Poly(poly) => clip_polygon(&poly, ox, oy, dx, dy, t_min, t_max),
+            Primitive::Circle { center, radius } => {
+                let mx = ox - center.x;
+                let my = oy - center.y;
+                let a = dx * dx + dy * dy;
+                if a == 0.0 {
+                    if mx * mx + my * my <= radius * radius {
+                        return Some((t_min, t_max));
+                    }
+                    return None;
+                }
+                let b = 2.0 * (mx * dx + my * dy);
+                let c = mx * mx + my * my - radius * radius;
+                let disc = b * b - 4.0 * a * c;
+                if disc < 0.0 {
+                    return None;
+                }
+                let sqrt = disc.sqrt();
+                let (t1, t2) = if sqrt == 0.0 {
+                    let t = -b / (2.0 * a);
+                    (t, t)
+                } else {
+                    let q = -0.5 * (b + if b >= 0.0 { sqrt } else { -sqrt });
+                    let r1 = q / a;
+                    let r2 = c / q;
+                    if r1 <= r2 { (r1, r2) } else { (r2, r1) }
+                };
+                let lo = t1.max(t_min);
+                let hi = t2.min(t_max);
+                if lo <= hi { Some((lo, hi)) } else { None }
+            }
+        }
+    }
+}
+
+fn clip_polygon(
+    poly: &Poly,
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    t_min: f64,
+    t_max: f64,
+) -> Option<(f64, f64)> {
+    let mut lo = t_min;
+    let mut hi = t_max;
+    let n = poly.len as usize;
+    for i in 0..n {
+        let p = poly.points[i];
+        let q = poly.points[(i + 1) % n];
+        let ex = q.x - p.x;
+        let ey = q.y - p.y;
+        let c0 = ex * (oy - p.y) - ey * (ox - p.x);
+        let c1 = ex * dy - ey * dx;
+        if c1 > 0.0 {
+            let t = -c0 / c1;
+            if t > lo {
+                lo = t;
+            }
+        } else if c1 < 0.0 {
+            let t = -c0 / c1;
+            if t < hi {
+                hi = t;
+            }
+        } else if c0 < 0.0 {
+            return None;
+        }
+        if lo > hi {
+            return None;
+        }
+    }
+    Some((lo, hi))
+}
+
+#[derive(Debug, Clone)]
+struct RawPiece {
+    a: Point,
+    b: Point,
+    dir: Point,
+    len: f64,
+    same_curve_next: bool,
+}
+
+impl RawPiece {
+    fn new(a: Point, b: Point, same_curve_next: bool) -> Self {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy);
+        Self {
+            a,
+            b,
+            dir: Point::new(dx / len, dy / len),
+            len,
+            same_curve_next,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawSubpath {
+    start: Point,
+    pieces: Vec<RawPiece>,
+    closed: bool,
+}
+
+struct ActiveSubpath {
+    start: Point,
+    current: Point,
+    pieces: Vec<RawPiece>,
+}
+
+fn finish_active(active: &mut Option<ActiveSubpath>, out: &mut Vec<RawSubpath>) {
+    if let Some(builder) = active.take() {
+        out.push(RawSubpath {
+            start: builder.start,
+            pieces: builder.pieces,
+            closed: false,
+        });
+    }
+}
+
+fn build_subpaths(segments: &[Segment], tolerance: f64) -> Vec<RawSubpath> {
+    let mut out = Vec::new();
+    let mut active: Option<ActiveSubpath> = None;
+    let mut pending: Option<Point> = None;
+    let mut cubic_points: Vec<Point> = Vec::new();
+
+    for segment in segments {
+        match *segment {
+            Segment::Move(p) => {
+                finish_active(&mut active, &mut out);
+                pending = None;
+                active = Some(ActiveSubpath {
+                    start: p,
+                    current: p,
+                    pieces: Vec::new(),
+                });
+            }
+            Segment::Line(p) => {
+                if active.is_none() {
+                    let start = pending.take().unwrap_or(p);
+                    active = Some(ActiveSubpath {
+                        start,
+                        current: start,
+                        pieces: Vec::new(),
+                    });
+                }
+                let builder = active.as_mut().expect("subtrazado activo");
+                if p != builder.current {
+                    let piece = RawPiece::new(builder.current, p, false);
+                    builder.pieces.push(piece);
+                    builder.current = p;
+                }
+            }
+            Segment::Cubic(c1, c2, p) => {
+                if active.is_none() {
+                    let start = pending.take().unwrap_or(p);
+                    active = Some(ActiveSubpath {
+                        start,
+                        current: start,
+                        pieces: Vec::new(),
+                    });
+                }
+                let builder = active.as_mut().expect("subtrazado activo");
+                cubic_points.clear();
+                flatten_cubic_points(builder.current, c1, c2, p, tolerance, &mut cubic_points);
+                let first_piece = builder.pieces.len();
+                for q in cubic_points.drain(..) {
+                    if q != builder.current {
+                        let piece = RawPiece::new(builder.current, q, true);
+                        builder.pieces.push(piece);
+                        builder.current = q;
+                    }
+                }
+                if let Some(last) = builder.pieces[first_piece..].last_mut() {
+                    last.same_curve_next = false;
+                }
+            }
+            Segment::Close => {
+                if let Some(mut builder) = active.take() {
+                    if builder.current != builder.start {
+                        let piece = RawPiece::new(builder.current, builder.start, false);
+                        builder.pieces.push(piece);
+                        builder.current = builder.start;
+                    }
+                    let start = builder.start;
+                    out.push(RawSubpath {
+                        start,
+                        pieces: builder.pieces,
+                        closed: true,
+                    });
+                    pending = Some(start);
+                }
+            }
+        }
+    }
+    finish_active(&mut active, &mut out);
+    out
+}
+
+fn add_segment_rect(primitives: &mut Vec<Primitive>, a: Point, b: Point, dir: Point, r: f64) {
+    let nx = -dir.y * r;
+    let ny = dir.x * r;
+    let p0 = Point::new(a.x + nx, a.y + ny);
+    let p1 = Point::new(b.x + nx, b.y + ny);
+    let p2 = Point::new(b.x - nx, b.y - ny);
+    let p3 = Point::new(a.x - nx, a.y - ny);
+    if let Some(prim) = Primitive::poly(&[p0, p1, p2, p3]) {
+        primitives.push(prim);
+    }
+}
+
+fn add_cap(primitives: &mut Vec<Primitive>, vertex: Point, dir_out: Point, r: f64, cap: LineCap) {
+    match cap {
+        LineCap::Butt => {}
+        LineCap::Round => primitives.push(Primitive::Circle {
+            center: vertex,
+            radius: r,
+        }),
+        LineCap::Square => {
+            let nx = -dir_out.y * r;
+            let ny = dir_out.x * r;
+            let tip_x = vertex.x + dir_out.x * r;
+            let tip_y = vertex.y + dir_out.y * r;
+            let pts = [
+                Point::new(vertex.x + nx, vertex.y + ny),
+                Point::new(tip_x + nx, tip_y + ny),
+                Point::new(tip_x - nx, tip_y - ny),
+                Point::new(vertex.x - nx, vertex.y - ny),
+            ];
+            if let Some(prim) = Primitive::poly(&pts) {
+                primitives.push(prim);
+            }
+        }
+    }
+}
+
+fn zero_dot(point: Point, r: f64, cap: LineCap) -> Option<Primitive> {
+    match cap {
+        LineCap::Butt => None,
+        LineCap::Round => Some(Primitive::Circle {
+            center: point,
+            radius: r,
+        }),
+        LineCap::Square => {
+            let pts = [
+                Point::new(point.x - r, point.y - r),
+                Point::new(point.x + r, point.y - r),
+                Point::new(point.x + r, point.y + r),
+                Point::new(point.x - r, point.y + r),
+            ];
+            Primitive::poly(&pts)
+        }
+    }
+}
+
+fn add_join(
+    primitives: &mut Vec<Primitive>,
+    vertex: Point,
+    d1: Point,
+    d2: Point,
+    r: f64,
+    join: LineJoin,
+    miter_limit: f64,
+) {
+    let turn = cross(d1, d2);
+    let cos_turn = dot(d1, d2);
+    if turn == 0.0 {
+        if cos_turn > 0.0 {
+            return;
+        }
+        // Giro de 180 grados: el redondo añade el disco; el bisel y el inglete
+        // no tienen zona exterior que rellenar.
+        if join == LineJoin::Round {
+            primitives.push(Primitive::Circle {
+                center: vertex,
+                radius: r,
+            });
+        }
+        return;
+    }
+    let n1 = Point::new(-d1.y, d1.x);
+    let n2 = Point::new(-d2.y, d2.x);
+    let side = if turn > 0.0 { -1.0 } else { 1.0 };
+    let outer1 = Point::new(vertex.x + n1.x * r * side, vertex.y + n1.y * r * side);
+    let outer2 = Point::new(vertex.x + n2.x * r * side, vertex.y + n2.y * r * side);
+    match join {
+        LineJoin::Round => primitives.push(Primitive::Circle {
+            center: vertex,
+            radius: r,
+        }),
+        LineJoin::Bevel => {
+            if let Some(prim) = Primitive::poly(&[vertex, outer1, outer2]) {
+                primitives.push(prim);
+            }
+        }
+        LineJoin::Miter => {
+            let cos_half = ((1.0 + cos_turn) * 0.5).max(0.0).sqrt();
+            let ratio = if cos_half > 0.0 {
+                1.0 / cos_half
+            } else {
+                f64::INFINITY
+            };
+            let denom = 1.0 + cos_turn;
+            let can_miter =
+                cos_half > 0.0 && ratio <= miter_limit && denom > 0.0 && denom.is_finite();
+            if can_miter {
+                let sx = (outer1.x - vertex.x) + (outer2.x - vertex.x);
+                let sy = (outer1.y - vertex.y) + (outer2.y - vertex.y);
+                let tip = Point::new(vertex.x + sx / denom, vertex.y + sy / denom);
+                if tip.x.is_finite()
+                    && tip.y.is_finite()
+                    && let Some(prim) = Primitive::poly(&[vertex, outer1, tip, outer2])
+                {
+                    primitives.push(prim);
+                    return;
+                }
+            }
+            if let Some(prim) = Primitive::poly(&[vertex, outer1, outer2]) {
+                primitives.push(prim);
+            }
+        }
+    }
+}
+
+fn build_solid(
+    subpaths: &[RawSubpath],
+    r: f64,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f64,
+) -> (Vec<Primitive>, BoxIndex) {
+    let mut primitives: Vec<Primitive> = Vec::new();
+    for subpath in subpaths {
+        if subpath.pieces.is_empty() {
+            if let Some(prim) = zero_dot(subpath.start, r, cap) {
+                primitives.push(prim);
+            }
+            continue;
+        }
+        let pieces = &subpath.pieces;
+        for piece in pieces {
+            add_segment_rect(&mut primitives, piece.a, piece.b, piece.dir, r);
+        }
+        for i in 1..pieces.len() {
+            let prev = &pieces[i - 1];
+            let cur = &pieces[i];
+            let kind = if prev.same_curve_next {
+                LineJoin::Round
+            } else {
+                join
+            };
+            add_join(
+                &mut primitives,
+                cur.a,
+                prev.dir,
+                cur.dir,
+                r,
+                kind,
+                miter_limit,
+            );
+        }
+        if subpath.closed {
+            let last = pieces.last().expect("subtrazado con tramos");
+            let first = &pieces[0];
+            add_join(
+                &mut primitives,
+                first.a,
+                last.dir,
+                first.dir,
+                r,
+                join,
+                miter_limit,
+            );
+        } else {
+            let first = &pieces[0];
+            add_cap(
+                &mut primitives,
+                first.a,
+                Point::new(-first.dir.x, -first.dir.y),
+                r,
+                cap,
+            );
+            let last = pieces.last().expect("subtrazado con tramos");
+            add_cap(&mut primitives, last.b, last.dir, r, cap);
+        }
+    }
+    let boxes: Vec<Rect> = primitives.iter().map(Primitive::bbox).collect();
+    let index = BoxIndex::new(&boxes);
+    (primitives, index)
+}
+
+/// Reduce `x` módulo `period` al intervalo `[0, period)`.
+#[inline]
+fn reduce_mod(x: f64, period: f64) -> f64 {
+    let mut r = x % period;
+    if r < 0.0 {
+        r += period;
+    }
+    if r >= period {
+        r = 0.0;
+    }
+    if r == 0.0 { 0.0 } else { r }
+}
+
+#[inline]
+fn add_mod(a: f64, b: f64, period: f64) -> f64 {
+    let mut s = a + b;
+    if s >= period {
+        s -= period;
+    }
+    if s >= period {
+        s = 0.0;
+    }
+    if s == 0.0 { 0.0 } else { s }
+}
+
+/// Patrón de guiones normalizado a un periodo con intervalos de encendido.
+#[derive(Debug, Clone)]
+struct DashPattern {
+    period: f64,
+    offset: f64,
+    on: Vec<(f64, f64)>,
+    starts: Vec<f64>,
+    ends: Vec<f64>,
+}
+
+enum PatternBuild {
+    Solid,
+    Dashed(DashPattern),
+}
+
+fn build_pattern(style: &StrokeStyle) -> Result<PatternBuild, Error> {
+    let width = style.width;
+    if width == 0.0 {
+        return Err(Error::Unsupported("trazo de ancho cero".into()));
+    }
+    if !width.is_finite() || width <= 0.0 {
+        return Err(Error::Invalid("ancho de trazo no válido".into()));
+    }
+    let raw = &style.dash;
+    if raw.is_empty() {
+        return Ok(PatternBuild::Solid);
+    }
+    if raw.iter().any(|&v| v < 0.0 || !v.is_finite()) {
+        return Err(Error::Invalid(
+            "el patrón de guiones tiene un valor negativo o no finito".into(),
+        ));
+    }
+    if raw.iter().all(|&v| v == 0.0) {
+        return Err(Error::Invalid(
+            "todos los elementos del patrón de guiones son cero".into(),
+        ));
+    }
+    if !style.dash_phase.is_finite() {
+        return Err(Error::Invalid("fase de guiones no válida".into()));
+    }
+    let mut values = raw.clone();
+    if values.len() % 2 == 1 {
+        values.extend_from_slice(raw);
+    }
+    let period: f64 = values.iter().sum();
+    if !period.is_finite() || period <= 0.0 {
+        return Err(Error::Invalid("periodo de guiones no válido".into()));
+    }
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    let mut cursor = 0.0;
+    let mut on_start: Option<f64> = None;
+    let mut first_gap: Option<f64> = None;
+    for pair in values.as_chunks::<2>().0 {
+        let on = pair[0];
+        let off = pair[1];
+        if on > 0.0 {
+            if on_start.is_none() {
+                on_start = Some(cursor);
+            }
+            cursor += on;
+        }
+        if off > 0.0 {
+            if let Some(a) = on_start.take() {
+                intervals.push((a, cursor));
+            }
+            if first_gap.is_none() {
+                first_gap = Some(cursor);
+            }
+            cursor += off;
+        }
+    }
+    if let Some(a) = on_start {
+        intervals.push((a, cursor));
+    }
+    let Some(gap_start) = first_gap else {
+        return Ok(PatternBuild::Solid);
+    };
+    // Desplazamos el origen del patrón al centro de un hueco para que ningún
+    // intervalo de encendido cruce el corte del periodo.
+    let gap_len = values
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .find_map(|pair| if pair[1] > 0.0 { Some(pair[1]) } else { None })
+        .unwrap_or(0.0);
+    let center = gap_start + gap_len * 0.5;
+    let mut rotated: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+    for &(a, b) in &intervals {
+        let len = b - a;
+        let start = reduce_mod(a - center, period);
+        let mut end = start + len;
+        if end > period {
+            end = period;
+        }
+        if end > start {
+            rotated.push((start, end));
+        }
+    }
+    rotated.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(rotated.len());
+    for (a, b) in rotated {
+        if let Some(last) = merged.last_mut()
+            && a <= last.1
+        {
+            if b > last.1 {
+                last.1 = b;
+            }
+        } else {
+            merged.push((a, b));
+        }
+    }
+    let mut starts = Vec::with_capacity(merged.len());
+    let mut ends = Vec::with_capacity(merged.len());
+    for &(a, b) in &merged {
+        starts.push(a);
+        ends.push(if b >= period { 0.0 } else { b });
+    }
+    starts.sort_by(|x, y| x.total_cmp(y));
+    ends.sort_by(|x, y| x.total_cmp(y));
+    let offset = reduce_mod(reduce_mod(style.dash_phase, period) - center, period);
+    Ok(PatternBuild::Dashed(DashPattern {
+        period,
+        offset,
+        on: merged,
+        starts,
+        ends,
+    }))
+}
+
+impl DashPattern {
+    #[inline]
+    fn local_at(&self, base_mod: f64, u: f64) -> f64 {
+        add_mod(base_mod, reduce_mod(u, self.period), self.period)
+    }
+
+    #[inline]
+    fn base_at_arc(&self, arc: f64) -> f64 {
+        add_mod(
+            reduce_mod(reduce_mod(arc, self.period), self.period),
+            self.offset,
+            self.period,
+        )
+    }
+
+    #[inline]
+    fn on_local(&self, local: f64) -> bool {
+        let idx = self.on.partition_point(|iv| iv.0 <= local);
+        if idx == 0 {
+            return false;
+        }
+        let (a, b) = self.on[idx - 1];
+        local >= a && local < b
+    }
+
+    #[inline]
+    fn on_segment(&self, base_mod: f64, u: f64) -> bool {
+        self.on_local(self.local_at(base_mod, u))
+    }
+
+    #[inline]
+    fn on_arc(&self, arc: f64) -> bool {
+        let local = add_mod(reduce_mod(arc, self.period), self.offset, self.period);
+        self.on_local(local)
+    }
+
+    /// Estado justo antes de `local`: verdadero si `local` es (a, b].
+    fn state_left_local(&self, local: f64) -> bool {
+        if local == 0.0
+            && let Some(&(_, b)) = self.on.last()
+            && b >= self.period
+        {
+            return true;
+        }
+        let idx = self.on.partition_point(|iv| iv.0 <= local);
+        if idx == 0 {
+            return false;
+        }
+        let (a, b) = self.on[idx - 1];
+        local > a && local <= b
+    }
+
+    fn state_left_arc(&self, arc: f64) -> bool {
+        let local = add_mod(reduce_mod(arc, self.period), self.offset, self.period);
+        self.state_left_local(local)
+    }
+
+    #[inline]
+    fn next_event(&self, events: &[f64], base_mod: f64, x: f64) -> f64 {
+        if events.is_empty() {
+            return f64::INFINITY;
+        }
+        let local = self.local_at(base_mod, x);
+        let idx = events.partition_point(|&v| v < local);
+        if idx < events.len() {
+            x + (events[idx] - local)
+        } else {
+            x + (self.period - local + events[0])
+        }
+    }
+
+    #[inline]
+    fn prev_event(&self, events: &[f64], base_mod: f64, x: f64) -> f64 {
+        if events.is_empty() {
+            return f64::NEG_INFINITY;
+        }
+        let local = self.local_at(base_mod, x);
+        let idx = events.partition_point(|&v| v <= local);
+        if idx > 0 {
+            x - (local - events[idx - 1])
+        } else {
+            x - (local + self.period - events[events.len() - 1])
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DashSegment {
+    a: Point,
+    dir: Point,
+    len: f64,
+    base_mod: f64,
+    open_start_on: bool,
+    open_end_on: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActivePrimitive {
+    prim: Primitive,
+    active: bool,
+}
+
+#[derive(Debug, Clone)]
+enum Geometry {
+    Solid {
+        primitives: Vec<Primitive>,
+        index: BoxIndex,
+    },
+    Dashed {
+        pattern: DashPattern,
+        segments: Vec<DashSegment>,
+        joins: Vec<ActivePrimitive>,
+        dots: Vec<ActivePrimitive>,
+        index: BoxIndex,
+    },
+}
+
+/// Trazo de un trazado, en el espacio del objeto (el grosor también está en ese espacio).
+#[derive(Debug, Clone)]
+pub struct StrokeShape {
+    geometry: Geometry,
+    half_width: f64,
+    cap: LineCap,
+}
+
+impl StrokeShape {
+    /// Construye la forma del trazo.
+    ///
+    /// Las cúbicas se aplanan en el espacio del trazado con el mismo límite de
+    /// error que el relleno: `2e-5` veces la diagonal de la caja del trazado.
+    pub fn new(
+        segments: impl Iterator<Item = Segment>,
+        style: &StrokeStyle,
+    ) -> Result<Self, Error> {
+        let pattern_build = build_pattern(style)?;
+        let segments: Vec<Segment> = segments.collect();
+        let bbox = path_bbox(&segments);
+        let tolerance = flatten_tolerance(bbox);
+        let subpaths = build_subpaths(&segments, tolerance);
+        let r = style.width * 0.5;
+        let geometry = match pattern_build {
+            PatternBuild::Solid => {
+                let (primitives, index) =
+                    build_solid(&subpaths, r, style.cap, style.join, style.miter_limit);
+                Geometry::Solid { primitives, index }
+            }
+            PatternBuild::Dashed(pattern) => build_dashed(
+                &subpaths,
+                r,
+                style.cap,
+                style.join,
+                style.miter_limit,
+                pattern,
+            ),
+        };
+        Ok(Self {
+            geometry,
+            half_width: r,
+            cap: style.cap,
+        })
+    }
+
+    /// Escribe en `out` (vaciándolo antes) los tramos de índices de muestra que están dentro:
+    /// ordenados, disjuntos y no vacíos.
+    pub fn cover(&self, run: &Run<'_>, scratch: &mut Scratch, out: &mut Vec<Range<usize>>) {
+        out.clear();
+        let n = run.t.len();
+        if n == 0 {
+            return;
+        }
+        match &self.geometry {
+            Geometry::Solid { primitives, index } => {
+                solid_cover(primitives, index, run, scratch, out);
+            }
+            Geometry::Dashed {
+                pattern,
+                segments,
+                joins,
+                dots,
+                index,
+            } => {
+                dashed_cover(
+                    pattern,
+                    segments,
+                    joins,
+                    dots,
+                    index,
+                    self.half_width,
+                    self.cap,
+                    run,
+                    scratch,
+                    out,
+                );
+            }
+        }
+    }
+}
+
+fn solid_cover(
+    primitives: &[Primitive],
+    index: &BoxIndex,
+    run: &Run<'_>,
+    scratch: &mut Scratch,
+    out: &mut Vec<Range<usize>>,
+) {
+    let t = run.t;
+    let n = t.len();
+    let t_first = t[0];
+    let t_last = t[n - 1];
+    let ox = run.origin.x;
+    let oy = run.origin.y;
+    let dx = run.dir.x;
+    let dy = run.dir.y;
+    scratch.intervals.clear();
+    {
+        let intervals = &mut scratch.intervals;
+        index.query(run.origin, run.dir, t_first, t_last, |index| {
+            if let Some(interval) = primitives[index].clip(ox, oy, dx, dy, t_first, t_last) {
+                intervals.push(interval);
+            }
+        });
+    }
+    let intervals = &mut scratch.intervals;
+    intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut write = 0usize;
+    for read in 0..intervals.len() {
+        let (a, b) = intervals[read];
+        if write > 0 && a <= intervals[write - 1].1 {
+            if b > intervals[write - 1].1 {
+                intervals[write - 1].1 = b;
+            }
+        } else {
+            intervals[write] = (a, b);
+            write += 1;
+        }
+    }
+    intervals.truncate(write);
+    for &(a, b) in intervals.iter() {
+        let start = t.partition_point(|&x| x < a);
+        let end = t.partition_point(|&x| x <= b);
+        if end > start {
+            push_range(out, start..end);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dashed_cover(
+    pattern: &DashPattern,
+    segments: &[DashSegment],
+    joins: &[ActivePrimitive],
+    dots: &[ActivePrimitive],
+    index: &BoxIndex,
+    r: f64,
+    cap: LineCap,
+    run: &Run<'_>,
+    scratch: &mut Scratch,
+    out: &mut Vec<Range<usize>>,
+) {
+    if pattern.on.is_empty() {
+        return;
+    }
+    let t = run.t;
+    let n = t.len();
+    let t_first = t[0];
+    let t_last = t[n - 1];
+    let ox = run.origin.x;
+    let oy = run.origin.y;
+    let dx = run.dir.x;
+    let dy = run.dir.y;
+    let ext = if cap == LineCap::Butt { 0.0 } else { r };
+    scratch.candidates.clear();
+    {
+        let candidates = &mut scratch.candidates;
+        index.query(Point::new(ox, oy), run.dir, t_first, t_last, |i| {
+            candidates.push(i as u32);
+        });
+    }
+    scratch.covered.clear();
+    scratch.covered.resize(n, 0);
+    let segment_count = segments.len();
+    let join_count = joins.len();
+    for &candidate in &scratch.candidates {
+        let ci = candidate as usize;
+        if ci < segment_count {
+            let seg = &segments[ci];
+            if let Some((a, b)) =
+                clip_segment_extended(seg, r, ext, ox, oy, dx, dy, t_first, t_last)
+            {
+                let start = t.partition_point(|&x| x < a);
+                let end = t.partition_point(|&x| x <= b);
+                for sample in start..end {
+                    if scratch.covered[sample] == 0 {
+                        let p = Point::new(ox + dx * t[sample], oy + dy * t[sample]);
+                        if dash_segment_covers(seg, pattern, cap, r, p) {
+                            scratch.covered[sample] = 1;
+                        }
+                    }
+                }
+            }
+        } else if ci < segment_count + join_count {
+            let join = &joins[ci - segment_count];
+            if join.active
+                && let Some((a, b)) = join.prim.clip(ox, oy, dx, dy, t_first, t_last)
+            {
+                mark_samples(&mut scratch.covered, t, a, b);
+            }
+        } else {
+            let dot = &dots[ci - segment_count - join_count];
+            if dot.active
+                && let Some((a, b)) = dot.prim.clip(ox, oy, dx, dy, t_first, t_last)
+            {
+                mark_samples(&mut scratch.covered, t, a, b);
+            }
+        }
+    }
+    let covered = &scratch.covered;
+    let mut start = 0usize;
+    while start < n {
+        if covered[start] == 0 {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < n && covered[end] != 0 {
+            end += 1;
+        }
+        push_range(out, start..end);
+        start = end;
+    }
+}
+
+#[inline]
+fn mark_samples(covered: &mut [u8], t: &[f64], a: f64, b: f64) {
+    let start = t.partition_point(|&x| x < a);
+    let end = t.partition_point(|&x| x <= b);
+    for slot in &mut covered[start..end] {
+        *slot = 1;
+    }
+}
+
+#[inline]
+fn push_range(out: &mut Vec<Range<usize>>, range: Range<usize>) {
+    if let Some(last) = out.last_mut()
+        && last.end >= range.start
+    {
+        if range.end > last.end {
+            last.end = range.end;
+        }
+    } else {
+        out.push(range);
+    }
+}
+
+fn segment_bbox(seg: &DashSegment, r: f64, ext: f64) -> Rect {
+    let nx = -seg.dir.y * r;
+    let ny = seg.dir.x * r;
+    let back_x = seg.a.x - seg.dir.x * ext;
+    let back_y = seg.a.y - seg.dir.y * ext;
+    let front_x = seg.a.x + seg.dir.x * (seg.len + ext);
+    let front_y = seg.a.y + seg.dir.y * (seg.len + ext);
+    Rect::new(
+        back_x.min(front_x) - nx.abs(),
+        back_y.min(front_y) - ny.abs(),
+        back_x.max(front_x) + nx.abs(),
+        back_y.max(front_y) + ny.abs(),
+    )
+}
+
+fn segment_polygon(seg: &DashSegment, r: f64, ext: f64) -> Poly {
+    let nx = -seg.dir.y * r;
+    let ny = seg.dir.x * r;
+    let back_x = seg.a.x - seg.dir.x * ext;
+    let back_y = seg.a.y - seg.dir.y * ext;
+    let front_x = seg.a.x + seg.dir.x * (seg.len + ext);
+    let front_y = seg.a.y + seg.dir.y * (seg.len + ext);
+    let pts = [
+        Point::new(back_x + nx, back_y + ny),
+        Point::new(back_x - nx, back_y - ny),
+        Point::new(front_x - nx, front_y - ny),
+        Point::new(front_x + nx, front_y + ny),
+    ];
+    Poly::new(&pts).expect("rectángulo no degenerado")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clip_segment_extended(
+    seg: &DashSegment,
+    r: f64,
+    ext: f64,
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    t_min: f64,
+    t_max: f64,
+) -> Option<(f64, f64)> {
+    let poly = segment_polygon(seg, r, ext);
+    clip_polygon(&poly, ox, oy, dx, dy, t_min, t_max)
+}
+
+/// Indica si una muestra cae dentro de la parte con guion de un tramo recto.
+#[inline]
+fn dash_segment_covers(
+    seg: &DashSegment,
+    pattern: &DashPattern,
+    cap: LineCap,
+    r: f64,
+    p: Point,
+) -> bool {
+    let rel_x = p.x - seg.a.x;
+    let rel_y = p.y - seg.a.y;
+    let u = rel_x * seg.dir.x + rel_y * seg.dir.y;
+    let v = seg.dir.x * rel_y - seg.dir.y * rel_x;
+    if v.abs() > r {
+        return false;
+    }
+    if u >= 0.0 && u <= seg.len && pattern.on_segment(seg.base_mod, u) {
+        return true;
+    }
+    if cap == LineCap::Butt {
+        return false;
+    }
+    let allowed = match cap {
+        LineCap::Round => {
+            let rem = r * r - v * v;
+            if rem < 0.0 {
+                return false;
+            }
+            rem.sqrt()
+        }
+        LineCap::Square => r,
+        LineCap::Butt => 0.0,
+    };
+    let start_threshold = if u > 0.0 { u } else { 0.0 };
+    let next_start = pattern.next_event(&pattern.starts, seg.base_mod, start_threshold);
+    if next_start <= seg.len && next_start - u <= allowed {
+        return true;
+    }
+    if seg.open_start_on && u <= 0.0 && -u <= allowed {
+        return true;
+    }
+    let end_threshold = if u < seg.len { u } else { seg.len };
+    let prev_end = pattern.prev_event(&pattern.ends, seg.base_mod, end_threshold);
+    if prev_end >= 0.0 && u - prev_end <= allowed {
+        return true;
+    }
+    if seg.open_end_on && u >= seg.len && u - seg.len <= allowed {
+        return true;
+    }
+    false
+}
+
+fn build_dashed(
+    subpaths: &[RawSubpath],
+    r: f64,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f64,
+    pattern: DashPattern,
+) -> Geometry {
+    let ext = if cap == LineCap::Butt { 0.0 } else { r };
+    let mut segments: Vec<DashSegment> = Vec::new();
+    let mut joins: Vec<ActivePrimitive> = Vec::new();
+    let mut dots: Vec<ActivePrimitive> = Vec::new();
+    let mut join_buffer: Vec<Primitive> = Vec::new();
+
+    for subpath in subpaths {
+        if subpath.pieces.is_empty() {
+            if let Some(prim) = zero_dot(subpath.start, r, cap) {
+                let active = pattern.on_arc(0.0);
+                dots.push(ActivePrimitive { prim, active });
+            }
+            continue;
+        }
+        let pieces = &subpath.pieces;
+        let total_len: f64 = pieces.iter().map(|piece| piece.len).sum();
+        let mut arc = 0.0;
+        for (index, piece) in pieces.iter().enumerate() {
+            let open_start_on = !subpath.closed && index == 0 && pattern.on_arc(0.0);
+            let open_end_on =
+                !subpath.closed && index + 1 == pieces.len() && pattern.state_left_arc(total_len);
+            let base_mod = pattern.base_at_arc(arc);
+            let seg = DashSegment {
+                a: piece.a,
+                dir: piece.dir,
+                len: piece.len,
+                base_mod,
+                open_start_on,
+                open_end_on,
+            };
+            segments.push(seg);
+            arc += piece.len;
+        }
+        let mut outgoing_arc = 0.0;
+        for i in 0..pieces.len() {
+            if i > 0 {
+                let prev = &pieces[i - 1];
+                let cur = &pieces[i];
+                let kind = if prev.same_curve_next {
+                    LineJoin::Round
+                } else {
+                    join
+                };
+                join_buffer.clear();
+                add_join(
+                    &mut join_buffer,
+                    cur.a,
+                    prev.dir,
+                    cur.dir,
+                    r,
+                    kind,
+                    miter_limit,
+                );
+                // La unión solo se pinta si el guion está activo a ambos lados
+                // del vértice; si empieza o acaba justo ahí, son extremos de guion.
+                let active = pattern.state_left_arc(outgoing_arc) && pattern.on_arc(outgoing_arc);
+                for prim in join_buffer.drain(..) {
+                    joins.push(ActivePrimitive { prim, active });
+                }
+            }
+            outgoing_arc += pieces[i].len;
+        }
+        if subpath.closed {
+            let last = pieces.last().expect("subtrazado con tramos");
+            let first = &pieces[0];
+            join_buffer.clear();
+            add_join(
+                &mut join_buffer,
+                first.a,
+                last.dir,
+                first.dir,
+                r,
+                join,
+                miter_limit,
+            );
+            let active = pattern.state_left_arc(total_len) && pattern.on_arc(0.0);
+            for prim in join_buffer.drain(..) {
+                joins.push(ActivePrimitive { prim, active });
+            }
+        }
+    }
+    let mut boxes: Vec<Rect> = Vec::with_capacity(segments.len() + joins.len() + dots.len());
+    for seg in &segments {
+        boxes.push(segment_bbox(seg, r, ext));
+    }
+    for join in &joins {
+        boxes.push(join.prim.bbox());
+    }
+    for dot in &dots {
+        boxes.push(dot.prim.bbox());
+    }
+    let index = BoxIndex::new(&boxes);
+    Geometry::Dashed {
+        pattern,
+        segments,
+        joins,
+        dots,
+        index,
+    }
+}

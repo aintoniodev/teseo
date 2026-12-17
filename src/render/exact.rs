@@ -2,6 +2,8 @@
 //!
 //! Solo firmas. La implementación llegará en otra tarea.
 
+pub mod geometry;
+
 use crate::error::Error;
 use crate::image::Image;
 use crate::render::Options;
