@@ -1,10 +1,12 @@
 //! Unión de los trozos ya validados en la escena final.
 //!
 //! Los identificadores de los trozos especulativos se recalculan en paralelo
-//! dentro de cada escena local. Después las tablas se concatenan de una en
-//! una reutilizando el primer vector local como acumulador, de modo que cada
-//! escena local se libera en cuanto se copia y no hay dos copias completas de
-//! las tablas grandes vivas a la vez.
+//! dentro de cada escena local. Los rehechos ya traen sus identificadores
+//! globales, pero sus tablas también son locales y se concatenan igual que las
+//! de los especulativos. Cada tabla se une de una en una reutilizando el primer
+//! vector local como acumulador, de modo que cada escena local se libera en
+//! cuanto se copia y no hay dos copias completas de las tablas grandes vivas a
+//! la vez.
 
 use crate::content::parallel::{ChunkKind, OutputChunk, TableBases, TableCounts};
 use crate::geom::Matrix;
@@ -125,20 +127,20 @@ fn take_chunk<T>(
     store: &[Mutex<Option<OutputChunk>>],
     i: usize,
     f: impl FnOnce(&mut OutputChunk) -> T,
-) -> (ChunkKind, TableBases, T) {
+) -> T {
     let mut guard = store[i].lock().unwrap();
     let chunk = guard.as_mut().expect("trozo ya retirado");
-    (chunk.kind, chunk.bases, f(chunk))
+    f(chunk)
 }
 
 fn build_ops(store: &[Mutex<Option<OutputChunk>>], len: usize, total_ops: usize) -> Vec<Op> {
     if len == 0 {
         return Vec::new();
     }
-    let (_, _, mut out) = take_chunk(store, 0, |chunk| std::mem::take(&mut chunk.ops));
+    let mut out = take_chunk(store, 0, |chunk| std::mem::take(&mut chunk.ops));
     out.reserve(total_ops.saturating_sub(out.len()));
     for i in 1..len {
-        let (_, _, ops) = take_chunk(store, i, |chunk| std::mem::take(&mut chunk.ops));
+        let ops = take_chunk(store, i, |chunk| std::mem::take(&mut chunk.ops));
         out.extend(ops);
     }
     out
@@ -154,7 +156,7 @@ fn build_paths(
     if len == 0 {
         return PathStore::new();
     }
-    let (_, _, (mut out, first_override)) = take_chunk(store, 0, |chunk| {
+    let (mut out, first_override) = take_chunk(store, 0, |chunk| {
         let paths = std::mem::take(&mut chunk.scene.paths);
         let ov = chunk.path_override.take();
         (paths, ov)
@@ -174,16 +176,36 @@ fn build_paths(
     out.spans
         .reserve(counts.path.saturating_sub(out.spans.len()));
     for i in 1..len {
-        let (kind, bases, (paths, override_data)) = take_chunk(store, i, |chunk| {
+        let (paths, override_data) = take_chunk(store, i, |chunk| {
             let paths = std::mem::take(&mut chunk.scene.paths);
             let ov = chunk.path_override.take();
             (paths, ov)
         });
-        let _ = kind;
-        let _ = bases;
-        append_paths_redo_or_spec(&mut out, paths, override_data, kind, bases);
+        append_local_paths(&mut out, paths, override_data);
     }
     out
+}
+
+fn append_local_paths(
+    out: &mut PathStore,
+    paths: PathStore,
+    override_data: Option<(crate::scene::PathId, crate::scene::PathData)>,
+) {
+    let Some(override_data) = override_data else {
+        let vbase = out.verbs.len();
+        let pbase = out.points.len();
+        out.verbs.extend_from_slice(&paths.verbs);
+        out.points.extend_from_slice(&paths.points);
+        out.spans.reserve(paths.spans.len());
+        for span in &paths.spans {
+            out.spans.push(PathSpan {
+                verbs: vbase + span.verbs.start..vbase + span.verbs.end,
+                points: pbase + span.points.start..pbase + span.points.end,
+            });
+        }
+        return;
+    };
+    append_paths(out, paths, Some(override_data));
 }
 
 fn append_paths(
@@ -214,43 +236,6 @@ fn append_paths(
     }
 }
 
-fn append_paths_redo_or_spec(
-    out: &mut PathStore,
-    paths: PathStore,
-    override_data: Option<(crate::scene::PathId, crate::scene::PathData)>,
-    kind: ChunkKind,
-    bases: TableBases,
-) {
-    if kind.is_spec() {
-        if override_data.is_none() {
-            let vbase = out.verbs.len();
-            let pbase = out.points.len();
-            out.verbs.extend_from_slice(&paths.verbs);
-            out.points.extend_from_slice(&paths.points);
-            out.spans.reserve(paths.spans.len());
-            for span in &paths.spans {
-                out.spans.push(PathSpan {
-                    verbs: vbase + span.verbs.start..vbase + span.verbs.end,
-                    points: pbase + span.points.start..pbase + span.points.end,
-                });
-            }
-        } else {
-            append_paths(out, paths, override_data);
-        }
-    } else {
-        let vbase = out.verbs.len();
-        let pbase = out.points.len();
-        out.verbs.extend_from_slice(&paths.verbs);
-        out.points.extend_from_slice(&paths.points);
-        for span in paths.spans.iter().skip(bases.path) {
-            out.spans.push(PathSpan {
-                verbs: vbase + span.verbs.start..vbase + span.verbs.end,
-                points: pbase + span.points.start..pbase + span.points.end,
-            });
-        }
-    }
-}
-
 fn build_glyphs(
     store: &[Mutex<Option<OutputChunk>>],
     len: usize,
@@ -259,30 +244,21 @@ fn build_glyphs(
     if len == 0 {
         return (Vec::new(), Vec::new());
     }
-    let (first_kind, first_bases, (mut runs, mut glyphs)) = take_chunk(store, 0, |chunk| {
+    let (mut runs, mut glyphs) = take_chunk(store, 0, |chunk| {
         let r = std::mem::take(&mut chunk.scene.runs);
         let g = std::mem::take(&mut chunk.scene.glyphs);
         (r, g)
     });
-    if !first_kind.is_spec() {
-        // Un primer trozo rehecho ya trae sus prefijos; el primero es vacío.
-        let _ = first_bases;
-    }
     runs.reserve(counts.run.saturating_sub(runs.len()));
     glyphs.reserve(counts.glyph.saturating_sub(glyphs.len()));
     for i in 1..len {
-        let (kind, bases, (chunk_runs, chunk_glyphs)) = take_chunk(store, i, |chunk| {
+        let (chunk_runs, chunk_glyphs) = take_chunk(store, i, |chunk| {
             let r = std::mem::take(&mut chunk.scene.runs);
             let g = std::mem::take(&mut chunk.scene.glyphs);
             (r, g)
         });
-        if kind.is_spec() {
-            runs.extend(chunk_runs);
-            glyphs.extend(chunk_glyphs);
-        } else {
-            runs.extend(chunk_runs.into_iter().skip(bases.run));
-            glyphs.extend(chunk_glyphs.into_iter().skip(bases.glyph));
-        }
+        runs.extend(chunk_runs);
+        glyphs.extend(chunk_glyphs);
     }
     (runs, glyphs)
 }
@@ -295,23 +271,11 @@ fn build_paints(
     if len == 0 {
         return Vec::new();
     }
-    let (first_kind, first_bases, mut out) =
-        take_chunk(store, 0, |chunk| std::mem::take(&mut chunk.scene.paints));
-    if !first_kind.is_spec() {
-        let skip = first_bases.paint;
-        if skip > 0 {
-            out = out.into_iter().skip(skip).collect();
-        }
-    }
+    let mut out = take_chunk(store, 0, |chunk| std::mem::take(&mut chunk.scene.paints));
     out.reserve(counts.paint.saturating_sub(out.len()));
     for i in 1..len {
-        let (kind, bases, paints) =
-            take_chunk(store, i, |chunk| std::mem::take(&mut chunk.scene.paints));
-        if kind.is_spec() {
-            out.extend(paints);
-        } else {
-            out.extend(paints.into_iter().skip(bases.paint));
-        }
+        let paints = take_chunk(store, i, |chunk| std::mem::take(&mut chunk.scene.paints));
+        out.extend(paints);
     }
     out
 }
@@ -336,24 +300,17 @@ fn build_small_tables(
     };
     out.matrices.push(Matrix::identity());
     for i in 0..len {
-        let (kind, bases, (states, clips, strokes, matrices)) = take_chunk(store, i, |chunk| {
+        let (states, clips, strokes, matrices) = take_chunk(store, i, |chunk| {
             let s = std::mem::take(&mut chunk.scene.states);
             let c = std::mem::take(&mut chunk.scene.clips);
             let st = std::mem::take(&mut chunk.scene.strokes);
             let m = std::mem::take(&mut chunk.scene.matrices);
             (s, c, st, m)
         });
-        if kind.is_spec() {
-            out.states.extend(states);
-            out.clips.extend(clips);
-            out.strokes.extend(strokes);
-            out.matrices.extend(matrices.into_iter().skip(1));
-        } else {
-            out.states.extend(states.into_iter().skip(bases.state));
-            out.clips.extend(clips.into_iter().skip(bases.clip));
-            out.strokes.extend(strokes.into_iter().skip(bases.stroke));
-            out.matrices.extend(matrices.into_iter().skip(bases.matrix));
-        }
+        out.states.extend(states);
+        out.clips.extend(clips);
+        out.strokes.extend(strokes);
+        out.matrices.extend(matrices.into_iter().skip(1));
     }
     out
 }
@@ -375,22 +332,15 @@ fn build_other_tables(
         tilings: Vec::with_capacity(counts.tiling),
     };
     for i in 0..len {
-        let (kind, bases, (shadings, images, tilings)) = take_chunk(store, i, |chunk| {
+        let (shadings, images, tilings) = take_chunk(store, i, |chunk| {
             let s = std::mem::take(&mut chunk.scene.shadings);
             let im = std::mem::take(&mut chunk.scene.images);
             let t = std::mem::take(&mut chunk.scene.tilings);
             (s, im, t)
         });
-        if kind.is_spec() {
-            out.shadings.extend(shadings);
-            out.images.extend(images);
-            out.tilings.extend(tilings);
-        } else {
-            out.shadings
-                .extend(shadings.into_iter().skip(bases.shading));
-            out.images.extend(images.into_iter().skip(bases.image));
-            out.tilings.extend(tilings.into_iter().skip(bases.tiling));
-        }
+        out.shadings.extend(shadings);
+        out.images.extend(images);
+        out.tilings.extend(tilings);
     }
     out
 }
@@ -402,12 +352,8 @@ fn build_child_nodes(
 ) -> Vec<Node> {
     let mut out = Vec::with_capacity(counts.node.saturating_sub(1));
     for i in 0..len {
-        let (kind, bases, nodes) =
-            take_chunk(store, i, |chunk| std::mem::take(&mut chunk.scene.nodes));
-        if kind.is_spec() {
-            continue;
-        }
-        out.extend(nodes.into_iter().skip(bases.node));
+        let nodes = take_chunk(store, i, |chunk| std::mem::take(&mut chunk.scene.nodes));
+        out.extend(nodes.into_iter().skip(1));
     }
     out
 }
@@ -431,20 +377,15 @@ pub(crate) fn merge_outputs(
                 continue;
             };
             ops += chunk.ops.len();
-            if chunk.kind.is_spec() {
-                verbs += chunk.scene.paths.verbs.len();
-                points += chunk.scene.paths.points.len();
-                if let Some((pid, data)) = &chunk.path_override
-                    && let Some(span) = chunk.scene.paths.spans.get(pid.index())
-                {
-                    verbs -= span.verbs.end - span.verbs.start;
-                    points -= span.points.end - span.points.start;
-                    verbs += data.verbs.len();
-                    points += data.points.len();
-                }
-            } else {
-                verbs += chunk.scene.paths.verbs.len();
-                points += chunk.scene.paths.points.len();
+            verbs += chunk.scene.paths.verbs.len();
+            points += chunk.scene.paths.points.len();
+            if let Some((pid, data)) = &chunk.path_override
+                && let Some(span) = chunk.scene.paths.spans.get(pid.index())
+            {
+                verbs -= span.verbs.end - span.verbs.start;
+                points -= span.points.end - span.points.start;
+                verbs += data.verbs.len();
+                points += data.points.len();
             }
         }
         (ops, verbs, points)

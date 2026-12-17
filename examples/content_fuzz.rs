@@ -65,9 +65,33 @@ fn classic(objects: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+fn stream_object(dict: &str, data: &[u8]) -> Vec<u8> {
+    let mut body = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+    body.extend_from_slice(data);
+    body.extend_from_slice(b"\nendstream");
+    body
+}
+
+fn page_resources(font: usize, full: bool) -> String {
+    let mut out = format!("<< /Font << /F1 {font} 0 R /F2 {} 0 R >>", font + 1);
+    if full {
+        out += &format!(
+            " /ExtGState << /A {} 0 R /B {} 0 R /C {} 0 R /D {} 0 R >> /XObject << /X {} 0 R >> /Shading << /S {} 0 R >> /Pattern << /P {} 0 R >>",
+            font + 2,
+            font + 3,
+            font + 4,
+            font + 5,
+            font + 7,
+            font + 8,
+            font + 9
+        );
+    }
+    out + " >>"
+}
+
 fn make_pdf(contents: &[Vec<u8>]) -> Vec<u8> {
     let n = contents.len();
-    let font_num = 4 + n;
+    let f = 4 + n;
     let mut objects: Vec<Vec<u8>> = Vec::new();
     objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
     objects.push(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
@@ -76,19 +100,50 @@ fn make_pdf(contents: &[Vec<u8>]) -> Vec<u8> {
         .collect::<Vec<_>>()
         .join(" ");
     let page = format!(
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 {font_num} 0 R >> >> /Contents [ {refs} ] >>"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources {} /Contents [ {refs} ] >>",
+        page_resources(f, true)
     );
     objects.push(page.into_bytes());
     for data in contents {
-        let mut body = format!("<< /Length {} >>\nstream\n", data.len()).into_bytes();
-        body.extend_from_slice(data);
-        body.extend_from_slice(b"\nendstream");
-        objects.push(body);
+        objects.push(stream_object("", data));
     }
     objects.push(
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
             .to_vec(),
     );
+    objects.push(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    objects.push(b"<< /ca 0.5 /CA 0.25 /BM /Multiply >>".to_vec());
+    objects.push(b"<< /LW 3 /LC 1 /LJ 1 /ML 4 /D [[4 2] 1] /BM /Normal >>".to_vec());
+    objects.push(format!("<< /SMask << /S /Luminosity /G {} 0 R >> >>", f + 6).into_bytes());
+    objects.push(b"<< /SMask /None /ca 1 >>".to_vec());
+    objects.push(stream_object(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Group << /S /Transparency /CS /DeviceGray /I true >> /Resources {}",
+            page_resources(f, false)
+        ),
+        b"0.5 g 0 0 40 40 re f",
+    ));
+    objects.push(stream_object(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Matrix [0.5 0 0 0.5 3 4] /Resources {}",
+            page_resources(f, false)
+        ),
+        b"q 1 0 0 rg 5 5 20 20 re f Q 1 1 m 9 9 l S BT /F1 5 Tf (x) Tj ET",
+    ));
+    objects.push(
+        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 100] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>"
+            .to_vec(),
+    );
+    objects.push(stream_object(
+        &format!(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 2 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Matrix [1 0 0 1 2 2] /Resources {}",
+            page_resources(f, false)
+        ),
+        b"0 1 0 rg 1 1 5 5 re f",
+    ));
     classic(&objects)
 }
 
@@ -135,10 +190,17 @@ impl Gen<'_> {
     }
 
     fn text_block(&mut self) {
+        if self.rng.chance(1, 4) {
+            let font = if self.rng.chance(1, 2) { "F1" } else { "F2" };
+            let size = 6 + self.rng.below(15);
+            self.op(&format!("/{font} {size} Tf"));
+        }
         self.op("BT");
-        self.out
-            .extend_from_slice(format!("/F1 {} Tf ", 8 + self.rng.below(12)).as_bytes());
-        self.sep();
+        if self.rng.chance(2, 3) {
+            let font = if self.rng.chance(1, 2) { "F1" } else { "F2" };
+            let size = 8 + self.rng.below(12);
+            self.op(&format!("/{font} {size} Tf"));
+        }
         if self.rng.chance(1, 2) {
             let tr = if self.rng.chance(1, 2) {
                 "0 Tr"
@@ -200,6 +262,10 @@ impl Gen<'_> {
     }
 
     fn path_block(&mut self) {
+        if self.rng.chance(1, 6) {
+            let clip = if self.rng.chance(1, 2) { "W" } else { "W*" };
+            self.op(clip);
+        }
         if self.rng.chance(1, 2) {
             let x = self.rng.below(120);
             let y = self.rng.below(120);
@@ -281,7 +347,7 @@ impl Gen<'_> {
     }
 
     fn color_or_style(&mut self) {
-        match self.rng.below(14) {
+        match self.rng.below(24) {
             0 => self.op("0.2 0.4 0.6 rg"),
             1 => self.op("0.7 0.1 0.2 RG"),
             2 => self.op("0.3 g"),
@@ -295,7 +361,27 @@ impl Gen<'_> {
             10 => self.op("1 J 2 j 10 M"),
             11 => self.op("[3 2] 0 d"),
             12 => self.op("1 0 0 1 5 7 cm"),
-            _ => self.op(".5 0 0 .5 2 3 cm"),
+            13 => self.op(".5 0 0 .5 2 3 cm"),
+            14 => self.op("/A gs"),
+            15 => self.op("/B gs"),
+            16 => self.op("/C gs"),
+            17 => self.op("/D gs"),
+            18 => self.op("/S sh"),
+            19 => self.op("/X Do"),
+            20 => self.op("/Pattern cs /P scn"),
+            21 => self.op("/Pattern CS /P SCN"),
+            22 => {
+                let font = if self.rng.chance(1, 2) { "F1" } else { "F2" };
+                let size = 6 + self.rng.below(15);
+                self.op(&format!("/{font} {size} Tf"));
+            }
+            _ => {
+                self.op("BX");
+                if self.rng.chance(1, 2) {
+                    self.op("zz_unknown");
+                }
+                self.op("EX");
+            }
         }
     }
 
@@ -342,17 +428,33 @@ impl Gen<'_> {
             if self.rng.chance(1, 4) {
                 self.comment();
             }
-            match self.rng.below(10) {
+            match self.rng.below(12) {
                 0..=2 => self.color_or_style(),
                 3..=5 => self.path_block(),
                 6..=8 => self.text_block(),
+                9 => {
+                    if self.rng.chance(1, 2) {
+                        self.op("Q");
+                    } else {
+                        self.op("q");
+                    }
+                }
+                10 => {
+                    self.op("BX");
+                    if self.rng.chance(1, 2) {
+                        self.op("zz_unknown");
+                    }
+                    self.op("EX");
+                }
                 _ => {
                     if depth < 3 && self.rng.chance(1, 3) {
                         self.op("q");
                         self.color_or_style();
                         let inner = 1 + self.rng.below(3);
                         self.blocks(inner, depth + 1);
-                        self.op("Q");
+                        if self.rng.chance(4, 5) {
+                            self.op("Q");
+                        }
                     } else {
                         self.long_path();
                     }

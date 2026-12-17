@@ -630,7 +630,7 @@ impl Scene {
             }
         }
 
-        let threads = validation_threads();
+        let threads = crate::pool::thread_count();
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
         for (ni, node) in self.nodes.iter().enumerate() {
             if threads > 1 && node.ops.len() >= 50_000 {
@@ -639,7 +639,7 @@ impl Scene {
                 std::thread::scope(|scope| {
                     let mut handles = Vec::new();
                     for slice in node.ops.chunks(chunk_len) {
-                        handles.push(scope.spawn(move || self.validate_ops_slice(slice, ni)));
+                        handles.push(scope.spawn(move || self.validate_ops_slice(slice)));
                     }
                     for handle in handles {
                         match handle.join() {
@@ -652,7 +652,7 @@ impl Scene {
                     edges[ni].extend(result?);
                 }
             } else {
-                edges[ni].extend(self.validate_ops_slice(&node.ops, ni)?);
+                edges[ni].extend(self.validate_ops_slice(&node.ops)?);
             }
         }
         check_cycles(&edges, "ciclo en el grafo de nodos")?;
@@ -680,7 +680,7 @@ impl Scene {
         Ok(())
     }
 
-    fn validate_ops_slice(&self, ops: &[Op], ni: usize) -> Result<Vec<usize>, Error> {
+    fn validate_ops_slice(&self, ops: &[Op]) -> Result<Vec<usize>, Error> {
         let mut edges = Vec::new();
         for op in ops {
             match op {
@@ -694,8 +694,8 @@ impl Scene {
                     self.check_id(*path, self.paths.len(), "trazado")?;
                     self.check_id(*to_node, self.matrices.len(), "matriz")?;
                     self.check_id(*state, self.states.len(), "estado")?;
-                    self.collect_paint_edge(*paint, ni, &mut edges)?;
-                    self.collect_state_edge(*state, ni, &mut edges)?;
+                    self.collect_paint_edge(*paint, &mut edges)?;
+                    self.collect_state_edge(*state, &mut edges)?;
                 }
                 Op::Stroke {
                     path,
@@ -709,8 +709,8 @@ impl Scene {
                     self.check_id(*to_node, self.matrices.len(), "matriz")?;
                     self.check_id(*style, self.strokes.len(), "estilo de trazo")?;
                     self.check_id(*state, self.states.len(), "estado")?;
-                    self.collect_paint_edge(*paint, ni, &mut edges)?;
-                    self.collect_state_edge(*state, ni, &mut edges)?;
+                    self.collect_paint_edge(*paint, &mut edges)?;
+                    self.collect_state_edge(*state, &mut edges)?;
                 }
                 Op::Shade {
                     shading,
@@ -720,7 +720,7 @@ impl Scene {
                     self.check_id(*shading, self.shadings.len(), "sombreado")?;
                     self.check_id(*to_node, self.matrices.len(), "matriz")?;
                     self.check_id(*state, self.states.len(), "estado")?;
-                    self.collect_state_edge(*state, ni, &mut edges)?;
+                    self.collect_state_edge(*state, &mut edges)?;
                 }
                 Op::Image {
                     image,
@@ -730,14 +730,14 @@ impl Scene {
                     self.check_id(*image, self.images.len(), "imagen")?;
                     self.check_id(*to_node, self.matrices.len(), "matriz")?;
                     self.check_id(*state, self.states.len(), "estado")?;
-                    self.collect_state_edge(*state, ni, &mut edges)?;
+                    self.collect_state_edge(*state, &mut edges)?;
                 }
                 Op::Glyphs { run, state } => {
                     self.check_id(*run, self.runs.len(), "serie de glifos")?;
                     self.check_id(*state, self.states.len(), "estado")?;
                     let paint = self.runs[run.index()].paint;
-                    self.collect_paint_edge(paint, ni, &mut edges)?;
-                    self.collect_state_edge(*state, ni, &mut edges)?;
+                    self.collect_paint_edge(paint, &mut edges)?;
+                    self.collect_state_edge(*state, &mut edges)?;
                 }
                 Op::Child {
                     node,
@@ -748,19 +748,14 @@ impl Scene {
                     self.check_id(*to_node, self.matrices.len(), "matriz")?;
                     self.check_id(*state, self.states.len(), "estado")?;
                     edges.push(node.index());
-                    self.collect_state_edge(*state, ni, &mut edges)?;
+                    self.collect_state_edge(*state, &mut edges)?;
                 }
             }
         }
         Ok(edges)
     }
 
-    fn collect_paint_edge(
-        &self,
-        paint: PaintId,
-        from: usize,
-        edges: &mut Vec<usize>,
-    ) -> Result<(), Error> {
+    fn collect_paint_edge(&self, paint: PaintId, edges: &mut Vec<usize>) -> Result<(), Error> {
         self.check_id(paint, self.paints.len(), "pintura")?;
         if let Paint::Tiling(tiling) = &self.paints[paint.index()] {
             self.check_id(*tiling, self.tilings.len(), "mosaico")?;
@@ -768,21 +763,14 @@ impl Scene {
             self.check_id(cell, self.nodes.len(), "celda de patrón")?;
             edges.push(cell.index());
         }
-        let _ = from;
         Ok(())
     }
 
-    fn collect_state_edge(
-        &self,
-        state: StateId,
-        from: usize,
-        edges: &mut Vec<usize>,
-    ) -> Result<(), Error> {
+    fn collect_state_edge(&self, state: StateId, edges: &mut Vec<usize>) -> Result<(), Error> {
         if let Some(mask) = &self.states[state.index()].soft_mask {
             self.check_id(mask.node, self.nodes.len(), "nodo de máscara")?;
             edges.push(mask.node.index());
         }
-        let _ = from;
         Ok(())
     }
 }
@@ -805,18 +793,6 @@ impl_id_index!(
     NodeId, PathId, StateId, ClipId, ShadingId, ImageId, StrokeId, GlyphId, MatrixId, PaintId,
     TilingId, RunId
 );
-
-fn validation_threads() -> usize {
-    if let Ok(text) = std::env::var("TESEO_THREADS")
-        && let Ok(n) = text.trim().parse::<usize>()
-        && n > 0
-    {
-        return n;
-    }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-}
 
 fn check_cycles(edges: &[Vec<usize>], message: &str) -> Result<(), Error> {
     let mut color = vec![0u8; edges.len()];
@@ -1056,11 +1032,10 @@ mod tests {
             to_node: Matrix::identity(),
             rule: FillRule::EvenOdd,
         });
-        let state = scene.add_state(State {
+        scene.add_state(State {
             clip: Some(c1),
             ..State::default()
         });
-        let _ = state;
         assert!(scene.validate().is_ok());
     }
 

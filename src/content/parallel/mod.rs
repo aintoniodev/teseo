@@ -3,8 +3,9 @@
 //! El contenido se corta en trozos por fronteras deterministas `sync_point`.
 //! Cada trozo se interpreta especulativamente con su propia escena local y un
 //! estado inicial desconocido; al unir en orden, un trozo vale solo si encaja
-//! bit a bit con el estado real del anterior. Si no, se rehace solo ese trozo
-//! con el estado real ya conocido. Las tablas se unen después en paralelo.
+//! bit a bit con el estado real del anterior. Si no, se rehacen juntos los
+//! trozos seguidos que no se pudieron preparar, en una sola ejecución con el
+//! estado real ya conocido. Las tablas se unen después en paralelo.
 
 mod merge;
 mod sync;
@@ -28,9 +29,8 @@ use crate::error::Error;
 use crate::geom::{Matrix, Point};
 use crate::pages::PageInfo;
 use crate::scene::{
-    Clip, ClipId, FillRule, GlyphId, GlyphRun, ImageData, ImageSource, LineCap, LineJoin, MatrixId,
-    Node, NodeId, Op, Paint, PaintId, PathBuilder, PathData, PathId, PathSpan, PathStore, RunGlyph,
-    Scene, State, StateId, StrokeId, StrokeStyle, Tiling,
+    ClipId, MatrixId, Node, NodeId, Op, Paint, PathBuilder, PathData, PathId, Scene, ShadingId,
+    StateId, StrokeId,
 };
 use crate::shading::Shading;
 use std::sync::Mutex;
@@ -41,18 +41,6 @@ pub(crate) const DEFAULT_THRESHOLD: usize = 2 * 1024 * 1024;
 pub(crate) const DEFAULT_CHUNK_BYTES: usize = 6 * 1024 * 1024;
 const PREDICT_BYTES: u64 = 64 * 1024;
 const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
-
-pub(crate) fn default_threads() -> usize {
-    if let Ok(text) = std::env::var("TESEO_THREADS")
-        && let Ok(n) = text.trim().parse::<usize>()
-        && n > 0
-    {
-        return n;
-    }
-    thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ParallelStats {
@@ -67,32 +55,17 @@ pub struct ParallelOptions {
     pub threads: usize,
 }
 
-fn env_usize(name: &str) -> Option<usize> {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-}
-
 pub(crate) fn options_for_total(total: usize) -> Option<ParallelOptions> {
-    let env_threshold = env_usize("TESEO_CONTENT_THRESHOLD");
-    let threshold = env_threshold.unwrap_or(DEFAULT_THRESHOLD);
-    if total < threshold {
+    if total < DEFAULT_THRESHOLD {
         return None;
     }
-    let threads = env_usize("TESEO_THREADS")
-        .filter(|&n| n > 0)
-        .unwrap_or_else(default_threads);
-    let forced =
-        env_threshold.is_some() || env_usize("TESEO_CONTENT_FORCE").is_some_and(|v| v != 0);
-    if threads <= 1 && !forced {
+    let threads = crate::pool::thread_count();
+    if threads <= 1 {
         return None;
     }
-    let chunk_bytes = env_usize("TESEO_CONTENT_CHUNK")
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_CHUNK_BYTES);
     Some(ParallelOptions {
-        chunk_bytes,
-        threads: threads.max(1),
+        chunk_bytes: DEFAULT_CHUNK_BYTES,
+        threads,
     })
 }
 
@@ -501,7 +474,7 @@ impl Session {
         if spec.used_inherited_eo && self.path.pending_evenodd {
             return None;
         }
-        if spec.requires_prior_open && !self.path.has_path {
+        if (spec.requires_prior_open || spec.clip_before_path) && !self.path.has_path {
             return None;
         }
         if let Some(_) = spec.inherited_paint_fill
@@ -730,12 +703,19 @@ impl Session {
             let spec = &*chunk.spec;
             let local_builder = std::mem::replace(&mut chunk.path.builder, PathBuilder::new());
             let (local_verbs, local_points) = (local_builder.verbs, local_builder.points);
-            let new_pending_nz = spec
-                .pending_nz_override
-                .unwrap_or(self.path.pending_nonzero);
-            let new_pending_eo = spec
-                .pending_eo_override
-                .unwrap_or(self.path.pending_evenodd);
+            let starts_fresh = !prior_open && !local_verbs.is_empty();
+            let new_pending_nz = if starts_fresh {
+                spec.pending_nz_override.unwrap_or(false)
+            } else {
+                spec.pending_nz_override
+                    .unwrap_or(self.path.pending_nonzero)
+            };
+            let new_pending_eo = if starts_fresh {
+                spec.pending_eo_override.unwrap_or(false)
+            } else {
+                spec.pending_eo_override
+                    .unwrap_or(self.path.pending_evenodd)
+            };
             if local_verbs.is_empty() {
                 if spec.leading_virtual_close && prior_open {
                     self.path.builder.close();
@@ -825,73 +805,161 @@ impl Session {
     }
 }
 
-fn seed_scene(counts: TableCounts, shadings: &[Shading]) -> Scene {
-    let mut scene = Scene::new();
-    scene.nodes.resize_with(counts.node, Node::default);
-    scene.paths = PathStore::new();
-    scene.paths.spans = (0..counts.path)
-        .map(|_| PathSpan {
-            verbs: 0..0,
-            points: 0..0,
-        })
-        .collect();
-    scene.states.resize_with(counts.state, State::default);
-    scene.clips = (0..counts.clip)
-        .map(|_| Clip {
-            parent: None,
-            path: PathId(0),
-            to_node: Matrix::identity(),
-            rule: FillRule::NonZero,
-        })
-        .collect();
-    scene.shadings = shadings.to_vec();
-    scene.images = (0..counts.image)
-        .map(|_| ImageSource {
-            width: 0,
-            height: 0,
-            interpolate: false,
-            data: ImageData::Rgb(std::sync::Arc::from([])),
-        })
-        .collect();
-    scene.strokes = (0..counts.stroke)
-        .map(|_| StrokeStyle {
-            width: 1.0,
-            cap: LineCap::Butt,
-            join: LineJoin::Miter,
-            miter_limit: 10.0,
-            dash: Vec::new(),
-            dash_phase: 0.0,
-        })
-        .collect();
-    scene.matrices = (0..counts.matrix).map(|_| Matrix::identity()).collect();
-    if scene.matrices.is_empty() {
-        scene.matrices.push(Matrix::identity());
+/// Marca en un identificador de una tabla ya existente al empezar un rehecho.
+/// Así se distingue de los identificadores locales que crea su escena nueva.
+const EXTERNAL_FLAG: u32 = 1 << 31;
+const ID_MASK: u32 = !EXTERNAL_FLAG;
+
+fn tag_external_state(state: &mut GraphicsState) {
+    if let Some(clip) = &mut state.clip {
+        clip.0 |= EXTERNAL_FLAG;
     }
-    scene.paints = (0..counts.paint).map(|_| Paint::Rgb([0.0; 3])).collect();
-    scene.tilings = (0..counts.tiling)
-        .map(|_| Tiling {
-            cell: NodeId(0),
-            to_node: Matrix::identity(),
-            bbox: crate::geom::Rect::new(0.0, 0.0, 0.0, 0.0),
-            x_step: 1.0,
-            y_step: 1.0,
-        })
-        .collect();
-    scene.runs = (0..counts.run)
-        .map(|_| GlyphRun {
-            to_node: Matrix::identity(),
-            paint: PaintId(0),
-            glyphs: 0..0,
-        })
-        .collect();
-    scene.glyphs = vec![
-        RunGlyph {
-            glyph: GlyphId(0),
-            x: 0.0,
-        };
-        counts.glyph
-    ];
-    scene
+    if let Some(mask) = &mut state.soft_mask {
+        mask.node.0 |= EXTERNAL_FLAG;
+    }
+}
+
+fn map_node_id(base: usize, id: NodeId) -> NodeId {
+    debug_assert!(id.0 > 0);
+    NodeId((base + id.0 as usize - 1) as u32)
+}
+
+fn map_matrix_id(base: usize, id: MatrixId) -> MatrixId {
+    if id.0 == 0 {
+        MatrixId(0)
+    } else {
+        MatrixId((base + id.0 as usize - 1) as u32)
+    }
+}
+
+fn map_external_clip(base: usize, id: ClipId) -> ClipId {
+    if id.0 & EXTERNAL_FLAG != 0 {
+        ClipId(id.0 & ID_MASK)
+    } else {
+        ClipId(base as u32 + id.0)
+    }
+}
+
+fn map_external_node(base: usize, id: NodeId) -> NodeId {
+    if id.0 & EXTERNAL_FLAG != 0 {
+        NodeId(id.0 & ID_MASK)
+    } else {
+        map_node_id(base, id)
+    }
+}
+
+fn map_external_shading(base: usize, id: ShadingId) -> ShadingId {
+    if id.0 & EXTERNAL_FLAG != 0 {
+        ShadingId(id.0 & ID_MASK)
+    } else {
+        ShadingId(base as u32 + id.0)
+    }
+}
+
+fn remap_redo_op(op: &mut Op, bases: TableBases) {
+    match op {
+        Op::Fill {
+            path,
+            to_node,
+            paint,
+            state,
+            ..
+        } => {
+            path.0 += bases.path as u32;
+            *to_node = map_matrix_id(bases.matrix, *to_node);
+            paint.0 += bases.paint as u32;
+            state.0 += bases.state as u32;
+        }
+        Op::Stroke {
+            path,
+            to_node,
+            style,
+            paint,
+            state,
+            ..
+        } => {
+            path.0 += bases.path as u32;
+            *to_node = map_matrix_id(bases.matrix, *to_node);
+            style.0 += bases.stroke as u32;
+            paint.0 += bases.paint as u32;
+            state.0 += bases.state as u32;
+        }
+        Op::Shade {
+            shading,
+            to_node,
+            state,
+        } => {
+            *shading = map_external_shading(bases.shading, *shading);
+            *to_node = map_matrix_id(bases.matrix, *to_node);
+            state.0 += bases.state as u32;
+        }
+        Op::Image {
+            image,
+            to_node,
+            state,
+        } => {
+            image.0 += bases.image as u32;
+            *to_node = map_matrix_id(bases.matrix, *to_node);
+            state.0 += bases.state as u32;
+        }
+        Op::Glyphs { run, state } => {
+            run.0 += bases.run as u32;
+            state.0 += bases.state as u32;
+        }
+        Op::Child {
+            node,
+            to_node,
+            state,
+        } => {
+            *node = map_node_id(bases.node, *node);
+            *to_node = map_matrix_id(bases.matrix, *to_node);
+            state.0 += bases.state as u32;
+        }
+    }
+}
+
+fn globalize_redo_state(state: &mut GraphicsState, bases: TableBases) {
+    state.clip = state.clip.map(|clip| map_external_clip(bases.clip, clip));
+    if let Some(mask) = &mut state.soft_mask {
+        mask.node = map_external_node(bases.node, mask.node);
+    }
+}
+
+fn remap_redo_scene(scene: &mut Scene, ops: &mut [Op], bases: TableBases) {
+    for op in ops {
+        remap_redo_op(op, bases);
+    }
+    for node in &mut scene.nodes {
+        for op in &mut node.ops {
+            remap_redo_op(op, bases);
+        }
+    }
+    for clip in &mut scene.clips {
+        clip.parent = clip
+            .parent
+            .map(|parent| map_external_clip(bases.clip, parent));
+        clip.path.0 += bases.path as u32;
+    }
+    for state in &mut scene.states {
+        state.clip = state.clip.map(|clip| map_external_clip(bases.clip, clip));
+        if let Some(mask) = &mut state.soft_mask {
+            mask.node = map_external_node(bases.node, mask.node);
+        }
+    }
+    for paint in &mut scene.paints {
+        if let Paint::Tiling(tiling) = paint {
+            tiling.0 += bases.tiling as u32;
+        }
+    }
+    for tiling in &mut scene.tilings {
+        tiling.cell = map_node_id(bases.node, tiling.cell);
+    }
+    for run in &mut scene.runs {
+        run.paint.0 += bases.paint as u32;
+        let start = run.glyphs.start as usize + bases.glyph;
+        let end = run.glyphs.end as usize + bases.glyph;
+        run.glyphs = start as u32..end as u32;
+    }
 }
 
 fn range_end_ok(chunks: &[Vec<u8>], start: u64, end: u64, total: u64) -> bool {
@@ -940,17 +1008,26 @@ fn redo_chunk(
     end: u64,
 ) -> Result<(), Error> {
     let bases = session.counts;
-    let scene = seed_scene(bases, &session.shadings);
-    let mut builder =
-        Builder::new_seeded(doc, session.fonts.clone(), session.patterns.clone(), scene);
+    let old_patterns = session.patterns.len();
+    let mut patterns = session.patterns.clone();
+    for pattern in &mut patterns {
+        if let PatternInfo::Shading { shading, .. } = pattern {
+            shading.0 |= EXTERNAL_FLAG;
+        }
+    }
+    let mut builder = Builder::new_seeded(doc, session.fonts.clone(), patterns, Scene::new());
     builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
-    let init = ExecStart {
+    let mut init = ExecStart {
         state: std::mem::take(&mut session.state),
         saved: std::mem::take(&mut session.saved),
         path: std::mem::replace(&mut session.path, PathState::new()),
         bx_depth: session.bx_depth,
         spec: None,
     };
+    tag_external_state(&mut init.state);
+    for state in &mut init.saved {
+        tag_external_state(state);
+    }
     let outcome =
         builder.execute_range::<false>(chunks, start, end, ResourceScopeId::Page, 0, init)?;
     if outcome.boundary_bad {
@@ -958,32 +1035,49 @@ fn redo_chunk(
             "el corte de contenido no es válido al rehacer un trozo".into(),
         ));
     }
-    let (scene, fonts, patterns) = builder.into_parts();
+    let (mut scene, fonts, mut patterns) = builder.into_parts();
+    for (i, pattern) in patterns.iter_mut().enumerate() {
+        if let PatternInfo::Shading { shading, .. } = pattern {
+            shading.0 = if i < old_patterns {
+                shading.0 & ID_MASK
+            } else {
+                bases.shading as u32 + shading.0
+            };
+        }
+    }
     session.fonts = fonts;
     session.patterns = patterns;
-    session.shadings = scene.shadings.clone();
-    session.state = outcome.state;
-    session.saved = outcome.saved;
+    session.shadings.extend(scene.shadings.iter().cloned());
+    let mut ops = outcome.ops;
+    remap_redo_scene(&mut scene, &mut ops, bases);
+    let mut state = outcome.state;
+    globalize_redo_state(&mut state, bases);
+    let mut saved = outcome.saved;
+    for saved_state in &mut saved {
+        globalize_redo_state(saved_state, bases);
+    }
+    session.state = state;
+    session.saved = saved;
     session.path = outcome.path;
     session.bx_depth = outcome.bx_depth;
     session.counts = TableCounts {
-        node: scene.nodes.len(),
-        path: scene.paths.len(),
-        state: scene.states.len(),
-        clip: scene.clips.len(),
-        shading: scene.shadings.len(),
-        image: scene.images.len(),
-        stroke: scene.strokes.len(),
-        matrix: scene.matrices.len(),
-        paint: scene.paints.len(),
-        tiling: scene.tilings.len(),
-        run: scene.runs.len(),
-        glyph: scene.glyphs.len(),
+        node: bases.node + scene.nodes.len() - 1,
+        path: bases.path + scene.paths.len(),
+        state: bases.state + scene.states.len(),
+        clip: bases.clip + scene.clips.len(),
+        shading: bases.shading + scene.shadings.len(),
+        image: bases.image + scene.images.len(),
+        stroke: bases.stroke + scene.strokes.len(),
+        matrix: bases.matrix + scene.matrices.len() - 1,
+        paint: bases.paint + scene.paints.len(),
+        tiling: bases.tiling + scene.tilings.len(),
+        run: bases.run + scene.runs.len(),
+        glyph: bases.glyph + scene.glyphs.len(),
     };
     session.outputs.push(OutputChunk {
         kind: ChunkKind::Redo,
         scene,
-        ops: outcome.ops,
+        ops,
         path_override: None,
         bases,
     });
@@ -1016,8 +1110,6 @@ fn phase_two(
     };
     let mut idx = 0usize;
     while idx < ranges.len() {
-        let start = ranges[idx].start;
-        let mut end = ranges[idx].end;
         let try_i = std::mem::replace(&mut tries[idx], SpecTry::NotReady);
         let mut accepted = false;
         if let SpecTry::Ready(chunk) = try_i
@@ -1034,17 +1126,29 @@ fn phase_two(
             session.stats.accepted_first += 1;
             accepted = true;
         }
-        if !accepted {
-            session.stats.redone += 1;
-            if end < total && !range_end_ok(chunks, start, end, total) {
-                end = total;
-            }
-            redo_chunk(&mut session, doc, page, chunks, start, end)?;
-            if end >= total {
-                break;
-            }
+        if accepted {
+            idx += 1;
+            continue;
         }
-        idx += 1;
+        let mut last = idx;
+        while last + 1 < ranges.len() && matches!(tries[last + 1], SpecTry::NotReady) {
+            last += 1;
+        }
+        let start = ranges[idx].start;
+        let mut end = ranges[last].end;
+        if end < total && !range_end_ok(chunks, start, end, total) {
+            end = total;
+            last = ranges.len() - 1;
+        }
+        for slot in tries.iter_mut().take(last + 1).skip(idx + 1) {
+            *slot = SpecTry::NotReady;
+        }
+        session.stats.redone += last - idx + 1;
+        redo_chunk(&mut session, doc, page, chunks, start, end)?;
+        if end >= total {
+            break;
+        }
+        idx = last + 1;
     }
     Ok(session)
 }

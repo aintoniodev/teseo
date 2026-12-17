@@ -166,6 +166,9 @@ pub(crate) struct SpecControl {
     pub pending_nz_override: Option<bool>,
     pub pending_eo_override: Option<bool>,
     pub requires_prior_open: bool,
+    /// `W` o `W*` llegó antes de construir ningún trazado en el trozo: solo
+    /// recorta si el trozo anterior dejó un trazado abierto.
+    pub clip_before_path: bool,
     pub bt_depth: i64,
     pub renounced: bool,
     // Entradas locales con valores por completar al unir.
@@ -204,6 +207,7 @@ impl SpecControl {
             pending_nz_override: None,
             pending_eo_override: None,
             requires_prior_open: false,
+            clip_before_path: false,
             bt_depth: 0,
             renounced: false,
             inherited_paint_fill: None,
@@ -1242,6 +1246,9 @@ impl<'d> Builder<'d> {
                     s.pending_nz_inherited = false;
                     if s.prior_possible {
                         s.pending_nz_override = Some(true);
+                        if !s.path_has_data {
+                            s.clip_before_path = true;
+                        }
                     }
                 }
             }
@@ -1252,6 +1259,9 @@ impl<'d> Builder<'d> {
                     s.pending_eo_inherited = false;
                     if s.prior_possible {
                         s.pending_eo_override = Some(true);
+                        if !s.path_has_data {
+                            s.clip_before_path = true;
+                        }
                     }
                 }
             }

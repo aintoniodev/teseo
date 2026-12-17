@@ -16,7 +16,7 @@ fn build_with_options(
 fn arena_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("TESEO_ARENA_OUT")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/Users/antonio/Documents/teseo/.arena/out"));
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".arena/out"));
     if dir.is_dir() { Some(dir) } else { None }
 }
 
@@ -210,4 +210,58 @@ fn redo_on_pattern_that_creates_nodes() {
         &[pattern],
     );
     check_redone(pdf, "patrón de mosaico");
+}
+
+fn assert_parallel_equals_serial(pdf: Vec<u8>, chunk_bytes: usize) {
+    let doc = Document::from_bytes(pdf).unwrap();
+    let tree = PageTree::open(&doc).unwrap();
+    let page = tree.page(&doc, 1).unwrap();
+    let serial = build_scene(&doc, &page).unwrap();
+    for threads in [1usize, 2] {
+        let (parallel, _) = build_scene_with_options_stats(
+            &doc,
+            &page,
+            ParallelOptions {
+                chunk_bytes,
+                threads,
+            },
+        )
+        .unwrap();
+        assert!(
+            same_scene(&serial, &parallel),
+            "con {threads} hilos y trozos de {chunk_bytes} difiere de la serie"
+        );
+    }
+}
+
+fn font_object() -> Vec<u8> {
+    b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec()
+}
+
+#[test]
+fn clip_before_path_then_fill_and_another_paint() {
+    let pdf = make_page_pdf("<< >>", "W 38 83 m\nf\n19 72 m b* ", &[]);
+    assert_parallel_equals_serial(pdf, 13);
+}
+
+#[test]
+fn clip_before_rectangle_then_two_fills() {
+    let pdf = make_page_pdf("<< >>", "W 76 77 18 7 re\nF\n74 26 23 4 re F\n", &[]);
+    assert_parallel_equals_serial(pdf, 65);
+}
+
+#[test]
+fn clip_before_path_then_stroke_and_fill() {
+    let pdf = make_page_pdf("<< >>", "W 64 40 m S 0.2 0.3 m\nF\n", &[]);
+    assert_parallel_equals_serial(pdf, 5);
+}
+
+#[test]
+fn clip_before_path_then_text_and_next_run() {
+    let pdf = make_page_pdf(
+        "<< /Font << /F1 5 0 R >> >>",
+        "/F1 26 Tf\nW* 24 29 9 26 re b 1 2 (m) \"\n[(x) (y z)] ",
+        &[font_object()],
+    );
+    assert_parallel_equals_serial(pdf, 5);
 }
