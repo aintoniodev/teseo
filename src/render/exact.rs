@@ -35,6 +35,25 @@ fn render_with_occlusion(
     options: &Options,
     occlusion: bool,
 ) -> Result<Image, Error> {
+    render_internal(scene, view, options, occlusion, None)
+}
+
+fn render_with_tiling_choice(
+    scene: &Scene,
+    view: &View,
+    options: &Options,
+    tiling_choice: Option<bool>,
+) -> Result<Image, Error> {
+    render_internal(scene, view, options, true, tiling_choice)
+}
+
+fn render_internal(
+    scene: &Scene,
+    view: &View,
+    options: &Options,
+    occlusion: bool,
+    tiling_choice: Option<bool>,
+) -> Result<Image, Error> {
     let (samples, seed) = match options.mode {
         crate::render::Mode::Exact { samples, seed } => (samples, seed),
         crate::render::Mode::Fast => {
@@ -61,6 +80,7 @@ fn render_with_occlusion(
         samples,
         seed,
         occlusion,
+        tiling_choice,
     };
     let rows = pool::parallel_map(view.height as usize, |row| {
         render_row(scene, &prepared, &settings, row as u32)
@@ -82,6 +102,7 @@ struct RowSettings {
     samples: u32,
     seed: u32,
     occlusion: bool,
+    tiling_choice: Option<bool>,
 }
 
 fn render_row(
@@ -103,6 +124,7 @@ fn render_row(
             prepared,
             worker: &mut worker,
             occlusion: settings.occlusion,
+            tiling_choice: settings.tiling_choice,
         };
         for sample in 0..samples {
             let y;
@@ -277,6 +299,7 @@ struct Renderer<'a> {
     prepared: &'a Prepared,
     worker: &'a mut Worker,
     occlusion: bool,
+    tiling_choice: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -1410,10 +1433,119 @@ impl<'a> Renderer<'a> {
                 (p1.y, p0.y)
             };
             let (min_cx, max_cx) =
-                cells_over_interval(px_min, px_max, bbox.x0(), bbox.x1(), x_step);
+                cells_over_interval(px_min, px_max, bbox.x0(), bbox.x1(), x_step)?;
             let (min_cy, max_cy) =
-                cells_over_interval(py_min, py_max, bbox.y0(), bbox.y1(), y_step);
+                cells_over_interval(py_min, py_max, bbox.y0(), bbox.y1(), y_step)?;
             if min_cx > max_cx || min_cy > max_cy {
+                continue;
+            }
+            let cells_x = (max_cx - min_cx + 1) as u128;
+            let cells_y = (max_cy - min_cy + 1) as u128;
+            let cells = cells_x.saturating_mul(cells_y);
+            let sparse = self
+                .tiling_choice
+                .unwrap_or(cells > 4 * (run_pat.t.len() as u128));
+            if sparse {
+                for idx in a..b {
+                    let point = run_pat.point(idx);
+                    let t_sample = run_pat.t[idx];
+                    let (cx0, cx1) = cells_over_interval(
+                        point.x,
+                        point.x,
+                        bbox.x0(),
+                        bbox.x1(),
+                        x_step,
+                    )?;
+                    let (cy0, cy1) = cells_over_interval(
+                        point.y,
+                        point.y,
+                        bbox.y0(),
+                        bbox.y1(),
+                        y_step,
+                    )?;
+                    if cx0 > cx1 || cy0 > cy1 {
+                        continue;
+                    }
+                    for cy in cy0..=cy1 {
+                        for cx in cx0..=cx1 {
+                            let dx = if cx != 0 { cx as f64 * x_step } else { 0.0 };
+                            let dy = if cy != 0 { cy as f64 * y_step } else { 0.0 };
+                            let shifted = Rect::new(
+                                bbox.x0() + dx,
+                                bbox.y0() + dy,
+                                bbox.x1() + dx,
+                                bbox.y1() + dy,
+                            );
+                            let Some((t0, t1)) = line_rect_t_interval(
+                                run_pat.origin,
+                                run_pat.dir,
+                                &shifted,
+                                0.0,
+                            ) else {
+                                continue;
+                            };
+                            if t_sample < t0 || t_sample > t1 {
+                                continue;
+                            }
+                            let origin = Point::new(
+                                if cx != 0 {
+                                    run_pat.origin.x - dx
+                                } else {
+                                    run_pat.origin.x
+                                },
+                                if cy != 0 {
+                                    run_pat.origin.y - dy
+                                } else {
+                                    run_pat.origin.y
+                                },
+                            );
+                            let cell_run = Run {
+                                origin,
+                                dir: run_pat.dir,
+                                t: &run_pat.t[idx..idx + 1],
+                            };
+                            if let Some(group) =
+                                self.scene.nodes[paint.cell.index()].group
+                                && group.knockout
+                            {
+                                return Err(Error::Unsupported(
+                                    "grupo knockout".into(),
+                                ));
+                            }
+                            self.ensure_canvases(ctx.canvas_depth + 1);
+                            self.worker.canvases[ctx.canvas_depth + 1].init_isolated(1);
+                            self.eval_node(
+                                ctx.depth + 1,
+                                ctx.canvas_depth + 1,
+                                0,
+                                paint.cell,
+                                &cell_run,
+                                true,
+                            )?;
+                            let mask = if paint.has_mask {
+                                self.worker.frames[ctx.depth].mask_values[idx]
+                            } else {
+                                1.0
+                            };
+                            let Renderer { worker, .. } = self;
+                            let Worker { canvases, .. } = worker;
+                            let (left, right) =
+                                canvases.split_at_mut(ctx.canvas_depth + 1);
+                            let parent = &mut left[ctx.canvas_depth];
+                            let cell_canvas = &right[0];
+                            let cs = [
+                                cell_canvas.rgba[0],
+                                cell_canvas.rgba[1],
+                                cell_canvas.rgba[2],
+                            ];
+                            let ca = cell_canvas.rgba[3];
+                            let alpha = ca * paint.alpha * mask;
+                            if alpha > 0.0 {
+                                parent.composite(ctx.offset + idx, cs, alpha, paint.blend);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             for cy in min_cy..=max_cy {
@@ -1989,14 +2121,42 @@ struct TilingPaint {
     has_mask: bool,
 }
 
-fn cells_over_interval(p_min: f64, p_max: f64, b0: f64, b1: f64, step: f64) -> (i64, i64) {
+/// Índices de las celdas de la caja desplazada que tocan `[p_min, p_max]`.
+///
+/// Si algún índice no es finito o supera `2^53`, devuelve `Error::Unsupported`
+/// en lugar de saturar el cast a `i64`.
+fn cells_over_interval(
+    p_min: f64,
+    p_max: f64,
+    b0: f64,
+    b1: f64,
+    step: f64,
+) -> Result<(i64, i64), Error> {
+    const MAX_INDEX: f64 = 9_007_199_254_740_992.0;
     let a = (p_min - b1) / step;
     let b = (p_max - b0) / step;
+    if !a.is_finite() || !b.is_finite() {
+        return Err(Error::Unsupported(
+            "índice de celda de patrón no finito".into(),
+        ));
+    }
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    if lo.abs() > MAX_INDEX || hi.abs() > MAX_INDEX {
+        return Err(Error::Unsupported(
+            "índice de celda de patrón mayor que 2^53".into(),
+        ));
+    }
     let eps = 1e-12 * (1.0 + lo.abs().max(hi.abs()));
-    let i_min = (lo - eps).ceil() as i64;
-    let i_max = (hi + eps).floor() as i64;
-    (i_min, i_max)
+    let low = (lo - eps).max(-MAX_INDEX);
+    let high = (hi + eps).min(MAX_INDEX);
+    let i_min = low.ceil();
+    let i_max = high.floor();
+    if !i_min.is_finite() || !i_max.is_finite() || i_min > MAX_INDEX || i_max < -MAX_INDEX {
+        return Err(Error::Unsupported(
+            "índice de celda de patrón fuera de rango".into(),
+        ));
+    }
+    Ok((i_min as i64, i_max as i64))
 }
 
 fn intersect_ranges(a: &[Range<usize>], b: &[Range<usize>], out: &mut Vec<Range<usize>>) {
@@ -3799,6 +3959,103 @@ mod tests {
         };
         let image = render(&scene, &view, &exact_options(1, 0)).unwrap();
         assert_eq!(pixel(&image, 0, 0), [255, 255, 255]);
+    }
+
+    #[test]
+    fn cells_over_interval_rejects_indexes_over_limit() {
+        assert_eq!(
+            cells_over_interval(0.0, 10.0, 0.0, 1.0, 1.0).unwrap(),
+            (-1, 10)
+        );
+        for result in [
+            cells_over_interval(1e16, 1e16, 0.0, 1.0, 1.0),
+            cells_over_interval(0.0, 1.0, 0.0, 1.0, 0.0),
+            cells_over_interval(f64::INFINITY, 1.0, 0.0, 1.0, 1.0),
+            cells_over_interval(-1e20, -1e20, 0.0, 1.0, 1.0),
+        ] {
+            assert!(matches!(result, Err(Error::Unsupported(_))), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn tiling_dense_and_sparse_paths_are_bit_identical() {
+        let scene = tiling_scene(
+            12,
+            12,
+            TilingCase {
+                bbox: Rect::new(0.0, 0.0, 3.0, 2.0),
+                x_step: 1.25,
+                y_step: 1.75,
+                to_node: Matrix::new(0.8, 0.6, -0.6, 0.8, 3.0, 1.0),
+                cell_rect: Rect::new(0.25, 0.25, 2.5, 1.75),
+                cell_alpha: 0.4,
+            },
+        );
+        let view = identity_view(12, 12);
+        let options = exact_options(8, 3);
+        let dense = render_with_tiling_choice(&scene, &view, &options, Some(false)).unwrap();
+        let sparse = render_with_tiling_choice(&scene, &view, &options, Some(true)).unwrap();
+        let auto = render(&scene, &view, &options).unwrap();
+        assert_eq!(dense, sparse);
+        assert_eq!(dense, auto);
+        assert!(dense.rgb.chunks_exact(3).any(|p| p != [255, 255, 255]));
+    }
+
+    #[test]
+    fn rotated_tiny_step_pattern_keeps_the_cell_mean_tone() {
+        let mut scene = Scene::new();
+        let page_path = rect_path(&mut scene, Rect::new(0.0, 0.0, 64.0, 64.0));
+        let cell_path = rect_path(&mut scene, Rect::new(0.0, 0.0, 5e-7, 1e-6));
+        let state = scene.add_state(State::default());
+        let cell = scene.add_node(Node {
+            group: None,
+            bbox: None,
+            ops: vec![Op::Fill {
+                path: cell_path,
+                to_node: Matrix::identity(),
+                rule: FillRule::NonZero,
+                paint: Paint::Rgb([0.0, 0.0, 0.0]),
+                state,
+            }],
+        });
+        let angle = 0.375f64;
+        let c = angle.cos();
+        let s = angle.sin();
+        let to_node = Matrix::new(c, s, -s, c, 0.0, 0.0);
+        let root = scene.root;
+        push_fill(
+            &mut scene,
+            root,
+            page_path,
+            Matrix::identity(),
+            FillRule::NonZero,
+            Paint::Tiling {
+                cell,
+                to_node,
+                bbox: Rect::new(0.0, 0.0, 1e-6, 1e-6),
+                x_step: 1e-6,
+                y_step: 1e-6,
+            },
+            state,
+        );
+        let view = identity_view(64, 64);
+        let options = exact_options(256, 0);
+        let start = std::time::Instant::now();
+        let image = render(&scene, &view, &options).unwrap();
+        let elapsed = start.elapsed();
+        eprintln!("patrón girado de paso 1e-6 en 64x64 con 256 muestras: {elapsed:?}");
+        if !cfg!(debug_assertions) {
+            assert!(
+                elapsed < std::time::Duration::from_secs(1),
+                "tardó {elapsed:?}"
+            );
+        }
+        let mean = image.rgb.iter().map(|&b| f64::from(b)).sum::<f64>()
+            / image.rgb.len() as f64;
+        assert!(
+            (mean - 127.5).abs() <= 2.0,
+            "tono medio {mean} frente a 127.5"
+        );
     }
 
     #[test]
