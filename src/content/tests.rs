@@ -1033,6 +1033,32 @@ fn extgstate_fields_and_blend_array() {
 }
 
 #[test]
+fn path_operators_need_current_point() {
+    for content in ["0 0 l", "0 0 1 1 2 2 c", "0 0 1 1 v", "0 0 1 1 y"] {
+        let result = scene(content, "<< >>", &[]);
+        assert!(
+            matches!(result, Err(Error::Invalid(_))),
+            "{content} debería ser Invalid"
+        );
+    }
+    // h sin trazado no hace nada.
+    let s = scene("h f", "<< >>", &[]).unwrap();
+    assert!(s.nodes[0].ops.is_empty());
+    // Tras h el punto actual es el inicio del subtrazado y se puede seguir con l.
+    let s = scene("2 3 m 4 3 l 4 8 l h 0 1 l f", "<< >>", &[]).unwrap();
+    let Op::Fill { path, .. } = s.nodes[0].ops[0] else {
+        panic!()
+    };
+    let segs: Vec<Segment> = s.paths.get(path).unwrap().segments().collect();
+    assert_eq!(segs.len(), 5);
+    assert_eq!(segs[0], Segment::Move(crate::Point::new(2.0, 3.0)));
+    assert_eq!(segs[1], Segment::Line(crate::Point::new(4.0, 3.0)));
+    assert_eq!(segs[2], Segment::Line(crate::Point::new(4.0, 8.0)));
+    assert_eq!(segs[3], Segment::Close);
+    assert_eq!(segs[4], Segment::Line(crate::Point::new(0.0, 1.0)));
+}
+
+#[test]
 fn fill_stroke_with_transparency_is_unsupported() {
     // Con estado trivial, B sigue dando relleno y trazo sucesivos.
     let trivial = scene("0 0 m 10 0 l 10 10 l B", "<< >>", &[]).unwrap();

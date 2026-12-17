@@ -447,14 +447,12 @@ impl<'d> Builder<'d> {
                 exec.operands.require(2, "l")?;
                 let x = exec.operands.number(1, "l")?;
                 let y = exec.operands.number(0, "l")?;
+                if exec.path.current.is_none() {
+                    return Err(Error::Invalid("l sin punto actual".into()));
+                }
                 exec.path.ensure_started(exec.state.ctm);
                 let p = Point::new(x, y);
-                if exec.path.current.is_none() {
-                    exec.path.builder.move_to(p);
-                    exec.path.subpath_start = Some(p);
-                } else {
-                    exec.path.builder.line_to(p);
-                }
+                exec.path.builder.line_to(p);
                 exec.path.current = Some(p);
             }
             b"c" => {
@@ -462,12 +460,10 @@ impl<'d> Builder<'d> {
                 let c1 = Point::new(exec.operands.number(5, "c")?, exec.operands.number(4, "c")?);
                 let c2 = Point::new(exec.operands.number(3, "c")?, exec.operands.number(2, "c")?);
                 let p = Point::new(exec.operands.number(1, "c")?, exec.operands.number(0, "c")?);
-                exec.path.ensure_started(exec.state.ctm);
                 if exec.path.current.is_none() {
-                    exec.path.builder.move_to(c1);
-                    exec.path.current = Some(c1);
-                    exec.path.subpath_start = Some(c1);
+                    return Err(Error::Invalid("c sin punto actual".into()));
                 }
+                exec.path.ensure_started(exec.state.ctm);
                 exec.path.builder.cubic_to(c1, c2, p);
                 exec.path.current = Some(p);
             }
@@ -475,11 +471,10 @@ impl<'d> Builder<'d> {
                 exec.operands.require(4, "v")?;
                 let c2 = Point::new(exec.operands.number(3, "v")?, exec.operands.number(2, "v")?);
                 let p = Point::new(exec.operands.number(1, "v")?, exec.operands.number(0, "v")?);
+                let Some(cur) = exec.path.current else {
+                    return Err(Error::Invalid("v sin punto actual".into()));
+                };
                 exec.path.ensure_started(exec.state.ctm);
-                let cur = exec.path.current.unwrap_or(c2);
-                if exec.path.current.is_none() {
-                    exec.path.subpath_start = Some(cur);
-                }
                 exec.path.builder.cubic_to(cur, c2, p);
                 exec.path.current = Some(p);
             }
@@ -487,11 +482,10 @@ impl<'d> Builder<'d> {
                 exec.operands.require(4, "y")?;
                 let c1 = Point::new(exec.operands.number(3, "y")?, exec.operands.number(2, "y")?);
                 let p = Point::new(exec.operands.number(1, "y")?, exec.operands.number(0, "y")?);
-                exec.path.ensure_started(exec.state.ctm);
-                let cur = exec.path.current.unwrap_or(c1);
                 if exec.path.current.is_none() {
-                    exec.path.subpath_start = Some(cur);
+                    return Err(Error::Invalid("y sin punto actual".into()));
                 }
+                exec.path.ensure_started(exec.state.ctm);
                 exec.path.builder.cubic_to(c1, p, p);
                 exec.path.current = Some(p);
             }
