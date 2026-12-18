@@ -710,6 +710,203 @@ pub fn grid_cells2(
     out
 }
 
+/// Cuatro `f32` que se operan a la vez: un registro NEON en aarch64 y un
+/// arreglo en las demás arquitecturas. Todas las operaciones son seguras.
+#[derive(Clone, Copy)]
+pub struct F4(
+    #[cfg(target_arch = "aarch64")] std::arch::aarch64::float32x4_t,
+    #[cfg(not(target_arch = "aarch64"))] [f32; 4],
+);
+
+#[cfg(target_arch = "aarch64")]
+impl F4 {
+    #[inline(always)]
+    pub fn new(values: [f32; 4]) -> Self {
+        // SAFETY: el arreglo tiene los cuatro valores que lee la carga.
+        Self(unsafe { std::arch::aarch64::vld1q_f32(values.as_ptr()) })
+    }
+
+    #[inline(always)]
+    pub fn splat(value: f32) -> Self {
+        // SAFETY: NEON forma parte de la base de aarch64.
+        Self(unsafe { std::arch::aarch64::vdupq_n_f32(value) })
+    }
+
+    /// Los cuatro valores de `values[start..start + 4]`.
+    #[inline(always)]
+    pub fn load(values: &[f32], start: usize) -> Self {
+        let chunk = &values[start..start + 4];
+        // SAFETY: el trozo tiene cuatro valores, comprobado al cortarlo.
+        Self(unsafe { std::arch::aarch64::vld1q_f32(chunk.as_ptr()) })
+    }
+
+    #[inline(always)]
+    pub fn store(self, values: &mut [f32], start: usize) {
+        let chunk = &mut values[start..start + 4];
+        // SAFETY: el trozo tiene cuatro valores, comprobado al cortarlo.
+        unsafe { std::arch::aarch64::vst1q_f32(chunk.as_mut_ptr(), self.0) }
+    }
+
+    #[inline(always)]
+    pub fn to_array(self) -> [f32; 4] {
+        let mut out = [0.0f32; 4];
+        self.store(&mut out, 0);
+        out
+    }
+
+    /// `self + a * b`.
+    #[inline(always)]
+    pub fn mul_add(self, a: Self, b: Self) -> Self {
+        // SAFETY: NEON forma parte de la base de aarch64.
+        Self(unsafe { std::arch::aarch64::vfmaq_f32(self.0, a.0, b.0) })
+    }
+
+    #[inline(always)]
+    pub fn scale(self, factor: f32) -> Self {
+        // SAFETY: NEON forma parte de la base de aarch64.
+        Self(unsafe { std::arch::aarch64::vmulq_n_f32(self.0, factor) })
+    }
+
+    #[inline(always)]
+    pub fn min(self, other: Self) -> Self {
+        // SAFETY: NEON forma parte de la base de aarch64.
+        Self(unsafe { std::arch::aarch64::vminnmq_f32(self.0, other.0) })
+    }
+
+    #[inline(always)]
+    pub fn max(self, other: Self) -> Self {
+        // SAFETY: NEON forma parte de la base de aarch64.
+        Self(unsafe { std::arch::aarch64::vmaxnmq_f32(self.0, other.0) })
+    }
+
+    #[inline(always)]
+    pub fn sqrt(self) -> Self {
+        // SAFETY: NEON forma parte de la base de aarch64.
+        Self(unsafe { std::arch::aarch64::vsqrtq_f32(self.0) })
+    }
+
+    /// `|self - other|`.
+    #[inline(always)]
+    pub fn abs_diff(self, other: Self) -> Self {
+        // SAFETY: NEON forma parte de la base de aarch64.
+        Self(unsafe { std::arch::aarch64::vabdq_f32(self.0, other.0) })
+    }
+
+    #[inline(always)]
+    pub fn lane<const N: i32>(self) -> f32 {
+        // SAFETY: NEON forma parte de la base de aarch64; `N` se comprueba al compilar.
+        unsafe { std::arch::aarch64::vgetq_lane_f32::<N>(self.0) }
+    }
+
+    #[inline(always)]
+    pub fn with_lane<const N: i32>(self, value: f32) -> Self {
+        // SAFETY: NEON forma parte de la base de aarch64; `N` se comprueba al compilar.
+        Self(unsafe { std::arch::aarch64::vsetq_lane_f32::<N>(value, self.0) })
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+impl F4 {
+    #[inline(always)]
+    pub fn new(values: [f32; 4]) -> Self {
+        Self(values)
+    }
+
+    #[inline(always)]
+    pub fn splat(value: f32) -> Self {
+        Self([value; 4])
+    }
+
+    /// Los cuatro valores de `values[start..start + 4]`.
+    #[inline(always)]
+    pub fn load(values: &[f32], start: usize) -> Self {
+        let chunk = &values[start..start + 4];
+        Self([chunk[0], chunk[1], chunk[2], chunk[3]])
+    }
+
+    #[inline(always)]
+    pub fn store(self, values: &mut [f32], start: usize) {
+        values[start..start + 4].copy_from_slice(&self.0);
+    }
+
+    #[inline(always)]
+    pub fn to_array(self) -> [f32; 4] {
+        self.0
+    }
+
+    #[inline(always)]
+    fn zip(self, other: Self, f: impl Fn(f32, f32) -> f32) -> Self {
+        let (a, b) = (self.0, other.0);
+        Self([f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), f(a[3], b[3])])
+    }
+
+    /// `self + a * b`.
+    #[inline(always)]
+    pub fn mul_add(self, a: Self, b: Self) -> Self {
+        self + a * b
+    }
+
+    #[inline(always)]
+    pub fn scale(self, factor: f32) -> Self {
+        Self(self.0.map(|a| a * factor))
+    }
+
+    #[inline(always)]
+    pub fn min(self, other: Self) -> Self {
+        self.zip(other, f32::min)
+    }
+
+    #[inline(always)]
+    pub fn max(self, other: Self) -> Self {
+        self.zip(other, f32::max)
+    }
+
+    #[inline(always)]
+    pub fn sqrt(self) -> Self {
+        Self(self.0.map(f32::sqrt))
+    }
+
+    /// `|self - other|`.
+    #[inline(always)]
+    pub fn abs_diff(self, other: Self) -> Self {
+        self.zip(other, |a, b| (a - b).abs())
+    }
+
+    #[inline(always)]
+    pub fn lane<const N: i32>(self) -> f32 {
+        self.0[N as usize]
+    }
+
+    #[inline(always)]
+    pub fn with_lane<const N: i32>(self, value: f32) -> Self {
+        let mut out = self.0;
+        out[N as usize] = value;
+        Self(out)
+    }
+}
+
+macro_rules! f4_operator {
+    ($trait:ident, $method:ident, $neon:ident, $op:tt) => {
+        impl std::ops::$trait for F4 {
+            type Output = Self;
+
+            #[inline(always)]
+            fn $method(self, other: Self) -> Self {
+                #[cfg(target_arch = "aarch64")]
+                // SAFETY: NEON forma parte de la base de aarch64.
+                let out = Self(unsafe { std::arch::aarch64::$neon(self.0, other.0) });
+                #[cfg(not(target_arch = "aarch64"))]
+                let out = self.zip(other, |a, b| a $op b);
+                out
+            }
+        }
+    };
+}
+
+f4_operator!(Add, add, vaddq_f32, +);
+f4_operator!(Sub, sub, vsubq_f32, -);
+f4_operator!(Mul, mul, vmulq_f32, *);
+
 #[cfg(test)]
 mod tests {
     use super::{Advice, Mmap, ScatterVec, cos_block, grid_cells2, sin_block};

@@ -8,6 +8,7 @@
 
 use super::super::super::types::Sample;
 use crate::scene::Blend;
+use crate::sys::F4;
 
 /// Media del RGBA premultiplicado en el área del texel (0..4) y media de sus
 /// cuadrados (4..8).
@@ -19,8 +20,6 @@ pub(super) const EMPTY: Texel = [0.0; 8];
 /// media de |a−b| entre dos gaussianas independientes iguales sale exacta, que
 /// es el caso que más pesa (la fusión Difference).
 const SIGMA_REACH: f32 = std::f32::consts::FRAC_2_SQRT_PI;
-/// Desviación por debajo de la cual el texel se trata como uniforme.
-const SPREAD_EPSILON: f32 = 1e-4;
 
 /// Compone `src` (premultiplicado) sobre `dst` (premultiplicado) con `mode`.
 ///
@@ -49,85 +48,150 @@ pub(super) fn over(dst: &mut Sample, src: Sample, mode: Blend) {
     dst[3] = sa + da - sa * da;
 }
 
+/// Recorta los cuatro carriles a [0, 1].
+#[inline(always)]
+fn unit(v: F4) -> F4 {
+    v.max(F4::splat(0.0)).min(F4::splat(1.0))
+}
+
+/// Luminosidad de los tres primeros carriles.
+#[inline(always)]
+fn lum(v: F4) -> f32 {
+    0.30 * v.lane::<0>() + 0.59 * v.lane::<1>() + 0.11 * v.lane::<2>()
+}
+
 /// Compone texeles con momentos. Las dos entradas se suponen independientes
 /// (son copias distintas del grupo); se desplaza el color recto de cada una
 /// con el alfa en su media, que es lo que sesga las fusiones.
+///
+/// Los cuatro puntos (destino ±, fuente ±) se evalúan ya en color recto, con
+/// los canales en carriles: la fórmula de ISO 32000 (11.3.6) queda sin
+/// divisiones por punto.
 #[inline(always)]
 pub(super) fn over_moments(dst: &mut Texel, src: Texel, mode: Blend) {
-    if src[3] <= 0.0 {
+    let sa = src[3].min(1.0);
+    if sa <= 0.0 {
         return;
     }
-    if dst[3] <= 0.0 {
+    let da = dst[3];
+    if da <= 0.0 {
         *dst = src;
         return;
     }
-    let (dm, ds) = mean_and_spread(dst);
-    let (sm, ss) = mean_and_spread(&src);
-    if ds.iter().chain(&ss).all(|&d| d <= SPREAD_EPSILON) {
-        let mut mean = dm;
-        over(&mut mean, sm, mode);
-        *dst = with_moments(mean, mean.map(|c| c * c));
-        return;
-    }
-    let dstep = straight_step(dm, ds);
-    let sstep = straight_step(sm, ss);
-    let points = [
-        (shifted(dm, dstep, 1.0), sm),
-        (shifted(dm, dstep, -1.0), sm),
-        (dm, shifted(sm, sstep, 1.0)),
-        (dm, shifted(sm, sstep, -1.0)),
-    ];
-    let mut mean = [0.0f32; 4];
-    let mut square = [0.0f32; 4];
-    for (mut d, s) in points {
-        over(&mut d, s, mode);
-        for ch in 0..4 {
-            mean[ch] += 0.25 * d[ch];
-            square[ch] += 0.25 * d[ch] * d[ch];
+    let (inv_da, inv_sa) = (1.0 / da, 1.0 / sa);
+    let (dm, sm) = (F4::load(dst, 0), F4::load(&src, 0));
+    // Varianza de cada canal en color recto; el cuarto carril (alfa) no se
+    // dispersa: la composición lo trata como constante.
+    let variance = |mean: F4, square: F4, inv: f32| {
+        (square - mean * mean)
+            .max(F4::splat(0.0))
+            .scale(inv * inv)
+            .with_lane::<3>(0.0)
+    };
+    // En el cuarto carril, el alfa entre sí mismo: 1.
+    let cb = unit(dm.scale(inv_da));
+    let cs = unit(sm.scale(inv_sa));
+    let vb = variance(dm, F4::load(dst, 4), inv_da);
+    let vs = variance(sm, F4::load(&src, 4), inv_sa);
+    let weights = [(1.0 - sa) * da, (1.0 - da) * sa, sa * da];
+    let [wb, ws, wm] = weights;
+    // Los modos bilineales tienen media y segundo momento exactos con
+    // entradas independientes; los demás, por la transformada.
+    let [mean, square] = match mode {
+        Blend::Normal => bilinear(cb, vb, cs, vs, [wb, ws + wm, 0.0]),
+        Blend::Multiply => bilinear(cb, vb, cs, vs, [wb, ws, wm]),
+        Blend::Screen => bilinear(cb, vb, cs, vs, [wb + wm, ws + wm, -wm]),
+        _ => {
+            let db = straight_step(cb, vb.sqrt());
+            let ds = straight_step(cs, vs.sqrt());
+            let points = [
+                (unit(cb + db), cs),
+                (unit(cb - db), cs),
+                (cb, unit(cs + ds)),
+                (cb, unit(cs - ds)),
+            ];
+            // Un cuerpo sin saltos por modo, para que los carriles vayan juntos.
+            match mode {
+                Blend::Difference => accumulate(&points, weights, F4::abs_diff),
+                Blend::Luminosity => accumulate(&points, weights, |b, s| set_lum(b, lum(s))),
+                Blend::Color => accumulate(&points, weights, |b, s| set_lum(s, lum(b))),
+                _ => accumulate(&points, weights, |b, s| general_blend(mode, b, s)),
+            }
         }
-    }
-    *dst = with_moments(mean, square);
+    };
+    mean.store(dst, 0);
+    square.store(dst, 4);
 }
 
+/// Media y segundo momento de `p·b + q·s + r·b·s` con `b` y `s`
+/// independientes, de medias `mb`, `ms` y varianzas `vb`, `vs`.
 #[inline(always)]
-fn mean_and_spread(texel: &Texel) -> (Sample, Sample) {
-    let mut mean = [0.0f32; 4];
-    let mut spread = [0.0f32; 4];
-    for ch in 0..4 {
-        mean[ch] = texel[ch];
-        spread[ch] = (texel[4 + ch] - texel[ch] * texel[ch]).max(0.0).sqrt();
-    }
-    (mean, spread)
+fn bilinear(mb: F4, vb: F4, ms: F4, vs: F4, [p, q, r]: [f32; 3]) -> [F4; 2] {
+    let bs = mb * ms;
+    let mean = mb.scale(p) + ms.scale(q) + bs.scale(r);
+    // Segundos momentos de cada entrada.
+    let b2 = vb.mul_add(mb, mb);
+    let s2 = vs.mul_add(ms, ms);
+    let square = b2.scale(p * p)
+        + s2.scale(q * q)
+        + (b2 * s2).scale(r * r)
+        + bs.scale(2.0 * p * q)
+        + (b2 * ms).scale(2.0 * p * r)
+        + (mb * s2).scale(2.0 * q * r);
+    [mean, square]
 }
 
-/// Paso de cada canal en color recto: `SIGMA_REACH` desviaciones, recortado
-/// para que los dos puntos simétricos queden en [0, 1] y la media se conserve.
+/// Media y media de cuadrados de la fórmula de composición en los cuatro
+/// puntos, con pesos (fondo, fuente, fusión). El cuarto carril de la fusión
+/// vale 1: con los colores rectos del alfa (1 y 1), la fórmula da ahí el alfa
+/// del resultado.
 #[inline(always)]
-fn straight_step(mean: Sample, spread: Sample) -> [f32; 3] {
-    let a = mean[3];
-    let mut out = [0.0f32; 3];
-    if a <= 0.0 {
-        return out;
+fn accumulate(points: &[(F4, F4); 4], weights: [f32; 3], blend: impl Fn(F4, F4) -> F4) -> [F4; 2] {
+    let [wb, ws, wm] = weights;
+    let mut mean = F4::splat(0.0);
+    let mut square = F4::splat(0.0);
+    for &(b, s) in points {
+        let mixed = blend(b, s).with_lane::<3>(1.0);
+        let out = s.scale(ws) + b.scale(wb) + mixed.scale(wm);
+        mean = mean + out;
+        square = square.mul_add(out, out);
     }
-    for ch in 0..3 {
-        let c = (mean[ch] / a).clamp(0.0, 1.0);
-        let s = spread[ch] / a;
-        if s > 0.0 {
-            out[ch] = SIGMA_REACH.min(c / s).min((1.0 - c) / s) * s;
-        }
-    }
-    out
+    [mean.scale(0.25), square.scale(0.25)]
 }
 
-/// Desplaza el color recto de cada canal en `sign·step`, con el alfa fijo.
+/// Los demás modos, con la función general.
 #[inline(always)]
-fn shifted(mean: Sample, step: [f32; 3], sign: f32) -> Sample {
-    let a = mean[3];
-    let mut out = mean;
-    for ch in 0..3 {
-        out[ch] = (mean[ch] + sign * step[ch] * a).clamp(0.0, a);
-    }
-    out
+fn general_blend(mode: Blend, cb: F4, cs: F4) -> F4 {
+    let (b, s) = (cb.to_array(), cs.to_array());
+    let out = crate::render::blend::blend(mode, [b[0], b[1], b[2]], [s[0], s[1], s[2]]);
+    F4::new([out[0], out[1], out[2], 1.0])
+}
+
+/// `SetLum` y `ClipColor` de ISO 32000 (11.3.5.3).
+#[inline(always)]
+fn set_lum(c: F4, lum: f32) -> F4 {
+    let v = c + F4::splat(lum - self::lum(c));
+    let [r, g, b, _] = v.to_array();
+    let n = r.min(g).min(b);
+    let x = r.max(g).max(b);
+    // Los dos recortes se encadenan, con los extremos del color antes del
+    // primero; cada factor vale 1 cuando no hay que recortar.
+    let low = if n < 0.0 { lum / (lum - n) } else { 1.0 };
+    let high = if x > 1.0 {
+        (1.0 - lum) / (x - lum)
+    } else {
+        1.0
+    };
+    let level = F4::splat(lum);
+    level.mul_add(v - level, F4::splat(low * high))
+}
+
+/// Paso en color recto de cada canal de media `c` y desviación `spread`:
+/// `SIGMA_REACH` desviaciones, recortado para que los dos puntos simétricos
+/// queden en [0, 1] y la media se conserve.
+#[inline(always)]
+fn straight_step(c: F4, spread: F4) -> F4 {
+    spread.scale(SIGMA_REACH).min(c).min(F4::splat(1.0) - c)
 }
 
 #[inline(always)]
@@ -195,6 +259,40 @@ mod tests {
             Blend::Difference,
         );
         assert!(flat[0].abs() < 1e-6);
+    }
+
+    #[test]
+    fn lane_blends_match_point_composition() {
+        // Sin dispersión, los cuatro puntos coinciden y la composición por
+        // carriles debe dar lo mismo que la fórmula general punto a punto.
+        let colors = [
+            [0.1, 0.5, 0.9, 0.7],
+            [0.9, 0.95, 0.2, 0.4],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 0.0, 0.6],
+        ];
+        for mode in [
+            Blend::Normal,
+            Blend::Multiply,
+            Blend::Screen,
+            Blend::Difference,
+            Blend::Luminosity,
+            Blend::Color,
+            Blend::Hue,
+            Blend::Overlay,
+        ] {
+            for (k, &backdrop) in colors.iter().enumerate() {
+                let source = colors[3 - k];
+                let mut expected = premultiplied(backdrop);
+                over(&mut expected, premultiplied(source), mode);
+                let mut texel = point_texel(premultiplied(backdrop));
+                over_moments(&mut texel, point_texel(premultiplied(source)), mode);
+                for ch in 0..4 {
+                    let diff = (texel[ch] - expected[ch]).abs();
+                    assert!(diff < 1e-5, "{mode:?} {k} {ch}");
+                }
+            }
+        }
     }
 
     #[test]

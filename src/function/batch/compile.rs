@@ -406,26 +406,8 @@ fn compile_type4(
     range: &[(f64, f64)],
     options: Options,
 ) -> Result<Compiled, Unsupported> {
-    let code = &program.code;
-    let segments = split_code_segments(code)?;
     let mut interner = Interner::new();
-    let mut ctx_types: Vec<Ty> = vec![Ty::Real; inputs];
-    let mut segs: Vec<SegmentInfo> = Vec::with_capacity(segments.len());
-    for &(start, end) in &segments {
-        if start == end {
-            continue;
-        }
-        let template_id = interner.template_for_code(code, start, end, &ctx_types)?;
-        if segs.last().map(|s: &SegmentInfo| s.template_id) != Some(template_id) {
-            ctx_types.clear();
-            ctx_types.extend_from_slice(&interner.templates[template_id as usize].output_types);
-        }
-        segs.push(SegmentInfo {
-            start,
-            end,
-            template_id,
-        });
-    }
+    let segs = segment_templates(program, inputs, &mut interner)?;
 
     let mut out = OuterCompiler::new();
     out.outer_stack = (0..inputs as u32).collect();
@@ -468,12 +450,11 @@ fn compile_type4(
             let template = if p == 1 {
                 interner.templates[segs[idx].template_id as usize].clone()
             } else {
-                let start_item = segs[idx].start;
-                let end_item = segs[idx + p - 1].end;
+                let code = program.flat_range(segs[idx].index..segs[idx + p - 1].index + 1);
                 let input_types = interner.templates[segs[idx].template_id as usize]
                     .input_types
                     .clone();
-                let id = interner.template_for_code(code, start_item, end_item, &input_types)?;
+                let id = interner.template_for_code(&code, 0, code.len(), &input_types)?;
                 interner.templates[id as usize].clone()
             };
             if template.input_types.len() == template.output_types.len()
@@ -541,6 +522,45 @@ fn compile_type4(
         output_vars,
         mandelbrot,
     })
+}
+
+/// Plantilla de cada segmento de primer nivel. Los segmentos de la misma
+/// forma con los mismos tipos de entrada comparten plantilla sin volver a
+/// leer su código.
+fn segment_templates(
+    program: &Program,
+    inputs: usize,
+    interner: &mut Interner,
+) -> Result<Vec<SegmentInfo>, Unsupported> {
+    let mut ctx_types: Vec<Ty> = vec![Ty::Real; inputs];
+    let mut segs: Vec<SegmentInfo> = Vec::with_capacity(program.segment_count());
+    // Plantillas ya compiladas de cada forma de segmento, por tipos de entrada.
+    let mut by_form: Vec<Vec<(Vec<Ty>, u32)>> = Vec::new();
+    for index in 0..program.segment_count() {
+        let form = program.segment_form(index) as usize;
+        if by_form.len() <= form {
+            by_form.resize(form + 1, Vec::new());
+        }
+        let known = by_form[form]
+            .iter()
+            .find(|(types, _)| *types == ctx_types)
+            .map(|&(_, id)| id);
+        let template_id = match known {
+            Some(id) => id,
+            None => {
+                let code = program.segment(index);
+                let id = interner.template_for_code(code, 0, code.len(), &ctx_types)?;
+                by_form[form].push((ctx_types.clone(), id));
+                id
+            }
+        };
+        if segs.last().map(|s: &SegmentInfo| s.template_id) != Some(template_id) {
+            ctx_types.clear();
+            ctx_types.extend_from_slice(&interner.templates[template_id as usize].output_types);
+        }
+        segs.push(SegmentInfo { index, template_id });
+    }
+    Ok(segs)
 }
 
 // ---------------------------------------------------------------------------
@@ -621,41 +641,9 @@ fn parse_items(
     Ok(items)
 }
 
-/// Divide el código en segmentos rectos que acaban en cada bloque de control
-/// de primer nivel, sin construir el árbol de `Item` de todos ellos. Así los
-/// 10.000 pasos del oráculo no reservan un vector por paso.
-fn split_code_segments(code: &[Instr]) -> Result<Vec<(usize, usize)>, Unsupported> {
-    let mut segments = Vec::new();
-    let mut start = 0usize;
-    let mut pc = 0usize;
-    while pc < code.len() {
-        match code[pc] {
-            Instr::Push(_) | Instr::Op(_) => pc += 1,
-            Instr::Jump(_) => return Err(Unsupported),
-            Instr::JumpIfFalse(t) => {
-                if t <= pc || t > code.len() {
-                    return Err(Unsupported);
-                }
-                let end = match code.get(t - 1) {
-                    Some(Instr::Jump(e)) if *e >= t && *e <= code.len() => *e,
-                    _ => t,
-                };
-                segments.push((start, end));
-                start = end;
-                pc = end;
-            }
-        }
-    }
-    if start < code.len() {
-        segments.push((start, code.len()));
-    }
-    Ok(segments)
-}
-
 #[derive(Clone, Debug)]
 struct SegmentInfo {
-    start: usize,
-    end: usize,
+    index: usize,
     template_id: u32,
 }
 

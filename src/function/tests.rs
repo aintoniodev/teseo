@@ -578,7 +578,7 @@ fn bench_oracle_operators() {
     let f = Function::from_type4(&bytes, &domain, &range).unwrap();
     let p = Program::parse(&bytes).unwrap();
     let depth = p.analyze(2, 3).unwrap();
-    let instrs = p.code.len() as f64;
+    let instrs = p.instr_count() as f64;
     let mut out = [0.0f64; 3];
     // (0,0) está dentro del conjunto: hace las 10.000 iteraciones, todos los `if` verdaderos.
     for _ in 0..2 {
@@ -593,7 +593,7 @@ fn bench_oracle_operators() {
     let per_eval = elapsed / reps as f64;
     eprintln!(
         "instrucciones={} profundidad={} ns/eval={:.0} ns/instruccion={:.2} ns/operador_fuente={:.2}",
-        p.code.len(),
+        p.instr_count(),
         depth,
         per_eval,
         per_eval / instrs,

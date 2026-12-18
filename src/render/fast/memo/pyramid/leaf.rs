@@ -27,8 +27,10 @@ struct StrokeEntry {
 const FLATTEN_PX: f64 = 0.02;
 /// Cota del error de aplanado relativa a la diagonal de la forma. Aunque la
 /// forma se vea diminuta, un aplanado más grueso acorta los trazos finos y
-/// cambia su cobertura media, que es lo que queda tras integrar por área.
-const COARSE_FRACTION: f64 = 1e-4;
+/// cambia su cobertura media, que es lo que queda tras integrar por área. Con
+/// 3e-4 el sesgo del fractal no crece y se compila un tercio más deprisa que
+/// con 1e-4; con 1e-3 el azul ya sube 0,08.
+const COARSE_FRACTION: f64 = 3e-4;
 /// Lado proyectado (en píxeles) por debajo del cual la forma se consulta pocas
 /// veces y basta una rejilla de aristas pequeña.
 const SMALL_SHAPE_PX: f64 = 64.0;
