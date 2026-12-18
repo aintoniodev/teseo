@@ -16,7 +16,7 @@ use crate::document::Document;
 use crate::error::Error;
 use crate::syntax::{Dict, Obj};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Capacidad fija de la pila de evaluación.
 const STACK_CAP: usize = 256;
@@ -31,6 +31,7 @@ pub(crate) enum Value {
 
 /// Operadores de la tabla de la norma.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum Op {
     Add,
     Sub,
@@ -98,7 +99,7 @@ pub(crate) enum FunctionKind {
         range: Option<Vec<(f64, f64)>>,
     },
     Type4 {
-        program: Program,
+        program: Arc<Program>,
         inputs: usize,
         outputs: usize,
         domain: Vec<(f64, f64)>,
@@ -225,7 +226,7 @@ impl Function {
         program.analyze(dom.len(), ran.len())?;
         Ok(Function {
             kind: FunctionKind::Type4 {
-                program,
+                program: Arc::new(program),
                 inputs: dom.len(),
                 outputs: ran.len(),
                 domain: dom,
@@ -908,7 +909,7 @@ enum Tok<'a> {
 }
 
 fn is_space(b: u8) -> bool {
-    matches!(b, 0 | b'\t' | b'\n' | 0x0c | b'\r' | b' ')
+    b <= b' '
 }
 
 impl<'a> Lexer<'a> {
@@ -950,14 +951,18 @@ impl<'a> Lexer<'a> {
             }
             _ => {
                 let start = self.pos;
-                while self.pos < self.bytes.len() {
-                    let b = self.bytes[self.pos];
-                    if is_space(b) || b == b'{' || b == b'}' || b == b'%' {
+                let bytes = self.bytes;
+                let len = bytes.len();
+                let mut pos = start;
+                while pos < len {
+                    let b = bytes[pos];
+                    if b <= b' ' || b == b'{' || b == b'}' || b == b'%' {
                         break;
                     }
-                    self.pos += 1;
+                    pos += 1;
                 }
-                let word = &self.bytes[start..self.pos];
+                self.pos = pos;
+                let word = &bytes[start..pos];
                 match parse_number(word)? {
                     Some(v) => Ok(Tok::Value(v)),
                     None => Ok(Tok::Word(word)),
@@ -972,6 +977,9 @@ fn parse_number(word: &[u8]) -> Result<Option<Value>, Error> {
     let numeric = first.is_ascii_digit() || matches!(first, b'+' | b'-' | b'.');
     if !numeric {
         return Ok(None);
+    }
+    if word.len() == 1 && first.is_ascii_digit() {
+        return Ok(Some(Value::Int((first - b'0') as i32)));
     }
     let mut i = 0;
     if matches!(word[0], b'+' | b'-') {
@@ -1013,19 +1021,40 @@ fn parse_number(word: &[u8]) -> Result<Option<Value>, Error> {
     if i != word.len() {
         return Err(Error::Invalid("número PostScript no válido".into()));
     }
-    let s = std::str::from_utf8(word)
-        .map_err(|_| Error::Invalid("número PostScript no válido".into()))?;
-    if !has_dot
-        && !has_exp
-        && let Ok(v) = s.parse::<i64>()
-    {
-        if (i32::MIN as i64..=i32::MAX as i64).contains(&v) {
-            return Ok(Some(Value::Int(v as i32)));
+    if !has_dot && !has_exp {
+        let mut neg = false;
+        let mut j = 0usize;
+        if word[0] == b'-' {
+            neg = true;
+            j = 1;
+        } else if word[0] == b'+' {
+            j = 1;
         }
-        if (v as f64).is_finite() {
-            return Ok(Some(Value::Real(v as f64)));
+        let mut acc = 0i64;
+        let mut ok = true;
+        while j < word.len() {
+            let d = (word[j] - b'0') as i64;
+            match acc.checked_mul(10).and_then(|x| x.checked_add(d)) {
+                Some(v) => acc = v,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if ok {
+            let v = if neg { -acc } else { acc };
+            if (i32::MIN as i64..=i32::MAX as i64).contains(&v) {
+                return Ok(Some(Value::Int(v as i32)));
+            }
+            if (v as f64).is_finite() {
+                return Ok(Some(Value::Real(v as f64)));
+            }
         }
     }
+    let s = std::str::from_utf8(word)
+        .map_err(|_| Error::Invalid("número PostScript no válido".into()))?;
     let r: f64 = s
         .parse()
         .map_err(|_| Error::Invalid("número PostScript no válido".into()))?;
@@ -1036,45 +1065,63 @@ fn parse_number(word: &[u8]) -> Result<Option<Value>, Error> {
 }
 
 fn lookup_op(word: &[u8]) -> Option<Op> {
-    let op = match word {
-        b"add" => Op::Add,
-        b"sub" => Op::Sub,
-        b"mul" => Op::Mul,
-        b"div" => Op::Div,
-        b"idiv" => Op::Idiv,
-        b"mod" => Op::Mod,
-        b"neg" => Op::Neg,
-        b"abs" => Op::Abs,
-        b"ceiling" => Op::Ceiling,
-        b"floor" => Op::Floor,
-        b"round" => Op::Round,
-        b"truncate" => Op::Truncate,
-        b"sqrt" => Op::Sqrt,
-        b"sin" => Op::Sin,
-        b"cos" => Op::Cos,
-        b"atan" => Op::Atan,
-        b"exp" => Op::Exp,
-        b"ln" => Op::Ln,
-        b"log" => Op::Log,
-        b"cvi" => Op::Cvi,
-        b"cvr" => Op::Cvr,
-        b"eq" => Op::Eq,
-        b"ne" => Op::Ne,
-        b"gt" => Op::Gt,
-        b"ge" => Op::Ge,
-        b"lt" => Op::Lt,
-        b"le" => Op::Le,
-        b"and" => Op::And,
-        b"or" => Op::Or,
-        b"xor" => Op::Xor,
-        b"not" => Op::Not,
-        b"bitshift" => Op::Bitshift,
-        b"pop" => Op::Pop,
-        b"exch" => Op::Exch,
-        b"dup" => Op::Dup,
-        b"copy" => Op::Copy,
-        b"index" => Op::Index,
-        b"roll" => Op::Roll,
+    let op = match word.len() {
+        2 => match word {
+            b"eq" => Op::Eq,
+            b"ne" => Op::Ne,
+            b"gt" => Op::Gt,
+            b"ge" => Op::Ge,
+            b"lt" => Op::Lt,
+            b"le" => Op::Le,
+            b"or" => Op::Or,
+            b"ln" => Op::Ln,
+            _ => return None,
+        },
+        3 => match word {
+            b"add" => Op::Add,
+            b"sub" => Op::Sub,
+            b"mul" => Op::Mul,
+            b"div" => Op::Div,
+            b"mod" => Op::Mod,
+            b"neg" => Op::Neg,
+            b"abs" => Op::Abs,
+            b"sin" => Op::Sin,
+            b"cos" => Op::Cos,
+            b"exp" => Op::Exp,
+            b"log" => Op::Log,
+            b"cvi" => Op::Cvi,
+            b"cvr" => Op::Cvr,
+            b"and" => Op::And,
+            b"xor" => Op::Xor,
+            b"not" => Op::Not,
+            b"pop" => Op::Pop,
+            b"dup" => Op::Dup,
+            _ => return None,
+        },
+        4 => match word {
+            b"idiv" => Op::Idiv,
+            b"sqrt" => Op::Sqrt,
+            b"atan" => Op::Atan,
+            b"exch" => Op::Exch,
+            b"copy" => Op::Copy,
+            b"roll" => Op::Roll,
+            _ => return None,
+        },
+        5 => match word {
+            b"floor" => Op::Floor,
+            b"round" => Op::Round,
+            b"index" => Op::Index,
+            _ => return None,
+        },
+        7 => match word {
+            b"ceiling" => Op::Ceiling,
+            _ => return None,
+        },
+        8 => match word {
+            b"truncate" => Op::Truncate,
+            b"bitshift" => Op::Bitshift,
+            _ => return None,
+        },
         _ => return None,
     };
     Some(op)
@@ -1105,7 +1152,7 @@ impl Program {
     /// Lee el código PostScript y lo compila a instrucciones planas.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let mut lex = Lexer::new(bytes);
-        let mut code: Vec<Instr> = Vec::new();
+        let mut code: Vec<Instr> = Vec::with_capacity(bytes.len() / 3);
         let mut frames: Vec<Frame> = Vec::new();
         let mut pending: Option<Pending> = None;
         let mut outer_seen = false;
@@ -1222,12 +1269,15 @@ impl Program {
         }
         let initial = AbsState::Known(vec![Abs::Real; inputs]);
         let mut current = Some(initial);
-        let mut pending: HashMap<usize, AbsState> = HashMap::new();
+        let mut pending: Vec<(usize, AbsState)> = Vec::new();
         let mut max_depth = inputs;
         let n = self.code.len();
         let mut pc = 0usize;
         while pc < n {
-            if let Some(st) = pending.remove(&pc) {
+            if !pending.is_empty()
+                && let Some(pos) = pending.iter().position(|(target, _)| *target == pc)
+            {
+                let (_, st) = pending.remove(pos);
                 current = Some(match current.take() {
                     Some(cur) => merge_states(cur, st),
                     None => st,
@@ -1284,7 +1334,8 @@ impl Program {
             }
             pc += 1;
         }
-        if let Some(st) = pending.remove(&n) {
+        if let Some(pos) = pending.iter().position(|(target, _)| *target == n) {
+            let (_, st) = pending.remove(pos);
             current = Some(match current.take() {
                 Some(cur) => merge_states(cur, st),
                 None => st,
@@ -1376,9 +1427,12 @@ fn join_abs(a: Abs, b: Abs) -> Abs {
 
 fn merge_states(a: AbsState, b: AbsState) -> AbsState {
     match (a, b) {
-        (AbsState::Known(x), AbsState::Known(y)) => {
+        (AbsState::Known(mut x), AbsState::Known(y)) => {
             if x.len() == y.len() {
-                AbsState::Known(x.into_iter().zip(y).map(|(u, v)| join_abs(u, v)).collect())
+                for (u, v) in x.iter_mut().zip(y) {
+                    *u = join_abs(*u, v);
+                }
+                AbsState::Known(x)
             } else {
                 AbsState::Range {
                     min: x.len().min(y.len()),
@@ -1411,24 +1465,21 @@ fn merge_states(a: AbsState, b: AbsState) -> AbsState {
 }
 
 fn store_pending(
-    pending: &mut HashMap<usize, AbsState>,
+    pending: &mut Vec<(usize, AbsState)>,
     target: usize,
     state: AbsState,
 ) -> Result<(), Error> {
     if state.max_depth() > STACK_CAP {
         return Err(Error::Invalid("pila demasiado profunda".into()));
     }
-    match pending.get_mut(&target) {
-        Some(old) => {
-            let merged = merge_states(old.clone(), state);
-            if merged.max_depth() > STACK_CAP {
-                return Err(Error::Invalid("pila demasiado profunda".into()));
-            }
-            *old = merged;
+    if let Some(pos) = pending.iter().position(|(t, _)| *t == target) {
+        let merged = merge_states(pending[pos].1.clone(), state);
+        if merged.max_depth() > STACK_CAP {
+            return Err(Error::Invalid("pila demasiado profunda".into()));
         }
-        None => {
-            pending.insert(target, state);
-        }
+        pending[pos].1 = merged;
+    } else {
+        pending.push((target, state));
     }
     Ok(())
 }
