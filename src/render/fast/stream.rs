@@ -221,22 +221,14 @@ fn prepare_chunk(
                 if !invertible(&scene.matrices[to_node.index()]) {
                     return None;
                 }
-                if let Some((pid, data)) = ov
-                    && pid == path
-                    && let Some(spill) = prefix.take()
-                {
-                    let fast = plan::build_spilled_rect_stroke(
-                        &scene,
-                        op,
-                        &view.page_to_pixel,
-                        spill,
-                        data,
-                        band_count,
-                        band_height,
-                        view.width,
-                        view.height,
-                    )?;
-                    strokes.push(Some(fast));
+                let spill = match ov {
+                    Some((pid, _)) if pid == path => prefix.take(),
+                    _ => None,
+                };
+                let (fast, whole_page) =
+                    prepare_stroke(&scene, op, view, ov, spill, band_count, band_height)?;
+                strokes.push(Some(fast));
+                if whole_page {
                     // Los rectángulos ya leídos no están en el trazado: la
                     // caja es la página entera y cada banda mira los suyos.
                     boxes.push(Region {
@@ -247,19 +239,6 @@ fn prepare_chunk(
                     });
                     continue;
                 }
-                let fast = plan::build_rect_stroke(
-                    &scene,
-                    op,
-                    &view.page_to_pixel,
-                    false,
-                    false,
-                    band_count,
-                    band_height,
-                    view.width,
-                    view.height,
-                    ov.map(|(_, data)| data),
-                )?;
-                strokes.push(Some(fast));
             }
             Op::Glyphs { run, .. } => {
                 let glyph_run = scene.runs.get(run.index())?;
@@ -283,6 +262,47 @@ fn prepare_chunk(
         band_ops,
         path_override,
     })
+}
+
+/// Plan de un trazo de rectángulos. Con `spill`, los rectángulos ya leídos
+/// del trazado sustituido se dibujan desde la rejilla y la caja del trazo es
+/// la página entera (segundo valor `true`).
+fn prepare_stroke(
+    scene: &Scene,
+    op: &Op,
+    view: &View,
+    ov: Option<(PathId, &PathData)>,
+    spill: Option<GridSpill>,
+    band_count: usize,
+    band_height: usize,
+) -> Option<(Arc<RectStroke>, bool)> {
+    if let (Some(spill), Some((_, data))) = (spill, ov) {
+        let fast = plan::build_spilled_rect_stroke(
+            scene,
+            op,
+            &view.page_to_pixel,
+            spill,
+            data,
+            band_count,
+            band_height,
+            view.width,
+            view.height,
+        )?;
+        return Some((fast, true));
+    }
+    let fast = plan::build_rect_stroke(
+        scene,
+        op,
+        &view.page_to_pixel,
+        false,
+        false,
+        band_count,
+        band_height,
+        view.width,
+        view.height,
+        ov.map(|(_, data)| data),
+    )?;
+    Some((fast, false))
 }
 
 struct Splits {
