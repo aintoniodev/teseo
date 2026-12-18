@@ -358,11 +358,20 @@ fn clip_poly_cell_area(src: &[(f64, f64)], left: f64, right: f64) -> f64 {
     (area * 0.5).abs()
 }
 
-fn apply_thin_polys(polys: &[ThinPoly], row: u32, cells: &mut [f64], offset: usize) {
+fn apply_thin_polys(
+    polys: &[ThinPoly],
+    selected: &[bool],
+    row: u32,
+    cells: &mut [f64],
+    offset: usize,
+) {
     let top = row as f64;
     let bottom = top + 1.0;
     let limit = (offset + cells.len()) as i64;
-    for poly in polys {
+    for (idx, poly) in polys.iter().enumerate() {
+        if !selected.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
         if poly.ymax <= top || poly.ymin >= bottom {
             continue;
         }
@@ -434,7 +443,7 @@ impl Rasterizer {
         self.work
             .set_edges(lines, f64::from(width), f64::from(height));
         self.work
-            .rasterize(rule, width as usize, height as usize, out);
+            .rasterize(lines, rule, width as usize, height as usize, out);
     }
 }
 
@@ -603,6 +612,8 @@ struct ThinPoly {
     xmax: f64,
     ymin: f64,
     ymax: f64,
+    /// Sentido de enrollado interior en nonzero: +1 o -1.
+    orient: i32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -614,7 +625,7 @@ struct Edge {
     dir: i32,
     row0: u32,
     row1: u32,
-    thin: bool,
+    line: u32,
 }
 
 impl Edge {
@@ -633,7 +644,7 @@ struct RowEdge {
     xmin: f64,
     xmax: f64,
     dir: i32,
-    thin: bool,
+    line: u32,
 }
 
 impl RowEdge {
@@ -667,7 +678,7 @@ struct ActiveEdge {
     yb_rem: f64,
     dir: i32,
     id: u32,
-    thin: bool,
+    line: u32,
 }
 
 impl ActiveEdge {
@@ -785,6 +796,9 @@ struct Work {
     dense_edges: Vec<u32>,
     dense_inputs: Vec<DenseInput>,
     thin_polys: Vec<ThinPoly>,
+    line_poly: Vec<u32>,
+    line_orient: Vec<i32>,
+    thin_ready: bool,
     buckets: Vec<Vec<DenseLine>>,
 }
 
@@ -792,10 +806,12 @@ impl Work {
     fn set_edges(&mut self, lines: &[Line], width: f64, height: f64) {
         self.edges.clear();
         self.thin_polys.clear();
+        self.line_poly.clear();
+        self.line_orient.clear();
+        self.thin_ready = false;
         if width <= 0.0 || height <= 0.0 {
             return;
         }
-        let line_thin = self.find_thin_polys(lines);
         for (index, line) in lines.iter().enumerate() {
             let x0 = f64::from(line.x0);
             let y0 = f64::from(line.y0);
@@ -804,7 +820,7 @@ impl Work {
             if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
                 continue;
             }
-            let thin = line_thin.get(index).copied().unwrap_or(false);
+            let line_id = index as u32;
             if x0 >= 0.0
                 && y0 >= 0.0
                 && x1 >= 0.0
@@ -814,18 +830,28 @@ impl Work {
                 && y0 <= height
                 && y1 <= height
             {
-                push_edge(&mut self.edges, x0, y0, x1, y1, height, thin);
+                push_edge(&mut self.edges, x0, y0, x1, y1, height, line_id);
             } else {
                 let edges = &mut self.edges;
                 clip_line_raw(x0, y0, x1, y1, 0.0, 0.0, width, height, |ax, ay, bx, by| {
-                    push_edge(edges, ax, ay, bx, by, height, thin);
+                    push_edge(edges, ax, ay, bx, by, height, line_id);
                 });
             }
         }
     }
 
-    fn find_thin_polys(&mut self, lines: &[Line]) -> Vec<bool> {
-        let mut mark = vec![false; lines.len()];
+    /// Detecta, solo cuando hace falta, los contornos cerrados finos (alto
+    /// menor o igual que una fila) y anota su polígono por arista de origen.
+    fn ensure_thin_polys(&mut self, lines: &[Line]) {
+        if self.thin_ready {
+            return;
+        }
+        self.thin_ready = true;
+        self.thin_polys.clear();
+        self.line_poly.clear();
+        self.line_poly.resize(lines.len(), u32::MAX);
+        self.line_orient.clear();
+        self.line_orient.resize(lines.len(), 0);
         let mut i = 0usize;
         while i < lines.len() {
             let first = lines[i];
@@ -833,52 +859,155 @@ impl Work {
             let (mut cx, mut cy) = (first.x1, first.y1);
             let mut j = i + 1;
             let mut closed = false;
-            if j < lines.len() && lines[j].x0 == cx && lines[j].y0 == cy {
-                while j < lines.len() && lines[j].x0 == cx && lines[j].y0 == cy {
-                    cx = lines[j].x1;
-                    cy = lines[j].y1;
-                    j += 1;
-                    if cx == sx && cy == sy {
-                        closed = true;
-                        break;
-                    }
+            while j < lines.len() && lines[j].x0 == cx && lines[j].y0 == cy {
+                cx = lines[j].x1;
+                cy = lines[j].y1;
+                j += 1;
+                if cx == sx && cy == sy {
+                    closed = true;
+                    break;
                 }
             }
             if j > i + 1 {
-                if closed && j - i >= 3 {
-                    let mut poly = ThinPoly::default();
-                    let mut xmin = f64::INFINITY;
-                    let mut xmax = f64::NEG_INFINITY;
-                    let mut ymin = f64::INFINITY;
-                    let mut ymax = f64::NEG_INFINITY;
-                    for line in &lines[i..j] {
-                        let (x, y) = (f64::from(line.x0), f64::from(line.y0));
-                        poly.verts.push((x, y));
-                        xmin = xmin.min(x);
-                        xmax = xmax.max(x);
-                        ymin = ymin.min(y);
-                        ymax = ymax.max(y);
-                    }
-                    if ymax - ymin <= 1.0 && xmax > xmin {
-                        poly.xmin = xmin;
-                        poly.xmax = xmax;
-                        poly.ymin = ymin;
-                        poly.ymax = ymax;
-                        self.thin_polys.push(poly);
-                        for slot in &mut mark[i..j] {
-                            *slot = true;
-                        }
-                    }
-                }
+                self.push_thin_poly(&lines[i..j], i, closed);
                 i = j;
-                continue;
+            } else {
+                i += 1;
             }
-            i += 1;
         }
-        mark
     }
 
-    fn rasterize(&mut self, rule: FillRule, width: usize, height: usize, out: &mut Coverage) {
+    fn push_thin_poly(&mut self, run: &[Line], start: usize, closed: bool) {
+        let mut poly = ThinPoly::default();
+        let mut xmin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        let mut ymin = f64::INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        let mut area = 0.0;
+        for (k, line) in run.iter().enumerate() {
+            let (x, y) = (f64::from(line.x0), f64::from(line.y0));
+            if !(x.is_finite() && y.is_finite()) {
+                return;
+            }
+            let (nx, ny) = if k + 1 < run.len() {
+                let next = run[k + 1];
+                (f64::from(next.x0), f64::from(next.y0))
+            } else {
+                (f64::from(run[0].x0), f64::from(run[0].y0))
+            };
+            area += x * ny - nx * y;
+            poly.verts.push((x, y));
+            xmin = xmin.min(x);
+            xmax = xmax.max(x);
+            ymin = ymin.min(y);
+            ymax = ymax.max(y);
+        }
+        if area == 0.0 {
+            return;
+        }
+        // El área positiva en y hacia abajo corresponde a enrollado -1.
+        let orient = if area > 0.0 { -1 } else { 1 };
+        for slot in &mut self.line_orient[start..start + run.len()] {
+            *slot = orient;
+        }
+        if !closed || run.len() < 3 || ymax - ymin > 1.0 || xmax <= xmin {
+            return;
+        }
+        poly.xmin = xmin;
+        poly.xmax = xmax;
+        poly.ymin = ymin;
+        poly.ymax = ymax;
+        poly.orient = orient;
+        let id = self.thin_polys.len() as u32;
+        self.thin_polys.push(poly);
+        for slot in &mut self.line_poly[start..start + run.len()] {
+            *slot = id;
+        }
+    }
+
+    /// Elige las figuras finas de la fila que se pueden apartar del muestreo
+    /// por franjas sin cambiar el resultado: solo en nonzero, todas con el
+    /// mismo enrollado y sin tinta no fina de sentido contrario que las cruce
+    /// o las envuelva.
+    fn select_thin_polys(
+        &self,
+        active: &[ActiveEdge],
+        row: u32,
+        rule: FillRule,
+        selected: &mut Vec<bool>,
+    ) {
+        selected.clear();
+        if rule != FillRule::NonZero || self.thin_polys.is_empty() {
+            return;
+        }
+        selected.resize(self.thin_polys.len(), false);
+        let mut orient = 0i32;
+        for edge in active {
+            let poly = self.line_poly[edge.line as usize];
+            if poly != u32::MAX {
+                orient = self.thin_polys[poly as usize].orient;
+                break;
+            }
+        }
+        if orient == 0 {
+            return;
+        }
+        for (idx, poly) in self.thin_polys.iter().enumerate() {
+            if poly.orient == orient && self.thin_poly_is_safe(active, poly, orient, row) {
+                selected[idx] = true;
+            }
+        }
+    }
+
+    fn thin_poly_is_safe(
+        &self,
+        active: &[ActiveEdge],
+        poly: &ThinPoly,
+        orient: i32,
+        row: u32,
+    ) -> bool {
+        let top = row as f64;
+        let bottom = top + 1.0;
+        let y_lo = poly.ymin.max(top + 1e-9);
+        let y_hi = poly.ymax.min(bottom - 1e-9);
+        if y_hi <= y_lo {
+            return false;
+        }
+        let y = 0.5 * (y_lo + y_hi) - top;
+        let cx = 0.5 * (poly.xmin + poly.xmax);
+        let mut winding = 0i32;
+        for edge in active {
+            let p = self.line_poly[edge.line as usize];
+            let candidate = p != u32::MAX && self.thin_polys[p as usize].orient == orient;
+            if candidate {
+                continue;
+            }
+            let shape_orient = self.line_orient[edge.line as usize];
+            if shape_orient != 0 && shape_orient != orient {
+                let xa = edge.x(edge.ya);
+                let xb = edge.x(edge.yb());
+                if xa.max(xb) > poly.xmin && xa.min(xb) < poly.xmax {
+                    return false;
+                }
+            }
+            if y < edge.ya || y > edge.yb() {
+                continue;
+            }
+            if edge.x(y) <= cx {
+                winding += edge.dir();
+            }
+        }
+        winding == 0 || winding.signum() == orient
+    }
+
+    fn rasterize(
+        &mut self,
+        lines: &[Line],
+        rule: FillRule,
+        width: usize,
+        height: usize,
+        out: &mut Coverage,
+    ) {
         if self.edges.is_empty() || width == 0 || height == 0 {
             return;
         }
@@ -910,7 +1039,7 @@ impl Work {
             .map(|e| (e.row1 - e.row0 + 1) as usize)
             .sum();
         if incidences <= MODERATE_INCIDENCES {
-            self.rasterize_entries(rule, width, min_row, max_row, out);
+            self.rasterize_entries(lines, rule, width, min_row, max_row, out);
             return;
         }
         let row_count = (max_row - min_row + 1) as usize;
@@ -990,7 +1119,7 @@ impl Work {
                     yb_rem,
                     dir: edge.dir,
                     id: idx as u32,
-                    thin: edge.thin,
+                    line: edge.line,
                 });
             }
             if !active.is_empty() {
@@ -1011,12 +1140,12 @@ impl Work {
                             xmin,
                             xmax,
                             dir: edge.dir(),
-                            thin: edge.thin,
+                            line: edge.line,
                         });
                     }
                     self.process_row_small(row, rule, width as i64, out);
                 } else {
-                    self.process_row_dense(&active, row, rule, width, out);
+                    self.process_row_dense(lines, &active, row, rule, width, out);
                 }
             }
             self.advance_active(&mut active, r + 1 < row_count);
@@ -1043,6 +1172,7 @@ impl Work {
 
     fn rasterize_entries(
         &mut self,
+        lines: &[Line],
         rule: FillRule,
         width: usize,
         min_row: u32,
@@ -1108,11 +1238,11 @@ impl Work {
                         yb_rem: re.yb,
                         dir: re.dir,
                         id: 0,
-                        thin: re.thin,
+                        line: re.line,
                     });
                 }
                 let active = std::mem::take(&mut self.dense_active);
-                self.process_row_dense(&active, row, rule, width, out);
+                self.process_row_dense(lines, &active, row, rule, width, out);
                 self.dense_active = active;
             }
         }
@@ -1120,13 +1250,14 @@ impl Work {
 
     fn process_row_dense(
         &mut self,
+        lines: &[Line],
         active: &[ActiveEdge],
         row: u32,
         rule: FillRule,
         width: usize,
         out: &mut Coverage,
     ) {
-        let mut used_thin = false;
+        let mut thin_set_aside: Vec<bool> = Vec::new();
         let mut has_partial = false;
         let mut tiny_count = 0usize;
         let mut min_x = f64::INFINITY;
@@ -1276,15 +1407,11 @@ impl Work {
                         std::mem::swap(&mut self.dense_lines, &mut self.buckets[s]);
                     }
                 } else if active.len() > CUT_MAX_ACTIVE {
-                    let mut thin_count = 0usize;
+                    let normal_len = active.len();
                     let mut breaks: Vec<f64> = Vec::with_capacity(active.len() * 2 + 2);
                     breaks.push(0.0);
                     breaks.push(1.0);
                     for edge in active {
-                        if edge.thin {
-                            thin_count += 1;
-                            continue;
-                        }
                         let ya = edge.ya;
                         let yb = edge.yb();
                         if ya > 1e-7 && ya < 1.0 - 1e-7 {
@@ -1294,8 +1421,6 @@ impl Work {
                             breaks.push(yb);
                         }
                     }
-                    used_thin = thin_count > 0;
-                    let normal_len = active.len() - thin_count;
                     breaks.sort_unstable_by(|a, b| a.total_cmp(b));
                     breaks.dedup_by(|a, b| (*a - *b).abs() <= 1e-7);
                     let work = normal_len as u128 * breaks.len() as u128;
@@ -1311,9 +1436,6 @@ impl Work {
                             edges.clear();
                             let mid = 0.5 * (v0 + v1);
                             for (i, edge) in active.iter().enumerate() {
-                                if edge.thin {
-                                    continue;
-                                }
                                 let ya = edge.ya;
                                 let yb = edge.yb();
                                 if mid < ya || mid > yb {
@@ -1330,13 +1452,16 @@ impl Work {
                         }
                         self.dense_edges = edges;
                     } else {
+                        self.ensure_thin_polys(lines);
+                        self.select_thin_polys(active, row, rule, &mut thin_set_aside);
                         let scale_f = (KEY_SCALE / width.max(1) as f64) as f32;
                         let inv_f = inv as f32;
                         let mut inputs = std::mem::take(&mut self.dense_inputs);
                         inputs.clear();
                         inputs.reserve(normal_len);
                         for edge in active {
-                            if edge.thin {
+                            let poly = self.line_poly[edge.line as usize];
+                            if poly != u32::MAX && thin_set_aside[poly as usize] {
                                 continue;
                             }
                             let ya = edge.ya as f32;
@@ -1420,8 +1545,8 @@ impl Work {
             b += self.diff_b[c];
             *cell = a * (offset + c) as f64 + b;
         }
-        if used_thin {
-            apply_thin_polys(&self.thin_polys, row, &mut cells, offset);
+        if thin_set_aside.iter().any(|&v| v) {
+            apply_thin_polys(&self.thin_polys, &thin_set_aside, row, &mut cells, offset);
         }
         out.push_dense_row(row, offset as u32, &cells);
         self.cells = cells;
@@ -2202,7 +2327,7 @@ fn emit_small_gap(out: &mut Coverage, y: u32, x: u32, len: u32, value: f64) {
     }
 }
 
-fn push_edge(edges: &mut Vec<Edge>, x0: f64, y0: f64, x1: f64, y1: f64, height: f64, thin: bool) {
+fn push_edge(edges: &mut Vec<Edge>, x0: f64, y0: f64, x1: f64, y1: f64, height: f64, line: u32) {
     if y0 == y1 {
         return;
     }
@@ -2232,7 +2357,7 @@ fn push_edge(edges: &mut Vec<Edge>, x0: f64, y0: f64, x1: f64, y1: f64, height: 
         dir,
         row0: row0 as u32,
         row1: row1 as u32,
-        thin,
+        line,
     });
 }
 
@@ -2255,7 +2380,7 @@ fn push_row_edge(row_edges: &mut Vec<RowEdge>, edge: &Edge, row_f: f64) {
         xmin,
         xmax,
         dir: edge.dir,
-        thin: edge.thin,
+        line: edge.line,
     });
 }
 
@@ -3538,6 +3663,156 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    fn add_dense_fillers(b: &mut PathBuilder, count: usize, tris: &mut Vec<[(f64, f64); 3]>) {
+        for k in 0..count {
+            let x = 100.0 + k as f64 * 0.9;
+            let t = [(x - 0.2, 0.9), (x + 0.2, 0.9), (x, 0.1)];
+            b.move_to(Point::new(t[0].0, t[0].1));
+            b.line_to(Point::new(t[1].0, t[1].1));
+            b.line_to(Point::new(t[2].0, t[2].1));
+            b.close();
+            tris.push(t);
+        }
+    }
+
+    fn dense_hole_path(
+        hole_opposite: bool,
+        count: usize,
+    ) -> (PathBuilder, Region, Vec<[(f64, f64); 3]>) {
+        let mut b = PathBuilder::new();
+        b.move_to(Point::new(0.0, 0.0));
+        b.line_to(Point::new(20.0, 0.0));
+        b.line_to(Point::new(20.0, 3.0));
+        b.line_to(Point::new(0.0, 3.0));
+        b.close();
+        if hole_opposite {
+            b.move_to(Point::new(4.0, 0.375));
+            b.line_to(Point::new(4.0, 0.6875));
+            b.line_to(Point::new(8.0, 0.6875));
+            b.line_to(Point::new(8.0, 0.375));
+        } else {
+            b.move_to(Point::new(4.0, 0.375));
+            b.line_to(Point::new(8.0, 0.375));
+            b.line_to(Point::new(8.0, 0.6875));
+            b.line_to(Point::new(4.0, 0.6875));
+        }
+        b.close();
+        let mut tris = Vec::new();
+        add_dense_fillers(&mut b, count, &mut tris);
+        let width = (100.0 + count as f64 * 0.9 + 2.0).ceil() as i32;
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: width,
+            y1: 3,
+        };
+        (b, region, tris)
+    }
+
+    fn dense_hole_reference(region: &Region, tris: &[[(f64, f64); 3]]) -> Vec<f64> {
+        let big = [(0.0, 0.0), (20.0, 0.0), (20.0, 3.0), (0.0, 3.0)];
+        let hole = [(4.0, 0.375), (8.0, 0.375), (8.0, 0.6875), (4.0, 0.6875)];
+        let w = region.width() as usize;
+        let h = region.height() as usize;
+        let mut area = vec![0.0f64; w * h];
+        for row in 0..h {
+            for col in 0..w {
+                let (x, y) = (col as f64, row as f64);
+                let a = clip_polygon_area(&big, x, y, x + 1.0, y + 1.0)
+                    - clip_polygon_area(&hole, x, y, x + 1.0, y + 1.0);
+                area[row * w + col] += a;
+            }
+        }
+        for t in tris {
+            let (mut xmin, mut xmax, mut ymin, mut ymax) = (
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            );
+            for &(x, y) in t {
+                xmin = xmin.min(x);
+                xmax = xmax.max(x);
+                ymin = ymin.min(y);
+                ymax = ymax.max(y);
+            }
+            let c0 = (xmin.floor() as i64).max(0) as usize;
+            let c1 = (xmax.ceil() as i64).min(w as i64) as usize;
+            let r0 = (ymin.floor() as i64).max(0) as usize;
+            let r1 = (ymax.ceil() as i64).min(h as i64) as usize;
+            for row in r0..r1 {
+                for col in c0..c1 {
+                    let (x, y) = (col as f64, row as f64);
+                    area[row * w + col] += clip_polygon_area(t, x, y, x + 1.0, y + 1.0);
+                }
+            }
+        }
+        area
+    }
+
+    fn assert_matches_reference(
+        grid: &[u16],
+        reference: &[f64],
+        width: usize,
+        height: usize,
+        col_end: usize,
+        tolerance: f64,
+        label: &str,
+    ) {
+        let mut worst = 0.0f64;
+        for row in 0..height {
+            for col in 0..col_end.min(width) {
+                let idx = row * width + col;
+                let got = f64::from(grid[idx]) / 65535.0;
+                let diff = (got - reference[idx].clamp(0.0, 1.0)).abs();
+                worst = worst.max(diff);
+                assert!(
+                    diff <= tolerance,
+                    "{label}: ({col},{row}) {got:.5} contra {:.5}, diff {diff:.5} > {tolerance:.5}",
+                    reference[idx]
+                );
+            }
+        }
+        assert!(worst <= tolerance);
+    }
+
+    #[test]
+    fn dense_light_even_odd_thin_hole_matches_clip() {
+        let (b, region, tris) = dense_hole_path(false, 11_000);
+        let grid = fill_path(b, &Matrix::identity(), &region, FillRule::EvenOdd);
+        let reference = dense_hole_reference(&region, &tris);
+        let (w, h) = (region.width() as usize, region.height() as usize);
+        assert_matches_reference(&grid, &reference, w, h, 24, 1.0 / 255.0, "even-odd");
+    }
+
+    #[test]
+    fn dense_light_nonzero_opposite_thin_hole_matches_clip() {
+        let (b, region, tris) = dense_hole_path(true, 11_000);
+        let grid = fill_path(b, &Matrix::identity(), &region, FillRule::NonZero);
+        let reference = dense_hole_reference(&region, &tris);
+        let (w, h) = (region.width() as usize, region.height() as usize);
+        assert_matches_reference(&grid, &reference, w, h, 24, 1.0 / 255.0, "nonzero opuesto");
+    }
+
+    #[test]
+    fn dense_budget_thin_figures_match_clip() {
+        let (b, region, tris) = dense_hole_path(true, 1_400);
+        let reference = dense_hole_reference(&region, &tris);
+        let (w, h) = (region.width() as usize, region.height() as usize);
+        for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+            let grid = fill_path(b.clone(), &Matrix::identity(), &region, rule);
+            assert_matches_reference(
+                &grid,
+                &reference,
+                w,
+                h,
+                w,
+                1.0 / 255.0,
+                &format!("presupuesto {rule:?}"),
+            );
         }
     }
 }
