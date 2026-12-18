@@ -557,3 +557,154 @@ fn color_from_count_into(n: u32, params: &RenderParams, out: &mut [u8; 3]) {
         out[ch] = (value * 255.0).round() as u8;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THRESHOLD: u32 = 10_000;
+
+    struct SplitMix64 {
+        state: u64,
+    }
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self { state: seed }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn next_unit(&mut self) -> f64 {
+            (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+        }
+    }
+
+    fn pixel_center(row: usize, col: usize) -> (f64, f64) {
+        let cx = (col as f64 + 0.5) * 2.8 / 2000.0 - 1.4 - 0.7;
+        let cy = 1.4 - (row as f64 + 0.5) * 2.8 / 2000.0;
+        (cx, cy)
+    }
+
+    fn reference_iterations(cx: f64, cy: f64) -> (u32, bool) {
+        let mut zr = 0.0f64;
+        let mut zi = 0.0f64;
+        let mut n = 0u32;
+        while n < THRESHOLD {
+            let zr2 = zr * zr;
+            let zi2 = zi * zi;
+            if zi2 + zr2 >= 4.0 {
+                return (n, true);
+            }
+            let next_zr = (zr2 - zi2) + cx;
+            let next_zi = (zr * zi) * 2.0 + cy;
+            zr = next_zr;
+            zi = next_zi;
+            n += 1;
+        }
+        (n, false)
+    }
+
+    fn fast_iterations(cx: f64, cy: f64) -> (u32, bool) {
+        let mut zr = 0.0f64;
+        let mut zi = 0.0f64;
+        for completed in 0..CAP {
+            let zr2 = zr * zr;
+            let zi2 = zi * zi;
+            if zi2 + zr2 >= 4.0 {
+                return (completed, true);
+            }
+            let next_zr = (zr2 - zi2) + cx;
+            let next_zi = (zr * zi) * 2.0 + cy;
+            zr = next_zr;
+            zi = next_zi;
+        }
+        let mut lanes = Phase2Lanes::new(THRESHOLD);
+        lanes.load(
+            0,
+            Pending {
+                pos: 0,
+                cx,
+                cy,
+                zr,
+                zi,
+            },
+        );
+        loop {
+            let l = &mut lanes;
+            let any = phase2_step(
+                &l.cx,
+                &l.cy,
+                &mut l.zr,
+                &mut l.zi,
+                &mut l.snap_r,
+                &mut l.snap_i,
+                &mut l.n,
+                &mut l.power,
+                &mut l.lam,
+                &l.active,
+                &mut l.finished,
+                &mut l.escaped,
+                THRESHOLD,
+            );
+            if any != 0 {
+                break;
+            }
+        }
+        (lanes.n[0], lanes.escaped[0] != 0)
+    }
+
+    fn assert_fast_matches_reference(cx: f64, cy: f64) {
+        let reference = reference_iterations(cx, cy);
+        let fast = fast_iterations(cx, cy);
+        if reference.1 {
+            assert_eq!(
+                fast, reference,
+                "c = ({cx:?}, {cy:?}) debe escapar con las mismas iteraciones"
+            );
+        } else {
+            assert!(
+                !fast.1,
+                "c = ({cx:?}, {cy:?}) no debe escapar en la ruta rápida"
+            );
+            assert!(
+                fast.0 <= THRESHOLD,
+                "c = ({cx:?}, {cy:?}) debe terminar como máximo en {THRESHOLD} iteraciones"
+            );
+        }
+    }
+
+    #[test]
+    fn late_escaping_pixels_match_scalar_reference() {
+        let pixels = [
+            (338, 1424),
+            (378, 1436),
+            (533, 1293),
+            (740, 1767),
+            (813, 675),
+            (854, 891),
+        ];
+        for (row, col) in pixels {
+            let (cx, cy) = pixel_center(row, col);
+            assert_fast_matches_reference(cx, cy);
+        }
+    }
+
+    #[test]
+    fn random_boundary_ring_matches_scalar_reference() {
+        let mut rng = SplitMix64::new(0x5EED_1234);
+        for _ in 0..1_000 {
+            let angle = rng.next_unit() * std::f64::consts::TAU;
+            let radius = 0.9 + 0.25 * rng.next_unit();
+            let cx = -0.75 + radius * angle.cos();
+            let cy = radius * angle.sin();
+            assert_fast_matches_reference(cx, cy);
+        }
+    }
+}
