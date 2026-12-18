@@ -459,6 +459,37 @@ pub(super) fn ring_subcov(rect: &RectF, r: f64, px: i32, py: i32) -> [f32; 4] {
     ]
 }
 
+/// Cobertura de los dieciséis subpíxeles (4×4) de un píxel, sin recortes de
+/// esquina. Devuelve fracciones de cada subpíxel en orden de filas.
+#[inline]
+pub(super) fn ring_subcov16(rect: &RectF, r: f64, px: i32, py: i32) -> [f32; 16] {
+    let x = px as f64;
+    let y = py as f64;
+    let step = 0.25;
+    let mut outer_x = [0.0; 4];
+    let mut inner_x = [0.0; 4];
+    let mut outer_y = [0.0; 4];
+    let mut inner_y = [0.0; 4];
+    for i in 0..4 {
+        let a = x + i as f64 * step;
+        let b = a + step;
+        outer_x[i] = overlap_range(a, b, rect.x0 - r, rect.x1 + r);
+        inner_x[i] = overlap_range(a, b, rect.x0 + r, rect.x1 - r);
+        let c = y + i as f64 * step;
+        let d = c + step;
+        outer_y[i] = overlap_range(c, d, rect.y0 - r, rect.y1 + r);
+        inner_y[i] = overlap_range(c, d, rect.y0 + r, rect.y1 - r);
+    }
+    let mut out = [0.0f32; 16];
+    for iy in 0..4 {
+        for ix in 0..4 {
+            let value = (outer_x[ix] * outer_y[iy] - inner_x[ix] * inner_y[iy]) * 16.0;
+            out[iy * 4 + ix] = value.max(0.0) as f32;
+        }
+    }
+    out
+}
+
 #[inline]
 fn overlap_range(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
     let lo = a0.max(b0);

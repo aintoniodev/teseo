@@ -7,6 +7,7 @@
 //! trozos seguidos que no se pudieron preparar, en una sola ejecución con el
 //! estado real ya conocido. Las tablas se unen después en paralelo.
 
+mod index;
 mod merge;
 mod sync;
 #[cfg(test)]
@@ -1175,9 +1176,16 @@ pub(crate) fn build_scene_parallel_stats(
         return Ok((scene, ParallelStats::default()));
     }
     let predicted = predict_state(doc, page, &chunks, total);
-    let ranges = {
+    let step = options.chunk_bytes.max(1) as u64;
+    let ranges = if total <= 16 << 20 {
+        let index = index::StructuralIndex::new(&chunks);
+        index
+            .ranges(step)
+            .into_iter()
+            .map(|(start, end)| ExecRange { start, end })
+            .collect::<Vec<_>>()
+    } else {
         let index = sync::ChunkIndex::new(&chunks);
-        let step = options.chunk_bytes.max(1) as u64;
         let mut bounds = vec![0u64];
         let mut approx = step;
         while approx < total {
