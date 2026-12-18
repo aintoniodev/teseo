@@ -118,7 +118,15 @@ fn sat(c: [f32; 3]) -> f32 {
 #[inline]
 fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
     let mut order = [0usize, 1, 2];
-    order.sort_by(|&a, &b| c[a].total_cmp(&c[b]));
+    if c[order[0]].total_cmp(&c[order[1]]) == std::cmp::Ordering::Greater {
+        order.swap(0, 1);
+    }
+    if c[order[1]].total_cmp(&c[order[2]]) == std::cmp::Ordering::Greater {
+        order.swap(1, 2);
+    }
+    if c[order[0]].total_cmp(&c[order[1]]) == std::cmp::Ordering::Greater {
+        order.swap(0, 1);
+    }
     let min_i = order[0];
     let mid_i = order[1];
     let max_i = order[2];

@@ -62,9 +62,32 @@ pub(super) struct CompiledProgram {
     pub flat: Option<Vec<CShade>>,
 }
 
+/// Datos de un triángulo ya preparados para evaluar su color en otro punto:
+/// por canal, un polinomio afín en coordenadas de dispositivo.
+#[derive(Clone, Copy)]
+pub(super) struct TriCache {
+    pub key: u32,
+    pub coef: [[f64; 3]; 3],
+}
+
+impl Default for TriCache {
+    fn default() -> Self {
+        Self {
+            key: 0,
+            coef: [[0.0; 3]; 3],
+        }
+    }
+}
+
 /// Fuente del color de un triángulo visible en un punto de dispositivo.
 pub(super) trait GeometrySource: Sync {
-    fn color(&self, geom: usize, tri_key: u32, p_dev: Point) -> Option<[f32; 3]>;
+    fn color(
+        &self,
+        geom: usize,
+        tri_key: u32,
+        p_dev: Point,
+        scratch: &mut SampleScratch,
+    ) -> Option<[f32; 3]>;
 }
 
 /// Lienzo de una sola muestra con alfa recta, como el del modo exacto.
@@ -88,6 +111,7 @@ impl Canvas {
         }
     }
 
+    #[inline(always)]
     fn composite(&mut self, source: [f32; 3], alpha: f32, mode: Blend) {
         let alpha = alpha.clamp(0.0, 1.0);
         if alpha <= 0.0 {
@@ -98,6 +122,14 @@ impl Canvas {
             source[1].clamp(0.0, 1.0),
             source[2].clamp(0.0, 1.0),
         ];
+        if self.rgba[3] == 0.0 && mode == Blend::Normal {
+            self.rgba = [cs[0], cs[1], cs[2], alpha];
+            if self.track_own {
+                let old = self.own_alpha;
+                self.own_alpha = old + alpha - old * alpha;
+            }
+            return;
+        }
         let cb = [self.rgba[0], self.rgba[1], self.rgba[2]];
         let ab = self.rgba[3];
         let ar = ab + alpha - ab * alpha;
@@ -136,6 +168,7 @@ pub(super) struct SampleScratch {
     canvases: Vec<Canvas>,
     color_valid: Vec<u8>,
     color_cache: Vec<[f32; 3]>,
+    pub(super) tri_cache: Vec<TriCache>,
 }
 
 impl SampleScratch {
@@ -144,6 +177,7 @@ impl SampleScratch {
             canvases: vec![Canvas::default(); 4],
             color_valid: vec![0; geom_count],
             color_cache: vec![[0.0; 3]; geom_count],
+            tri_cache: vec![TriCache::default(); geom_count],
         }
     }
 
@@ -151,6 +185,7 @@ impl SampleScratch {
         if self.color_valid.len() < geom_count {
             self.color_valid.resize(geom_count, 0);
             self.color_cache.resize(geom_count, [0.0; 3]);
+            self.tri_cache.resize(geom_count, TriCache::default());
         }
         self.color_valid[..geom_count].fill(0);
     }
@@ -201,6 +236,7 @@ pub(super) fn evaluate<G: GeometrySource>(
     finish_canvas(&c)
 }
 
+#[inline(always)]
 fn finish_canvas(c: &Canvas) -> [f32; 3] {
     let alpha = c.rgba[3].clamp(0.0, 1.0);
     let mut out = [0.0f32; 3];
@@ -271,7 +307,7 @@ fn geometry_color<G: GeometrySource>(
     let result = if tri_key == 0 {
         None
     } else {
-        source.color(geom, tri_key, p_dev)
+        source.color(geom, tri_key, p_dev, scratch)
     };
     match result {
         Some(color) => {
