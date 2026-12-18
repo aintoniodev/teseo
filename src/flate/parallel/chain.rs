@@ -10,14 +10,14 @@
 use std::collections::VecDeque;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use super::super::{
     BitReader, DecodeTables, HUFFMAN_SLACK, adler32_update, decode_huffman_block, parse_zlib_header,
 };
 use super::marker::{
-    ChunkBody, HISTORY, ResolveLut, U16Buf, body_len, decode_marker_huffman, needs_window,
-    resolve_values_into, resolve_values_lut, should_switch, window_after_body,
+    ChunkBody, HISTORY, ResolveLut, U16Buf, body_len, decode_marker_huffman, history_values,
+    needs_window, resolve_values_into, resolve_values_lut, should_switch, window_after_body,
 };
 use super::search::find_candidate;
 use super::{
@@ -33,6 +33,27 @@ struct DecodedChunk {
     finished: bool,
     expected_adler: Option<u32>,
     body: ChunkBody,
+    /// Las marcas apuntan a la ventana de antes del primer trozo de la tanda
+    /// de continuaciones, no a la de antes de este.
+    inherits: bool,
+    /// Últimos 32 KiB, solo si el trozo paró por el tope de salida y tendrá
+    /// continuación.
+    history: Option<History>,
+}
+
+/// Historia que hereda una continuación: bytes ya conocidos o `u16` con las
+/// marcas de la tanda.
+enum History {
+    Bytes(Vec<u8>),
+    Values(Vec<u16>),
+}
+
+impl DecodedChunk {
+    /// Un trozo que no acaba el flujo ni llega a su límite paró por el tope
+    /// de salida y sigue en una continuación.
+    fn capped(finished: bool, end_bit: u64, limit: Option<u64>) -> bool {
+        !finished && limit.is_none_or(|l| end_bit < l)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -238,15 +259,9 @@ fn span_estimate(payload_len: usize, start_bit: u64, limit: Option<u64>) -> usiz
 // Decodificación de un trozo
 // ---------------------------------------------------------------------------
 
-fn decode_speculative_from(
-    payload: &[u8],
-    start_bit: u64,
-    limit: Option<u64>,
-    max_output: usize,
-    scratch: &mut Vec<u16>,
-) -> Result<DecodedChunk, Error> {
-    let payload_bits = payload.len() as u64 * 8;
-    if start_bit >= payload_bits {
+/// Lector de bits colocado en `start_bit` y el byte donde empieza.
+fn reader_at(payload: &[u8], start_bit: u64) -> Result<(BitReader<'_>, usize), Error> {
+    if start_bit >= payload.len() as u64 * 8 {
         return Err(invalid("flate: entrada truncada"));
     }
     let base_byte = (start_bit >> 3) as usize;
@@ -255,6 +270,62 @@ fn decode_speculative_from(
     if skip > 0 {
         bits.read_bits(skip)?;
     }
+    Ok((bits, base_byte))
+}
+
+/// Lee la cabecera de un bloque y lo decodifica en `u16`. Devuelve si era el
+/// último.
+fn decode_spec_block(
+    bits: &mut BitReader<'_>,
+    tables: &mut DecodeTables,
+    out: &mut U16Buf,
+) -> Result<bool, Error> {
+    let last = bits.read_bits(1)? != 0;
+    match bits.read_bits(2)? {
+        0 => {
+            bits.align_to_byte();
+            let len = bits.read_bits(16)? as usize;
+            let nlen = bits.read_bits(16)? as usize;
+            if (len ^ nlen) != 0xFFFF {
+                return Err(invalid("flate: LEN y NLEN no coinciden"));
+            }
+            let mut remaining = len;
+            let mut tmp = [0u8; 4096];
+            out.ensure(len)?;
+            while remaining > 0 {
+                let want = remaining.min(tmp.len());
+                bits.read_aligned_exact(&mut tmp[..want])?;
+                for &b in &tmp[..want] {
+                    out.push(b as u16);
+                }
+                remaining -= want;
+            }
+        }
+        btype @ (1 | 2) => {
+            if btype == 1 {
+                tables.build_fixed();
+            } else {
+                tables.build_dynamic(bits)?;
+            }
+            decode_marker_huffman(bits, tables, out)?;
+        }
+        _ => return Err(invalid("flate: tipo de bloque 3")),
+    }
+    Ok(last)
+}
+
+/// Decodifica en `u16` desde `start_bit`. Sin `history` la ventana anterior
+/// es desconocida y sus bytes salen como marcas; con ella, el trozo sigue a
+/// otro de la misma tanda y copia sus valores, marcas incluidas.
+fn decode_speculative_from(
+    payload: &[u8],
+    start_bit: u64,
+    limit: Option<u64>,
+    max_output: usize,
+    scratch: &mut Vec<u16>,
+    history: Option<&[u16]>,
+) -> Result<DecodedChunk, Error> {
+    let (mut bits, base_byte) = reader_at(payload, start_bit)?;
     let base_bits = base_byte as u64 * 8;
     let mut tables = Box::new(DecodeTables::default());
     let est_entries =
@@ -267,116 +338,100 @@ fn decode_speculative_from(
     } else {
         est_entries
     };
-    let mut out = U16Buf::new(scratch, est_entries)?;
-
+    let (mut out, hist) = match history {
+        Some(h) => (U16Buf::with_history(scratch, est_entries, h)?, HISTORY),
+        None => (U16Buf::new(scratch, est_entries)?, 0),
+    };
     loop {
-        let last = bits.read_bits(1)? != 0;
-        let btype = bits.read_bits(2)?;
-        match btype {
-            0 => {
-                bits.align_to_byte();
-                let len = bits.read_bits(16)? as usize;
-                let nlen = bits.read_bits(16)? as usize;
-                if (len ^ nlen) != 0xFFFF {
-                    return Err(invalid("flate: LEN y NLEN no coinciden"));
-                }
-                let mut remaining = len;
-                let mut tmp = [0u8; 4096];
-                out.ensure(len)?;
-                while remaining > 0 {
-                    let want = remaining.min(tmp.len());
-                    bits.read_aligned_exact(&mut tmp[..want])?;
-                    for &b in &tmp[..want] {
-                        out.push(b as u16);
-                    }
-                    remaining -= want;
-                }
-            }
-            1 | 2 => {
-                if btype == 1 {
-                    tables.build_fixed();
-                } else {
-                    tables.build_dynamic(&mut bits)?;
-                }
-                decode_marker_huffman(&mut bits, &tables, &mut out)?;
-            }
-            _ => return Err(invalid("flate: tipo de bloque 3")),
-        }
+        let last = decode_spec_block(&mut bits, &mut tables, &mut out)?;
         let end_bit = base_bits + bits.bit_position();
-        if last {
-            let expected = read_adler_spec(payload, base_byte, &mut bits)?;
+        let expected_adler = if last {
+            Some(read_adler_spec(payload, base_byte, &mut bits)?)
+        } else {
+            None
+        };
+        let capped = out.len - hist > max_output;
+        if last || limit.is_some_and(|l| end_bit >= l) || capped {
+            let history = DecodedChunk::capped(last, end_bit, limit)
+                .then(|| History::Values(history_values(out.as_slice())));
             let (values, len) = out.into_parts();
             return Ok(DecodedChunk {
                 start_bit,
                 end_bit,
-                finished: true,
-                expected_adler: Some(expected),
-                body: ChunkBody::U16 { values, len },
-            });
-        }
-        if limit.is_some_and(|l| end_bit >= l) {
-            let (values, len) = out.into_parts();
-            return Ok(DecodedChunk {
-                start_bit,
-                end_bit,
-                finished: false,
-                expected_adler: None,
-                body: ChunkBody::U16 { values, len },
-            });
-        }
-        if out.len > max_output {
-            let (values, len) = out.into_parts();
-            return Ok(DecodedChunk {
-                start_bit,
-                end_bit,
-                finished: false,
-                expected_adler: None,
-                body: ChunkBody::U16 { values, len },
+                finished: last,
+                expected_adler,
+                body: ChunkBody::U16 {
+                    values,
+                    start: hist,
+                    len,
+                },
+                inherits: hist > 0,
+                history,
             });
         }
         if should_switch(&out) {
-            let out_len = out.len;
-            let prefix_len = out_len - HISTORY;
-            let slice = out.as_slice();
-            let mut tail: Vec<u8> = slice[prefix_len..]
-                .iter()
-                .map(|&v| {
-                    debug_assert!(v < super::marker::MARKER_BASE);
-                    v as u8
-                })
-                .collect();
-            let old: Vec<u16> = slice[..prefix_len].to_vec();
-            let est = span_estimate(payload.len(), start_bit, limit)
-                .min(max_output.saturating_add(64 << 10));
             let ctx = ByteContext {
                 base_byte,
                 history_len: HISTORY,
-                output_offset: prefix_len,
+                output_offset: (out.len - hist).saturating_sub(HISTORY),
                 max_output,
                 limit,
             };
-            let finish = run_byte_mode(
-                payload,
-                &mut bits,
-                &mut tables,
-                &mut tail,
-                HISTORY,
-                ByteState::Header,
-                &ctx,
-                est,
-            )?;
-            if finish.out_pos < tail.len() {
-                tail.truncate(finish.out_pos);
-            }
-            return Ok(DecodedChunk {
-                start_bit,
-                end_bit: finish.end_bit,
-                finished: finish.finished,
-                expected_adler: finish.expected_adler,
-                body: ChunkBody::Split { old, tail },
-            });
+            return switch_to_bytes(payload, &mut bits, &mut tables, &out, hist, start_bit, &ctx);
         }
     }
+}
+
+/// Pasa a bytes cuando los últimos 32 KiB ya no tienen marcas: esos valores
+/// son la historia del decodificador de bytes y lo anterior queda en `u16`.
+fn switch_to_bytes(
+    payload: &[u8],
+    bits: &mut BitReader<'_>,
+    tables: &mut DecodeTables,
+    out: &U16Buf,
+    hist: usize,
+    start_bit: u64,
+    ctx: &ByteContext,
+) -> Result<DecodedChunk, Error> {
+    let slice = out.as_slice();
+    let window_start = slice.len() - HISTORY;
+    let mut tail: Vec<u8> = slice[window_start..]
+        .iter()
+        .map(|&v| {
+            debug_assert!(v < super::marker::MARKER_BASE);
+            v as u8
+        })
+        .collect();
+    // Con historia heredada, parte de la ventana puede ser de otro trozo.
+    let old: Vec<u16> = slice[hist.min(window_start)..window_start].to_vec();
+    let skip = hist.saturating_sub(window_start);
+    let est = span_estimate(payload.len(), start_bit, ctx.limit)
+        .min(ctx.max_output.saturating_add(64 << 10));
+    let finish = run_byte_mode(
+        payload,
+        bits,
+        tables,
+        &mut tail,
+        HISTORY,
+        ByteState::Header,
+        ctx,
+        est,
+    )?;
+    tail.truncate(finish.out_pos);
+    let history = DecodedChunk::capped(finish.finished, finish.end_bit, ctx.limit)
+        .then(|| History::Bytes(tail[tail.len() - HISTORY..].to_vec()));
+    if skip > 0 {
+        tail.drain(..skip);
+    }
+    Ok(DecodedChunk {
+        start_bit,
+        end_bit: finish.end_bit,
+        finished: finish.finished,
+        expected_adler: finish.expected_adler,
+        body: ChunkBody::Split { old, tail },
+        inherits: hist > 0,
+        history,
+    })
 }
 
 /// Busca y decodifica especulativamente un trozo dentro de su segmento.
@@ -411,7 +466,7 @@ fn decode_speculative(
                 }
             },
         };
-        match decode_speculative_from(payload, candidate, limit, max_output, &mut scratch) {
+        match decode_speculative_from(payload, candidate, limit, max_output, &mut scratch, None) {
             Ok(chunk) => {
                 if !scratch.is_empty() {
                     return_u16(pools, std::mem::take(&mut scratch));
@@ -431,6 +486,39 @@ fn decode_speculative(
     }
 }
 
+/// Decodifica la continuación de un trozo con la historia que este dejó. Si
+/// la historia ya son bytes, el trozo sale exacto. Un error deja el trozo sin
+/// resultado y la cadena lo rehace en serie, como un candidato falso.
+fn decode_continuation(
+    payload: &[u8],
+    start_bit: u64,
+    limit: Option<u64>,
+    max_output: usize,
+    pools: &Pools,
+    history: History,
+) -> Option<DecodedChunk> {
+    match history {
+        History::Bytes(window) => {
+            decode_exact_chunk(payload, start_bit, limit, &window, max_output, pools).ok()
+        }
+        History::Values(values) => {
+            let mut scratch = lock(&pools.u16_pool).pop().unwrap_or_default();
+            let result = decode_speculative_from(
+                payload,
+                start_bit,
+                limit,
+                max_output,
+                &mut scratch,
+                Some(&values),
+            );
+            if !scratch.is_empty() {
+                return_u16(pools, scratch);
+            }
+            result.ok()
+        }
+    }
+}
+
 /// Decodifica un trozo desde una posición de bit ya verificada, usando la
 /// ventana conocida como historia.
 fn decode_exact_chunk(
@@ -441,16 +529,7 @@ fn decode_exact_chunk(
     max_output: usize,
     pools: &Pools,
 ) -> Result<DecodedChunk, Error> {
-    let payload_bits = payload.len() as u64 * 8;
-    if start_bit >= payload_bits {
-        return Err(invalid("flate: entrada truncada"));
-    }
-    let base_byte = (start_bit >> 3) as usize;
-    let skip = (start_bit & 7) as u32;
-    let mut bits = BitReader::new(&payload[base_byte..]);
-    if skip > 0 {
-        bits.read_bits(skip)?;
-    }
+    let (mut bits, base_byte) = reader_at(payload, start_bit)?;
     let mut tables = Box::new(DecodeTables::default());
     let hist_len = window.len();
     // Reutiliza el búfer del grupo sin ponerlo a cero: el decodificador
@@ -488,6 +567,9 @@ fn decode_exact_chunk(
         est,
     )?;
     let out_len = finish.out_pos - hist_len;
+    let history = DecodedChunk::capped(finish.finished, finish.end_bit, limit).then(|| {
+        History::Bytes(buf[finish.out_pos - finish.out_pos.min(HISTORY)..finish.out_pos].to_vec())
+    });
     if hist_len > 0 && finish.out_pos > hist_len {
         buf.copy_within(hist_len..finish.out_pos, 0);
     }
@@ -498,6 +580,8 @@ fn decode_exact_chunk(
         finished: finish.finished,
         expected_adler: finish.expected_adler,
         body: ChunkBody::Plain(buf),
+        inherits: false,
+        history,
     })
 }
 
@@ -581,7 +665,7 @@ struct Delivery<'a> {
     len: usize,
     mem_bytes: usize,
     body: ChunkBody,
-    window_before: Vec<u8>,
+    window_before: Arc<Vec<u8>>,
     dest: Option<&'a mut [u8]>,
 }
 
@@ -655,11 +739,18 @@ struct Shared<'a> {
     cfg: Config,
     plans: Vec<Plan>,
     results: Vec<Option<Outcome>>,
+    /// Historia que heredará cada continuación al decodificarse.
+    histories: Vec<Option<History>>,
     cursor: Option<usize>,
     redo_plan: Option<usize>,
     pending_redo: Option<RedoRequest>,
     prev_end_bit: u64,
-    window: Vec<u8>,
+    /// Ventana tras el último trozo encadenado; las entregas la comparten
+    /// sin copiarla dentro del cerrojo.
+    window: Arc<Vec<u8>>,
+    /// Ventana a la que apuntan las marcas de la tanda de continuaciones en
+    /// curso: la de antes de su primer trozo.
+    marker_window: Arc<Vec<u8>>,
     total_len: u64,
     expected_adler: Option<u32>,
     stream_finished: bool,
@@ -686,7 +777,11 @@ struct Shared<'a> {
 }
 
 enum Work<'a> {
-    Decode { plan_id: usize, plan: Plan },
+    Decode {
+        plan_id: usize,
+        plan: Plan,
+        history: Option<History>,
+    },
     Redo(RedoRequest),
     Deliver(Delivery<'a>, Option<Callback<'a>>),
 }
@@ -721,9 +816,15 @@ impl<'a> Shared<'a> {
     /// Crea el plan de continuación de un trozo que se ha parado en el límite
     /// de salida. El mismo hilo que decodificó el trozo lo decodificará justo
     /// después, sin esperar a que la cadena lo pida.
-    fn create_continuation(&mut self, plan_id: usize, plan: Plan, end_bit: u64) -> Option<usize> {
+    fn create_continuation(
+        &mut self,
+        plan_id: usize,
+        plan: Plan,
+        end_bit: u64,
+        history: Option<History>,
+    ) {
         if self.abort || self.stream_finished {
-            return None;
+            return;
         }
         let new_id = self.plans.len();
         let old_next = self.plans[plan_id].next;
@@ -741,9 +842,9 @@ impl<'a> Shared<'a> {
         });
         self.plans[plan_id].next = Some(new_id);
         self.results.push(None);
+        self.histories.push(history);
         self.decode_queue.push_front(new_id);
         self.stats.capped += 1;
-        Some(new_id)
     }
 
     fn add_in_flight(&mut self, bytes: usize) {
@@ -861,7 +962,7 @@ impl<'a> Shared<'a> {
             plan_id,
             start_bit: self.prev_end_bit,
             limit,
-            window: self.window.clone(),
+            window: self.window.to_vec(),
         }
     }
 
@@ -956,6 +1057,22 @@ impl<'a> Shared<'a> {
         }
     }
 
+    /// Pasa la ventana de la cadena por encima de `body` y devuelve la que
+    /// necesita su entrega para resolver las marcas. Un trozo que no hereda
+    /// historia abre tanda: sus marcas apuntan a la ventana actual.
+    fn advance_window(&mut self, body: &ChunkBody, inherits: bool) -> Result<Arc<Vec<u8>>, Error> {
+        if !inherits {
+            self.marker_window = Arc::clone(&self.window);
+        }
+        let new_window = window_after_body(body, &self.marker_window, &self.window)?;
+        self.window = Arc::new(new_window);
+        Ok(if needs_window(body) {
+            Arc::clone(&self.marker_window)
+        } else {
+            Arc::default()
+        })
+    }
+
     /// Incorpora un trozo ya decodificado a la cadena y programa su entrega.
     fn process_chunk(
         &mut self,
@@ -971,13 +1088,8 @@ impl<'a> Shared<'a> {
         let bytes = body_memory(&body);
         let offset = self.total_len;
         let len_here = body_len(&body);
-        let window_before = if needs_window(&body) {
-            self.window.clone()
-        } else {
-            Vec::new()
-        };
-        let new_window = match window_after_body(&body, &self.window) {
-            Ok(w) => w,
+        let window_before = match self.advance_window(&body, chunk.inherits) {
+            Ok(window) => window,
             Err(e) => {
                 self.drop_in_flight(bytes);
                 recycle_body(body, self.pools);
@@ -985,7 +1097,6 @@ impl<'a> Shared<'a> {
                 return None;
             }
         };
-        self.window = new_window;
         self.total_len += len_here as u64;
         self.prev_end_bit = end_bit;
         let dest = self.reserve_dest(len_here);
@@ -1024,7 +1135,7 @@ impl<'a> Shared<'a> {
                     plan_id,
                     start_bit: self.prev_end_bit,
                     limit: plan.limit,
-                    window: self.window.clone(),
+                    window: self.window.to_vec(),
                 });
             }
             self.cursor = self.plans[plan_id].next;
@@ -1064,6 +1175,26 @@ impl<'a> Shared<'a> {
             && self.plans[cursor].next == Some(plan_id)
     }
 
+    fn chain_needed_plan(&self) -> Option<usize> {
+        let cursor = self.cursor?;
+        let free = |id: usize| !self.plans[id].cancelled && !self.plans[id].issued;
+        if free(cursor) {
+            return Some(cursor);
+        }
+        let next = self.plans[cursor].next?;
+        (self.is_chain_needed(next) && free(next)).then_some(next)
+    }
+
+    fn issue_decode(&mut self, plan_id: usize) -> Work<'a> {
+        self.plans[plan_id].issued = true;
+        self.active_decodes += 1;
+        Work::Decode {
+            plan_id,
+            plan: self.plans[plan_id],
+            history: self.histories[plan_id].take(),
+        }
+    }
+
     fn select_work(&mut self, preferred: Option<usize>) -> Option<Work<'a>> {
         if let Some(plan_id) = preferred
             && let Some(pos) = self
@@ -1083,18 +1214,12 @@ impl<'a> Shared<'a> {
         if self.stream_finished || self.cursor.is_none() {
             return None;
         }
-        if let Some(pos) = self.decode_queue.iter().position(|&plan_id| {
-            !self.plans[plan_id].cancelled
-                && !self.plans[plan_id].issued
-                && self.is_chain_needed(plan_id)
-        }) {
-            let plan_id = self.decode_queue.remove(pos)?;
-            self.plans[plan_id].issued = true;
-            self.active_decodes += 1;
-            return Some(Work::Decode {
-                plan_id,
-                plan: self.plans[plan_id],
-            });
+        // Todo plan entra en la cola al crearse, así que basta mirar el cursor
+        // y su sucesora: recorrer la cola entera con el cerrojo tomado costaba
+        // más que la propia elección. El plan se queda en la cola y el bucle de
+        // abajo lo salta por estar ya emitido.
+        if let Some(plan_id) = self.chain_needed_plan() {
+            return Some(self.issue_decode(plan_id));
         }
         let projected = self
             .in_flight_bytes
@@ -1109,23 +1234,13 @@ impl<'a> Shared<'a> {
                     && self.plans[plan_id].probe
             })?;
             let plan_id = self.decode_queue.remove(pos)?;
-            self.plans[plan_id].issued = true;
-            self.active_decodes += 1;
-            return Some(Work::Decode {
-                plan_id,
-                plan: self.plans[plan_id],
-            });
+            return Some(self.issue_decode(plan_id));
         }
         while let Some(plan_id) = self.decode_queue.pop_front() {
             if self.plans[plan_id].cancelled || self.plans[plan_id].issued {
                 continue;
             }
-            self.plans[plan_id].issued = true;
-            self.active_decodes += 1;
-            return Some(Work::Decode {
-                plan_id,
-                plan: self.plans[plan_id],
-            });
+            return Some(self.issue_decode(plan_id));
         }
         None
     }
@@ -1250,9 +1365,9 @@ fn perform_delivery(
                 }
                 return_u8(pools, bytes);
             }
-            ChunkBody::U16 { values, len } => {
+            ChunkBody::U16 { values, start, len } => {
                 let lut = ResolveLut::new(&window_before);
-                let mut values_left = &values[..len];
+                let mut values_left = &values[start..len];
                 let mut rest = dest;
                 while !values_left.is_empty() {
                     let n = values_left.len().min(DELIVERY_SLICE);
@@ -1327,12 +1442,12 @@ fn perform_delivery(
             deliver_bytes(&tail, offset, &mut written, &mut adler, callback);
             return_u8(pools, tail);
         }
-        ChunkBody::U16 { values, len } => {
-            let want = len.min(DELIVERY_SLICE);
+        ChunkBody::U16 { values, start, len } => {
+            let want = (len - start).min(DELIVERY_SLICE);
             let mut buf = delivery_buffer(pools, want)?;
             let lut = ResolveLut::new(&window_before);
             let result = deliver_values(
-                &values[..len],
+                &values[start..len],
                 &window_before,
                 lut.as_ref(),
                 offset,
@@ -1357,7 +1472,7 @@ fn store_decoded(
     cv: &Condvar,
     plan_id: usize,
     plan: Plan,
-    outcome: Outcome,
+    mut outcome: Outcome,
 ) {
     let mut state = lock(shared);
     state.active_decodes = state.active_decodes.saturating_sub(1);
@@ -1371,18 +1486,11 @@ fn store_decoded(
         cv.notify_all();
         return;
     }
-    let end_bit = match &outcome {
-        Outcome::Exact(Ok(chunk)) | Outcome::Spec(Ok(Some(chunk))) => {
-            if !chunk.finished && plan.limit.is_none_or(|l| chunk.end_bit < l) {
-                Some(chunk.end_bit)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    if let Some(end_bit) = end_bit {
-        let _ = state.create_continuation(plan_id, plan, end_bit);
+    if let Outcome::Exact(Ok(chunk)) | Outcome::Spec(Ok(Some(chunk))) = &mut outcome
+        && DecodedChunk::capped(chunk.finished, chunk.end_bit, plan.limit)
+    {
+        let history = chunk.history.take();
+        state.create_continuation(plan_id, plan, chunk.end_bit, history);
     }
     let bytes = outcome_memory(&outcome);
     state.add_in_flight(bytes);
@@ -1423,6 +1531,48 @@ fn store_redo(
     cv.notify_all();
 }
 
+/// Decodifica un plan: la continuación con la historia de su trozo anterior,
+/// el primero exacto y los demás especulando desde un candidato.
+fn decode_plan(
+    payload: &[u8],
+    cfg: Config,
+    plan: &Plan,
+    history: Option<History>,
+    pools: &Pools,
+) -> Outcome {
+    let max_output = cfg.max_output;
+    if let Some(history) = history {
+        let chunk = decode_continuation(
+            payload,
+            plan.search_start,
+            plan.limit,
+            max_output,
+            pools,
+            history,
+        );
+        return Outcome::Spec(Ok(chunk));
+    }
+    if plan.exact {
+        return Outcome::Exact(decode_exact_chunk(
+            payload,
+            0,
+            plan.limit,
+            &[],
+            max_output,
+            pools,
+        ));
+    }
+    Outcome::Spec(decode_speculative(
+        payload,
+        plan.candidate,
+        plan.search_start,
+        plan.search_end,
+        plan.limit,
+        max_output,
+        pools,
+    ))
+}
+
 fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools: &Pools) {
     let _ = worker_id;
     let mut preferred: Option<usize> = None;
@@ -1441,7 +1591,11 @@ fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools
         };
         let Some(work) = work else { return };
         match work {
-            Work::Decode { plan_id, plan } => {
+            Work::Decode {
+                plan_id,
+                plan,
+                history,
+            } => {
                 let (payload, cfg) = {
                     let state = lock(shared);
                     if state.abort {
@@ -1449,26 +1603,7 @@ fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools
                     }
                     (state.payload, state.cfg)
                 };
-                let outcome = if plan.exact {
-                    Outcome::Exact(decode_exact_chunk(
-                        payload,
-                        0,
-                        plan.limit,
-                        &[],
-                        cfg.max_output,
-                        pools,
-                    ))
-                } else {
-                    Outcome::Spec(decode_speculative(
-                        payload,
-                        plan.candidate,
-                        plan.search_start,
-                        plan.search_end,
-                        plan.limit,
-                        cfg.max_output,
-                        pools,
-                    ))
-                };
+                let outcome = decode_plan(payload, cfg, &plan, history, pools);
                 store_decoded(shared, cv, plan_id, plan, outcome);
                 preferred = Some(plan_id);
             }
@@ -1519,6 +1654,31 @@ enum RunOutcome {
     Overflow,
 }
 
+/// Un plan fijo por segmento de `chunk_bytes` bytes comprimidos; el primero
+/// se decodifica exacto desde el bit 0.
+fn segment_plans(payload_len: usize, chunk_bytes: usize) -> Vec<Plan> {
+    let segments = payload_len.div_ceil(chunk_bytes).max(1);
+    let mut plans = Vec::with_capacity(segments + 16);
+    for seg in 0..segments {
+        let start_byte = seg * chunk_bytes;
+        let end_byte = (start_byte + chunk_bytes).min(payload_len);
+        let more = seg + 1 < segments;
+        plans.push(Plan {
+            next: more.then_some(seg + 1),
+            kind: PlanKind::Fixed,
+            candidate: if seg == 0 { Some(0) } else { None },
+            search_start: start_byte as u64 * 8,
+            search_end: end_byte as u64 * 8,
+            limit: more.then_some((start_byte + chunk_bytes) as u64 * 8),
+            exact: seg == 0,
+            cancelled: false,
+            issued: false,
+            probe: false,
+        });
+    }
+    plans
+}
+
 fn build_shared<'a>(
     payload: &'a [u8],
     cfg: Config,
@@ -1526,38 +1686,8 @@ fn build_shared<'a>(
     storage: Option<&'a mut [u8]>,
 ) -> Shared<'a> {
     let payload_len = payload.len();
-    let payload_bits = payload_len as u64 * 8;
-    let segments = payload_len.div_ceil(cfg.chunk_bytes).max(1);
-    let mut plans = Vec::with_capacity(segments + 16);
-    for seg in 0..segments {
-        let start_byte = seg * cfg.chunk_bytes;
-        let end_byte = (start_byte + cfg.chunk_bytes).min(payload_len);
-        let start_bit = start_byte as u64 * 8;
-        let end_bit = end_byte as u64 * 8;
-        let next = if seg + 1 < segments {
-            Some(seg + 1)
-        } else {
-            None
-        };
-        let limit = if seg + 1 < segments {
-            Some((start_byte + cfg.chunk_bytes) as u64 * 8)
-        } else {
-            None
-        };
-        let _ = payload_bits;
-        plans.push(Plan {
-            next,
-            kind: PlanKind::Fixed,
-            candidate: if seg == 0 { Some(0) } else { None },
-            search_start: start_bit,
-            search_end: end_bit,
-            limit,
-            exact: seg == 0,
-            cancelled: false,
-            issued: false,
-            probe: false,
-        });
-    }
+    let plans = segment_plans(payload_len, cfg.chunk_bytes);
+    let segments = plans.len();
     let mut decode_queue = VecDeque::with_capacity(segments);
     for id in 0..segments {
         decode_queue.push_back(id);
@@ -1567,11 +1697,13 @@ fn build_shared<'a>(
         cfg,
         plans,
         results: (0..segments).map(|_| None).collect(),
+        histories: (0..segments).map(|_| None).collect(),
         cursor: Some(0),
         redo_plan: None,
         pending_redo: None,
         prev_end_bit: 0,
-        window: Vec::new(),
+        window: Arc::default(),
+        marker_window: Arc::default(),
         total_len: 0,
         expected_adler: None,
         stream_finished: false,
@@ -1665,11 +1797,6 @@ fn run_pipeline<'a>(
     }
     if state.expected_adler != Some(adler) {
         return Err(invalid("flate: Adler-32 incorrecto"));
-    }
-    if std::env::var_os("TESEO_FLATE_STATS").is_some() {
-        let s = state.stats;
-        let d: Vec<u64> = super::super::super::flate::DBG.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
-        eprintln!("stats: {:?} total={} plans={} seg_bytes={} max_output={} dbg={:?}", s, state.total_len, state.plans.len(), state.cfg.chunk_bytes, state.cfg.max_output, d);
     }
     Ok(RunOutcome::Done(state.total_len, state.stats))
 }
