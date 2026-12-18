@@ -15,6 +15,7 @@ mod tests;
 use crate::function::Function;
 
 use compile::Compiled;
+pub(crate) use compile::MandelbrotPlan;
 use eval::scalar_point;
 
 /// Función preparada para evaluar muchos puntos. Da lo mismo que
@@ -46,6 +47,11 @@ impl BatchFunction {
     /// Número de entradas de la función.
     pub(crate) fn input_count(&self) -> usize {
         self.function.inputs()
+    }
+
+    /// Parámetros si la función entera es el Mandelbrot reconocido del oráculo.
+    pub(crate) fn mandelbrot_plan(&self) -> Option<&MandelbrotPlan> {
+        self.compiled.as_ref()?.mandelbrot.as_ref()
     }
 
     /// Evalúa la función en cada punto; `None` en los puntos donde `eval`

@@ -12,10 +12,10 @@ use crate::scene::{LineJoin, PathRef, Segment, StrokeStyle};
 /// Rectángulo en coordenadas de dispositivo, normalizado.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RectF {
-    pub x0: f64,
-    pub y0: f64,
-    pub x1: f64,
-    pub y1: f64,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
 }
 
 /// Forma de las esquinas exteriores de un trazo cerrado.
@@ -44,19 +44,19 @@ pub(super) fn ring_coverage(
     py: i32,
     corner_cut: bool,
 ) -> f64 {
-    let xo = overlap(px, rect.x0 - r, rect.x1 + r);
+    let xo = overlap(px, f64::from(rect.x0) - r, f64::from(rect.x1) + r);
     if xo <= 0.0 {
         return 0.0;
     }
-    let yo = overlap(py, rect.y0 - r, rect.y1 + r);
+    let yo = overlap(py, f64::from(rect.y0) - r, f64::from(rect.y1) + r);
     if yo <= 0.0 {
         return 0.0;
     }
     let mut cov = xo * yo;
-    let ix0 = rect.x0 + r;
-    let ix1 = rect.x1 - r;
-    let iy0 = rect.y0 + r;
-    let iy1 = rect.y1 - r;
+    let ix0 = f64::from(rect.x0) + r;
+    let ix1 = f64::from(rect.x1) - r;
+    let iy0 = f64::from(rect.y0) + r;
+    let iy1 = f64::from(rect.y1) - r;
     if ix1 > ix0 && iy1 > iy0 {
         cov -= overlap(px, ix0, ix1) * overlap(py, iy0, iy1);
     }
@@ -68,10 +68,54 @@ pub(super) fn ring_coverage(
         let py0 = py as f64;
         let px1 = px0 + 1.0;
         let py1 = py0 + 1.0;
-        cov -= corner_cut_at(corner, r, rect.x0, rect.y0, -1.0, -1.0, px0, px1, py0, py1);
-        cov -= corner_cut_at(corner, r, rect.x1, rect.y0, 1.0, -1.0, px0, px1, py0, py1);
-        cov -= corner_cut_at(corner, r, rect.x0, rect.y1, -1.0, 1.0, px0, px1, py0, py1);
-        cov -= corner_cut_at(corner, r, rect.x1, rect.y1, 1.0, 1.0, px0, px1, py0, py1);
+        cov -= corner_cut_at(
+            corner,
+            r,
+            f64::from(rect.x0),
+            f64::from(rect.y0),
+            -1.0,
+            -1.0,
+            px0,
+            px1,
+            py0,
+            py1,
+        );
+        cov -= corner_cut_at(
+            corner,
+            r,
+            f64::from(rect.x1),
+            f64::from(rect.y0),
+            1.0,
+            -1.0,
+            px0,
+            px1,
+            py0,
+            py1,
+        );
+        cov -= corner_cut_at(
+            corner,
+            r,
+            f64::from(rect.x0),
+            f64::from(rect.y1),
+            -1.0,
+            1.0,
+            px0,
+            px1,
+            py0,
+            py1,
+        );
+        cov -= corner_cut_at(
+            corner,
+            r,
+            f64::from(rect.x1),
+            f64::from(rect.y1),
+            1.0,
+            1.0,
+            px0,
+            px1,
+            py0,
+            py1,
+        );
     }
     cov.max(0.0)
 }
@@ -191,6 +235,11 @@ pub(super) fn parse_grid(
     if count == 0 {
         return None;
     }
+    for band in &mut bands {
+        if band.capacity() > band.len() + 16 {
+            band.shrink_to_fit();
+        }
+    }
     Some(bands)
 }
 
@@ -204,13 +253,13 @@ struct GridParser {
     n: usize,
     vertices: [crate::geom::Point; 5],
     first: bool,
-    row_y0: f64,
-    row_y1: f64,
-    last_x0: f64,
-    last_x1: f64,
+    row_y0: f32,
+    row_y1: f32,
+    last_x0: f32,
+    last_x1: f32,
     row_dir: i8,
-    prev_y0: f64,
-    prev_y1: f64,
+    prev_y0: f32,
+    prev_y1: f32,
     rows_dir: i8,
 }
 
@@ -334,10 +383,10 @@ impl GridParser {
             return None;
         }
         let rect = RectF {
-            x0: xa,
-            y0: ya,
-            x1: xb,
-            y1: yb,
+            x0: xa as f32,
+            y0: ya as f32,
+            x1: xb as f32,
+            y1: yb as f32,
         };
         if !self.check_grid(rect) {
             return None;
@@ -409,15 +458,15 @@ fn push_rect(
     view_height: u32,
 ) {
     let r = half_width;
-    if rect.y1 + r <= 0.0
-        || rect.y0 - r >= view_height as f64
-        || rect.x1 + r <= 0.0
-        || rect.x0 - r >= view_width as f64
+    if f64::from(rect.y1) + r <= 0.0
+        || f64::from(rect.y0) - r >= view_height as f64
+        || f64::from(rect.x1) + r <= 0.0
+        || f64::from(rect.x0) - r >= view_width as f64
     {
         return;
     }
-    let py0 = (rect.y0 - r).floor().max(0.0) as usize;
-    let py1_f = (rect.y1 + r).ceil() - 1.0;
+    let py0 = (f64::from(rect.y0) - r).floor().max(0.0) as usize;
+    let py1_f = (f64::from(rect.y1) + r).ceil() - 1.0;
     if py1_f < 0.0 {
         return;
     }
@@ -439,14 +488,24 @@ fn push_rect(
 pub(super) fn ring_subcov(rect: &RectF, r: f64, px: i32, py: i32) -> [f32; 4] {
     let x = px as f64;
     let y = py as f64;
-    let xo0 = overlap_range(x, x + 0.5, rect.x0 - r, rect.x1 + r);
-    let xo1 = overlap_range(x + 0.5, x + 1.0, rect.x0 - r, rect.x1 + r);
-    let yo0 = overlap_range(y, y + 0.5, rect.y0 - r, rect.y1 + r);
-    let yo1 = overlap_range(y + 0.5, y + 1.0, rect.y0 - r, rect.y1 + r);
-    let ix0 = rect.x0 + r;
-    let ix1 = rect.x1 - r;
-    let iy0 = rect.y0 + r;
-    let iy1 = rect.y1 - r;
+    let xo0 = overlap_range(x, x + 0.5, f64::from(rect.x0) - r, f64::from(rect.x1) + r);
+    let xo1 = overlap_range(
+        x + 0.5,
+        x + 1.0,
+        f64::from(rect.x0) - r,
+        f64::from(rect.x1) + r,
+    );
+    let yo0 = overlap_range(y, y + 0.5, f64::from(rect.y0) - r, f64::from(rect.y1) + r);
+    let yo1 = overlap_range(
+        y + 0.5,
+        y + 1.0,
+        f64::from(rect.y0) - r,
+        f64::from(rect.y1) + r,
+    );
+    let ix0 = f64::from(rect.x0) + r;
+    let ix1 = f64::from(rect.x1) - r;
+    let iy0 = f64::from(rect.y0) + r;
+    let iy1 = f64::from(rect.y1) - r;
     let xi0 = overlap_range(x, x + 0.5, ix0, ix1);
     let xi1 = overlap_range(x + 0.5, x + 1.0, ix0, ix1);
     let yi0 = overlap_range(y, y + 0.5, iy0, iy1);
@@ -473,12 +532,12 @@ pub(super) fn ring_subcov16(rect: &RectF, r: f64, px: i32, py: i32) -> [f32; 16]
     for i in 0..4 {
         let a = x + i as f64 * step;
         let b = a + step;
-        outer_x[i] = overlap_range(a, b, rect.x0 - r, rect.x1 + r);
-        inner_x[i] = overlap_range(a, b, rect.x0 + r, rect.x1 - r);
+        outer_x[i] = overlap_range(a, b, f64::from(rect.x0) - r, f64::from(rect.x1) + r);
+        inner_x[i] = overlap_range(a, b, f64::from(rect.x0) + r, f64::from(rect.x1) - r);
         let c = y + i as f64 * step;
         let d = c + step;
-        outer_y[i] = overlap_range(c, d, rect.y0 - r, rect.y1 + r);
-        inner_y[i] = overlap_range(c, d, rect.y0 + r, rect.y1 - r);
+        outer_y[i] = overlap_range(c, d, f64::from(rect.y0) - r, f64::from(rect.y1) + r);
+        inner_y[i] = overlap_range(c, d, f64::from(rect.y0) + r, f64::from(rect.y1) - r);
     }
     let mut out = [0.0f32; 16];
     for iy in 0..4 {

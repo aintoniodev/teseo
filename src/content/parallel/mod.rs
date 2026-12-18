@@ -9,6 +9,7 @@
 
 mod index;
 mod merge;
+mod stream;
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -245,7 +246,21 @@ fn run_spec_chunk(
     range: &ExecRange,
     predicted: &Predicted,
 ) -> SpecTry {
-    let mut builder = Builder::new(doc);
+    run_spec_chunk_scene(doc, page, chunks, range, predicted, Scene::new(), true)
+}
+
+/// Igual que `run_spec_chunk`, pero reutiliza la escena vacía dada y no
+/// encoge sus vectores para devolverlos al intérprete en el siguiente bloque.
+fn run_spec_chunk_scene(
+    doc: &Document,
+    page: &PageInfo,
+    chunks: &[Vec<u8>],
+    range: &ExecRange,
+    predicted: &Predicted,
+    scene: Scene,
+    shrink: bool,
+) -> SpecTry {
+    let mut builder = Builder::new_seeded(doc, Vec::new(), Vec::new(), scene);
     builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
     let init = ExecStart::speculative(predicted.ctm, predicted.fill_space, predicted.stroke_space);
     let outcome = match builder.execute_range::<true>(
@@ -281,7 +296,9 @@ fn run_spec_chunk(
     }
     let mut ops = outcome.ops;
     let mut path = outcome.path;
-    shrink_scene(&mut scene, &mut ops, &mut path);
+    if shrink {
+        shrink_scene(&mut scene, &mut ops, &mut path);
+    }
     SpecTry::Ready(Box::new(SpecChunk {
         scene,
         ops,
@@ -1152,6 +1169,14 @@ fn phase_two(
         idx = last + 1;
     }
     Ok(session)
+}
+
+pub(crate) fn build_scene_streaming(
+    doc: &Document,
+    page: &PageInfo,
+    raws: &[&[u8]],
+) -> Result<Option<Scene>, Error> {
+    stream::build_scene_streaming(doc, page, raws)
 }
 
 pub(crate) fn build_scene_parallel(
