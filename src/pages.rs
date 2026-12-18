@@ -7,13 +7,24 @@ use crate::error::Error;
 use crate::geom::Rect;
 use crate::scene::Group;
 use crate::syntax::{Dict, Obj, ObjRef};
-use index::{Indexed, PageIndex};
+use index::{ChainIndex, Indexed, PageIndex};
 use std::sync::{Arc, OnceLock};
 
 /// Secuencias de objetos distintas que el recorrido sin índice puede tocar antes
 /// de construir el índice estructural. En `infinito`, leer 128 secuencias cuesta
 /// unos 31 ms y construir el índice unos 200 ms.
 const INDEX_STREAM_THRESHOLD: usize = 128;
+
+/// Coste medido del recorrido seguro por nodo de la cadena en `infinito`
+/// (con la carga de su caché de object streams): página 1000, 154 µs por nodo;
+/// página 100, 424 µs por nodo. Se usa la menor (154 µs = 154 000 ns), la
+/// estimación más prudente de las dos: subestima el ahorro.
+const SAFE_WALK_NS_PER_NODE: u64 = 154_000;
+/// Coste medido de construir el índice de cadena con todos los hilos en
+/// `infinito`: mínimo 80 ms, mediana 95 ms. Se usa la mediana, la más prudente.
+const CHAIN_BUILD_NS: u64 = 95_000_000;
+/// Margen: el índice debe costar al menos la mitad que el recorrido seguro.
+const CHAIN_BUILD_MARGIN: u64 = 2;
 
 /// Giro de la página en sentido horario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,6 +64,7 @@ pub struct PageTree {
     root: ObjRef,
     count: u32,
     index: OnceLock<Option<Arc<PageIndex>>>,
+    chain: OnceLock<Option<Arc<ChainIndex>>>,
 }
 
 fn parse_rect(doc: &Document, value: &Obj) -> Result<Rect, Error> {
@@ -237,6 +249,7 @@ impl PageTree {
             root,
             count,
             index: OnceLock::new(),
+            chain: OnceLock::new(),
         })
     }
 
@@ -258,6 +271,18 @@ impl PageTree {
                 self.count
             )));
         }
+        if let Some(slot) = self.chain.get() {
+            if let Some(chain) = slot {
+                return chain.page_info(doc, number);
+            }
+        } else if self.chain_pays_off(number) {
+            let slot = self
+                .chain
+                .get_or_init(|| ChainIndex::build(doc, self.root, self.count).map(Arc::new));
+            if let Some(chain) = slot {
+                return chain.page_info(doc, number);
+            }
+        }
         if let Some(slot) = self.index.get() {
             return match slot {
                 Some(index) => self.page_indexed(doc, number, index),
@@ -276,6 +301,15 @@ impl PageTree {
                 }
             }
         }
+    }
+
+    fn chain_pays_off(&self, number: u32) -> bool {
+        // En una cadena el camino seguro visita `number` nodos; en cualquier
+        // árbol no pasa de `count`. La menor de las dos cotas es la prudente.
+        let nodes = u64::from(number.min(self.count));
+        let safe_walk_ns = nodes.saturating_mul(SAFE_WALK_NS_PER_NODE);
+        let build_ns = CHAIN_BUILD_NS.saturating_mul(CHAIN_BUILD_MARGIN);
+        safe_walk_ns > build_ns && self.count > 1
     }
 
     fn page_plain(&self, doc: &Document, number: u32) -> Result<PageInfo, Error> {
@@ -624,13 +658,13 @@ fn choose_kids_obj(
 
 #[cfg(test)]
 mod tests {
-    use super::index::{Indexed, PageIndex};
+    use super::index::{ChainIndex, Indexed, PageIndex};
     use super::{PageInfo, PageTree, Rotate};
     use crate::document::Document;
     use crate::error::Error;
     use crate::geom::Rect;
     use crate::syntax::{Dict, ObjRef};
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
     #[derive(Clone, Copy)]
     enum Place {
@@ -1515,6 +1549,308 @@ mod tests {
         let missing_doc = Document::from_bytes(missing_pdf.bytes).unwrap();
         let missing_tree = PageTree::open(&missing_doc).unwrap();
         let error = check_both_error(&missing_doc, &missing_tree, 1);
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
+    }
+
+    fn shuffled_chain_numbers(count: usize) -> (Vec<u32>, Vec<u32>, u32) {
+        let mut numbers: Vec<u32> = (2..2 + 2 * count as u32 + 1).collect();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for i in (1..numbers.len()).rev() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let j = (state >> 33) as usize % (i + 1);
+            numbers.swap(i, j);
+        }
+        let resources = numbers.pop().unwrap();
+        let (nodes, pages) = numbers.split_at(count);
+        (nodes.to_vec(), pages.to_vec(), resources)
+    }
+
+    fn chain_specs(
+        count: usize,
+        nodes: &[u32],
+        pages: &[u32],
+        resources: u32,
+        edit: impl FnOnce(&mut [Spec]),
+    ) -> Vec<Spec> {
+        let mut specs = vec![spec(1, "<< /Type /Catalog /Pages 2 0 R >>", Place::Direct)];
+        specs[0].body = format!("<< /Type /Catalog /Pages {} 0 R >>", nodes[0]);
+        for k in 0..count {
+            let kids = if k + 1 < count {
+                format!("[{} 0 R {} 0 R]", pages[k], nodes[k + 1])
+            } else {
+                format!("[{} 0 R]", pages[k])
+            };
+            let mut pairs = vec![
+                ("/Type".to_string(), "/Pages".to_string()),
+                ("/Kids".to_string(), kids),
+                ("/Count".to_string(), (count - k).to_string()),
+            ];
+            if k > 0 {
+                pairs.push(("/Parent".to_string(), format!("{} 0 R", nodes[k - 1])));
+            }
+            if k == 0 {
+                pairs.push(("/MediaBox".to_string(), "[0 0 500 600]".to_string()));
+                pairs.push(("/Resources".to_string(), format!("{} 0 R", resources)));
+            }
+            if k == 10 {
+                pairs.push(("/Rotate".to_string(), "90".to_string()));
+            }
+            if k == 150 {
+                pairs.push(("/MediaBox".to_string(), "[0 0 100 200]".to_string()));
+            }
+            if k == 200 {
+                pairs.push(("/Rotate".to_string(), "270".to_string()));
+            }
+            if k == 250 {
+                pairs.push((
+                    "/Resources".to_string(),
+                    "<< /Font << /F1 77 0 R >> >>".to_string(),
+                ));
+            }
+            if k % 3 == 1 {
+                pairs.reverse();
+            }
+            let separator = if k % 2 == 0 { " " } else { "\n" };
+            let body: String = pairs
+                .iter()
+                .map(|(key, value)| format!("{key}{separator}{value}"))
+                .collect::<Vec<_>>()
+                .join(separator);
+            specs.push(spec(nodes[k], &format!("<< {body} >>"), Place::Stream(0)));
+            let mut page_pairs = vec![
+                ("/Type".to_string(), "/Page".to_string()),
+                ("/Parent".to_string(), format!("{} 0 R", nodes[k])),
+            ];
+            if k == 5 {
+                page_pairs.push(("/MediaBox".to_string(), "[10 20 110 220]".to_string()));
+            }
+            if k == 6 {
+                page_pairs.push(("/Rotate".to_string(), "null".to_string()));
+            }
+            if k == 7 {
+                page_pairs.push(("/Rotate".to_string(), "180".to_string()));
+            }
+            let page_body: String = page_pairs
+                .iter()
+                .map(|(key, value)| format!("{key}{separator}{value}"))
+                .collect::<Vec<_>>()
+                .join(separator);
+            specs.push(spec(
+                pages[k],
+                &format!("<< {page_body} >>"),
+                Place::Stream(0),
+            ));
+        }
+        specs.push(spec(
+            resources,
+            "<< /Font << >> /XObject << >> >>",
+            Place::Stream(0),
+        ));
+        edit(&mut specs);
+        specs
+    }
+
+    fn chain_document(specs: Vec<Spec>) -> (Document, PageTree) {
+        let built = build_stream_pdf(&specs);
+        let doc = Document::from_bytes(built.bytes).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        (doc, tree)
+    }
+
+    fn force_chain(doc: &Document, tree: &PageTree) -> bool {
+        tree.chain
+            .get_or_init(|| ChainIndex::build(doc, tree.root, tree.count).map(Arc::new))
+            .is_some()
+    }
+
+    #[test]
+    fn chain_with_shuffled_numbers_and_distant_inheritance() {
+        let count = 300usize;
+        let (nodes, pages, resources) = shuffled_chain_numbers(count);
+        let specs = chain_specs(count, &nodes, &pages, resources, |_| {});
+        let (doc, tree) = chain_document(specs);
+        assert!(
+            tree.chain.get().is_none(),
+            "abrir no construye el índice perezoso"
+        );
+        assert!(
+            force_chain(&doc, &tree),
+            "el árbol en cadena debe usar el índice de cadena"
+        );
+        for number in 1..=count as u32 {
+            let chain = tree.page(&doc, number);
+            let plain = tree.page_plain(&doc, number);
+            assert_same_page(&chain, &plain);
+        }
+        let p1 = tree.page(&doc, 1).unwrap();
+        assert_eq!(p1.media_box, Rect::new(0.0, 0.0, 500.0, 600.0));
+        assert_eq!(p1.rotate, Rotate::Deg0);
+        assert!(p1.resources.get(b"XObject").is_some());
+        let p6 = tree.page(&doc, 6).unwrap();
+        assert_eq!(p6.media_box, Rect::new(10.0, 20.0, 110.0, 220.0));
+        let p7 = tree.page(&doc, 7).unwrap();
+        assert_eq!(
+            p7.rotate,
+            Rotate::Deg0,
+            "/Rotate null no hereda el del padre"
+        );
+        let p8 = tree.page(&doc, 8).unwrap();
+        assert_eq!(p8.rotate, Rotate::Deg180);
+        let p11 = tree.page(&doc, 11).unwrap();
+        assert_eq!(p11.rotate, Rotate::Deg90);
+        let p151 = tree.page(&doc, 151).unwrap();
+        assert_eq!(p151.media_box, Rect::new(0.0, 0.0, 100.0, 200.0));
+        let p201 = tree.page(&doc, 201).unwrap();
+        assert_eq!(p201.rotate, Rotate::Deg270);
+        let p250 = tree.page(&doc, 250).unwrap();
+        assert!(p250.resources.get(b"XObject").is_some());
+        let p300 = tree.page(&doc, 300).unwrap();
+        assert_eq!(p300.media_box, Rect::new(0.0, 0.0, 100.0, 200.0));
+        assert_eq!(p300.rotate, Rotate::Deg270);
+        assert!(p300.resources.get(b"Font").is_some());
+        assert!(p300.resources.get(b"XObject").is_none());
+    }
+
+    #[test]
+    fn lazy_chain_is_not_built_at_open_or_shallow_page() {
+        let count = 300usize;
+        let (nodes, pages, resources) = shuffled_chain_numbers(count);
+        let specs = chain_specs(count, &nodes, &pages, resources, |_| {});
+        let (doc, tree) = chain_document(specs);
+        assert!(tree.chain.get().is_none(), "abrir no construye el índice");
+        let shallow = tree.page(&doc, 1).unwrap();
+        assert!(
+            tree.chain.get().is_none(),
+            "una página cerca de la raíz sigue por el recorrido normal"
+        );
+        assert_same_page(&Ok(shallow), &tree.page_plain(&doc, 1));
+        let second = tree.page(&doc, 2).unwrap();
+        assert!(tree.chain.get().is_none());
+        assert_same_page(&Ok(second), &tree.page_plain(&doc, 2));
+    }
+
+    #[test]
+    fn chain_rule_depends_on_page_and_tree_count() {
+        let tree = PageTree {
+            root: crate::syntax::ObjRef { num: 2, r#gen: 0 },
+            count: 1_000_000,
+            index: OnceLock::new(),
+            chain: OnceLock::new(),
+        };
+        assert!(!tree.chain_pays_off(1));
+        assert!(!tree.chain_pays_off(1000));
+        assert!(tree.chain_pays_off(500_000));
+        assert!(tree.chain_pays_off(1_000_000));
+        let small = PageTree {
+            root: crate::syntax::ObjRef { num: 2, r#gen: 0 },
+            count: 100,
+            index: OnceLock::new(),
+            chain: OnceLock::new(),
+        };
+        assert!(!small.chain_pays_off(100));
+        assert!(!small.chain_pays_off(101));
+    }
+
+    #[test]
+    fn chain_cycle_falls_back_and_reports_error() {
+        let count = 300usize;
+        let (nodes, pages, resources) = shuffled_chain_numbers(count);
+        let specs = chain_specs(count, &nodes, &pages, resources, |specs| {
+            let last = nodes[count - 1];
+            let target = specs.iter_mut().find(|s| s.num == last).unwrap();
+            target.body = format!(
+                "<< /Type /Pages /Kids [{} 0 R] /Count 1 >>",
+                nodes[count - 1]
+            );
+        });
+        let (doc, tree) = chain_document(specs);
+        assert!(!force_chain(&doc, &tree));
+        assert!(matches!(
+            tree.page(&doc, count as u32),
+            Err(Error::Invalid(_))
+        ));
+        let error = check_both_error(&doc, &tree, count as u32);
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
+    }
+
+    #[test]
+    fn chain_false_count_falls_back_and_never_wrong_page() {
+        for wrong in [(300usize - 20 - 1) as u32, 999_999] {
+            let count = 300usize;
+            let (nodes, pages, resources) = shuffled_chain_numbers(count);
+            let specs = chain_specs(count, &nodes, &pages, resources, |specs| {
+                let target_num = nodes[20];
+                let target = specs.iter_mut().find(|s| s.num == target_num).unwrap();
+                let old = format!("/Count {}", count - 20);
+                assert!(target.body.contains(&old));
+                target.body = target.body.replacen(&old, &format!("/Count {wrong}"), 1);
+            });
+            let (doc, tree) = chain_document(specs);
+            assert!(!force_chain(&doc, &tree));
+            for number in [1, 20, 21, 22, 100, 300] {
+                let chain = tree.page(&doc, number);
+                let plain = tree.page_plain(&doc, number);
+                assert_same_page(&chain, &plain);
+            }
+        }
+    }
+
+    #[test]
+    fn chain_page_out_of_range_errors() {
+        let count = 300usize;
+        let (nodes, pages, resources) = shuffled_chain_numbers(count);
+        let specs = chain_specs(count, &nodes, &pages, resources, |_| {});
+        let (doc, tree) = chain_document(specs);
+        assert!(force_chain(&doc, &tree));
+        for number in [0, count as u32 + 1, u32::MAX] {
+            let error = tree.page(&doc, number).unwrap_err();
+            assert!(matches!(error, Error::Invalid(_)), "{error}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requiere los PDFs reales de pdf-arena"]
+    fn real_infinito_chain_matches_indexed_and_generator() {
+        let dir = match std::env::var_os("TESEO_ARENA_OUT") {
+            Some(value) => std::path::PathBuf::from(value),
+            None => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(".arena")
+                .join("out"),
+        };
+        let path = dir.join("singularidad_infinito.pdf");
+        if !path.exists() {
+            return;
+        }
+        let doc = Document::open(&path).unwrap();
+        let lazy = PageTree::open(&doc).unwrap();
+        assert!(lazy.chain.get().is_none());
+        let shallow = lazy.page(&doc, 1).unwrap();
+        assert!(shallow.resources.get(b"Font").is_some());
+        assert!(
+            lazy.chain.get().is_none(),
+            "la página 1 no debe construir el índice de cadena"
+        );
+        let tree = PageTree::open(&doc).unwrap();
+        let index = PageIndex::build(&doc).expect("índice general");
+        let first = tree.page(&doc, 999_999);
+        assert!(
+            matches!(tree.chain.get(), Some(Some(_))),
+            "la página 999.999 debe construir el índice de cadena"
+        );
+        assert_same_page(&first, &tree.page_indexed(&doc, 999_999, &index));
+        for number in [1u32, 2, 1000, 500_000, 982_335, 1_000_000] {
+            let chain = tree.page(&doc, number);
+            let indexed = tree.page_indexed(&doc, number, &index);
+            assert_same_page(&chain, &indexed);
+        }
+        let deep = tree.page(&doc, 999_999).unwrap();
+        assert_eq!(deep.media_box, Rect::new(0.0, 0.0, 595.0, 842.0));
+        assert_eq!(deep.rotate, Rotate::Deg90);
+        assert!(deep.resources.get(b"Font").is_some());
+        assert!(deep.resources.get(b"XObject").is_some());
+        let error = tree.page(&doc, 1_000_001).unwrap_err();
         assert!(matches!(error, Error::Invalid(_)), "{error}");
     }
 }
