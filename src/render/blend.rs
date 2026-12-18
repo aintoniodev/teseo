@@ -3,6 +3,7 @@
 use crate::scene::Blend;
 
 /// Mezcla `source` sobre `backdrop` según el modo, canal a canal.
+#[inline]
 pub fn blend(mode: Blend, backdrop: [f32; 3], source: [f32; 3]) -> [f32; 3] {
     match mode {
         Blend::Normal => source,
@@ -63,6 +64,7 @@ pub fn blend(mode: Blend, backdrop: [f32; 3], source: [f32; 3]) -> [f32; 3] {
     }
 }
 
+#[inline]
 fn separable(backdrop: [f32; 3], source: [f32; 3], f: impl Fn(f32, f32) -> f32) -> [f32; 3] {
     [
         f(backdrop[0], source[0]).clamp(0.0, 1.0),
@@ -72,10 +74,12 @@ fn separable(backdrop: [f32; 3], source: [f32; 3], f: impl Fn(f32, f32) -> f32) 
 }
 
 /// Luminosidad de un color RGB.
+#[inline]
 pub fn lum(c: [f32; 3]) -> f32 {
     0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2]
 }
 
+#[inline]
 fn clip_color(c: [f32; 3]) -> [f32; 3] {
     let l = lum(c);
     let n = c[0].min(c[1]).min(c[2]);
@@ -100,18 +104,29 @@ fn clip_color(c: [f32; 3]) -> [f32; 3] {
     out
 }
 
+#[inline]
 fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
     let d = l - lum(c);
     clip_color([c[0] + d, c[1] + d, c[2] + d])
 }
 
+#[inline]
 fn sat(c: [f32; 3]) -> f32 {
     c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
 }
 
+#[inline]
 fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
     let mut order = [0usize, 1, 2];
-    order.sort_by(|&a, &b| c[a].total_cmp(&c[b]));
+    if c[order[0]].total_cmp(&c[order[1]]) == std::cmp::Ordering::Greater {
+        order.swap(0, 1);
+    }
+    if c[order[1]].total_cmp(&c[order[2]]) == std::cmp::Ordering::Greater {
+        order.swap(1, 2);
+    }
+    if c[order[0]].total_cmp(&c[order[1]]) == std::cmp::Ordering::Greater {
+        order.swap(0, 1);
+    }
     let min_i = order[0];
     let mid_i = order[1];
     let max_i = order[2];
