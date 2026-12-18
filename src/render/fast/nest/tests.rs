@@ -1,4 +1,4 @@
-use super::{area, green, *};
+use super::{area, green, phase, *};
 use crate::render::{Mode, Options, render as render_scene};
 use crate::scene::{
     Blend, Clip, FillRule, Group, LineCap, LineJoin, MatrixId, Node, NodeId, Op, Paint,
@@ -960,4 +960,72 @@ fn rejects_broken_conditions() {
             state,
         });
     });
+}
+
+#[test]
+fn phase_tables_match_direct_integration() {
+    let mut checked = 0usize;
+    for seed in 1..=90u64 {
+        let built = random_scene(seed, 2 + (seed % 3) as usize);
+        let zoom = [0.5, 1.0, 2.0][(seed % 3) as usize];
+        let view = View {
+            width: (48.0 * zoom) as u32,
+            height: (48.0 * zoom) as u32,
+            page_to_pixel: Matrix::new(zoom, 0.0, 0.0, -zoom, 0.0, 48.0 * zoom),
+        };
+        let Some(nest) = recognize(&built.scene, &view) else {
+            continue;
+        };
+        let start = nest.start_state();
+        let linear = start.map.linear;
+        let shape = phase::Shape {
+            u: (linear.a, linear.b),
+            v: (linear.c, linear.d),
+            area_scale: start.area,
+        };
+        let set = nest.phase_set(start.cell, start.geom, shape, usize::MAX);
+        let mut rng = Rng::new(seed);
+        let mut scratch = green::Scratch::default();
+        scratch.approx = true;
+        for (cell_id, entry) in set.entries() {
+            let cell = &nest.cells[cell_id as usize];
+            let geom = &entry.geom;
+            let (u, v) = (entry.shape.u, entry.shape.v);
+            let area = (u.0 * v.1 - u.1 * v.0).abs();
+            let origin = (cell.xs[0], cell.ys[0]);
+            let inv_step = (geom.inv_x_step, geom.inv_y_step);
+            let mut total = 0.0;
+            for _ in 0..200 {
+                let p = (
+                    origin.0 + rng.range(-2.0, 2.0) * geom.x_step,
+                    origin.1 + rng.range(-2.0, 2.0) * geom.y_step,
+                );
+                let quad = [
+                    p,
+                    (p.0 + u.0, p.1 + u.1),
+                    (p.0 + u.0 + v.0, p.1 + u.1 + v.1),
+                    (p.0 + v.0, p.1 + v.1),
+                ];
+                let direct = nest.integrate_quad_area(
+                    cell_id,
+                    geom,
+                    quad,
+                    area,
+                    entry.shape.area_scale,
+                    &mut scratch,
+                );
+                let table = phase::lookup(&entry.table, origin, inv_step, p, area);
+                for channel in 0..3 {
+                    total += (direct.color[channel] - table.color[channel]).abs() / area;
+                }
+            }
+            let mean = total / 600.0;
+            assert!(
+                mean <= 0.02,
+                "semilla {seed} celda {cell_id}: error medio {mean:.4}"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 4, "solo {checked} tablas de fase comprobadas");
 }
