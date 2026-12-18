@@ -123,6 +123,22 @@ struct Cursor {
 }
 
 /// Reconoce una trama en la escena. Devuelve `None` si alguna condición falla.
+/// Reconoce la trama y la dibuja; `None` si la escena no es una trama.
+pub fn recognize_and_render(scene: &Scene, view: &View) -> Option<Image> {
+    if !only_strokes(scene) {
+        return None;
+    }
+    fast::render_recognizing(view, || recognize(scene, view))
+}
+
+/// Indica si la raíz solo traza líneas: lo mínimo para intentar reconocer una
+/// trama y arrancar ya los hilos.
+fn only_strokes(scene: &Scene) -> bool {
+    scene.nodes.get(scene.root.index()).is_some_and(|root| {
+        !root.ops.is_empty() && root.ops.iter().all(|op| matches!(op, Op::Stroke { .. }))
+    })
+}
+
 pub fn recognize(scene: &Scene, view: &View) -> Option<Hatch> {
     if view.width == 0 || view.height == 0 {
         return None;
