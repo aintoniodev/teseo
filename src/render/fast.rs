@@ -173,8 +173,8 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     if let Some(ovillo) = ovillo::recognize(scene, view) {
         return Ok(ovillo.render());
     }
-    if let Some(hatch) = hatch::recognize(scene, view) {
-        return Ok(hatch.render());
+    if let Some(image) = hatch::recognize_and_render(scene, view) {
+        return Ok(image);
     }
     if let Some(result) = mandelbrot::try_render(scene, view) {
         return result;

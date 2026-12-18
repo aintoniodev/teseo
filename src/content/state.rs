@@ -404,17 +404,37 @@ pub struct StrokeKey {
     cap: u8,
     join: u8,
     miter_limit: u64,
-    dash: Vec<u64>,
+    dash: DashKey,
     dash_phase: u64,
 }
 
+/// Bits del guion. Los cortos, que son casi todos, van dentro de la clave y no
+/// reservan memoria en cada trazo. La variante depende solo de la longitud,
+/// así que dos guiones iguales dan siempre la misma clave.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum DashKey {
+    Short(u8, [u64; SHORT_DASH]),
+    Long(Vec<u64>),
+}
+
+const SHORT_DASH: usize = 4;
+
 pub fn stroke_key(style: &StrokeStyle) -> StrokeKey {
+    let dash = if style.dash.len() <= SHORT_DASH {
+        let mut bits = [0u64; SHORT_DASH];
+        for (slot, value) in bits.iter_mut().zip(&style.dash) {
+            *slot = value.to_bits();
+        }
+        DashKey::Short(style.dash.len() as u8, bits)
+    } else {
+        DashKey::Long(style.dash.iter().map(|v| v.to_bits()).collect())
+    };
     StrokeKey {
         width: style.width.to_bits(),
         cap: line_cap_code(style.cap),
         join: line_join_code(style.join),
         miter_limit: style.miter_limit.to_bits(),
-        dash: style.dash.iter().map(|v| v.to_bits()).collect(),
+        dash,
         dash_phase: style.dash_phase.to_bits(),
     }
 }

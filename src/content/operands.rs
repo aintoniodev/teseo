@@ -136,7 +136,7 @@ pub fn parse_array<'a, const B: bool>(
 ) -> Result<(usize, usize), Error> {
     let start = arena.len();
     loop {
-        let Some(tok) = lex.next()? else {
+        let Some(tok) = lex.next_common()? else {
             if lex.at_limit() {
                 lex.mark_limit_bad();
             }

@@ -1292,17 +1292,23 @@ fn build_band(cell: &Cell) -> super::FlatBand {
         }
     }
     if usable && step_x > 0.0 {
-        big.reserve(ny * stride);
-        for iy in 0..ny {
-            for kk in 0..stride {
+        // La columna, el periodo y la posición de cada muestra no dependen de
+        // la fila: se calculan una vez y no en cada una.
+        let columns: Vec<(f64, f64, f64, usize)> = (0..stride)
+            .map(|kk| {
                 let x = x0 + kk as f64 * h;
                 let u = x - x0;
                 let k = (u * inv_step_x).floor();
                 let r = u - k * step_x;
                 let ix = cell.x_index(x0 + r).unwrap_or(nx - 1);
-                let index = iy * nx + ix;
-                let a = k;
                 let b = k * (r + 0.5 * step_x * (k - 1.0));
+                (k, b, r, ix)
+            })
+            .collect();
+        big.reserve(ny * stride);
+        for iy in 0..ny {
+            for &(a, b, r, ix) in &columns {
+                let index = iy * nx + ix;
                 let mut out = [0.0f32; 4];
                 for ch in 0..3 {
                     let value = a * q[iy][ch]

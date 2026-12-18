@@ -51,6 +51,39 @@ const fn break_table() -> [bool; 256] {
 
 static BREAK: [bool; 256] = break_table();
 
+/// Clase del primer byte de una pieza para el léxico especializado.
+const OTHER: u8 = 0;
+const WHITE: u8 = 1;
+const NUMBER: u8 = 2;
+const LETTER: u8 = 3;
+const OPEN_ARRAY: u8 = 4;
+const CLOSE_ARRAY: u8 = 5;
+
+const fn class_table() -> [u8; 256] {
+    let mut table = [OTHER; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        table[i] = if b == 0x00 || b == 0x09 || b == 0x0a || b == 0x0c || b == 0x0d || b == 0x20 {
+            WHITE
+        } else if b.is_ascii_digit() || b == b'+' || b == b'-' || b == b'.' {
+            NUMBER
+        } else if b.is_ascii_alphabetic() {
+            LETTER
+        } else if b == b'[' {
+            OPEN_ARRAY
+        } else if b == b']' {
+            CLOSE_ARRAY
+        } else {
+            OTHER
+        };
+        i += 1;
+    }
+    table
+}
+
+static CLASS: [u8; 256] = class_table();
+
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -237,6 +270,61 @@ impl<'a, const B: bool> Lexer<'a, B> {
                 return;
             }
         }
+    }
+
+    /// Como `next`, pero prueba antes el léxico especializado en lo que más
+    /// abunda en un contenido de trazos: números cortos, operadores de letras
+    /// y corchetes de array. Ante cualquier otra forma (comentarios, cadenas,
+    /// nombres, números largos, fin de un flujo) cae al léxico general, que da
+    /// exactamente las mismas piezas.
+    #[inline(always)]
+    pub fn next_common(&mut self) -> Result<Option<Token<'a>>, Error> {
+        if !B && let Some(token) = self.common_token() {
+            return Ok(Some(token));
+        }
+        self.next()
+    }
+
+    /// La pieza siguiente si es de las comunes; si no, deja `pos` en el primer
+    /// byte que no es espacio (o donde estaba) para que siga el general.
+    #[inline(always)]
+    fn common_token(&mut self) -> Option<Token<'a>> {
+        let chunks: &'a [Vec<u8>] = self.chunks;
+        let data: &'a [u8] = chunks.get(self.chunk)?;
+        let mut pos = self.pos;
+        while pos < data.len() && CLASS[data[pos] as usize] == WHITE {
+            pos += 1;
+        }
+        let &first = data.get(pos)?;
+        self.pos = pos;
+        let offset = self.offset_base + pos as u64;
+        let kind = match CLASS[first as usize] {
+            NUMBER => {
+                let (end, NumberScan::Exact(value)) = scan_number(data, pos) else {
+                    return None;
+                };
+                self.pos = end;
+                TokenKind::Number(value)
+            }
+            LETTER => {
+                let mut end = pos + 1;
+                while end < data.len() && !BREAK[data[end] as usize] {
+                    end += 1;
+                }
+                self.pos = end;
+                TokenKind::Keyword(&data[pos..end])
+            }
+            OPEN_ARRAY => {
+                self.pos = pos + 1;
+                TokenKind::ArrayStart
+            }
+            CLOSE_ARRAY => {
+                self.pos = pos + 1;
+                TokenKind::ArrayEnd
+            }
+            _ => return None,
+        };
+        Some(Token { kind, offset })
     }
 
     /// Devuelve la siguiente pieza léxica, o `None` al agotar todos los flujos.
@@ -723,6 +811,121 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(lex.next().unwrap().is_none());
+    }
+
+    /// Generador pseudoaleatorio mínimo para las pruebas.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    const FRAGMENTS: [&str; 40] = [
+        "0",
+        "-12.5",
+        "+.000001545356",
+        ".5",
+        "4.",
+        "1234567890123456.7",
+        "0.0000018605500",
+        "-0",
+        "1.2.3",
+        "--5",
+        "+",
+        "-",
+        ".",
+        "1e5",
+        "7x",
+        "m",
+        "l",
+        "S",
+        "re",
+        "cm",
+        "q",
+        "Q",
+        "d",
+        "w",
+        "SC",
+        "T*",
+        "'",
+        "\"",
+        "[",
+        "]",
+        "/Name",
+        "/A#20B",
+        "(lit (nest) \\) )",
+        "<48 65>",
+        "<<",
+        ">>",
+        "%comment\n",
+        "{",
+        "}",
+        "true",
+    ];
+    const SPACES: [&str; 6] = [" ", "\n", "\t", "\r\n", "\x0c", ""];
+
+    fn random_content(rng: &mut XorShift) -> Vec<u8> {
+        let mut text = Vec::new();
+        for _ in 0..rng.below(40) {
+            text.extend_from_slice(FRAGMENTS[rng.below(FRAGMENTS.len())].as_bytes());
+            text.extend_from_slice(SPACES[rng.below(SPACES.len())].as_bytes());
+            if rng.below(30) == 0 {
+                text.push(rng.next() as u8);
+            }
+        }
+        text
+    }
+
+    fn random_chunks(rng: &mut XorShift, text: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() && out.len() < 4 {
+            let cut = rng.below(rest.len() + 1);
+            out.push(rest[..cut].to_vec());
+            rest = &rest[cut..];
+        }
+        out.push(rest.to_vec());
+        out
+    }
+
+    /// El léxico especializado da las mismas piezas, posiciones y errores que
+    /// el general con contenidos al azar, partidos en flujos y recortados.
+    #[test]
+    fn common_lexer_matches_general() {
+        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..20_000 {
+            let mut text = random_content(&mut rng);
+            if rng.below(3) == 0 {
+                let len = rng.below(text.len() + 1);
+                text.truncate(len);
+            }
+            let c = random_chunks(&mut rng, &text);
+            let mut common = Lexer::new(&c);
+            let mut general = Lexer::new(&c);
+            for _ in 0..200 {
+                let a = common.next_common();
+                let b = general.next();
+                assert_eq!(
+                    format!("{a:?}"),
+                    format!("{b:?}"),
+                    "{:?}",
+                    String::from_utf8_lossy(&text)
+                );
+                assert_eq!(common.offset(), general.offset());
+                if !matches!(b, Ok(Some(_))) {
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
