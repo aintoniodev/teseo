@@ -28,6 +28,7 @@ pub use mesh::{MeshTimings, render_timed as render_mesh_timed};
 mod plan;
 mod rect_stroke;
 mod shade;
+mod stream;
 mod tiling;
 mod tiny;
 
@@ -46,6 +47,16 @@ use std::time::{Duration, Instant};
 pub struct PhaseTimes {
     pub prepare: Duration,
     pub draw: Duration,
+}
+
+/// Intenta dibujar una página en flujo sin construir la escena entera.
+pub(crate) fn render_streaming(
+    doc: &crate::document::Document,
+    page: &crate::pages::PageInfo,
+    raws: &[&[u8]],
+    view: &View,
+) -> Result<Option<Image>, Error> {
+    stream::render_streaming(doc, page, raws, view)
 }
 
 /// Lo mismo que `render`, devolviendo además el tiempo de cada etapa.

@@ -545,6 +545,18 @@ fn parse_number(word: &[u8], start: usize) -> Result<Option<Token>, Error> {
         return Ok(None);
     }
     if !is_real {
+        // Hasta 18 cifras caben en un i64 sin desbordar: se suman sin pasar por
+        // `str::parse`, que pesaba al leer muchos objetos pequeños.
+        if int_end - int_start <= 18 {
+            let magnitude = word[int_start..int_end]
+                .iter()
+                .fold(0i64, |acc, &digit| acc * 10 + i64::from(digit - b'0'));
+            return Ok(Some(Token::Int(if negative {
+                -magnitude
+            } else {
+                magnitude
+            })));
+        }
         let text = std::str::from_utf8(word).map_err(|_| syntax(start, "número no válido"))?;
         let n: i64 = text
             .parse()

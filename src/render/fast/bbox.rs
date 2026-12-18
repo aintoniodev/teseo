@@ -9,7 +9,7 @@ use super::plan::{Plan, Step, intersect_bounds, op_state};
 use super::tiny::invertible;
 use crate::geom::Rect;
 use crate::pool;
-use crate::scene::{Op, Paint, Scene};
+use crate::scene::{Op, Paint, PathData, PathId, PathRef, Scene};
 use crate::shading::ShadingKind;
 use crate::view::View;
 
@@ -64,6 +64,20 @@ fn finalize(rect: Rect, ctx: &Context, clip: Option<Rect>, width: u32, height: u
     }
 }
 
+fn lookup_path<'a>(
+    scene: &'a Scene,
+    path: PathId,
+    path_override: Option<(PathId, &'a PathData)>,
+) -> Option<PathRef<'a>> {
+    if let Some((pid, data)) = path_override
+        && pid == path
+    {
+        return Some(data.path_ref());
+    }
+    scene.paths.get(path)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn op_box(
     glyph_bbox: &GlyphBBoxes,
     scene: &Scene,
@@ -72,6 +86,7 @@ fn op_box(
     clip: Option<Rect>,
     width: u32,
     height: u32,
+    path_override: Option<(PathId, &PathData)>,
 ) -> Region {
     match *op {
         Op::Fill { path, to_node, .. } => {
@@ -79,7 +94,7 @@ fn op_box(
             if !invertible(&to_mat) {
                 return empty();
             }
-            let Some(data) = scene.paths.get(path) else {
+            let Some(data) = lookup_path(scene, path, path_override) else {
                 return empty();
             };
             let Some(rect) = data.bbox() else {
@@ -98,7 +113,7 @@ fn op_box(
             if !invertible(&to_mat) {
                 return empty();
             }
-            let Some(data) = scene.paths.get(path) else {
+            let Some(data) = lookup_path(scene, path, path_override) else {
                 return empty();
             };
             let Some(rect) = data.bbox() else {
@@ -229,6 +244,33 @@ fn step_box(plan: &Plan, scene: &Scene, view: &View, index: usize) -> Region {
         clip_rect,
         view.width,
         view.height,
+        None,
+    )
+}
+
+/// Caja de una operación suelta en el nodo raíz, como en `try_prepare`.
+pub(super) fn simple_op_box(
+    glyph_bbox: &GlyphBBoxes,
+    scene: &Scene,
+    op: &Op,
+    view: &View,
+    path_override: Option<(PathId, &PathData)>,
+) -> Region {
+    let ctx = Context {
+        node_to_device: view.page_to_pixel,
+        in_cell: false,
+        depth: 0,
+        bounds: None,
+    };
+    op_box(
+        glyph_bbox,
+        scene,
+        op,
+        &ctx,
+        None,
+        view.width,
+        view.height,
+        path_override,
     )
 }
 
@@ -274,6 +316,7 @@ pub(super) fn compute_simple_boxes_compact(
             None,
             view.width,
             view.height,
+            None,
         ))
     })
 }

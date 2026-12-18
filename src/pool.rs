@@ -100,6 +100,20 @@ pub fn parallel_chunks(len: usize, chunk: usize, f: impl Fn(usize, Range<usize>)
     });
 }
 
+/// Corre `work` en `threads` hilos, contando el que llama, que también
+/// trabaja. Un pánico en cualquiera de ellos se propaga.
+pub(crate) fn run_workers(threads: usize, work: &(impl Fn() + Sync)) {
+    if threads <= 1 {
+        work();
+        return;
+    }
+    thread::scope(|scope| {
+        let handles: Vec<_> = (1..threads).map(|_| spawn_worker(scope, work)).collect();
+        work();
+        join_handles(handles);
+    });
+}
+
 /// Aplica `f` a `0..len` y devuelve los resultados en orden.
 ///
 /// Un pánico en cualquier trabajador se propaga.
