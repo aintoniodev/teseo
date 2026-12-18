@@ -5,8 +5,9 @@ pub mod compare;
 mod interp;
 mod lexer;
 mod operands;
-mod parallel;
+pub(crate) mod parallel;
 pub use parallel::{ParallelOptions, ParallelStats};
+pub use parallel::{StreamPhases, last_stream_phases};
 mod resources;
 mod state;
 mod text;
@@ -45,3 +46,25 @@ pub fn build_scene_with_options_stats(
 ) -> Result<(Scene, ParallelStats), Error> {
     Builder::new(doc).build_page_scene_with_options_stats(page, options)
 }
+
+/// Intenta dibujar la página en flujo directamente a píxeles, sin escena.
+/// Devuelve `None` si la página no encaja y hay que usar `build_scene`.
+pub fn render_page_streaming(
+    doc: &Document,
+    page: &PageInfo,
+    view: &crate::view::View,
+) -> Result<Option<crate::image::Image>, Error> {
+    let builder = Builder::new(doc);
+    let Some(raws) = builder.raw_flate_contents(page) else {
+        return Ok(None);
+    };
+    // Con poco contenido la escena entera es barata, y probar el flujo para
+    // abandonarlo después cuesta más de lo que ahorra.
+    if raws.iter().map(|raw| raw.len()).sum::<usize>() < MIN_STREAMING_BYTES {
+        return Ok(None);
+    }
+    crate::render::fast::render_streaming(doc, page, &raws, view)
+}
+
+/// Bytes comprimidos de contenido a partir de los que se prueba el flujo.
+const MIN_STREAMING_BYTES: usize = 32 << 20;

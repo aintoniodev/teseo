@@ -371,43 +371,7 @@ impl<'a, const B: bool> Lexer<'a, B> {
             _ => {
                 let first = view[start];
                 if first.is_ascii_digit() || matches!(first, b'+' | b'-' | b'.') {
-                    let mut i = start;
-                    let mut negative = false;
-                    let mut saw_digit = false;
-                    let mut after_dot = false;
-                    let mut mantissa: u64 = 0;
-                    let mut total_digits: u32 = 0;
-                    let mut frac_digits: u32 = 0;
-                    let mut numeric = true;
-                    if matches!(first, b'+' | b'-') {
-                        negative = first == b'-';
-                        i += 1;
-                    }
-                    while i < view.len() {
-                        let c = view[i];
-                        if c.wrapping_sub(b'0') <= 9 {
-                            saw_digit = true;
-                            total_digits = total_digits.saturating_add(1);
-                            if total_digits <= 15 {
-                                mantissa = mantissa * 10 + u64::from(c - b'0');
-                            }
-                            if after_dot {
-                                frac_digits = frac_digits.saturating_add(1);
-                            }
-                        } else if c == b'.' && !after_dot {
-                            after_dot = true;
-                        } else if BREAK[c as usize] {
-                            break;
-                        } else {
-                            numeric = false;
-                            i += 1;
-                            while i < view.len() && !BREAK[view[i] as usize] {
-                                i += 1;
-                            }
-                            break;
-                        }
-                        i += 1;
-                    }
+                    let (i, scan) = scan_number(view, start);
                     if artificial
                         && i == view.len()
                         && let Some(&next) = data.get(allowed)
@@ -419,21 +383,13 @@ impl<'a, const B: bool> Lexer<'a, B> {
                     }
                     self.pos = i;
                     let word = &view[start..i];
-                    if numeric && saw_digit {
-                        if total_digits <= 15 && frac_digits <= 15 {
-                            let value = if frac_digits == 0 {
-                                mantissa as f64
-                            } else {
-                                mantissa as f64 / POW10[frac_digits as usize]
-                            };
-                            TokenKind::Number(if negative { -value } else { value })
-                        } else if let Some(v) = parse_number_word(word, offset)? {
-                            TokenKind::Number(v)
-                        } else {
-                            TokenKind::Keyword(word)
-                        }
-                    } else {
-                        TokenKind::Keyword(word)
+                    match scan {
+                        NumberScan::Exact(value) => TokenKind::Number(value),
+                        NumberScan::Long => match parse_number_word(word, offset)? {
+                            Some(v) => TokenKind::Number(v),
+                            None => TokenKind::Keyword(word),
+                        },
+                        NumberScan::Word => TokenKind::Keyword(word),
                     }
                 } else {
                     let mut i = start;
@@ -456,6 +412,76 @@ impl<'a, const B: bool> Lexer<'a, B> {
         };
         Ok(Some(Token { kind, offset }))
     }
+}
+
+/// Resultado de leer una pieza que empieza como número.
+enum NumberScan {
+    /// Número de como mucho 15 cifras, ya calculado.
+    Exact(f64),
+    /// Número con demasiadas cifras para el camino corto.
+    Long,
+    /// No es un número: se trata como palabra clave.
+    Word,
+}
+
+/// Lee una pieza que empieza por cifra, signo o punto. Devuelve dónde acaba
+/// y qué es. Recorre la parte entera y la decimal en bucles separados, sin
+/// comprobar en cada cifra si ya pasó el punto.
+#[inline(always)]
+fn scan_number(view: &[u8], start: usize) -> (usize, NumberScan) {
+    let mut i = start;
+    let first = view[start];
+    let negative = first == b'-';
+    if matches!(first, b'+' | b'-') {
+        i += 1;
+    }
+    let mut mantissa: u64 = 0;
+    let int_start = i;
+    while let Some(&c) = view.get(i) {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        mantissa = mantissa.wrapping_mul(10).wrapping_add(u64::from(d));
+        i += 1;
+    }
+    let int_digits = i - int_start;
+    let mut frac_digits = 0usize;
+    if view.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while let Some(&c) = view.get(i) {
+            let d = c.wrapping_sub(b'0');
+            if d > 9 {
+                break;
+            }
+            mantissa = mantissa.wrapping_mul(10).wrapping_add(u64::from(d));
+            i += 1;
+        }
+        frac_digits = i - frac_start;
+    }
+    if let Some(&c) = view.get(i)
+        && !BREAK[c as usize]
+    {
+        i += 1;
+        while i < view.len() && !BREAK[view[i] as usize] {
+            i += 1;
+        }
+        return (i, NumberScan::Word);
+    }
+    let digits = int_digits + frac_digits;
+    if digits == 0 {
+        return (i, NumberScan::Word);
+    }
+    if digits > 15 {
+        return (i, NumberScan::Long);
+    }
+    let value = if frac_digits == 0 {
+        mantissa as f64
+    } else {
+        mantissa as f64 / POW10[frac_digits]
+    };
+    (i, NumberScan::Exact(if negative { -value } else { value }))
 }
 
 /// Reconoce un número PDF. El camino corto usa una mantisa entera dividida
@@ -657,6 +683,24 @@ mod tests {
                 other => panic!("{text} -> {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn number_like_words_stay_keywords() {
+        let words = ["+", "-", ".", "1.2.3", "--5", "+-1", "5-3", "1e5", "4.x"];
+        for word in words {
+            let c = chunks(&[word.as_bytes(), b" 7"]);
+            let mut lex = Lexer::new(&c);
+            let tok = lex.next().unwrap().unwrap();
+            assert_eq!(tok.kind, TokenKind::Keyword(word.as_bytes()), "{word}");
+            let next = lex.next().unwrap().unwrap();
+            assert_eq!(next.kind, TokenKind::Number(7.0), "{word}");
+        }
+        let c = chunks(&[b"12345678901234567.25/x"]);
+        let mut lex = Lexer::new(&c);
+        let tok = lex.next().unwrap().unwrap();
+        assert_eq!(tok.kind, TokenKind::Number(12345678901234567.25));
+        assert_eq!(lex.next().unwrap().unwrap().kind, TokenKind::Name(b"x"));
     }
 
     #[test]
