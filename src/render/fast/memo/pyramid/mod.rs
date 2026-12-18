@@ -6,6 +6,7 @@
 
 mod deferred;
 mod leaf;
+mod lod;
 mod plan;
 mod render;
 mod tiled;

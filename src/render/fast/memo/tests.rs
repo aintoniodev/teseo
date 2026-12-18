@@ -596,3 +596,200 @@ fn unsupported_conditions_return_none() {
     }
     assert!(recognize(&bad_matrix, &view).is_none());
 }
+
+fn fixed_placement(cx: f64, cy: f64, scale: f64, degrees: f64) -> Matrix {
+    let angle = degrees.to_radians();
+    let (sn, cs) = angle.sin_cos();
+    let a = scale * cs;
+    let b = scale * sn;
+    let c = -scale * sn;
+    let d = scale * cs;
+    let e = cx - (a * 500.0 + c * 500.0);
+    let f = cy - (b * 500.0 + d * 500.0);
+    Matrix::new(a, b, c, d, e, f)
+}
+
+fn radial_mask_node(scene: &mut Scene) -> NodeId {
+    let inner = Function {
+        kind: FunctionKind::Type2 {
+            domain: [0.0, 1.0],
+            c0: vec![1.0],
+            c1: vec![0.0],
+            n: 1.5,
+            range: None,
+        },
+    };
+    let function = Arc::new(Function {
+        kind: FunctionKind::GrayToRgb {
+            inner: Box::new(inner),
+        },
+    });
+    let shading = scene.add_shading(Shading {
+        kind: ShadingKind::Radial {
+            coords: [500.0, 500.0, 0.0, 500.0, 500.0, 520.0],
+            domain: [0.0, 1.0],
+            function,
+            extend: [true, true],
+        },
+        background: None,
+        bbox: None,
+    });
+    let state = scene.add_state(State::default());
+    scene.add_node(Node {
+        bbox: Some(Rect::new(0.0, 0.0, 1000.0, 1000.0)),
+        group: Some(Group {
+            isolated: false,
+            knockout: false,
+        }),
+        ops: vec![Op::Shade {
+            shading,
+            to_node: MatrixId(0),
+            state,
+        }],
+    })
+}
+
+/// Cadena de `depth` grupos aislados repetidos: cada nivel coloca dos copias
+/// reducidas y solapadas del inferior con `blend` (y máscara suave si se pide);
+/// el nodo base coloca dos veces una hoja con un disco degradado. Las formas se
+/// ven pequeñas en la página, que es donde la caché debe coincidir con el
+/// dibujo exacto.
+fn pyramid_scene(blend: Blend, with_mask: bool, depth: usize) -> Scene {
+    let mut scene = Scene::new();
+    let mask_node = with_mask.then(|| radial_mask_node(&mut scene));
+    let normal = scene.add_state(State::default());
+    // Un disco con degradado que no llega al borde de la hoja.
+    let shade = scene.add_shading(Shading {
+        kind: ShadingKind::Radial {
+            coords: [500.0, 500.0, 0.0, 500.0, 500.0, 430.0],
+            domain: [0.0, 1.0],
+            function: type2([0.95, 0.6, 0.2], [0.1, 0.25, 0.65], 1.3),
+            extend: [true, false],
+        },
+        background: None,
+        bbox: None,
+    });
+    let leaf = scene.add_node(Node {
+        bbox: Some(Rect::new(0.0, 0.0, 1000.0, 1000.0)),
+        group: None,
+        ops: vec![Op::Shade {
+            shading: shade,
+            to_node: MatrixId(0),
+            state: normal,
+        }],
+    });
+    let base_placements = [
+        fixed_placement(430.0, 470.0, 0.55, 0.0),
+        fixed_placement(580.0, 540.0, 0.5, 25.0),
+    ];
+    let mut base_ops = Vec::new();
+    for matrix in base_placements {
+        let to_node = scene.add_matrix(matrix);
+        base_ops.push(Op::Child {
+            node: leaf,
+            to_node,
+            state: normal,
+        });
+    }
+    let isolated = Some(Group {
+        isolated: true,
+        knockout: false,
+    });
+    let mut below = scene.add_node(Node {
+        bbox: Some(Rect::new(0.0, 0.0, 1000.0, 1000.0)),
+        group: isolated,
+        ops: base_ops,
+    });
+    let soft_mask = mask_node.map(|node| SoftMask {
+        node,
+        to_node: Matrix::identity(),
+    });
+    let level_state = scene.add_state(State {
+        clip: None,
+        blend,
+        fill_alpha: 0.85,
+        stroke_alpha: 0.85,
+        soft_mask,
+    });
+    let placements = [
+        scene.add_matrix(fixed_placement(400.0, 450.0, 0.55, 12.0)),
+        scene.add_matrix(fixed_placement(600.0, 560.0, 0.55, -21.0)),
+    ];
+    for _ in 0..depth {
+        let ops = placements
+            .iter()
+            .map(|&to_node| Op::Child {
+                node: below,
+                to_node,
+                state: level_state,
+            })
+            .collect();
+        below = scene.add_node(Node {
+            bbox: Some(Rect::new(0.0, 0.0, 1000.0, 1000.0)),
+            group: isolated,
+            ops,
+        });
+    }
+    let root_matrix = scene.add_matrix(Matrix::identity());
+    let root = scene.root.index();
+    scene.nodes[root].ops.push(Op::Child {
+        node: below,
+        to_node: root_matrix,
+        state: normal,
+    });
+    scene
+}
+
+/// Diferencia del color medio por canal entre dos imágenes.
+fn channel_bias(a: &Image, b: &Image) -> [f64; 3] {
+    let mut sums = [0.0f64; 3];
+    for (pa, pb) in a
+        .rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(b.rgb.as_chunks::<3>().0)
+    {
+        for ch in 0..3 {
+            sums[ch] += f64::from(pb[ch]) - f64::from(pa[ch]);
+        }
+    }
+    let n = (a.rgb.len() / 3) as f64;
+    sums.map(|s| s / n)
+}
+
+#[test]
+fn lod_cache_blend_modes_and_soft_mask_match_exact() {
+    let mut cases: Vec<(Blend, bool, usize)> = Vec::new();
+    for depth in [2, 4] {
+        cases.extend(BLENDS.iter().map(|&b| (b, false, depth)));
+        cases.extend(BLENDS.iter().map(|&b| (b, true, depth)));
+    }
+    for (blend, with_mask, depth) in cases {
+        let scene = pyramid_scene(blend, with_mask, depth);
+        let view = page_view(128);
+        assert!(
+            recognize(&scene, &view).is_some(),
+            "no se reconoció la pirámide {blend:?} máscara {with_mask} niveles {depth}"
+        );
+        let exact = render::render(
+            &scene,
+            &view,
+            &Options {
+                mode: Mode::Exact {
+                    samples: 256,
+                    seed: 7,
+                },
+            },
+        )
+        .expect("modo exacto");
+        let fast =
+            render::render(&scene, &view, &Options { mode: Mode::Fast }).expect("camino rápido");
+        let (mean, p99) = image_diff(&exact, &fast);
+        let bias = channel_bias(&exact, &fast);
+        assert!(
+            mean <= 2.1 && p99 <= 8 && bias.iter().all(|b| b.abs() <= 1.0),
+            "{blend:?} máscara {with_mask} niveles {depth}: media {mean:.3}, p99 {p99}, sesgo {bias:?}"
+        );
+    }
+}
