@@ -8,6 +8,7 @@ pub mod flatten;
 pub mod hatch;
 pub mod nest;
 pub mod stroke;
+mod subpixel;
 
 pub(crate) mod stream_image;
 
@@ -79,7 +80,11 @@ pub fn render_timed(
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
     let prepare = start.elapsed();
     let start = Instant::now();
-    let image = band::render_bands(scene, &plan, view, None)?;
+    let image = if subpixel::eligible(scene, &plan) {
+        subpixel::render(scene, &plan, view)?
+    } else {
+        band::render_bands(scene, &plan, view, None)?
+    };
     Ok((
         image,
         PhaseTimes {
@@ -124,6 +129,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
         return Ok(image);
     }
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
+    if subpixel::eligible(scene, &plan) {
+        return subpixel::render(scene, &plan, view);
+    }
     band::render_bands(scene, &plan, view, None)
 }
 

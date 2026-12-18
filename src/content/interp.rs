@@ -956,8 +956,9 @@ impl<'d> Builder<'d> {
                             ArrayItem::Number(n) => {
                                 let hscale = exec.state.horizontal_scale / 100.0;
                                 let tx = (-n / 1000.0) * exec.state.font_size * hscale;
+                                let m = exec.state.text_matrix;
                                 exec.state.text_matrix =
-                                    Matrix::translate(tx, 0.0).then(exec.state.text_matrix);
+                                    Matrix::new(m.a, m.b, m.c, m.d, tx * m.a + m.e, tx * m.b + m.f);
                                 run.local_x += tx;
                             }
                             _ => {
@@ -1537,22 +1538,32 @@ impl<'d> Builder<'d> {
             .ok_or_else(|| Error::Invalid("texto sin fuente seleccionada".into()))?;
         let font_size = exec.state.font_size;
         let hscale = exec.state.horizontal_scale / 100.0;
+        let char_spacing = exec.state.char_spacing;
+        let word_spacing = exec.state.word_spacing;
+        let render_text = exec.state.render_mode == 0;
+        let outline = text::outline_table();
+        let widths = self.font_def(font_id).widths.as_ref();
         for &code in bytes {
             let glyph = font::glyph_for_code(code);
-            let width = {
-                let def = self.font_def(font_id);
-                text::width_units(def, code, glyph)
+            let width = match widths {
+                Some(table) => {
+                    let index = i64::from(code) - table.first_char;
+                    if index >= 0 && (index as usize) < table.widths.len() {
+                        table.widths[index as usize]
+                    } else {
+                        text::code_advance(code)
+                    }
+                }
+                None => text::code_advance(code),
             };
-            if exec.state.render_mode == 0 && text::code_has_outline(code) {
+            if render_text && outline[code as usize] {
                 run.push_glyph(glyph);
             }
-            let word_spacing = if code == 32 {
-                exec.state.word_spacing
-            } else {
-                0.0
-            };
-            let tx = (width / 1000.0 * font_size + exec.state.char_spacing + word_spacing) * hscale;
-            exec.state.text_matrix = Matrix::translate(tx, 0.0).then(exec.state.text_matrix);
+            let spacing = if code == 32 { word_spacing } else { 0.0 };
+            let tx = (width / 1000.0 * font_size + char_spacing + spacing) * hscale;
+            let m = exec.state.text_matrix;
+            exec.state.text_matrix =
+                Matrix::new(m.a, m.b, m.c, m.d, tx * m.a + m.e, tx * m.b + m.f);
             run.local_x += tx;
         }
         Ok(())
