@@ -72,7 +72,11 @@ fn clips_contain(clips: &[super::types::ClipData], p: Point, scratch: &mut Scrat
     let mut ok = true;
     for clip in clips {
         let q = clip.inv.apply(p);
-        point_cover_fill(&clip.shape, clip.rule, q, scratch, &mut temp);
+        let Some(shape) = &clip.shape else {
+            ok = false;
+            break;
+        };
+        point_cover_fill(shape, clip.rule, q, scratch, &mut temp);
         if temp.is_empty() {
             ok = false;
             break;

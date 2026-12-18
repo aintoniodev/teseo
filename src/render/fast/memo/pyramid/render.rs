@@ -1,641 +1,733 @@
-//! Dibujo de la página a partir de la pirámide de texturas.
+//! Estimador puntual exacto: mismos puntos y misma composición que el modo exacto,
+//! bajando por instancias y con la hoja resuelta por consultas puntuales rápidas.
 
-use super::leaf::{self, LeafModel};
-use super::plan::{LevelSpec, MaskDef, MaskRef, Plan, TemplateOp};
-
-use super::{LEAF_RESOLUTION, OVERSCALE};
+use super::super::eval::shade_color;
+use super::super::types::{Sample, composite};
+use super::leaf::{LeafKindDef, LeafModelDef};
+use super::plan::{Plan, PyState, RootKind, RootOp, TemplateOp};
 use crate::error::Error;
-use crate::function::BatchFunction;
 use crate::geom::{Matrix, Point, Rect};
 use crate::image::Image;
 use crate::pool;
-use crate::scene::{Blend, Op, Scene};
+use crate::render::exact::geometry::Scratch as GeomScratch;
+use crate::scene::{Blend, FillRule, Op, Scene};
 use crate::view::View;
 use std::time::Instant;
 
-/// Tiempos por fase del dibujo de la pirámide, en milisegundos.
+/// Número de muestras por píxel y semilla por omisión del estimador puntual.
+const DEFAULT_SAMPLES: u32 = 96;
+const DEFAULT_SEED: u32 = 0;
+
+/// Tiempos por fase del dibujo, en milisegundos.
 #[derive(Default, Clone)]
 pub struct Timings {
-    pub leaf_ms: f64,
-    pub levels_ms: Vec<f64>,
-    pub top_reduce_ms: f64,
+    pub draw_ms: f64,
     pub after_ms: f64,
+    pub samples: u32,
+    pub seed: u32,
 }
 
-pub(super) struct Tex {
-    pub width: usize,
-    pub height: usize,
-    pub x0: f32,
-    pub y0: f32,
-    pub fx_scale: f32,
-    pub fy_scale: f32,
-    pub data: Vec<[f32; 4]>,
+fn env_u32(name: &str) -> Option<u32> {
+    std::env::var(name)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
 }
 
-/// Compone un color con alfa sobre un píxel recto, con las fórmulas de `blend.rs`.
+fn sample_settings() -> (u32, u32) {
+    let samples = env_u32("TESEO_MEMO_SAMPLES")
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_SAMPLES);
+    let seed = env_u32("TESEO_MEMO_SEED").unwrap_or(DEFAULT_SEED);
+    (samples, seed)
+}
+
+fn frac(x: f64) -> f64 {
+    x - x.floor()
+}
+
+fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn hash_unit(h: u64) -> f64 {
+    (h >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+}
+
+fn hash_ry(row: u32, seed: u32) -> u64 {
+    let key = u64::from(seed)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(u64::from(row).wrapping_mul(0xD1B5_4A32_D192_ED03))
+        .wrapping_add(0x243F_6A88_85A3_08D3);
+    mix64(key)
+}
+
+fn hash_rx(row: u32, col: u32, seed: u32) -> u64 {
+    let key = u64::from(seed)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(u64::from(row).wrapping_mul(0xD1B5_4A32_D192_ED03))
+        .wrapping_add(u64::from(col).wrapping_mul(0x94D0_49BB_1331_11EB))
+        .wrapping_add(0xB7E1_5162_8AED_2A6B);
+    mix64(key)
+}
+
+/// Muestra como recta del modo exacto: punto = origin + dir * t.
+#[derive(Clone, Copy)]
+struct RunState {
+    origin: Point,
+    dir: Point,
+    t: f64,
+}
+
+impl RunState {
+    #[inline(always)]
+    fn point(&self) -> Point {
+        Point::new(
+            self.origin.x + self.dir.x * self.t,
+            self.origin.y + self.dir.y * self.t,
+        )
+    }
+
+    #[inline(always)]
+    fn transform(&self, m: &Matrix) -> Self {
+        Self {
+            origin: m.apply(self.origin),
+            dir: m.apply_vector(self.dir),
+            t: self.t,
+        }
+    }
+}
+
 #[inline(always)]
-pub(super) fn composite_px(canvas: &mut [f32; 4], source: [f32; 3], alpha: f32, mode: Blend) {
-    let alpha = alpha.clamp(0.0, 1.0);
-    if alpha <= 0.0 {
-        return;
-    }
-    let cs = [
-        source[0].clamp(0.0, 1.0),
-        source[1].clamp(0.0, 1.0),
-        source[2].clamp(0.0, 1.0),
-    ];
-    let cb = [canvas[0], canvas[1], canvas[2]];
-    let ab = canvas[3];
-    let ar = ab + alpha - ab * alpha;
-    if ar <= 0.0 {
-        *canvas = [0.0; 4];
-        return;
-    }
-    let t = alpha / ar;
-    let cr = if mode == Blend::Normal {
-        [
-            (1.0 - t) * cb[0] + t * cs[0],
-            (1.0 - t) * cb[1] + t * cs[1],
-            (1.0 - t) * cb[2] + t * cs[2],
-        ]
-    } else {
-        let blended = match mode {
-            Blend::Multiply => [
-                (cb[0] * cs[0]).clamp(0.0, 1.0),
-                (cb[1] * cs[1]).clamp(0.0, 1.0),
-                (cb[2] * cs[2]).clamp(0.0, 1.0),
-            ],
-            Blend::Screen => [
-                (cb[0] + cs[0] - cb[0] * cs[0]).clamp(0.0, 1.0),
-                (cb[1] + cs[1] - cb[1] * cs[1]).clamp(0.0, 1.0),
-                (cb[2] + cs[2] - cb[2] * cs[2]).clamp(0.0, 1.0),
-            ],
-            Blend::Difference => [
-                (cb[0] - cs[0]).abs().clamp(0.0, 1.0),
-                (cb[1] - cs[1]).abs().clamp(0.0, 1.0),
-                (cb[2] - cs[2]).abs().clamp(0.0, 1.0),
-            ],
-            other => crate::render::blend::blend(other, cb, cs),
-        };
-        [
-            (1.0 - t) * cb[0] + t * ((1.0 - ab) * cs[0] + ab * blended[0]),
-            (1.0 - t) * cb[1] + t * ((1.0 - ab) * cs[1] + ab * blended[1]),
-            (1.0 - t) * cb[2] + t * ((1.0 - ab) * cs[2] + ab * blended[2]),
-        ]
-    };
-    canvas[0] = cr[0].clamp(0.0, 1.0);
-    canvas[1] = cr[1].clamp(0.0, 1.0);
-    canvas[2] = cr[2].clamp(0.0, 1.0);
-    canvas[3] = ar.clamp(0.0, 1.0);
+fn rect_contains(rect: &Rect, p: Point) -> bool {
+    p.x >= rect.x0() && p.x <= rect.x1() && p.y >= rect.y0() && p.y <= rect.y1()
 }
 
 #[derive(Clone, Copy)]
-struct MaskRt {
-    a: f32,
-    b: f32,
-    c: f32,
-    d: f32,
-    e: f32,
-    f: f32,
-    ma: f32,
-    mb: f32,
-    mc: f32,
-    md: f32,
-    me: f32,
-    mf: f32,
-    has_bbox: bool,
-    bx0: f32,
-    by0: f32,
-    bx1: f32,
-    by1: f32,
-    cx: f32,
-    cy: f32,
-    inv_r1: f32,
-    n: f32,
-    alpha: f32,
+struct Prefix {
+    empty: bool,
+    depth: u8,
+    check_top: bool,
+    path: [u8; super::MAX_LEVELS],
 }
 
-fn resolve_mask(masks: &[MaskDef], m: MaskRef) -> Option<MaskRt> {
-    let def = masks.get(m.mask)?;
-    let combined = m.to_mask_node.then(def.to_domain);
-    let (has_bbox, bx0, by0, bx1, by1) = match def.bbox {
-        Some(r) => (
-            true,
-            r.x0() as f32,
-            r.y0() as f32,
-            r.x1() as f32,
-            r.y1() as f32,
-        ),
-        None => (false, 0.0, 0.0, 0.0, 0.0),
-    };
-    Some(MaskRt {
-        a: combined.a as f32,
-        b: combined.b as f32,
-        c: combined.c as f32,
-        d: combined.d as f32,
-        e: combined.e as f32,
-        f: combined.f as f32,
-        ma: m.to_mask_node.a as f32,
-        mb: m.to_mask_node.b as f32,
-        mc: m.to_mask_node.c as f32,
-        md: m.to_mask_node.d as f32,
-        me: m.to_mask_node.e as f32,
-        mf: m.to_mask_node.f as f32,
-        has_bbox,
-        bx0,
-        by0,
-        bx1,
-        by1,
-        cx: def.cx as f32,
-        cy: def.cy as f32,
-        inv_r1: def.inv_r1 as f32,
-        n: def.n as f32,
-        alpha: def.alpha,
-    })
+impl Prefix {
+    fn none(check_top: bool) -> Self {
+        Self {
+            empty: false,
+            depth: 0,
+            check_top,
+            path: [0; super::MAX_LEVELS],
+        }
+    }
 }
 
 #[inline(always)]
-fn eval_mask_rt(m: &MaskRt, px: f32, py: f32) -> f32 {
-    if m.has_bbox {
-        let mx = m.ma * px + m.mc * py + m.me;
-        let my = m.mb * px + m.md * py + m.mf;
-        if mx < m.bx0 || mx > m.bx1 || my < m.by0 || my > m.by1 {
-            return 0.0;
-        }
+fn rect_inside(inner: &Rect, outer: &Rect) -> bool {
+    let e = 1e-7;
+    inner.x0() >= outer.x0() + e
+        && inner.x1() <= outer.x1() - e
+        && inner.y0() >= outer.y0() + e
+        && inner.y1() <= outer.y1() - e
+}
+
+#[inline(always)]
+fn rect_disjoint(a: &Rect, b: &Rect) -> bool {
+    let e = 1e-7;
+    a.x1() < b.x0() - e || a.x0() > b.x1() + e || a.y1() < b.y0() - e || a.y0() > b.y1() + e
+}
+
+// La tesela del píxel es la caja en el sistema del nodo superior; se encoge con
+// margen para que las decisiones por píxel sean conservadoras.
+fn template_prefix(plan: &Plan, tile: &Rect) -> Prefix {
+    let bbox = &plan.base_bbox;
+    if rect_disjoint(tile, bbox) {
+        return Prefix {
+            empty: true,
+            ..Prefix::none(false)
+        };
     }
-    let dx = m.a * px + m.c * py + m.e - m.cx;
-    let dy = m.b * px + m.d * py + m.f - m.cy;
-    let t = ((dx * dx + dy * dy).sqrt() * m.inv_r1).clamp(0.0, 1.0);
-    let power = if m.n == 1.5 {
+    if !rect_inside(tile, bbox) {
+        return Prefix::none(true);
+    }
+    let mut current = *tile;
+    let mut depth = 0usize;
+    let mut path = [0u8; super::MAX_LEVELS];
+    while depth < plan.template_count && depth < super::MAX_LEVELS {
+        let mut full: Option<usize> = None;
+        let mut full_count = 0usize;
+        let mut partial = false;
+        let mut children: [Option<Rect>; 16] = [None; 16];
+        for (i, op) in plan.template.iter().enumerate() {
+            let child = current.transform_bbox(&op.inv);
+            children[i] = Some(child);
+            if rect_disjoint(&child, bbox) {
+                continue;
+            }
+            if rect_inside(&child, bbox) {
+                full = Some(i);
+                full_count += 1;
+            } else {
+                partial = true;
+            }
+        }
+        if partial || full_count != 1 {
+            break;
+        }
+        let Some(i) = full else {
+            break;
+        };
+        path[depth] = i as u8;
+        depth += 1;
+        current = children[i].expect("caja hija");
+    }
+    Prefix {
+        empty: false,
+        depth: depth as u8,
+        check_top: false,
+        path,
+    }
+}
+
+fn pixel_prefix(plan: &Plan, col: usize, row: usize) -> Prefix {
+    let x0 = col as f64;
+    let y0 = row as f64;
+    let x1 = x0 + 1.0;
+    let y1 = y0 + 1.0;
+    let m = plan.top_inv;
+    let corners = [
+        m.apply(Point::new(x0, y0)),
+        m.apply(Point::new(x1, y0)),
+        m.apply(Point::new(x1, y1)),
+        m.apply(Point::new(x0, y1)),
+    ];
+    let min_x = corners[0]
+        .x
+        .min(corners[1].x)
+        .min(corners[2].x)
+        .min(corners[3].x);
+    let max_x = corners[0]
+        .x
+        .max(corners[1].x)
+        .max(corners[2].x)
+        .max(corners[3].x);
+    let min_y = corners[0]
+        .y
+        .min(corners[1].y)
+        .min(corners[2].y)
+        .min(corners[3].y);
+    let max_y = corners[0]
+        .y
+        .max(corners[1].y)
+        .max(corners[2].y)
+        .max(corners[3].y);
+    let tile = Rect::new(min_x, min_y, max_x, max_y);
+    template_prefix(plan, &tile)
+}
+
+#[derive(Default)]
+struct Worker {
+    geom: GeomScratch,
+    ranges: Vec<std::ops::Range<usize>>,
+}
+
+struct EvalCtx<'a> {
+    scene: &'a Scene,
+    plan: &'a Plan,
+    width: usize,
+}
+
+#[inline(always)]
+fn mask_value(masks: &[super::plan::MaskDef], mask: super::plan::MaskRef, run: RunState) -> f32 {
+    let mask_run = run.transform(&mask.to_mask_node);
+    let mp = mask_run.point();
+    let Some(def) = masks.get(mask.mask) else {
+        return 0.0;
+    };
+    if let Some(bbox) = def.bbox
+        && !bbox.contains(mp)
+    {
+        return 0.0;
+    }
+    let q_run = mask_run.transform(&def.to_domain);
+    let q = q_run.point();
+    let dx = q.x - def.cx;
+    let dy = q.y - def.cy;
+    let t = ((dx * dx + dy * dy).sqrt() * def.inv_r1).clamp(0.0, 1.0);
+    let power = if def.n == 1.5 {
         t * t.sqrt()
     } else {
-        t.powf(m.n)
+        t.powf(def.n)
     };
-    ((1.0 - power).clamp(0.0, 1.0) * m.alpha).clamp(0.0, 1.0)
+    let value = (1.0 - power).clamp(0.0, 1.0) * f64::from(def.alpha);
+    value.clamp(0.0, 1.0) as f32
 }
 
 #[inline(always)]
-fn lookup_xy(tex: &Tex, qx: f32, qy: f32) -> [f32; 4] {
-    let fx = (qx - tex.x0) * tex.fx_scale;
-    let fy = (qy - tex.y0) * tex.fy_scale;
-    let w = tex.width as i32;
-    let h = tex.height as i32;
-    if fx < 0.0 || fy < 0.0 || fx > w as f32 || fy > h as f32 {
-        return [0.0; 4];
-    }
-    let ix = (fx.floor() as i32).min(w - 1);
-    let iy = (fy.floor() as i32).min(h - 1);
-    tex.data[iy as usize * tex.width + ix as usize]
-}
-
-fn make_tex(bbox: Rect, width: usize, height: usize, dx: f64, dy: f64, data: Vec<[f32; 4]>) -> Tex {
-    Tex {
-        width,
-        height,
-        x0: bbox.x0() as f32,
-        y0: bbox.y0() as f32,
-        fx_scale: (1.0 / dx) as f32,
-        fy_scale: (1.0 / dy) as f32,
-        data,
-    }
-}
-
-fn build_base(plan: &Plan, leaves: &[LeafModel]) -> Tex {
-    let spec = plan.levels[0];
-    let width = spec.width as usize;
-    let height = spec.height as usize;
-    let q = plan.leaf_q;
-    let bbox = spec.bbox;
-    let dx = bbox.width() / width as f64;
-    let dy = bbox.height() / height as f64;
-    let make_row = |row: usize| -> Vec<[f32; 4]> {
-        let mut out = vec![[0.0f32; 4]; width];
-        for (ix, slot) in out.iter_mut().enumerate() {
-            *slot = base_texel(
-                bbox.x0() + (ix as f64 + 0.5) * dx,
-                bbox.y0() + (row as f64 + 0.5) * dy,
-                dx,
-                dy,
-                q,
-                plan,
-                leaves,
-            );
-        }
-        out
+fn state_alpha(state: &PyState, run: RunState, masks: &[super::plan::MaskDef]) -> f32 {
+    let mask = match state.mask {
+        Some(m) => mask_value(masks, m, run),
+        None => 1.0,
     };
-    let rows: Vec<Vec<[f32; 4]>> = if width * height >= 1024 && pool::thread_count() > 1 {
-        pool::parallel_map(height, make_row)
-    } else {
-        (0..height).map(make_row).collect()
+    (state.alpha * mask).clamp(0.0, 1.0)
+}
+
+#[inline(always)]
+fn exact_stroke_run(
+    shape: &crate::render::exact::geometry::StrokeShape,
+    run: RunState,
+    worker: &mut Worker,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) -> bool {
+    let t = [run.t];
+    let local = crate::render::exact::geometry::Run {
+        origin: run.origin,
+        dir: run.dir,
+        t: &t,
     };
-    let mut data = Vec::with_capacity(width * height);
-    for row in rows {
-        data.extend_from_slice(&row);
-    }
-    make_tex(bbox, width, height, dx, dy, data)
-}
-
-fn base_texel(
-    cx: f64,
-    cy: f64,
-    dx: f64,
-    dy: f64,
-    q: usize,
-    plan: &Plan,
-    leaves: &[LeafModel],
-) -> [f32; 4] {
-    let qf = q as f64;
-    let mut sum_a = 0.0f64;
-    let mut sum_r = 0.0f64;
-    let mut sum_g = 0.0f64;
-    let mut sum_b = 0.0f64;
-    let x0 = cx - 0.5 * dx;
-    let y0 = cy - 0.5 * dy;
-    for sy in 0..q {
-        let py = y0 + (sy as f64 + 0.5) / qf * dy;
-        for sx in 0..q {
-            let px = x0 + (sx as f64 + 0.5) / qf * dx;
-            let mut canvas = [0.0f32; 4];
-            for op in &plan.bottom {
-                if px < op.placed.x0()
-                    || px > op.placed.x1()
-                    || py < op.placed.y0()
-                    || py > op.placed.y1()
-                {
-                    continue;
-                }
-                let qpt = op.inv.apply(Point::new(px, py));
-                let leaf = &leaves[op.leaf];
-                if qpt.x < leaf.bbox.x0()
-                    || qpt.x > leaf.bbox.x1()
-                    || qpt.y < leaf.bbox.y0()
-                    || qpt.y > leaf.bbox.y1()
-                {
-                    continue;
-                }
-                let mut lx = ((qpt.x - leaf.bbox.x0()) / leaf.dx).floor() as i32;
-                let mut ly = ((qpt.y - leaf.bbox.y0()) / leaf.dy).floor() as i32;
-                lx = lx.clamp(0, leaf.width as i32 - 1);
-                ly = ly.clamp(0, leaf.height as i32 - 1);
-                let cell = leaf.cell(lx as usize, ly as usize);
-                for lop in &leaf.ops {
-                    let s = lop.grid[cell];
-                    if s[3] > 0.0 {
-                        composite_px(&mut canvas, [s[0], s[1], s[2]], s[3], lop.blend);
-                    }
-                }
-            }
-            let a = f64::from(canvas[3]);
-            if a > 0.0 {
-                sum_a += a;
-                sum_r += f64::from(canvas[0]) * a;
-                sum_g += f64::from(canvas[1]) * a;
-                sum_b += f64::from(canvas[2]) * a;
-            }
-        }
-    }
-    let n = qf * qf;
-    let alpha = sum_a / n;
-    if alpha <= 0.0 || sum_a <= 0.0 {
-        return [0.0; 4];
-    }
-    [
-        (sum_r / sum_a) as f32,
-        (sum_g / sum_a) as f32,
-        (sum_b / sum_a) as f32,
-        alpha as f32,
-    ]
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_level_row(
-    prev: &Tex,
-    spec: LevelSpec,
-    template: &[TemplateOp],
-    masks_rt: &[Option<MaskRt>],
-    row: usize,
-    dx: f64,
-    dy: f64,
-) -> Vec<[f32; 4]> {
-    let width = spec.width as usize;
-    let bbox = spec.bbox;
-    let y = bbox.y0() + (row as f64 + 0.5) * dy;
-    let yf = y as f32;
-    let dxf = dx as f32;
-    let mut canvas = vec![[0.0f32; 4]; width];
-    for (oi, op) in template.iter().enumerate() {
-        if y < op.placed.y0() || y > op.placed.y1() {
-            continue;
-        }
-        let start_f = ((op.placed.x0() - bbox.x0()) / dx - 0.5).floor();
-        let end_f = ((op.placed.x1() - bbox.x0()) / dx - 0.5).floor() + 1.0;
-        let start = (start_f as i64).clamp(0, width as i64) as usize;
-        let end = (end_f as i64).clamp(0, width as i64) as usize;
-        if start >= end {
-            continue;
-        }
-        let x_start = bbox.x0() + (start as f64 + 0.5) * dx;
-        let mut qx = (op.inv.a * x_start + op.inv.c * y + op.inv.e) as f32;
-        let mut qy = (op.inv.b * x_start + op.inv.d * y + op.inv.f) as f32;
-        let step_x = (op.inv.a * dx) as f32;
-        let step_y = (op.inv.b * dx) as f32;
-        let mut px = x_start as f32;
-        let mask = masks_rt.get(oi).copied().flatten();
-        for slot in canvas.iter_mut().take(end).skip(start) {
-            let sample = lookup_xy(prev, qx, qy);
-            if sample[3] > 0.0 {
-                let m = match mask {
-                    Some(rt) => eval_mask_rt(&rt, px, yf),
-                    None => 1.0,
-                };
-                let alpha = sample[3] * op.state.alpha * m;
-                if alpha > 0.0 {
-                    composite_px(
-                        slot,
-                        [sample[0], sample[1], sample[2]],
-                        alpha,
-                        op.state.blend,
-                    );
-                }
-            }
-            qx += step_x;
-            qy += step_y;
-            px += dxf;
-        }
-    }
-    canvas
-}
-
-fn build_level(prev: &Tex, spec: LevelSpec, template: &[TemplateOp], masks: &[MaskDef]) -> Tex {
-    let width = spec.width as usize;
-    let height = spec.height as usize;
-    let bbox = spec.bbox;
-    let dx = bbox.width() / width as f64;
-    let dy = bbox.height() / height as f64;
-    let masks_rt: Vec<Option<MaskRt>> = template
-        .iter()
-        .map(|op| op.state.mask.and_then(|m| resolve_mask(masks, m)))
-        .collect();
-    let rows: Vec<Vec<[f32; 4]>> = if width * height >= 20_000 && pool::thread_count() > 1 {
-        pool::parallel_map(height, |row| {
-            build_level_row(prev, spec, template, &masks_rt, row, dx, dy)
-        })
-    } else {
-        (0..height)
-            .map(|row| build_level_row(prev, spec, template, &masks_rt, row, dx, dy))
-            .collect()
-    };
-    let mut data = Vec::with_capacity(width * height);
-    for row in rows {
-        data.extend_from_slice(&row);
-    }
-    make_tex(bbox, width, height, dx, dy, data)
-}
-
-#[derive(Clone, Copy)]
-struct TopOp {
-    inv: Matrix,
-    dev: (f32, f32, f32, f32),
-    alpha: f32,
-    blend: Blend,
-    mask: Option<MaskRt>,
-}
-
-fn top_ops(plan: &Plan) -> Vec<TopOp> {
-    let mut out = Vec::with_capacity(plan.template.len());
-    for op in &plan.template {
-        let region = if plan.axis_aligned_top {
-            match op.placed.intersect(&plan.top_bbox) {
-                Some(r) => r,
-                None => continue,
-            }
-        } else {
-            op.placed
-        };
-        let dev = region.transform_bbox(&plan.top_to_device);
-        let mask = op.state.mask.and_then(|m| resolve_mask(&plan.masks, m));
-        out.push(TopOp {
-            inv: op.inv,
-            dev: (
-                dev.x0() as f32,
-                dev.y0() as f32,
-                dev.x1() as f32,
-                dev.y1() as f32,
-            ),
-            alpha: op.state.alpha,
-            blend: op.state.blend,
-            mask,
-        });
-    }
-    out
+    shape.cover(&local, &mut worker.geom, ranges);
+    !ranges.is_empty()
 }
 
 #[inline]
-fn background_at(background: Option<&[u8]>, width: usize, col: usize, row: usize) -> [f32; 3] {
-    let Some(bytes) = background else {
-        return [1.0; 3];
-    };
-    let off = (row * width + col) * 3;
-    if off + 2 >= bytes.len() {
-        return [1.0; 3];
+fn eval_clips(
+    state: &PyState,
+    run: RunState,
+    worker: &mut Worker,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) -> bool {
+    for clip in &state.clips {
+        let clip_run = run.transform(&clip.inv);
+        let inside = if let Some(fast) = &clip.fast {
+            fast.contains(clip_run.point(), clip.rule)
+        } else if let Some(shape) = &clip.shape {
+            let t = [clip_run.t];
+            let local = crate::render::exact::geometry::Run {
+                origin: clip_run.origin,
+                dir: clip_run.dir,
+                t: &t,
+            };
+            shape.cover(&local, clip.rule, &mut worker.geom, ranges);
+            !ranges.is_empty()
+        } else {
+            false
+        };
+        if !inside {
+            return false;
+        }
     }
-    [
-        f32::from(bytes[off]) / 255.0,
-        f32::from(bytes[off + 1]) / 255.0,
-        f32::from(bytes[off + 2]) / 255.0,
-    ]
+    true
 }
 
-#[allow(clippy::too_many_arguments)]
-fn top_subrow(
-    plan: &Plan,
-    ops: &[TopOp],
-    prev: &Tex,
-    row: usize,
-    sj: usize,
-    sf: f32,
-    canvas: &mut [[f32; 4]],
+fn eval_leaf_ops(
+    leaf: &LeafModelDef,
+    run: RunState,
+    out: &mut Sample,
+    ctx: &EvalCtx<'_>,
+    worker: &mut Worker,
+    ranges: &mut Vec<std::ops::Range<usize>>,
 ) {
-    let samples_per_row = canvas.len();
-    let dev_y = row as f32 + (sj as f32 + 0.5) / sf;
-    let top_inv = plan.top_inv;
-    let p_step = top_inv.apply_vector(Point::new(1.0 / f64::from(sf), 0.0));
-    let p_step_x = p_step.x as f32;
-    let p_step_y = p_step.y as f32;
-    let tb = plan.top_bbox;
-    let skip_top = plan.axis_aligned_top;
-    for op in ops {
-        if dev_y < op.dev.1 || dev_y > op.dev.3 {
+    for op in &leaf.ops {
+        let state = &op.state;
+        if state.alpha <= 0.0 {
             continue;
         }
-        let sx0 = ((op.dev.0 * sf - 0.5).ceil()).clamp(0.0, samples_per_row as f32) as usize;
-        let sx1 =
-            (((op.dev.2 * sf - 0.5).floor() + 1.0).clamp(0.0, samples_per_row as f32)) as usize;
-        if sx0 >= sx1 {
+        if !eval_clips(state, run, worker, ranges) {
             continue;
         }
-        let dev_x0 = (sx0 as f32 + 0.5) / sf;
-        let p0 = top_inv.apply(Point::new(dev_x0 as f64, dev_y as f64));
-        let mut px = p0.x as f32;
-        let mut py = p0.y as f32;
-        let q0 = op.inv.apply(p0);
-        let q_step = op.inv.apply_vector(p_step);
-        let mut qx = q0.x as f32;
-        let mut qy = q0.y as f32;
-        let qsx = q_step.x as f32;
-        let qsy = q_step.y as f32;
-        for slot in canvas.iter_mut().take(sx1).skip(sx0) {
-            if skip_top
-                || (px >= tb.x0() as f32
-                    && px <= tb.x1() as f32
-                    && py >= tb.y0() as f32
-                    && py <= tb.y1() as f32)
-            {
-                let sample = lookup_xy(prev, qx, qy);
-                if sample[3] > 0.0 {
-                    let m = match &op.mask {
-                        Some(rt) => eval_mask_rt(rt, px, py),
-                        None => 1.0,
-                    };
-                    let alpha = sample[3] * op.alpha * m;
-                    if alpha > 0.0 {
-                        composite_px(slot, [sample[0], sample[1], sample[2]], alpha, op.blend);
-                    }
+        let alpha = state_alpha(state, run, &ctx.plan.masks);
+        if alpha <= 0.0 {
+            continue;
+        }
+        match &op.kind {
+            LeafKindDef::Fill {
+                fast,
+                inv,
+                rule,
+                color,
+            } => {
+                let q = run.transform(inv).point();
+                if fast.contains(q, *rule) {
+                    composite(out, *color, alpha, state.blend);
                 }
             }
-            px += p_step_x;
-            py += p_step_y;
-            qx += qsx;
-            qy += qsy;
+            LeafKindDef::Stroke { shape, inv, color } => {
+                let local = run.transform(inv);
+                if exact_stroke_run(shape, local, worker, ranges) {
+                    composite(out, *color, alpha, state.blend);
+                }
+            }
+            LeafKindDef::Shade { eval } => {
+                let shade_run = run.transform(&eval.to_shade);
+                let space = shade_run.point();
+                if let Some(bbox) = eval.bbox
+                    && !bbox.contains(space)
+                {
+                    continue;
+                }
+                let domain = run.transform(&eval.to_domain).point();
+                let Some(shading) = ctx.scene.shadings.get(eval.shading) else {
+                    continue;
+                };
+                if let Some(color) = shading.color_at(domain) {
+                    composite(out, color, alpha, state.blend);
+                }
+            }
         }
     }
 }
 
-fn top_row(
+fn eval_bottom(
     plan: &Plan,
-    ops: &[TopOp],
-    prev: &Tex,
-    width: usize,
-    row: usize,
-    background: Option<&[u8]>,
-) -> Vec<u8> {
-    let s = OVERSCALE as usize;
-    let sf = s as f32;
-    let samples_per_row = width * s;
-    let mut accum = vec![0.0f32; width * 3];
-    let mut canvas = vec![[0.0f32; 4]; samples_per_row];
-    let mut bg = vec![[0.0f32; 3]; width];
-    for (col, slot) in bg.iter_mut().enumerate() {
-        *slot = background_at(background, width, col, row);
+    run: RunState,
+    out: &mut Sample,
+    ctx: &EvalCtx<'_>,
+    worker: &mut Worker,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) {
+    let p = run.point();
+    for op in &plan.bottom {
+        if !rect_contains(&op.placed, p) {
+            continue;
+        }
+        let child_run = run.transform(&op.inv);
+        let q = child_run.point();
+        let leaf = &plan.leaves[op.leaf];
+        if !rect_contains(&leaf.bbox, q) {
+            continue;
+        }
+        eval_leaf_ops(leaf, child_run, out, ctx, worker, ranges);
     }
-    for sj in 0..s {
-        canvas.fill([0.0; 4]);
-        top_subrow(plan, ops, prev, row, sj, sf, &mut canvas);
-        for col in 0..width {
-            let mut sum = [0.0f32; 3];
-            for k in 0..s {
-                let sample = canvas[col * s + k];
-                let a = sample[3].clamp(0.0, 1.0);
-                for ch in 0..3 {
-                    let c = sample[ch].clamp(0.0, 1.0);
-                    sum[ch] += c * a + (1.0 - a) * bg[col][ch];
-                }
-            }
-            accum[col * 3] += sum[0];
-            accum[col * 3 + 1] += sum[1];
-            accum[col * 3 + 2] += sum[2];
+}
+
+fn eval_template_op(
+    op: &TemplateOp,
+    level: usize,
+    run: RunState,
+    out: &mut Sample,
+    ctx: &EvalCtx<'_>,
+    worker: &mut Worker,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) {
+    if op.state.alpha <= 0.0 {
+        return;
+    }
+    if !rect_contains(&op.placed, run.point()) {
+        return;
+    }
+    let child_run = run.transform(&op.inv);
+    if !rect_contains(&ctx.plan.base_bbox, child_run.point()) {
+        return;
+    }
+    let mut child = [0.0f32; 4];
+    if level <= 1 {
+        eval_bottom(ctx.plan, child_run, &mut child, ctx, worker, ranges);
+    } else {
+        eval_node(ctx, level - 1, child_run, &mut child, worker, ranges);
+    }
+    if child[3] <= 0.0 {
+        return;
+    }
+    let alpha = state_alpha(&op.state, run, &ctx.plan.masks);
+    let alpha = child[3] * alpha;
+    if alpha > 0.0 {
+        composite(out, [child[0], child[1], child[2]], alpha, op.state.blend);
+    }
+}
+
+fn eval_node(
+    ctx: &EvalCtx<'_>,
+    level: usize,
+    run: RunState,
+    out: &mut Sample,
+    worker: &mut Worker,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) {
+    if level == 0 {
+        eval_bottom(ctx.plan, run, out, ctx, worker, ranges);
+        return;
+    }
+    for op in &ctx.plan.template {
+        eval_template_op(op, level, run, out, ctx, worker, ranges);
+    }
+}
+
+#[inline(always)]
+fn eval_prefix(
+    ctx: &EvalCtx<'_>,
+    page: RunState,
+    prefix: &Prefix,
+    canvas: &mut Sample,
+    worker: &mut Worker,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) {
+    if prefix.empty {
+        return;
+    }
+    let mut run = page.transform(&ctx.plan.root_inv);
+    if prefix.check_top && !rect_contains(&ctx.plan.base_bbox, run.point()) {
+        return;
+    }
+    let mut factors = [[0.0f32; 2]; super::MAX_LEVELS];
+    for level in 0..prefix.depth as usize {
+        let op = &ctx.plan.template[prefix.path[level] as usize];
+        if op.state.alpha <= 0.0 {
+            return;
+        }
+        let mask = match op.state.mask {
+            Some(m) => mask_value(&ctx.plan.masks, m, run),
+            None => 1.0,
+        };
+        factors[level] = [op.state.alpha, mask];
+        run = run.transform(&op.inv);
+    }
+    let mut sample = [0.0f32; 4];
+    eval_node(
+        ctx,
+        ctx.plan.template_count - prefix.depth as usize,
+        run,
+        &mut sample,
+        worker,
+        ranges,
+    );
+    for level in (0..prefix.depth as usize).rev() {
+        let [alpha, mask] = factors[level];
+        sample[3] = ((sample[3] * alpha) * mask).clamp(0.0, 1.0);
+        if sample[3] <= 0.0 {
+            return;
         }
     }
-    let inv = 255.0 / (sf * sf);
+    if sample[3] > 0.0 {
+        composite(
+            canvas,
+            [sample[0], sample[1], sample[2]],
+            sample[3],
+            Blend::Normal,
+        );
+    }
+}
+
+fn eval_root_op(
+    op: &RootOp,
+    page: RunState,
+    out: &mut Sample,
+    ctx: &EvalCtx<'_>,
+    worker: &mut Worker,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) {
+    let state = &op.state;
+    if state.alpha <= 0.0 {
+        return;
+    }
+    match &op.kind {
+        RootKind::Glyphs {
+            shapes,
+            bbox,
+            color,
+        } => {
+            let p = page.point();
+            if let Some(bbox) = bbox
+                && !rect_contains(bbox, p)
+            {
+                return;
+            }
+            if !eval_clips(state, page, worker, ranges) {
+                return;
+            }
+            let alpha = state_alpha(state, page, &ctx.plan.masks);
+            if alpha <= 0.0 {
+                return;
+            }
+            for glyph in shapes {
+                let glyph_run = page.transform(&glyph.inv);
+                let q = glyph_run.point();
+                if let Some(bbox) = glyph.bbox
+                    && !rect_contains(&bbox, q)
+                {
+                    continue;
+                }
+                if glyph.fast.contains(q, FillRule::NonZero) {
+                    composite(out, *color, alpha, state.blend);
+                }
+            }
+        }
+        RootKind::Fill {
+            fast,
+            inv,
+            rule,
+            color,
+        } => {
+            if !eval_clips(state, page, worker, ranges) {
+                return;
+            }
+            let alpha = state_alpha(state, page, &ctx.plan.masks);
+            if alpha <= 0.0 {
+                return;
+            }
+            let q = page.transform(inv).point();
+            if fast.contains(q, *rule) {
+                composite(out, *color, alpha, state.blend);
+            }
+        }
+        RootKind::Stroke { shape, inv, color } => {
+            if !eval_clips(state, page, worker, ranges) {
+                return;
+            }
+            let alpha = state_alpha(state, page, &ctx.plan.masks);
+            if alpha <= 0.0 {
+                return;
+            }
+            let local = page.transform(inv);
+            if exact_stroke_run(shape, local, worker, ranges) {
+                composite(out, *color, alpha, state.blend);
+            }
+        }
+        RootKind::Shade { eval } => {
+            if !eval_clips(state, page, worker, ranges) {
+                return;
+            }
+            let alpha = state_alpha(state, page, &ctx.plan.masks);
+            if alpha <= 0.0 {
+                return;
+            }
+            let p = page.point();
+            if let Some(color) = shade_color(ctx.scene, eval, p) {
+                composite(out, color, alpha, state.blend);
+            }
+        }
+    }
+}
+
+#[inline]
+fn eval_point(ctx: &EvalCtx<'_>, page: RunState, prefix: &Prefix, worker: &mut Worker) -> [f32; 4] {
+    let mut ranges = std::mem::take(&mut worker.ranges);
+    let mut canvas = [0.0f32; 4];
+    let has_root = !ctx.plan.root_before.is_empty() || !ctx.plan.root_after.is_empty();
+    if has_root {
+        for op in &ctx.plan.root_before {
+            eval_root_op(op, page, &mut canvas, ctx, worker, &mut ranges);
+        }
+        eval_prefix(ctx, page, prefix, &mut canvas, worker, &mut ranges);
+        for op in &ctx.plan.root_after {
+            eval_root_op(op, page, &mut canvas, ctx, worker, &mut ranges);
+        }
+    } else {
+        eval_prefix(ctx, page, prefix, &mut canvas, worker, &mut ranges);
+    }
+    ranges.clear();
+    worker.ranges = ranges;
+    canvas
+}
+
+fn render_row(ctx: &EvalCtx<'_>, row: u32, samples: u32, seed: u32) -> Vec<u8> {
+    let width = ctx.width;
+    let mut sums = vec![0.0f64; width * 3];
+    let prefixes: Vec<Prefix> = (0..width)
+        .map(|col| pixel_prefix(ctx.plan, col, row as usize))
+        .collect();
+    let page = ctx.plan.device_to_root;
+    let page_dir = page.apply_vector(Point::new(1.0, 0.0));
+    let mut worker = Worker::default();
+    if samples == 1 {
+        let y = f64::from(row) + 0.5;
+        let origin = page.apply(Point::new(0.0, y));
+        for (col, prefix) in prefixes.iter().enumerate() {
+            let page_run = RunState {
+                origin,
+                dir: page_dir,
+                t: col as f64 + 0.5,
+            };
+            accumulate_pixel_run(ctx, col, page_run, prefix, &mut sums, &mut worker);
+        }
+    } else {
+        let n = f64::from(samples);
+        let ry = hash_unit(hash_ry(row, seed));
+        let bases: Vec<f64> = (0..width)
+            .map(|col| hash_unit(hash_rx(row, col as u32, seed)))
+            .collect();
+        for s in 0..samples {
+            let y = f64::from(row) + frac((f64::from(s) + 0.5) / n + ry);
+            let origin = page.apply(Point::new(0.0, y));
+            let radical = f64::from(s.reverse_bits()) / 4_294_967_296.0;
+            for (col, (prefix, base)) in prefixes.iter().zip(&bases).enumerate() {
+                let x = col as f64 + frac(radical + base);
+                let page_run = RunState {
+                    origin,
+                    dir: page_dir,
+                    t: x,
+                };
+                accumulate_pixel_run(ctx, col, page_run, prefix, &mut sums, &mut worker);
+            }
+        }
+    }
+    let inv = 1.0 / f64::from(samples);
     let mut out = Vec::with_capacity(width * 3);
-    for value in accum {
+    for value in sums {
         out.push((value * inv).round().clamp(0.0, 255.0) as u8);
     }
     out
 }
 
-fn render_page(
-    plan: &Plan,
-    prev: &Tex,
-    view: &View,
-    background: Option<&[u8]>,
-) -> Result<Image, Error> {
-    let ops = top_ops(plan);
-    let width = view.width as usize;
-    let height = view.height as usize;
-    let rows = pool::parallel_map(height, |row| {
-        top_row(plan, &ops, prev, width, row, background)
-    });
-    let mut rgb = Vec::with_capacity(width * height * 3);
-    for row in rows {
-        rgb.extend_from_slice(&row);
+#[inline]
+fn accumulate_pixel_run(
+    ctx: &EvalCtx<'_>,
+    col: usize,
+    page: RunState,
+    prefix: &Prefix,
+    sums: &mut [f64],
+    worker: &mut Worker,
+) {
+    let sample = eval_point(ctx, page, prefix, worker);
+    let alpha = sample[3].clamp(0.0, 1.0);
+    let base = col * 3;
+    for ch in 0..3 {
+        let c = sample[ch].clamp(0.0, 1.0);
+        let out = (c * alpha + (1.0 - alpha)).clamp(0.0, 1.0);
+        sums[base + ch] += f64::from(out) * 255.0;
     }
-    Image::new(view.width, view.height, rgb)
 }
 
-/// Dibuja la página con la pirámide y palizas de tiempo por fase.
-pub(crate) fn render_timed(
+pub(crate) fn render_plan(
     scene: &Scene,
     view: &View,
-    before: &[Op],
-    after: &[Op],
-    plan: &Plan,
-) -> Result<(Image, Timings), Error> {
-    let mut timings = Timings::default();
-    let before_img = if before.is_empty() {
-        None
-    } else {
-        Some(super::super::render::render_general_subset(
-            scene, view, before, None,
-        )?)
-    };
-    let background = before_img.as_ref().map(|img| img.rgb.as_slice());
-
-    let t = Instant::now();
-    let batches: Vec<Option<BatchFunction>> = scene
-        .shadings
-        .iter()
-        .map(|shade| match &shade.kind {
-            crate::shading::ShadingKind::FunctionBased { function, .. }
-            | crate::shading::ShadingKind::Radial { function, .. } => Some(function.batch()),
-            crate::shading::ShadingKind::LatticeMesh { .. } => None,
-        })
-        .collect();
-    let leaves = leaf::build_leaves(scene, plan, &batches);
-    let mut tex = build_base(plan, &leaves);
-    timings.leaf_ms = t.elapsed().as_secs_f64() * 1000.0;
-
-    for (idx, spec) in plan.levels.iter().enumerate().skip(1) {
-        let t = Instant::now();
-        tex = build_level(&tex, *spec, &plan.template, &plan.masks);
-        let ms = t.elapsed().as_secs_f64() * 1000.0;
-        timings.levels_ms.push(ms);
-        let _ = idx;
-    }
-    let t = Instant::now();
-    let img = render_page(plan, &tex, view, background)?;
-    timings.top_reduce_ms = t.elapsed().as_secs_f64() * 1000.0;
-
-    if !after.is_empty() {
-        let t = Instant::now();
-        let final_img =
-            super::super::render::render_general_subset(scene, view, after, Some(&img.rgb))?;
-        timings.after_ms = t.elapsed().as_secs_f64() * 1000.0;
-        return Ok((final_img, timings));
-    }
-    Ok((img, timings))
-}
-
-/// Dibuja la página con la pirámide.
-pub(crate) fn render(
-    scene: &Scene,
-    view: &View,
-    before: &[Op],
-    after: &[Op],
+    _before: &[Op],
+    _after: &[Op],
     plan: &Plan,
 ) -> Result<Image, Error> {
-    let (image, _) = render_timed(scene, view, before, after, plan)?;
+    let (image, _) = render_timed(scene, view, _before, _after, plan)?;
     Ok(image)
 }
 
-const _: () = assert!(LEAF_RESOLUTION >= 16);
+/// Dibuja la página con el estimador puntual y devuelve los tiempos por fase.
+pub(crate) fn render_timed(
+    scene: &Scene,
+    view: &View,
+    _before: &[Op],
+    _after: &[Op],
+    plan: &Plan,
+) -> Result<(Image, Timings), Error> {
+    let mut timings = Timings::default();
+    let (samples, seed) = sample_settings();
+    timings.samples = samples;
+    timings.seed = seed;
+    let ctx = EvalCtx {
+        scene,
+        plan,
+        width: view.width as usize,
+    };
+    let t = Instant::now();
+    let rows = pool::parallel_map(view.height as usize, |row| {
+        render_row(&ctx, row as u32, samples, seed)
+    });
+    timings.draw_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let mut rgb = Vec::with_capacity(ctx.width * view.height as usize * 3);
+    for row in rows {
+        rgb.extend_from_slice(&row);
+    }
+    let img = Image::new(view.width, view.height, rgb)?;
+    Ok((img, timings))
+}
+
+const _: () = assert!(DEFAULT_SAMPLES > 0);

@@ -1,14 +1,17 @@
 //! Reconocimiento y compilación de la cadena uniforme de grupos aislados.
 
-use super::super::types::ClipData;
+use super::super::point_shape::FastFill;
+use super::super::types::{ClipData, ShadeEval};
+use super::MAX_LEVELS;
 use super::leaf::{self, LeafModelDef, ShapeCache};
-use super::{LEAF_RESOLUTION, MAX_LEVELS, OVERSCALE};
+use crate::font;
 use crate::function::FunctionKind;
-use crate::geom::{Matrix, Point, Rect};
-use crate::scene::{Blend, Node, NodeId, Op, Scene, StateId};
+use crate::geom::{Matrix, Rect};
+use crate::scene::{Blend, Node, NodeId, Op, Paint, Scene, Segment, StateId};
 use crate::shading::ShadingKind;
 use crate::view::View;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Máscara de luminosidad reducida a un sombreado radial concéntrico de gris.
 pub(crate) struct MaskDef {
@@ -19,24 +22,6 @@ pub(crate) struct MaskDef {
     pub inv_r1: f64,
     pub n: f64,
     pub alpha: f32,
-}
-
-impl MaskDef {
-    /// Valor de la máscara en un punto del sistema del nodo donde se fija.
-    #[inline]
-    pub(super) fn eval(&self, p: Point) -> f32 {
-        let q = self.to_domain.apply(p);
-        let dx = q.x - self.cx;
-        let dy = q.y - self.cy;
-        let t = ((dx * dx + dy * dy).sqrt() * self.inv_r1).clamp(0.0, 1.0);
-        let power = if self.n == 1.5 {
-            t * t.sqrt()
-        } else {
-            t.powf(self.n)
-        };
-        let value = (1.0 - power).clamp(0.0, 1.0) * f64::from(self.alpha);
-        value.clamp(0.0, 1.0) as f32
-    }
 }
 
 /// Uso de una máscara desde un estado de un nodo.
@@ -69,25 +54,54 @@ pub(crate) struct BottomOp {
     pub placed: Rect,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct LevelSpec {
-    pub bbox: Rect,
-    pub width: u32,
-    pub height: u32,
+/// Glifo compilado para consultas puntuales.
+pub(crate) struct GlyphShape {
+    pub(super) inv: Matrix,
+    pub(super) bbox: Option<Rect>,
+    pub(super) fast: Arc<FastFill>,
 }
 
-/// Plan completo de la pirámide.
+/// Operación compilada del nodo raíz, fuera del tramo del fractal.
+pub(crate) enum RootKind {
+    Glyphs {
+        shapes: Vec<GlyphShape>,
+        bbox: Option<Rect>,
+        color: [f32; 3],
+    },
+    Fill {
+        fast: Arc<FastFill>,
+        inv: Matrix,
+        rule: crate::scene::FillRule,
+        color: [f32; 3],
+    },
+    Stroke {
+        shape: Arc<crate::render::exact::geometry::StrokeShape>,
+        inv: Matrix,
+        color: [f32; 3],
+    },
+    Shade {
+        eval: ShadeEval,
+    },
+}
+
+pub(crate) struct RootOp {
+    pub(super) state: PyState,
+    pub(super) kind: RootKind,
+}
+
+/// Plan completo del estimador puntual.
 pub(crate) struct Plan {
-    pub top_to_device: Matrix,
     pub top_inv: Matrix,
-    pub top_bbox: Rect,
+    pub root_inv: Matrix,
+    pub device_to_root: Matrix,
+    pub base_bbox: Rect,
     pub template: Vec<TemplateOp>,
     pub bottom: Vec<BottomOp>,
     pub leaves: Vec<LeafModelDef>,
     pub masks: Vec<MaskDef>,
-    pub levels: Vec<LevelSpec>,
-    pub leaf_q: usize,
-    pub axis_aligned_top: bool,
+    pub template_count: usize,
+    pub root_before: Vec<RootOp>,
+    pub root_after: Vec<RootOp>,
 }
 
 fn child_of(op: &Op) -> Option<NodeId> {
@@ -333,10 +347,11 @@ pub(super) fn compile_state(
         let mut steps = 0usize;
         while let Some(clip_id) = current {
             let clip = scene.clips.get(clip_id.index())?;
-            let shape = cache.fill(scene, clip.path)?;
+            let fast = cache.fill(scene, clip.path)?;
             let inv = clip.to_node.invert()?;
             clips.push(ClipData {
-                shape,
+                shape: None,
+                fast: Some(fast),
                 rule: clip.rule,
                 inv,
             });
@@ -454,59 +469,136 @@ fn compile_bottom(
     Some((bottom, leaves))
 }
 
-fn build_levels(
-    base: Rect,
-    top_scale: f64,
-    template: &[TemplateOp],
-    bottom: &[BottomOp],
-    leaves: &[LeafModelDef],
-    level_count: usize,
-) -> Option<(Vec<LevelSpec>, usize)> {
-    let mut max_child = 0.0f64;
-    for op in template {
-        max_child = max_child.max(super::super::types::norm(&op.inv.invert()?));
-    }
-    if !max_child.is_finite() || max_child <= 0.0 || !top_scale.is_finite() || top_scale <= 0.0 {
-        return None;
-    }
-    let mut scales = vec![0.0f64; level_count];
-    let mut p = top_scale;
-    for slot in scales.iter_mut().rev() {
-        p *= max_child;
-        *slot = p;
-    }
-    let mut levels = Vec::with_capacity(level_count);
-    for &scale in &scales {
-        let w = (base.width() * scale * OVERSCALE).ceil().max(1.0);
-        let h = (base.height() * scale * OVERSCALE).ceil().max(1.0);
-        if !w.is_finite() || !h.is_finite() || w > 16384.0 || h > 16384.0 {
-            return None;
+fn make_root_shade_eval(
+    scene: &Scene,
+    shading: crate::scene::ShadingId,
+    to_node: Matrix,
+) -> Option<ShadeEval> {
+    let sh = scene.shadings.get(shading.index())?;
+    let inv_to_shade = to_node.invert()?;
+    let to_domain = match &sh.kind {
+        ShadingKind::FunctionBased { matrix, .. } => inv_to_shade.then(matrix.invert()?),
+        ShadingKind::Radial { .. } => inv_to_shade,
+        ShadingKind::LatticeMesh { .. } => return None,
+    };
+    Some(ShadeEval {
+        shading: shading.index(),
+        to_shade: inv_to_shade,
+        to_domain,
+        bbox: sh.bbox,
+    })
+}
+
+fn compile_root_ops(
+    scene: &Scene,
+    ops: &[Op],
+    cache: &mut ShapeCache,
+    masks: &mut Vec<MaskDef>,
+    mask_map: &mut HashMap<usize, usize>,
+) -> Option<Vec<RootOp>> {
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        match *op {
+            Op::Glyphs { run, state } => {
+                let st = compile_state(scene, state, false, Some(cache), masks, mask_map)?;
+                let run_ref = scene.runs.get(run.index())?;
+                let Paint::Rgb(color) = scene.paints.get(run_ref.paint.index())? else {
+                    return None;
+                };
+                let color = *color;
+                let mut shapes = Vec::new();
+                let mut union: Option<Rect> = None;
+                let start = run_ref.glyphs.start as usize;
+                let end = run_ref.glyphs.end as usize;
+                for item in &scene.glyphs[start..end] {
+                    let item = *item;
+                    let matrix = Matrix::translate(f64::from(item.x), 0.0).then(run_ref.to_node);
+                    let inv = matrix.invert()?;
+                    let path = font::outline(item.glyph).ok()?;
+                    let bbox = path.bbox();
+                    let segments: Vec<Segment> = path.segments().collect();
+                    let fast = Arc::new(FastFill::build(&segments));
+                    if let Some(page_bbox) = bbox.map(|b| b.transform_bbox(&matrix)) {
+                        union = Some(match union {
+                            Some(existing) => existing.union(&page_bbox),
+                            None => page_bbox,
+                        });
+                    }
+                    shapes.push(GlyphShape { inv, bbox, fast });
+                }
+                out.push(RootOp {
+                    state: st,
+                    kind: RootKind::Glyphs {
+                        shapes,
+                        bbox: union,
+                        color,
+                    },
+                });
+            }
+            Op::Fill {
+                path,
+                to_node,
+                rule,
+                paint,
+                state,
+            } => {
+                let Paint::Rgb(color) = scene.paints.get(paint.index())? else {
+                    return None;
+                };
+                let matrix = *scene.matrices.get(to_node.index())?;
+                let inv = matrix.invert()?;
+                let fast = cache.fill(scene, path)?;
+                let st = compile_state(scene, state, false, Some(cache), masks, mask_map)?;
+                out.push(RootOp {
+                    state: st,
+                    kind: RootKind::Fill {
+                        fast,
+                        inv,
+                        rule,
+                        color: *color,
+                    },
+                });
+            }
+            Op::Stroke {
+                path,
+                to_node,
+                style,
+                paint,
+                state,
+            } => {
+                let Paint::Rgb(color) = scene.paints.get(paint.index())? else {
+                    return None;
+                };
+                let matrix = *scene.matrices.get(to_node.index())?;
+                let inv = matrix.invert()?;
+                let shape = cache.stroke(scene, path, style)?;
+                let st = compile_state(scene, state, true, Some(cache), masks, mask_map)?;
+                out.push(RootOp {
+                    state: st,
+                    kind: RootKind::Stroke {
+                        shape,
+                        inv,
+                        color: *color,
+                    },
+                });
+            }
+            Op::Shade {
+                shading,
+                to_node,
+                state,
+            } => {
+                let matrix = *scene.matrices.get(to_node.index())?;
+                let eval = make_root_shade_eval(scene, shading, matrix)?;
+                let st = compile_state(scene, state, false, Some(cache), masks, mask_map)?;
+                out.push(RootOp {
+                    state: st,
+                    kind: RootKind::Shade { eval },
+                });
+            }
+            _ => return None,
         }
-        if w * h > 32_000_000.0 {
-            return None;
-        }
-        levels.push(LevelSpec {
-            bbox: base,
-            width: w as u32,
-            height: h as u32,
-        });
     }
-    let first = levels.first()?;
-    let texel_parent =
-        (base.width() / f64::from(first.width)).max(base.height() / f64::from(first.height));
-    let mut need = 2.0f64;
-    for op in bottom {
-        let leaf = leaves.get(op.leaf)?;
-        // `inv` lleva del padre a la hoja; su norma es la ampliación inversa.
-        let to_leaf = super::super::types::norm(&op.inv);
-        let res = LEAF_RESOLUTION as f64;
-        let cell_x = leaf.bbox.width() / res;
-        let cell_y = leaf.bbox.height() / res;
-        let cell = cell_x.min(cell_y);
-        need = need.max(texel_parent * to_leaf / cell * 1.25);
-    }
-    let q = (need.ceil() as usize).clamp(2, 256);
-    Some((levels, q))
+    Some(out)
 }
 
 /// Reconoce y compila la pirámide; `None` si la escena no tiene esta forma.
@@ -546,30 +638,25 @@ pub(crate) fn compile(
     let template = compile_template(scene, chain[1], base_bbox, &mut masks, &mut mask_map)?;
     let mut cache = ShapeCache::default();
     let (bottom, leaves) = compile_bottom(scene, base_idx, &mut cache, &mut masks, &mut mask_map)?;
+    let root_before =
+        compile_root_ops(scene, &layout.before, &mut cache, &mut masks, &mut mask_map)?;
+    let root_after = compile_root_ops(scene, &layout.after, &mut cache, &mut masks, &mut mask_map)?;
     let top_to_device = root_matrix.then(view.page_to_pixel);
     let top_inv = top_to_device.invert()?;
-    let top_bbox = scene.nodes.get(chain[chain.len() - 1])?.bbox?;
-    let top_scale = super::super::types::norm(&top_to_device);
-    let level_count = chain.len() - 1;
-    let (levels, leaf_q) = build_levels(
-        base_bbox,
-        top_scale,
-        &template,
-        &bottom,
-        &leaves,
-        level_count,
-    )?;
-    let axis_aligned_top = top_to_device.b.abs() < 1e-12 && top_to_device.c.abs() < 1e-12;
+    let root_inv = root_matrix.invert()?;
+    let device_to_root = view.page_to_pixel.invert()?;
+    let template_count = chain.len() - 1;
     Some(Plan {
-        top_to_device,
         top_inv,
-        top_bbox,
+        root_inv,
+        device_to_root,
+        base_bbox,
         template,
         bottom,
         leaves,
         masks,
-        levels,
-        leaf_q,
-        axis_aligned_top,
+        template_count,
+        root_before,
+        root_after,
     })
 }

@@ -106,8 +106,8 @@ pub(super) fn compile(scene: &Scene, view: &View) -> Option<MemoPlan> {
             nodes: Vec::new(),
             root_ops: Vec::new(),
             masks: Vec::new(),
-            before: layout.before,
-            after: layout.after,
+            before: Vec::new(),
+            after: Vec::new(),
             pyramid: Some(pyramid),
         });
     }
@@ -238,7 +238,8 @@ impl Compiler<'_> {
             let combined = clip.to_node.then(lift);
             let inv = combined.invert().ok_or(())?;
             out.push(ClipData {
-                shape,
+                shape: Some(shape),
+                fast: None,
                 rule: clip.rule,
                 inv,
             });
@@ -406,7 +407,8 @@ impl Compiler<'_> {
             let shape = self.rect_shape(bbox)?;
             let inv = new_lift.invert().ok_or(())?;
             child_outer.push(ClipData {
-                shape,
+                shape: Some(shape),
+                fast: None,
                 rule: FillRule::NonZero,
                 inv,
             });

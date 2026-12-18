@@ -3,6 +3,7 @@
 mod analysis;
 mod compile;
 mod eval;
+mod point_shape;
 mod pyramid;
 mod render;
 #[cfg(test)]
@@ -56,7 +57,7 @@ impl Memo {
         let start = std::time::Instant::now();
         let image = self.render()?;
         let timings = MemoTimings {
-            leaf_ms: start.elapsed().as_secs_f64() * 1000.0,
+            draw_ms: start.elapsed().as_secs_f64() * 1000.0,
             ..Default::default()
         };
         Ok((image, timings))

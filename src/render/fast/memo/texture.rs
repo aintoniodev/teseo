@@ -138,8 +138,10 @@ fn row_clip_ranges(
     let mut next = Vec::new();
     for clip in clips {
         let run_path = row.transform(&clip.inv);
-        clip.shape
-            .cover(&run_path, clip.rule, &mut scratch.geom, &mut temp);
+        let Some(shape) = &clip.shape else {
+            return Vec::new();
+        };
+        shape.cover(&run_path, clip.rule, &mut scratch.geom, &mut temp);
         intersect_ranges(&cur, &temp, &mut next);
         std::mem::swap(&mut cur, &mut next);
         if cur.is_empty() {

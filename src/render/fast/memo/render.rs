@@ -223,7 +223,7 @@ pub(super) fn render_general_subset(
     let plan = super::super::plan::prepare(&sub, view, super::super::plan::BAND_HEIGHT)?;
     let base: Option<Vec<f32>> = background.map(|rgb| {
         let mut layer = Vec::with_capacity(rgb.len() / 3 * 4);
-        for pixel in rgb.chunks_exact(3) {
+        for pixel in rgb.as_chunks::<3>().0 {
             layer.push(f32::from(pixel[0]) / 255.0);
             layer.push(f32::from(pixel[1]) / 255.0);
             layer.push(f32::from(pixel[2]) / 255.0);

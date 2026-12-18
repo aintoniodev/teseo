@@ -99,9 +99,6 @@ struct Totals {
     recognize: Vec<f64>,
     draw: Vec<f64>,
     total: Vec<f64>,
-    leaf: Vec<f64>,
-    levels: Vec<Vec<f64>>,
-    top: Vec<f64>,
     after: Vec<f64>,
 }
 
@@ -160,14 +157,6 @@ fn run_one(target: &Target, totals: &mut Totals, failed: &mut bool) {
     match memo.render_timed() {
         Ok((image, timings)) => {
             std::hint::black_box(&image);
-            totals.leaf.push(timings.leaf_ms);
-            if totals.levels.len() < timings.levels_ms.len() {
-                totals.levels.resize(timings.levels_ms.len(), Vec::new());
-            }
-            for (slot, value) in timings.levels_ms.iter().enumerate() {
-                totals.levels[slot].push(*value);
-            }
-            totals.top.push(timings.top_reduce_ms);
             totals.after.push(timings.after_ms);
         }
         Err(e) => {
@@ -190,17 +179,10 @@ fn report(name: &str, totals: &Totals) {
         ("reconocer", &totals.recognize),
         ("dibujar", &totals.draw),
         ("total", &totals.total),
-        ("fase hoja", &totals.leaf),
-        ("fase cima+reduccion", &totals.top),
         ("fase resto", &totals.after),
     ] {
         if let Some((min, median)) = (!values.is_empty()).then(|| stats(values)) {
             println!("{name} {label}: min={min:.3} ms mediana={median:.3} ms");
-        }
-    }
-    for (idx, values) in totals.levels.iter().enumerate() {
-        if let Some((min, median)) = (!values.is_empty()).then(|| stats(values)) {
-            println!("{name} fase nivel {idx}: min={min:.3} ms mediana={median:.3} ms");
         }
     }
 }

@@ -11,7 +11,8 @@ pub(super) type Sample = [f32; 4];
 /// Recorte de un estado, ya llevado al sistema del nodo destino.
 #[derive(Clone)]
 pub(super) struct ClipData {
-    pub(super) shape: Arc<FillShape>,
+    pub(super) shape: Option<Arc<FillShape>>,
+    pub(super) fast: Option<Arc<super::point_shape::FastFill>>,
     pub(super) rule: FillRule,
     /// Del sistema del nodo destino al del trazado del recorte.
     pub(super) inv: Matrix,
