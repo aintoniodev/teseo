@@ -850,7 +850,9 @@ fn build_cell(
         stacks,
         flat_colors: flat.colors,
         flat_prefix: flat.prefix,
-        flat_ops: flat.ops,
+        flat_cell: flat.cell,
+        flat_run: flat.run,
+        flat_band: std::sync::OnceLock::new(),
         flat_ok: flat.ok,
         flat_max_scale: 0.0,
         mean_scale: 0.0,
@@ -901,7 +903,8 @@ fn tiling_depth(scene: &Scene, root_cell: NodeId) -> usize {
 struct FlatData {
     colors: Vec<[f64; 3]>,
     prefix: Vec<[f64; 3]>,
-    ops: Vec<super::FlatOp>,
+    cell: Vec<super::FlatCell>,
+    run: Vec<[f64; 4]>,
     ok: bool,
 }
 
@@ -910,7 +913,8 @@ impl FlatData {
         Self {
             colors: Vec::new(),
             prefix: Vec::new(),
-            ops: Vec::new(),
+            cell: Vec::new(),
+            run: Vec::new(),
             ok: false,
         }
     }
@@ -951,16 +955,15 @@ fn build_flat(
         }
     }
     let mut prefix = vec![[0.0f64; 3]; nx * ny];
-    let mut ops = vec![
-        super::FlatOp {
-            color: [0.0; 3],
-            base: [0.0; 3],
-            slope: [0.0; 3],
+    let mut cell = vec![
+        super::FlatCell {
+            prefix: [0.0; 4],
+            color: [0.0; 4],
         };
         nx * ny
     ];
-    let step_x = xs[nx] - xs[0];
-    for iy in 0..ny {
+    let mut run = vec![[0.0f64; 4]; ny];
+    for (iy, run_slot) in run.iter_mut().enumerate() {
         let mut running = [0.0f64; 3];
         for ix in 0..nx {
             let index = iy * nx + ix;
@@ -971,22 +974,22 @@ fn build_flat(
                 running[channel] += color[channel] * width;
             }
         }
-        for (ix, &left) in xs.iter().enumerate().take(nx) {
+        *run_slot = [running[0], running[1], running[2], 0.0];
+        for ix in 0..nx {
             let index = iy * nx + ix;
             let color = colors[index];
-            let mut base = [0.0; 3];
-            let mut slope = [0.0; 3];
-            for channel in 0..3 {
-                base[channel] = prefix[index][channel] - color[channel] * left;
-                slope[channel] = running[channel] - color[channel] * step_x;
-            }
-            ops[index] = super::FlatOp { color, base, slope };
+            let pre = prefix[index];
+            cell[index] = super::FlatCell {
+                prefix: [pre[0], pre[1], pre[2], 0.0],
+                color: [color[0], color[1], color[2], 0.0],
+            };
         }
     }
     FlatData {
         colors,
         prefix,
-        ops,
+        cell,
+        run,
         ok,
     }
 }
