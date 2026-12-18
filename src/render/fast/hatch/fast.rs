@@ -17,12 +17,15 @@ const COVARIANCE_SCALE: f32 = 0.99;
 
 const NONE_STRIP: u32 = u32::MAX;
 
-/// Transición de una familia al cruzar una frontera en la dirección normal.
+/// Frontera de una familia en x creciente: `x = x_base + offset(y)`.
 #[derive(Clone, Copy)]
 struct Transition {
-    b: f64,
-    before: u32,
-    after: u32,
+    x_base: f64,
+    left: u32,
+    right: u32,
+    ink_right: f32,
+    shift_left: f32,
+    shift_right: f32,
 }
 
 /// Frontera de una familia que cruza la fila o el subbanco actual.
@@ -32,15 +35,30 @@ struct Event {
     family: u8,
     before: u32,
     after_strip: u32,
+    ink_after: f32,
+    shift_before: f32,
+    shift_after: f32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Cursor {
-    bound: isize,
-    step: isize,
+    bound: usize,
+    offset: f64,
     next_x: f64,
     next_before: u32,
     next_after: u32,
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Self {
+            bound: 0,
+            offset: 0.0,
+            next_x: f64::INFINITY,
+            next_before: NONE_STRIP,
+            next_after: NONE_STRIP,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +78,13 @@ impl Default for MarkedPart {
             weight_left: 0.0,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct MultiEntry {
+    pixel: u32,
+    first: MarkedPart,
+    second: MarkedPart,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -92,8 +117,10 @@ struct Worker {
     cursors: [Cursor; MAX_FAMILIES],
     active: [Option<u32>; MAX_FAMILIES],
     mark_gen: Vec<u32>,
-    marks: Vec<PixelMark>,
-    multi: Vec<u32>,
+    mark_count: Vec<u8>,
+    mark_event: Vec<u32>,
+    mark_weight: Vec<f32>,
+    multi_entries: Vec<MultiEntry>,
     row_r: Vec<f32>,
     row_g: Vec<f32>,
     row_b: Vec<f32>,
@@ -117,8 +144,7 @@ struct Worker {
     combo_g: Vec<f32>,
     combo_b: Vec<f32>,
     combo_pixels: Vec<u32>,
-    combo_end: Vec<u32>,
-    fallback_multi: Vec<u32>,
+    fallback_marks: Vec<(u32, PixelMark)>,
 }
 
 /// Dibuja la trama por el camino rápido de franjas.
@@ -196,10 +222,37 @@ fn render_fast_with(hatch: &Hatch, force_threads: Option<usize>) -> Image {
     }
 }
 
+#[inline]
+fn strip_shift(family: &super::Family, strip: u32) -> f32 {
+    if strip == NONE_STRIP {
+        0.0
+    } else {
+        family.fast_shift[strip as usize]
+    }
+}
+
+#[inline]
+fn strip_values(family: &super::Family, strip: u32) -> (f32, f32) {
+    if strip == NONE_STRIP {
+        (0.0, 0.0)
+    } else {
+        (
+            family.fast_ink[strip as usize],
+            family.fast_shift[strip as usize],
+        )
+    }
+}
+
 fn build_transitions(hatch: &Hatch) -> Vec<Vec<Transition>> {
     let mut out = Vec::with_capacity(hatch.families.len());
     for family in &hatch.families {
-        let mut transitions: Vec<Transition> = Vec::with_capacity(family.strips.len() + 1);
+        let nx = family.normal.x;
+        let inv_nx = family.inv_nx;
+        if nx.abs() < 1e-12 {
+            out.push(Vec::new());
+            continue;
+        }
+        let mut transitions: Vec<Transition> = Vec::with_capacity(family.bounds.len() / 2 + 1);
         let bounds = &family.bounds;
         let mut active = NONE_STRIP;
         let mut index = 0usize;
@@ -214,10 +267,27 @@ fn build_transitions(hatch: &Hatch) -> Vec<Vec<Transition>> {
                 next += 1;
             }
             if before != after {
-                transitions.push(Transition { b, before, after });
+                let (left, right) = if nx > 0.0 {
+                    (before, after)
+                } else {
+                    (after, before)
+                };
+                let shift_left = strip_shift(family, left);
+                let (ink_right, shift_right) = strip_values(family, right);
+                transitions.push(Transition {
+                    x_base: b * inv_nx,
+                    left,
+                    right,
+                    ink_right,
+                    shift_left,
+                    shift_right,
+                });
             }
             active = after;
             index = next;
+        }
+        if nx < 0.0 {
+            transitions.reverse();
         }
         out.push(transitions);
     }
@@ -244,41 +314,106 @@ fn batch_compose(
     out_g: &mut [f32],
     out_b: &mut [f32],
 ) {
+    if relation {
+        batch_compose_relation(p0, p1, p2, delta, colors, out_r, out_g, out_b);
+    } else {
+        batch_compose_plain(p0, p1, p2, colors, out_r, out_g, out_b);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn batch_compose_relation(
+    p0: &[f32],
+    p1: &[f32],
+    p2: &[f32],
+    delta: &[f32],
+    colors: &[[f32; 3]; MAX_FAMILIES],
+    out_r: &mut [f32],
+    out_g: &mut [f32],
+    out_b: &mut [f32],
+) {
     let len = p0.len();
     let c0 = colors[0];
     let c1 = colors[1];
     let c2 = colors[2];
-    if relation {
-        for i in 0..len {
-            let a = p0[i];
-            let b = p1[i];
-            let c = p2[i];
+    let groups = p0[..len]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(p1[..len].as_chunks::<4>().0.iter())
+        .zip(p2[..len].as_chunks::<4>().0.iter())
+        .zip(delta[..len].as_chunks::<4>().0.iter())
+        .zip(out_r[..len].as_chunks_mut::<4>().0.iter_mut())
+        .zip(out_g[..len].as_chunks_mut::<4>().0.iter_mut())
+        .zip(out_b[..len].as_chunks_mut::<4>().0.iter_mut());
+    for ((((((a, b), c), d), r), g), bl) in groups {
+        let mut rr = [0.0f32; 4];
+        let mut gg = [0.0f32; 4];
+        let mut bb = [0.0f32; 4];
+        for j in 0..4 {
+            let a = a[j];
+            let b = b[j];
+            let c = c[j];
             let qa = 1.0 - a;
             let qb = 1.0 - b;
             let qc = 1.0 - c;
             let w0 = a * qb * qc;
             let w1 = b * qc;
             let ww = qa * qb * qc;
-            let d = (torus_intersection_f32(a, b, c, delta[i]) - a * b * c) * COVARIANCE_SCALE;
-            out_r[i] = ww + w0 * c0[0] + w1 * c1[0] + c * c2[0] + d * (c0[0] - 1.0);
-            out_g[i] = ww + w0 * c0[1] + w1 * c1[1] + c * c2[1] + d * (c0[1] - 1.0);
-            out_b[i] = ww + w0 * c0[2] + w1 * c1[2] + c * c2[2] + d * (c0[2] - 1.0);
+            let corr = (torus_intersection_f32(a, b, c, d[j]) - a * b * c) * COVARIANCE_SCALE;
+            rr[j] = ww + w0 * c0[0] + w1 * c1[0] + c * c2[0] + corr * (c0[0] - 1.0);
+            gg[j] = ww + w0 * c0[1] + w1 * c1[1] + c * c2[1] + corr * (c0[1] - 1.0);
+            bb[j] = ww + w0 * c0[2] + w1 * c1[2] + c * c2[2] + corr * (c0[2] - 1.0);
         }
-    } else {
-        for i in 0..len {
-            let a = p0[i];
-            let b = p1[i];
-            let c = p2[i];
-            let qa = 1.0 - a;
-            let qb = 1.0 - b;
-            let qc = 1.0 - c;
-            let w0 = a * qb * qc;
-            let w1 = b * qc;
-            let ww = qa * qb * qc;
-            out_r[i] = ww + w0 * c0[0] + w1 * c1[0] + c * c2[0];
-            out_g[i] = ww + w0 * c0[1] + w1 * c1[1] + c * c2[1];
-            out_b[i] = ww + w0 * c0[2] + w1 * c1[2] + c * c2[2];
-        }
+        *r = rr;
+        *g = gg;
+        *bl = bb;
+    }
+    let start = len - len % 4;
+    for i in start..len {
+        let a = p0[i];
+        let b = p1[i];
+        let c = p2[i];
+        let qa = 1.0 - a;
+        let qb = 1.0 - b;
+        let qc = 1.0 - c;
+        let w0 = a * qb * qc;
+        let w1 = b * qc;
+        let ww = qa * qb * qc;
+        let corr = (torus_intersection_f32(a, b, c, delta[i]) - a * b * c) * COVARIANCE_SCALE;
+        out_r[i] = ww + w0 * c0[0] + w1 * c1[0] + c * c2[0] + corr * (c0[0] - 1.0);
+        out_g[i] = ww + w0 * c0[1] + w1 * c1[1] + c * c2[1] + corr * (c0[1] - 1.0);
+        out_b[i] = ww + w0 * c0[2] + w1 * c1[2] + c * c2[2] + corr * (c0[2] - 1.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn batch_compose_plain(
+    p0: &[f32],
+    p1: &[f32],
+    p2: &[f32],
+    colors: &[[f32; 3]; MAX_FAMILIES],
+    out_r: &mut [f32],
+    out_g: &mut [f32],
+    out_b: &mut [f32],
+) {
+    let len = p0.len();
+    let c0 = colors[0];
+    let c1 = colors[1];
+    let c2 = colors[2];
+    for i in 0..len {
+        let a = p0[i];
+        let b = p1[i];
+        let c = p2[i];
+        let qa = 1.0 - a;
+        let qb = 1.0 - b;
+        let qc = 1.0 - c;
+        let w0 = a * qb * qc;
+        let w1 = b * qc;
+        let ww = qa * qb * qc;
+        out_r[i] = ww + w0 * c0[0] + w1 * c1[0] + c * c2[0];
+        out_g[i] = ww + w0 * c0[1] + w1 * c1[1] + c * c2[1];
+        out_b[i] = ww + w0 * c0[2] + w1 * c1[2] + c * c2[2];
     }
 }
 
@@ -298,8 +433,10 @@ impl Worker {
             cursors: [Cursor::default(); MAX_FAMILIES],
             active: [None; MAX_FAMILIES],
             mark_gen: vec![0; width],
-            marks: vec![PixelMark::default(); width],
-            multi: Vec::with_capacity(width),
+            mark_count: vec![0; width],
+            mark_event: vec![0; width],
+            mark_weight: vec![0.0; width],
+            multi_entries: Vec::with_capacity(width),
             row_r: vec![0.0; width],
             row_g: vec![0.0; width],
             row_b: vec![0.0; width],
@@ -321,18 +458,17 @@ impl Worker {
             event_weights: Vec::with_capacity(1024),
             event_counts: Vec::with_capacity(1024),
             combo_p: [
-                Vec::with_capacity(1024),
-                Vec::with_capacity(1024),
-                Vec::with_capacity(1024),
+                vec![0.0; width * 4],
+                vec![0.0; width * 4],
+                vec![0.0; width * 4],
             ],
-            combo_delta: Vec::with_capacity(1024),
-            combo_weight: Vec::with_capacity(1024),
-            combo_r: Vec::with_capacity(1024),
-            combo_g: Vec::with_capacity(1024),
-            combo_b: Vec::with_capacity(1024),
-            combo_pixels: Vec::with_capacity(512),
-            combo_end: Vec::with_capacity(512),
-            fallback_multi: Vec::with_capacity(64),
+            combo_delta: vec![0.0; width * 4],
+            combo_weight: vec![0.0; width * 4],
+            combo_r: vec![0.0; width * 4],
+            combo_g: vec![0.0; width * 4],
+            combo_b: vec![0.0; width * 4],
+            combo_pixels: Vec::with_capacity(width),
+            fallback_marks: Vec::with_capacity(64),
         }
     }
 
@@ -356,7 +492,7 @@ impl Worker {
             let band = self.bands[0];
             let generation = self.begin_band(hatch, transitions, &metas, width, band);
             self.sweep_direct(hatch, &metas, band, width, out, generation);
-            self.fill_multi_direct(hatch, &metas, band, width, out, generation);
+            self.fill_multi_direct(hatch, &metas, band, out);
             return;
         }
         self.row_r.fill(0.0);
@@ -365,7 +501,7 @@ impl Worker {
         let band_count = self.bands.len();
         for bi in 0..band_count {
             let band = self.bands[bi];
-            self.render_band(hatch, transitions, &metas, width, band, true);
+            self.render_band(hatch, transitions, &metas, width, band);
         }
         finish_row_bytes(&self.row_r, &self.row_g, &self.row_b, width, out);
     }
@@ -384,7 +520,7 @@ impl Worker {
             self.generation = 1;
         }
         let generation = self.generation;
-        self.multi.clear();
+        self.multi_entries.clear();
         self.prepare_cursors(hatch, transitions, metas, band);
         for family in 0..hatch.families.len() {
             let meta = &metas[family];
@@ -408,12 +544,11 @@ impl Worker {
         metas: &[FamilyMeta; MAX_FAMILIES],
         width: usize,
         band: Band,
-        accumulate: bool,
     ) {
         let generation = self.begin_band(hatch, transitions, metas, width, band);
         let weight = band.h as f32;
-        self.sweep_and_fill(hatch, metas, band, width, accumulate, weight, generation);
-        self.fill_multi(hatch, metas, band, width, accumulate, weight, generation);
+        self.sweep_and_fill(hatch, metas, band, width, weight, generation);
+        self.fill_multi(hatch, metas, band, true, weight);
     }
 
     fn prepare_cursors(
@@ -436,31 +571,19 @@ impl Worker {
             if meta.horizontal {
                 continue;
             }
-            let x_probe = -1.0;
-            let w_probe = meta.nx * x_probe + meta.ny * band.y_mid;
+            let w_probe = -meta.nx + meta.ny * band.y_mid;
             let probe = w_probe + meta.nx * 1e-12 * (1.0 + w_probe.abs());
-            let active = find_active(&hatch.families[family].strips, probe);
-            self.active[family] = active;
+            self.active[family] = find_active(&hatch.families[family].strips, probe);
+            let offset = -meta.ny * meta.inv_nx * band.y_mid;
             let list = &transitions[family];
-            let step = if meta.nx > 0.0 { 1isize } else { -1isize };
-            let bound = if meta.nx > 0.0 {
-                list.partition_point(|t| t.b <= w_probe) as isize
-            } else {
-                list.partition_point(|t| t.b < w_probe) as isize - 1
-            };
-            self.cursors[family] = Cursor {
+            let bound = list.partition_point(|transition| transition.x_base + offset <= -1.0);
+            let mut cursor = Cursor {
                 bound,
-                step,
+                offset,
                 ..Cursor::default()
             };
-            set_cursor_next(
-                hatch,
-                transitions,
-                metas,
-                band,
-                family,
-                &mut self.cursors[family],
-            );
+            set_cursor_next(transitions, family, &mut cursor);
+            self.cursors[family] = cursor;
         }
     }
 
@@ -500,20 +623,31 @@ impl Worker {
             if best_family == usize::MAX || best > limit {
                 break;
             }
-            let cursor = &mut self.cursors[best_family];
-            if cursor.next_x > -1.0 {
+            let (next_x, next_before, next_after) = {
+                let cursor = &mut self.cursors[best_family];
+                let values = (cursor.next_x, cursor.next_before, cursor.next_after);
+                cursor.bound += 1;
+                set_cursor_next(transitions, best_family, cursor);
+                values
+            };
+            if next_x > -1.0 {
+                let data = &hatch.families[best_family];
+                let shift_before = strip_shift(data, next_before);
+                let (ink_after, shift_after) = strip_values(data, next_after);
                 self.events.push(Event {
-                    x: cursor.next_x,
+                    x: next_x,
                     family: best_family as u8,
-                    before: cursor.next_before,
-                    after_strip: cursor.next_after,
+                    before: next_before,
+                    after_strip: next_after,
+                    ink_after,
+                    shift_before,
+                    shift_after,
                 });
             }
-            cursor.bound += cursor.step;
-            set_cursor_next(hatch, transitions, metas, band, best_family, cursor);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn merge_two_families(
         &mut self,
         transitions: &[Vec<Transition>],
@@ -528,21 +662,17 @@ impl Worker {
         let m1 = &metas[f1];
         let l0 = &transitions[f0];
         let l1 = &transitions[f1];
-        let inv0 = m0.inv_nx;
-        let inv1 = m1.inv_nx;
-        let off0 = -m0.ny * inv0 * band.y_mid;
-        let off1 = -m1.ny * inv1 * band.y_mid;
-        let step0 = self.cursors[f0].step;
-        let step1 = self.cursors[f1].step;
+        let off0 = -m0.ny * m0.inv_nx * band.y_mid;
+        let off1 = -m1.ny * m1.inv_nx * band.y_mid;
         let mut i0 = self.cursors[f0].bound;
         let mut i1 = self.cursors[f1].bound;
-        let mut x0 = if i0 >= 0 && (i0 as usize) < l0.len() {
-            l0[i0 as usize].b * inv0 + off0
+        let mut x0 = if i0 < l0.len() {
+            l0[i0].x_base + off0
         } else {
             f64::INFINITY
         };
-        let mut x1 = if i1 >= 0 && (i1 as usize) < l1.len() {
-            l1[i1 as usize].b * inv1 + off1
+        let mut x1 = if i1 < l1.len() {
+            l1[i1].x_base + off1
         } else {
             f64::INFINITY
         };
@@ -553,44 +683,40 @@ impl Worker {
                 break;
             }
             if take0 {
-                let transition = l0[i0 as usize];
                 if x > -1.0 {
-                    let (before, after) = if m0.nx > 0.0 {
-                        (transition.before, transition.after)
-                    } else {
-                        (transition.after, transition.before)
-                    };
+                    let transition = l0[i0];
                     self.events.push(Event {
                         x,
                         family: f0 as u8,
-                        before,
-                        after_strip: after,
+                        before: transition.left,
+                        after_strip: transition.right,
+                        ink_after: transition.ink_right,
+                        shift_before: transition.shift_left,
+                        shift_after: transition.shift_right,
                     });
                 }
-                i0 += step0;
-                x0 = if i0 >= 0 && (i0 as usize) < l0.len() {
-                    l0[i0 as usize].b * inv0 + off0
+                i0 += 1;
+                x0 = if i0 < l0.len() {
+                    l0[i0].x_base + off0
                 } else {
                     f64::INFINITY
                 };
             } else {
-                let transition = l1[i1 as usize];
                 if x > -1.0 {
-                    let (before, after) = if m1.nx > 0.0 {
-                        (transition.before, transition.after)
-                    } else {
-                        (transition.after, transition.before)
-                    };
+                    let transition = l1[i1];
                     self.events.push(Event {
                         x,
                         family: f1 as u8,
-                        before,
-                        after_strip: after,
+                        before: transition.left,
+                        after_strip: transition.right,
+                        ink_after: transition.ink_right,
+                        shift_before: transition.shift_left,
+                        shift_after: transition.shift_right,
                     });
                 }
-                i1 += step1;
-                x1 = if i1 >= 0 && (i1 as usize) < l1.len() {
-                    l1[i1 as usize].b * inv1 + off1
+                i1 += 1;
+                x1 = if i1 < l1.len() {
+                    l1[i1].x_base + off1
                 } else {
                     f64::INFINITY
                 };
@@ -630,26 +756,32 @@ impl Worker {
             self.event_counts[i] = partials as u8;
             for j in 0..partials {
                 let k = pixels[j] as usize;
-                let part = MarkedPart {
-                    family: event.family,
-                    before: event.before,
-                    after: event.after_strip,
-                    weight_left: weights[j],
-                };
                 if self.mark_gen[k] != generation {
                     self.mark_gen[k] = generation;
-                    let mark = &mut self.marks[k];
-                    mark.count = 1;
-                    mark.parts[0] = part;
+                    self.mark_count[k] = 1;
+                    self.mark_event[k] = i as u32;
+                    self.mark_weight[k] = weights[j];
                 } else {
-                    let mark = &mut self.marks[k];
-                    let slots = (mark.count as usize).min(mark.parts.len());
-                    if slots < mark.parts.len() {
-                        mark.parts[slots] = part;
-                    }
-                    mark.count = mark.count.saturating_add(1);
-                    if mark.count == 2 {
-                        self.multi.push(k as u32);
+                    let previous_count = self.mark_count[k];
+                    self.mark_count[k] = previous_count.saturating_add(1);
+                    if previous_count == 1 {
+                        let first_index = self.mark_event[k] as usize;
+                        let first_event = self.events[first_index];
+                        self.multi_entries.push(MultiEntry {
+                            pixel: k as u32,
+                            first: MarkedPart {
+                                family: first_event.family,
+                                before: first_event.before,
+                                after: first_event.after_strip,
+                                weight_left: self.mark_weight[k],
+                            },
+                            second: MarkedPart {
+                                family: event.family,
+                                before: event.before,
+                                after: event.after_strip,
+                                weight_left: weights[j],
+                            },
+                        });
                     }
                 }
             }
@@ -663,11 +795,9 @@ impl Worker {
         metas: &[FamilyMeta; MAX_FAMILIES],
         band: Band,
         width: usize,
-        accumulate: bool,
         weight: f32,
         generation: u32,
     ) {
-        let _ = accumulate;
         let len = self.prepare_span_colors(hatch, metas, band, width);
         let width_f = width as f64;
         let mut left_x = -1.0;
@@ -748,18 +878,9 @@ impl Worker {
         for i in 0..count {
             let event = self.events[i];
             let family = event.family as usize;
-            if let Some(index) = self.active[family] {
-                shift -= hatch.families[family].fast_shift[index as usize];
-            }
-            if event.after_strip == NONE_STRIP {
-                p[family] = 0.0;
-                self.active[family] = None;
-            } else {
-                let index = event.after_strip as usize;
-                p[family] = hatch.families[family].fast_ink[index];
-                shift += hatch.families[family].fast_shift[index];
-                self.active[family] = Some(event.after_strip);
-            }
+            shift -= event.shift_before;
+            shift += event.shift_after;
+            p[family] = event.ink_after;
             let right = if i + 1 < count {
                 self.events[i + 1].x
             } else {
@@ -804,9 +925,9 @@ impl Worker {
         let mut left_x = -1.0;
         let mut color = [self.state_r[0], self.state_g[0], self.state_b[0]];
         for i in 0..self.events.len() {
-            let event = self.events[i];
-            if event.x > left_x {
-                self.fill_interval_direct(left_x, event.x, width, color, out, generation);
+            let x = self.events[i].x;
+            if x > left_x {
+                self.fill_interval_direct(left_x, x, width, color, out, generation);
             }
             let next = [
                 self.state_r[i + 1],
@@ -815,7 +936,7 @@ impl Worker {
             ];
             self.blend_event_direct(i, color, next, width, out, generation);
             color = next;
-            left_x = left_x.max(event.x);
+            left_x = left_x.max(x);
         }
         if left_x < width_f + 1.0 {
             let tail = [
@@ -827,8 +948,9 @@ impl Worker {
         }
     }
 
+    #[inline]
     fn fill_interval_direct(
-        &self,
+        &mut self,
         x0: f64,
         x1: f64,
         width: usize,
@@ -862,8 +984,9 @@ impl Worker {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn blend_event_direct(
-        &self,
+        &mut self,
         event_index: usize,
         left: [f32; 3],
         right: [f32; 3],
@@ -876,7 +999,7 @@ impl Worker {
         let weights = self.event_weights[event_index];
         for j in 0..count {
             let k = pixels[j] as usize;
-            if self.mark_gen[k] != generation || self.marks[k].count != 1 {
+            if self.mark_gen[k] != generation || self.mark_count[k] != 1 {
                 continue;
             }
             let wl = weights[j];
@@ -893,72 +1016,113 @@ impl Worker {
         hatch: &Hatch,
         metas: &[FamilyMeta; MAX_FAMILIES],
         band: Band,
-        width: usize,
-        generation: u32,
     ) {
-        for values in &mut self.combo_p {
-            values.clear();
-        }
-        self.combo_delta.clear();
-        self.combo_weight.clear();
         self.combo_pixels.clear();
-        self.combo_end.clear();
-        self.fallback_multi.clear();
-        let Some(h) = metas[..3].iter().position(|meta| meta.horizontal) else {
+        self.fallback_marks.clear();
+        let Some(horizontal) = metas[..3].iter().position(|meta| meta.horizontal) else {
+            self.push_multi_fallbacks();
             return;
         };
-        let expected = self.multi.len();
-        self.combo_pixels.reserve(expected);
-        self.combo_end.reserve(expected);
-        for values in &mut self.combo_p {
-            values.reserve(expected * 4);
-        }
-        self.combo_delta.reserve(expected * 4);
-        self.combo_weight.reserve(expected * 4);
-        for i in 0..self.multi.len() {
-            let k = self.multi[i] as usize;
-            if k >= width || self.mark_gen[k] != generation || self.marks[k].count < 2 {
+        let Some(horizontal_strip) = band.horizontal else {
+            self.push_multi_fallbacks();
+            return;
+        };
+        let families = &hatch.families;
+        let (other0, other1) = match horizontal {
+            0 => (1usize, 2usize),
+            1 => (0usize, 2usize),
+            _ => (0usize, 1usize),
+        };
+        let family1 = &families[other0];
+        let family2 = &families[other1];
+        let family0 = &families[horizontal];
+        let ink0 = family0.fast_ink[horizontal_strip as usize];
+        let shift0 = family0.fast_shift[horizontal_strip as usize];
+        let residual = hatch.relation.as_ref().map(|relation| {
+            (
+                relation.residual.x as f32,
+                relation.residual.y as f32 * band.y_mid as f32,
+            )
+        });
+        let [p0, p1, p2] = &mut self.combo_p;
+        let (ch, co, ct) = match horizontal {
+            0 => (p0, &mut *p1, &mut *p2),
+            1 => (&mut *p0, p1, &mut *p2),
+            _ => (&mut *p0, &mut *p1, p2),
+        };
+        let mut slot = 0usize;
+        let entries = self.multi_entries.len();
+        for i in 0..entries {
+            let entry = self.multi_entries[i];
+            let k = entry.pixel as usize;
+            let Some((e1, e2)) = classify_multi_entry(entry, other0, other1) else {
+                let mark = PixelMark {
+                    count: 2,
+                    parts: [entry.first, entry.second, MarkedPart::default()],
+                };
+                self.fallback_marks.push((entry.pixel, mark));
                 continue;
-            }
-            let mark = self.marks[k];
-            let combos = append_horizontal_combos(
-                hatch,
-                metas,
-                h,
-                band,
-                k,
-                &mark,
-                &mut self.combo_p,
-                &mut self.combo_delta,
-                &mut self.combo_weight,
-            );
-            if combos > 0 {
-                self.combo_pixels.push(k as u32);
-                self.combo_end.push(self.combo_p[0].len() as u32);
-            } else {
-                self.fallback_multi.push(k as u32);
-            }
+            };
+            let ink1a = family1.fast_ink[e1.before as usize];
+            let ink1b = family1.fast_ink[e1.after as usize];
+            let ink2a = family2.fast_ink[e2.before as usize];
+            let ink2b = family2.fast_ink[e2.after as usize];
+            let shift1a = family1.fast_shift[e1.before as usize];
+            let shift1b = family1.fast_shift[e1.after as usize];
+            let shift2a = family2.fast_shift[e2.before as usize];
+            let shift2b = family2.fast_shift[e2.after as usize];
+            let w1 = e1.weight_left;
+            let w2 = e2.weight_left;
+            let nw1 = 1.0 - w1;
+            let nw2 = 1.0 - w2;
+            let position = residual.map_or(0.0, |(rx, ry)| rx * (k as f32 + 0.5) + ry);
+            let base_delta = position + shift0;
+            co[slot] = ink1a;
+            ct[slot] = ink2a;
+            self.combo_delta[slot] = base_delta + shift1a + shift2a;
+            self.combo_weight[slot] = w1 * w2;
+            co[slot + 1] = ink1a;
+            ct[slot + 1] = ink2b;
+            self.combo_delta[slot + 1] = base_delta + shift1a + shift2b;
+            self.combo_weight[slot + 1] = w1 * nw2;
+            co[slot + 2] = ink1b;
+            ct[slot + 2] = ink2a;
+            self.combo_delta[slot + 2] = base_delta + shift1b + shift2a;
+            self.combo_weight[slot + 2] = nw1 * w2;
+            co[slot + 3] = ink1b;
+            ct[slot + 3] = ink2b;
+            self.combo_delta[slot + 3] = base_delta + shift1b + shift2b;
+            self.combo_weight[slot + 3] = nw1 * nw2;
+            slot += 4;
+            self.combo_pixels.push(k as u32);
         }
-        let len = self.combo_p[0].len();
-        if len == 0 {
+        if slot == 0 {
             return;
         }
-        ensure_len(&mut self.combo_r, len);
-        ensure_len(&mut self.combo_g, len);
-        ensure_len(&mut self.combo_b, len);
+        ch[..slot].fill(ink0);
         let colors = [metas[0].color, metas[1].color, metas[2].color];
         let relation = hatch.relation.is_some() && hatch.families.len() == 3;
         batch_compose(
-            &self.combo_p[0][..len],
-            &self.combo_p[1][..len],
-            &self.combo_p[2][..len],
-            &self.combo_delta[..len],
+            &self.combo_p[0][..slot],
+            &self.combo_p[1][..slot],
+            &self.combo_p[2][..slot],
+            &self.combo_delta[..slot],
             &colors,
             relation,
-            &mut self.combo_r[..len],
-            &mut self.combo_g[..len],
-            &mut self.combo_b[..len],
+            &mut self.combo_r[..slot],
+            &mut self.combo_g[..slot],
+            &mut self.combo_b[..slot],
         );
+    }
+
+    fn push_multi_fallbacks(&mut self) {
+        for entry in &self.multi_entries {
+            let mark = PixelMark {
+                count: 2,
+                parts: [entry.first, entry.second, MarkedPart::default()],
+            };
+            self.fallback_marks.push((entry.pixel, mark));
+        }
     }
 
     fn fill_multi_direct(
@@ -966,31 +1130,27 @@ impl Worker {
         hatch: &Hatch,
         metas: &[FamilyMeta; MAX_FAMILIES],
         band: Band,
-        width: usize,
         out: &mut [u8],
-        generation: u32,
     ) {
-        self.build_multi_batches(hatch, metas, band, width, generation);
-        for i in 0..self.fallback_multi.len() {
-            let k = self.fallback_multi[i] as usize;
-            let color = pixel_color_marks(hatch, metas, band, k, &self.marks[k]);
+        self.build_multi_batches(hatch, metas, band);
+        for &(pixel, mark) in &self.fallback_marks {
+            let k = pixel as usize;
+            let color = pixel_color_marks(hatch, metas, band, k, &mark);
             let start = k * 3;
             out[start] = quantize(color[0]);
             out[start + 1] = quantize(color[1]);
             out[start + 2] = quantize(color[2]);
         }
-        let mut start = 0usize;
         for i in 0..self.combo_pixels.len() {
-            let end = self.combo_end[i] as usize;
+            let base = i * 4;
             let k = self.combo_pixels[i] as usize;
             let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
-            for j in start..end {
+            for j in base..base + 4 {
                 let w = self.combo_weight[j];
                 r += w * self.combo_r[j];
                 g += w * self.combo_g[j];
                 b += w * self.combo_b[j];
             }
-            start = end;
             let offset = k * 3;
             out[offset] = quantize(r);
             out[offset + 1] = quantize(g);
@@ -1057,7 +1217,7 @@ impl Worker {
         let weights = self.event_weights[event_index];
         for j in 0..count {
             let k = pixels[j] as usize;
-            if self.mark_gen[k] != generation || self.marks[k].count != 1 {
+            if self.mark_gen[k] != generation || self.mark_count[k] != 1 {
                 continue;
             }
             let wl = weights[j];
@@ -1085,15 +1245,13 @@ impl Worker {
         hatch: &Hatch,
         metas: &[FamilyMeta; MAX_FAMILIES],
         band: Band,
-        width: usize,
         accumulate: bool,
         weight: f32,
-        generation: u32,
     ) {
-        self.build_multi_batches(hatch, metas, band, width, generation);
-        for i in 0..self.fallback_multi.len() {
-            let k = self.fallback_multi[i] as usize;
-            let color = pixel_color_marks(hatch, metas, band, k, &self.marks[k]);
+        self.build_multi_batches(hatch, metas, band);
+        for &(pixel, mark) in &self.fallback_marks {
+            let k = pixel as usize;
+            let color = pixel_color_marks(hatch, metas, band, k, &mark);
             if accumulate {
                 self.row_r[k] += color[0] * weight;
                 self.row_g[k] += color[1] * weight;
@@ -1104,18 +1262,16 @@ impl Worker {
                 self.row_b[k] = color[2] * weight;
             }
         }
-        let mut start = 0usize;
         for i in 0..self.combo_pixels.len() {
-            let end = self.combo_end[i] as usize;
+            let base = i * 4;
             let k = self.combo_pixels[i] as usize;
             let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
-            for j in start..end {
+            for j in base..base + 4 {
                 let w = self.combo_weight[j];
                 r += w * self.combo_r[j];
                 g += w * self.combo_g[j];
                 b += w * self.combo_b[j];
             }
-            start = end;
             if accumulate {
                 self.row_r[k] += r * weight;
                 self.row_g[k] += g * weight;
@@ -1129,29 +1285,38 @@ impl Worker {
     }
 }
 
-fn set_cursor_next(
-    _hatch: &Hatch,
-    transitions: &[Vec<Transition>],
-    metas: &[FamilyMeta; MAX_FAMILIES],
-    band: Band,
-    family: usize,
-    cursor: &mut Cursor,
-) {
+fn classify_multi_entry(
+    entry: MultiEntry,
+    other0: usize,
+    other1: usize,
+) -> Option<(MarkedPart, MarkedPart)> {
+    let valid = entry.first.before != NONE_STRIP
+        && entry.first.after != NONE_STRIP
+        && entry.second.before != NONE_STRIP
+        && entry.second.after != NONE_STRIP
+        && ((entry.first.family as usize == other0 && entry.second.family as usize == other1)
+            || (entry.first.family as usize == other1 && entry.second.family as usize == other0));
+    if !valid {
+        return None;
+    }
+    let (e1, e2) = if entry.first.family as usize == other0 {
+        (entry.first, entry.second)
+    } else {
+        (entry.second, entry.first)
+    };
+    Some((e1, e2))
+}
+
+fn set_cursor_next(transitions: &[Vec<Transition>], family: usize, cursor: &mut Cursor) {
     let list = &transitions[family];
-    if cursor.bound < 0 || cursor.bound as usize >= list.len() {
+    if cursor.bound >= list.len() {
         cursor.next_x = f64::INFINITY;
         return;
     }
-    let transition = list[cursor.bound as usize];
-    let meta = &metas[family];
-    cursor.next_x = (transition.b - meta.ny * band.y_mid) * meta.inv_nx;
-    if meta.nx > 0.0 {
-        cursor.next_before = transition.before;
-        cursor.next_after = transition.after;
-    } else {
-        cursor.next_before = transition.after;
-        cursor.next_after = transition.before;
-    }
+    let transition = list[cursor.bound];
+    cursor.next_x = transition.x_base + cursor.offset;
+    cursor.next_before = transition.left;
+    cursor.next_after = transition.right;
 }
 
 fn event_partials(
@@ -1165,40 +1330,45 @@ fn event_partials(
 ) -> usize {
     let k_min = (event.x - radius - 0.5).floor() as i64 + 1;
     let k_max = (event.x + radius - 0.5).ceil() as i64 - 1;
-    let mut count = 0usize;
-    for k in k_min..=k_max {
-        if k < 0 || k as usize >= width || count >= pixels.len() {
-            continue;
-        }
-        let delta = event.x - (k as f64 + 0.5);
-        let weight = unit_cdf(delta, dx, inv_dx);
-        pixels[count] = k as u32;
-        weights[count] = weight as f32;
-        count += 1;
+    let lo = k_min.max(0);
+    let hi = k_max.min(width as i64 - 1);
+    if lo > hi {
+        return 0;
     }
-    count
+    let total = 1.0 + dx;
+    if hi == lo {
+        let delta = event.x - (lo as f64 + 0.5);
+        pixels[0] = lo as u32;
+        weights[0] = unit_cdf(delta, dx, inv_dx) as f32;
+        return 1;
+    }
+    let delta = event.x - (lo as f64 + 0.5);
+    let t_high = delta + 0.5 * total;
+    let t_low = t_high - 1.0;
+    let rest = dx - t_low;
+    pixels[0] = lo as u32;
+    weights[0] = (1.0 - 0.5 * rest * rest * inv_dx) as f32;
+    pixels[1] = hi as u32;
+    weights[1] = (0.5 * t_low * t_low * inv_dx) as f32;
+    2
 }
 
 /// CDF de una suma de uniformes de anchos 1 y `dx` (con `dx < 1`), centrada.
+///
+/// Solo se llama con `delta` dentro del intervalo de transición, así que
+/// `t` está en `(0, 1 + dx)` y la parte lineal se elige sin ramas.
 #[inline(always)]
 fn unit_cdf(delta: f64, dx: f64, inv_dx: f64) -> f64 {
-    if dx <= 0.0 {
-        return (delta + 0.5).clamp(0.0, 1.0);
-    }
     let total = 1.0 + dx;
     let t = delta + 0.5 * total;
-    if t <= 0.0 {
-        0.0
-    } else if t >= total {
-        1.0
-    } else if t <= dx {
-        0.5 * t * t * inv_dx
-    } else if t <= 1.0 {
-        t - 0.5 * dx
-    } else {
-        let rest = total - t;
-        1.0 - 0.5 * rest * rest * inv_dx
-    }
+    let q_low = 0.5 * t * t * inv_dx;
+    let q_mid = t - 0.5 * dx;
+    let rest = total - t;
+    let q_high = 1.0 - 0.5 * rest * rest * inv_dx;
+    let low = f64::from((t <= dx) as u8);
+    let low_value = low * q_low + (1.0 - low) * q_mid;
+    let high = f64::from((t <= 1.0) as u8);
+    high * low_value + (1.0 - high) * q_high
 }
 
 fn family_metas(hatch: &Hatch) -> [FamilyMeta; MAX_FAMILIES] {
@@ -1310,94 +1480,6 @@ fn dummy_part() -> Part {
         shift: 0.0,
         weight: 1.0,
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_horizontal_combos(
-    hatch: &Hatch,
-    _metas: &[FamilyMeta; MAX_FAMILIES],
-    horizontal: usize,
-    band: Band,
-    pixel: usize,
-    mark: &PixelMark,
-    combo_p: &mut [Vec<f32>; MAX_FAMILIES],
-    combo_delta: &mut Vec<f32>,
-    combo_weight: &mut Vec<f32>,
-) -> usize {
-    if hatch.families.len() != 3 || mark.count != 2 {
-        return 0;
-    }
-    let Some(horizontal_strip) = band.horizontal else {
-        return 0;
-    };
-    let (other0, other1) = match horizontal {
-        0 => (1usize, 2usize),
-        1 => (0usize, 2usize),
-        _ => (0usize, 1usize),
-    };
-    let pa = mark.parts[0];
-    let pb = mark.parts[1];
-    let (e1, e2) = if pa.family as usize == other0 {
-        (pa, pb)
-    } else {
-        (pb, pa)
-    };
-    if e1.family as usize != other0 || e2.family as usize != other1 {
-        return 0;
-    }
-    if e1.before == NONE_STRIP
-        || e1.after == NONE_STRIP
-        || e2.before == NONE_STRIP
-        || e2.after == NONE_STRIP
-    {
-        return 0;
-    }
-    let family0 = &hatch.families[horizontal];
-    let family1 = &hatch.families[other0];
-    let family2 = &hatch.families[other1];
-    let strip0 = horizontal_strip as usize;
-    let ink0 = family0.fast_ink[strip0];
-    let shift0 = family0.fast_shift[strip0];
-    let i1a = e1.before as usize;
-    let i1b = e1.after as usize;
-    let i2a = e2.before as usize;
-    let i2b = e2.after as usize;
-    let w1 = e1.weight_left;
-    let w2 = e2.weight_left;
-    let pairs1 = [
-        (family1.fast_ink[i1a], family1.fast_shift[i1a], w1),
-        (family1.fast_ink[i1b], family1.fast_shift[i1b], 1.0 - w1),
-    ];
-    let pairs2 = [
-        (family2.fast_ink[i2a], family2.fast_shift[i2a], w2),
-        (family2.fast_ink[i2b], family2.fast_shift[i2b], 1.0 - w2),
-    ];
-    let position = hatch.relation.as_ref().map_or(0.0, |relation| {
-        relation.residual.x as f32 * (pixel as f32 + 0.5)
-            + relation.residual.y as f32 * band.y_mid as f32
-    });
-    let base = combo_weight.len();
-    combo_weight.resize(base + 4, 0.0);
-    combo_delta.resize(base + 4, 0.0);
-    for values in combo_p.iter_mut() {
-        values.resize(base + 4, 0.0);
-    }
-    let mut slot = base;
-    for &(ink1, shift1, weight1) in &pairs1 {
-        for &(ink2, shift2, weight2) in &pairs2 {
-            let mut values = [0.0f32; 3];
-            values[horizontal] = ink0;
-            values[other0] = ink1;
-            values[other1] = ink2;
-            combo_p[0][slot] = values[0];
-            combo_p[1][slot] = values[1];
-            combo_p[2][slot] = values[2];
-            combo_delta[slot] = position + shift0 + shift1 + shift2;
-            combo_weight[slot] = weight1 * weight2;
-            slot += 1;
-        }
-    }
-    4
 }
 
 fn base_color(p: [f32; MAX_FAMILIES], colors: &[[f32; 3]; MAX_FAMILIES]) -> [f32; 3] {
