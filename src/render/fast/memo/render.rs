@@ -211,7 +211,7 @@ fn render_memo_page(
     Image::new(view.width, view.height, rgb)
 }
 
-fn render_general_subset(
+pub(super) fn render_general_subset(
     scene: &Scene,
     view: &View,
     ops: &[Op],
@@ -226,6 +226,9 @@ fn render_general_subset(
 
 /// Entrada del dibujo memorizado.
 pub(super) fn render(scene: &Scene, view: &View, plan: &MemoPlan) -> Result<Image, Error> {
+    if let Some(pyramid) = &plan.pyramid {
+        return super::pyramid::render_plan(scene, view, &plan.before, &plan.after, pyramid);
+    }
     let (built, _batches) = build_textures(scene, plan)?;
     if !plan.before.is_empty() {
         let before = render_general_subset(scene, view, &plan.before, None)?;

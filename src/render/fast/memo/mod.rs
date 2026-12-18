@@ -3,11 +3,13 @@
 mod analysis;
 mod compile;
 mod eval;
+mod pyramid;
 mod render;
 #[cfg(test)]
 mod tests;
 mod texture;
 mod types;
+pub use pyramid::Timings as MemoTimings;
 
 use crate::error::Error;
 use crate::image::Image;
@@ -38,5 +40,25 @@ impl Memo {
     /// Dibuja la página con las texturas de los nodos y muestreo adaptativo.
     pub fn render(&self) -> Result<Image, Error> {
         render::render(&self.scene, &self.view, &self.plan)
+    }
+
+    /// Dibuja la página y devuelve los tiempos de cada fase de la pirámide.
+    pub fn render_timed(&self) -> Result<(Image, MemoTimings), Error> {
+        if let Some(pyramid) = &self.plan.pyramid {
+            return pyramid::render_timed(
+                &self.scene,
+                &self.view,
+                &self.plan.before,
+                &self.plan.after,
+                pyramid,
+            );
+        }
+        let start = std::time::Instant::now();
+        let image = self.render()?;
+        let timings = MemoTimings {
+            leaf_ms: start.elapsed().as_secs_f64() * 1000.0,
+            ..Default::default()
+        };
+        Ok((image, timings))
     }
 }
