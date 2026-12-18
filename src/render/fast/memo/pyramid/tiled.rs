@@ -12,7 +12,7 @@ use super::render::{
 use crate::geom::{Matrix, Point};
 use crate::scene::{Blend, FillRule};
 const MAX_LANES: usize = 128;
-const MAX_PIXEL_EVENTS: usize = 128;
+const MAX_PIXEL_EVENTS: usize = 1024;
 const NO_OFF: u32 = u32::MAX;
 const TILE_COLS: usize = 8;
 const BLOCK_COLS: usize = 1024;
@@ -204,6 +204,22 @@ struct Arena {
     ranges: Vec<(u32, u32)>,
 }
 
+/// Buffers reutilizables entre filas del mismo hilo para no reasignar ni
+/// copiar en cada fila.
+#[derive(Default)]
+struct Workspace {
+    events: Vec<Event>,
+    alphas: Vec<f32>,
+    shade_points: Vec<Vec<Point>>,
+    shade_colors: Vec<Vec<Option<[f32; 3]>>>,
+    ranges: Vec<(u32, u32)>,
+    xs_all: Vec<f64>,
+}
+
+thread_local! {
+    static WORKSPACE: std::cell::RefCell<Option<Workspace>> = const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Default)]
 struct TileTree {
     nodes: Vec<PruneNode>,
@@ -338,6 +354,10 @@ struct TileRenderer<'a> {
     page_dir: Point,
     root_dir: Point,
     radicals: Vec<f64>,
+    points_buf: Vec<Point>,
+    domains_buf: Vec<Point>,
+    page_bounds: [f64; 4],
+    root_bounds: [f64; 4],
 }
 
 fn emit_raw(arena: &mut Arena, pixel_start: usize, overflow: &mut bool, mut ev: Event, mask: Mask) {
@@ -362,7 +382,7 @@ fn alloc_alpha(arena: &mut Arena, s: usize, mask: Mask, values: &[f32; MAX_LANES
     off
 }
 
-fn alloc_shade(arena: &mut Arena, shading: usize, mask: Mask, domains: &[Point; MAX_LANES]) -> u32 {
+fn alloc_shade(arena: &mut Arena, shading: usize, mask: Mask, domains: &[Point]) -> u32 {
     let off = arena.shade_points[shading].len() as u32;
     for lane in lanes(mask) {
         arena.shade_points[shading].push(domains[lane]);
@@ -586,6 +606,10 @@ impl<'a> TileRenderer<'a> {
             page_dir,
             root_dir,
             radicals,
+            points_buf: vec![Point::new(0.0, 0.0); MAX_LANES],
+            domains_buf: vec![Point::new(0.0, 0.0); MAX_LANES],
+            page_bounds: [0.0; 4],
+            root_bounds: [0.0; 4],
         }
     }
 
@@ -726,7 +750,7 @@ impl<'a> TileRenderer<'a> {
         let plan = self.ctx.plan;
         let full = mask_full(self.s);
         let mut total = [0u64; 2];
-        let mut points = [Point::new(0.0, 0.0); MAX_LANES];
+        let mut points = std::mem::take(&mut self.points_buf);
         for lane in lanes(leaf_mask) {
             points[lane] = point_at(origins[lane], dir, xs[lane]);
         }
@@ -837,6 +861,7 @@ impl<'a> TileRenderer<'a> {
                                 origins,
                                 dir,
                                 xs,
+                                shape.grid_inside(&leaf_bbox),
                                 &mut self.geom,
                                 &mut self.ranges,
                             )
@@ -907,7 +932,7 @@ impl<'a> TileRenderer<'a> {
                     if mask_empty(bounded) {
                         continue;
                     }
-                    let mut domains = [Point::new(0.0, 0.0); MAX_LANES];
+                    let mut domains = std::mem::take(&mut self.domains_buf);
                     if is_identity(&eval.to_domain) {
                         for lane in lanes(bounded) {
                             domains[lane] = points[lane];
@@ -919,6 +944,7 @@ impl<'a> TileRenderer<'a> {
                         }
                     }
                     let domain_off = alloc_shade(&mut self.arena, eval.shading, bounded, &domains);
+                    self.domains_buf = domains;
                     self.emit_shade(
                         depth,
                         bounded,
@@ -933,6 +959,7 @@ impl<'a> TileRenderer<'a> {
                 }
             }
         }
+        self.points_buf = points;
         total
     }
 
@@ -982,10 +1009,10 @@ impl<'a> TileRenderer<'a> {
                     }
                 }
                 let ebase = edge_index * s;
+                let leaf = &plan.leaves[op.leaf];
+                let leaf_bbox = sample_bbox(tree.edge_bounds[edge_index], entry.dir, col);
                 if entry.flags & 2 == 0 {
-                    let leaf = &plan.leaves[op.leaf];
-                    let child_bbox = sample_bbox(tree.edge_bounds[edge_index], entry.dir, col);
-                    match rect_relation(&child_bbox, &leaf.content_bounds) {
+                    match rect_relation(&leaf_bbox, &leaf.content_bounds) {
                         1 => continue,
                         2 => {}
                         _ => {
@@ -1004,8 +1031,6 @@ impl<'a> TileRenderer<'a> {
                         }
                     }
                 }
-                let leaf = &plan.leaves[op.leaf];
-                let leaf_bbox = sample_bbox(tree.edge_bounds[edge_index], entry.dir, col);
                 let u = self.eval_leaf_ops(
                     leaf,
                     depth,
@@ -1068,6 +1093,9 @@ impl<'a> TileRenderer<'a> {
             }
             let push_index = self.arena.events.len();
             self.emit_push(depth + 1, m);
+            if self.overflow || self.arena.events.len() == push_index {
+                return total;
+            }
             let child_used = self.visit_node(tree, entry.child, depth + 1, m, entry.dir, xs, col);
             if mask_empty(child_used) {
                 if self.arena.events.len() == push_index + 1 {
@@ -1101,7 +1129,7 @@ impl<'a> TileRenderer<'a> {
             return;
         }
         let dir = self.page_dir;
-        let page_bbox = sample_bbox(bounds_of(origins), dir, col);
+        let page_bbox = sample_bbox(self.page_bounds, dir, col);
         match &op.kind {
             RootKind::Glyphs {
                 shapes,
@@ -1138,6 +1166,11 @@ impl<'a> TileRenderer<'a> {
                 }
                 for glyph in shapes {
                     let mut gm = alpha_mask;
+                    if let Some(pb) = glyph.page_bbox
+                        && rect_relation(&page_bbox, &pb) == 1
+                    {
+                        continue;
+                    }
                     if let Some(gbbox) = glyph.bbox {
                         let corners = [
                             Point::new(page_bbox[0], page_bbox[2]),
@@ -1313,7 +1346,7 @@ impl<'a> TileRenderer<'a> {
                     .first()
                     .copied()
                     .unwrap_or(Point::new(0.0, 0.0));
-                let bbox0 = sample_bbox(bounds_of(root_origins), dir0, col);
+                let bbox0 = sample_bbox(self.root_bounds, dir0, col);
                 match rect_relation(&bbox0, &plan.base_bbox) {
                     1 => active = [0, 0],
                     2 => {}
@@ -1592,7 +1625,20 @@ pub(super) fn render_row_tiled(
     let plan = ctx.plan;
     let width = ctx.width;
     let s = samples as usize;
+    let mut work = WORKSPACE
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default();
     let mut renderer = TileRenderer::new(ctx, samples);
+    renderer.arena.events = std::mem::take(&mut work.events);
+    renderer.arena.alphas = std::mem::take(&mut work.alphas);
+    renderer.arena.shade_points = std::mem::take(&mut work.shade_points);
+    renderer.arena.shade_colors = std::mem::take(&mut work.shade_colors);
+    renderer.arena.ranges = std::mem::take(&mut work.ranges);
+    let nsh = ctx.scene.shadings.len();
+    renderer.arena.shade_points.resize(nsh, Vec::new());
+    renderer.arena.shade_colors.resize(nsh, Vec::new());
+    renderer.arena.shade_points.truncate(nsh);
+    renderer.arena.shade_colors.truncate(nsh);
     let root_dir = renderer.root_dir;
     let radicals = std::mem::take(&mut renderer.radicals);
     let page_origins = page_origins(plan, row, samples, seed);
@@ -1600,84 +1646,98 @@ pub(super) fn render_row_tiled(
         .iter()
         .map(|&origin| plan.root_inv.apply(origin))
         .collect();
+    renderer.page_bounds = bounds_of(&page_origins);
+    renderer.root_bounds = bounds_of(&root_origins);
     let full = mask_full(s);
     let inv = 1.0 / f64::from(samples);
     let mut out = Vec::with_capacity(width * 3);
     let mut tree = TileTree::default();
-    for block_start in (0..width).step_by(BLOCK_COLS) {
-        let block_end = (block_start + BLOCK_COLS).min(width);
-        let pixels = block_end - block_start;
-        renderer.arena.events.clear();
-        renderer.arena.alphas.clear();
-        for list in &mut renderer.arena.shade_points {
-            list.clear();
-        }
-        for list in &mut renderer.arena.shade_colors {
-            list.clear();
-        }
-        renderer.arena.ranges.clear();
-        renderer.arena.ranges.resize(pixels, (0, 0));
-        renderer.overflow = false;
-        let mut xs_all: Vec<f64> = Vec::with_capacity(pixels * s);
-        for col in block_start..block_end {
-            let base = hash_unit(hash_rx(row, col as u32, seed));
-            for &radical in &radicals {
-                xs_all.push(col as f64 + frac(radical + base));
+    let result = (|| -> Option<Vec<u8>> {
+        for block_start in (0..width).step_by(BLOCK_COLS) {
+            let block_end = (block_start + BLOCK_COLS).min(width);
+            let pixels = block_end - block_start;
+            renderer.arena.events.clear();
+            renderer.arena.alphas.clear();
+            for list in &mut renderer.arena.shade_points {
+                list.clear();
             }
-        }
-        let mut tile_start = block_start;
-        while tile_start < block_end {
-            let tile_end = (tile_start + TILE_COLS).min(block_end);
-            tree.nodes.clear();
-            tree.edges.clear();
-            tree.prefix_dirs.clear();
-            tree.root = None;
-            let (prefix, tile) = rect_prefix(
-                plan,
-                tile_start as f64,
-                f64::from(row),
-                tile_end as f64,
-                f64::from(row) + 1.0,
-            );
-            if !prefix.empty {
-                tree.root = build_pixel_tree(
-                    ctx,
-                    &prefix,
-                    &tile,
-                    root_dir,
-                    &mut tree.nodes,
-                    &mut tree.edges,
-                    &mut tree.prefix_dirs,
-                );
+            for list in &mut renderer.arena.shade_colors {
+                list.clear();
             }
-            if tree.root.is_some() {
-                tree.prepare(plan, &prefix, &root_origins, s);
-            }
-            for col in tile_start..tile_end {
-                let local = col - block_start;
-                let xs = &xs_all[local * s..(local + 1) * s];
-                renderer.pass1_pixel(
-                    xs,
-                    full,
-                    &prefix,
-                    &tree,
-                    &page_origins,
-                    &root_origins,
-                    local,
-                    col as f64,
-                );
-                if renderer.overflow {
-                    return None;
+            renderer.arena.ranges.clear();
+            renderer.arena.ranges.resize(pixels, (0, 0));
+            renderer.overflow = false;
+            let mut xs_all = std::mem::take(&mut work.xs_all);
+            xs_all.clear();
+            xs_all.reserve(pixels * s);
+            for col in block_start..block_end {
+                let base = hash_unit(hash_rx(row, col as u32, seed));
+                for &radical in &radicals {
+                    xs_all.push(col as f64 + frac(radical + base));
                 }
             }
-            tile_start = tile_end;
+            let mut tile_start = block_start;
+            while tile_start < block_end {
+                let tile_end = (tile_start + TILE_COLS).min(block_end);
+                tree.nodes.clear();
+                tree.edges.clear();
+                tree.prefix_dirs.clear();
+                tree.root = None;
+                let (prefix, tile) = rect_prefix(
+                    plan,
+                    tile_start as f64,
+                    f64::from(row),
+                    tile_end as f64,
+                    f64::from(row) + 1.0,
+                );
+                if !prefix.empty {
+                    tree.root = build_pixel_tree(
+                        ctx,
+                        &prefix,
+                        &tile,
+                        root_dir,
+                        &mut tree.nodes,
+                        &mut tree.edges,
+                        &mut tree.prefix_dirs,
+                    );
+                }
+                if tree.root.is_some() {
+                    tree.prepare(plan, &prefix, &root_origins, s);
+                }
+                for col in tile_start..tile_end {
+                    let local = col - block_start;
+                    let xs = &xs_all[local * s..(local + 1) * s];
+                    renderer.pass1_pixel(
+                        xs,
+                        full,
+                        &prefix,
+                        &tree,
+                        &page_origins,
+                        &root_origins,
+                        local,
+                        col as f64,
+                    );
+                    if renderer.overflow {
+                        return None;
+                    }
+                }
+                tile_start = tile_end;
+            }
+            renderer.eval_shades();
+            for local in 0..pixels {
+                let sums = renderer.replay_pixel(local);
+                push_pixel_bytes(&sums, inv, &mut out);
+            }
+            work.xs_all = xs_all;
         }
-        renderer.eval_shades();
-        for local in 0..pixels {
-            let sums = renderer.replay_pixel(local);
-            push_pixel_bytes(&sums, inv, &mut out);
-        }
-    }
+        Some(out)
+    })();
     renderer.radicals = radicals;
-    Some(out)
+    work.events = std::mem::take(&mut renderer.arena.events);
+    work.alphas = std::mem::take(&mut renderer.arena.alphas);
+    work.shade_points = std::mem::take(&mut renderer.arena.shade_points);
+    work.shade_colors = std::mem::take(&mut renderer.arena.shade_colors);
+    work.ranges = std::mem::take(&mut renderer.arena.ranges);
+    WORKSPACE.with(|slot| *slot.borrow_mut() = Some(work));
+    result
 }

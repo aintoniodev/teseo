@@ -197,19 +197,21 @@ impl Shading {
         );
         match &self.kind {
             ShadingKind::FunctionBased { domain, .. } => {
-                let all_inside = points.iter().all(|p| {
-                    p.x >= domain[0] && p.x <= domain[1] && p.y >= domain[2] && p.y <= domain[3]
-                });
-                if all_inside {
-                    let mut coords = Vec::with_capacity(points.len() * 2);
-                    for p in points {
-                        coords.push(p.x);
-                        coords.push(p.y);
+                let mut coords = Vec::with_capacity(points.len() * 2);
+                let mut all_inside = true;
+                for p in points {
+                    if p.x < domain[0] || p.x > domain[1] || p.y < domain[2] || p.y > domain[3] {
+                        all_inside = false;
+                        break;
                     }
+                    coords.push(p.x);
+                    coords.push(p.y);
+                }
+                if all_inside {
                     batch.eval_flat(&coords, out);
                     return;
                 }
-                let mut coords = Vec::with_capacity(points.len() * 2);
+                coords.clear();
                 let mut indices = Vec::with_capacity(points.len());
                 for (i, p) in points.iter().enumerate() {
                     out[i] = None;

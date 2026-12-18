@@ -141,6 +141,41 @@ impl Primitive {
             }
         }
     }
+
+    /// Prueba de punto único con la misma aritmética que `clip` en `t_min == t_max == t`.
+    #[inline(always)]
+    fn clip_point(&self, ox: f64, oy: f64, dx: f64, dy: f64, t: f64) -> bool {
+        match *self {
+            Primitive::Poly(poly) => clip_polygon_point(&poly, ox, oy, dx, dy, t),
+            _ => self.clip(ox, oy, dx, dy, t, t).is_some(),
+        }
+    }
+}
+
+/// Igual que `clip_polygon` con `t_min == t_max == t`, sin mantener el intervalo.
+#[inline(always)]
+fn clip_polygon_point(poly: &Poly, ox: f64, oy: f64, dx: f64, dy: f64, t: f64) -> bool {
+    let n = poly.len as usize;
+    for i in 0..n {
+        let p = poly.points[i];
+        let q = poly.points[(i + 1) % n];
+        let ex = q.x - p.x;
+        let ey = q.y - p.y;
+        let c0 = ex * (oy - p.y) - ey * (ox - p.x);
+        let c1 = ex * dy - ey * dx;
+        if c1 > 0.0 {
+            if -c0 / c1 > t {
+                return false;
+            }
+        } else if c1 < 0.0 {
+            if -c0 / c1 < t {
+                return false;
+            }
+        } else if c0 < 0.0 {
+            return false;
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -995,10 +1030,7 @@ impl PointGrid {
             if px < rect.x0() || px > rect.x1() || py < rect.y0() || py > rect.y1() {
                 continue;
             }
-            if primitives[raw as usize]
-                .clip(origin.x, origin.y, dir.x, dir.y, t, t)
-                .is_some()
-            {
+            if primitives[raw as usize].clip_point(origin.x, origin.y, dir.x, dir.y, t) {
                 return true;
             }
         }
@@ -1077,6 +1109,17 @@ impl StrokeShape {
         }
         let grid = self.point_grid.as_ref()?;
         Some(Rect::new(grid.x0, grid.y0, grid.x1, grid.y1))
+    }
+
+    /// Indica si la caja conservadora queda dentro de la rejilla del trazo sólido.
+    pub(crate) fn grid_inside(&self, bb: &[f64; 4]) -> bool {
+        let Geometry::Solid { .. } = &self.geometry else {
+            return false;
+        };
+        let Some(grid) = &self.point_grid else {
+            return false;
+        };
+        bb[0] >= grid.x0 && bb[1] <= grid.x1 && bb[2] >= grid.y0 && bb[3] <= grid.y1
     }
 
     /// Indica si la muestra única de `run` cae dentro del trazo.
@@ -1196,12 +1239,14 @@ impl StrokeShape {
     }
 
     /// Como `point_covered_many` para los primeros `points.len()` carriles contiguos.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn point_covered_all(
         &self,
         points: &[crate::geom::Point],
         origins: &[crate::geom::Point],
         dir: crate::geom::Point,
         xs: &[f64],
+        inside: bool,
         scratch: &mut Scratch,
         out: &mut Vec<Range<usize>>,
     ) -> [u64; 2] {
@@ -1209,6 +1254,41 @@ impl StrokeShape {
         if let Geometry::Solid { primitives, .. } = &self.geometry
             && let Some(grid) = &self.point_grid
         {
+            if inside {
+                let nx = grid.nx;
+                let ny = grid.ny;
+                let n = points.len();
+                for lane in 0..n {
+                    let p = points[lane];
+                    let ix = (((p.x - grid.x0) * grid.inv_dx) as usize).min(nx - 1);
+                    let iy = (((p.y - grid.y0) * grid.inv_dy) as usize).min(ny - 1);
+                    let cell = iy * nx + ix;
+                    if grid.occupied[cell >> 6] & (1u64 << (cell & 63)) == 0 {
+                        continue;
+                    }
+                    let start = grid.offsets[cell] as usize;
+                    let end = grid.offsets[cell + 1] as usize;
+                    let origin = origins[lane];
+                    let t = xs[lane];
+                    let mut hit = false;
+                    for &raw in &grid.entries[start..end] {
+                        let rect = grid.boxes[raw as usize];
+                        if p.x < rect.x0() || p.x > rect.x1() || p.y < rect.y0() || p.y > rect.y1()
+                        {
+                            continue;
+                        }
+                        if primitives[raw as usize].clip_point(origin.x, origin.y, dir.x, dir.y, t)
+                        {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if hit {
+                        result[lane >> 6] |= 1u64 << (lane & 63);
+                    }
+                }
+                return result;
+            }
             let nx = grid.nx;
             let inv_dx = grid.inv_dx;
             let inv_dy = grid.inv_dy;
@@ -1259,9 +1339,7 @@ impl StrokeShape {
                         if px < rect.x0() || px > rect.x1() || py < rect.y0() || py > rect.y1() {
                             continue;
                         }
-                        if primitives[raw as usize]
-                            .clip(origin.x, origin.y, dir.x, dir.y, t, t)
-                            .is_some()
+                        if primitives[raw as usize].clip_point(origin.x, origin.y, dir.x, dir.y, t)
                         {
                             hit = true;
                             break;

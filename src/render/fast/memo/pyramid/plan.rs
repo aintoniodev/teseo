@@ -58,6 +58,7 @@ pub(crate) struct BottomOp {
 pub(crate) struct GlyphShape {
     pub(super) inv: Matrix,
     pub(super) bbox: Option<Rect>,
+    pub(super) page_bbox: Option<Rect>,
     pub(super) fast: Arc<FastFill>,
 }
 
@@ -519,13 +520,19 @@ fn compile_root_ops(
                     let bbox = path.bbox();
                     let segments: Vec<Segment> = path.segments().collect();
                     let fast = Arc::new(FastFill::build(&segments));
-                    if let Some(page_bbox) = bbox.map(|b| b.transform_bbox(&matrix)) {
+                    let page_bbox = bbox.map(|b| b.transform_bbox(&matrix));
+                    if let Some(page_bbox) = page_bbox {
                         union = Some(match union {
                             Some(existing) => existing.union(&page_bbox),
                             None => page_bbox,
                         });
                     }
-                    shapes.push(GlyphShape { inv, bbox, fast });
+                    shapes.push(GlyphShape {
+                        inv,
+                        bbox,
+                        page_bbox,
+                        fast,
+                    });
                 }
                 out.push(RootOp {
                     state: st,

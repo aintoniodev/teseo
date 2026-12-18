@@ -276,21 +276,45 @@ fn eval_chunk(
     // Entradas: NaN da error y se recalcula; el resto se recorta al dominio.
     for i in 0..inputs {
         let (lo, hi) = compiled.domain[i];
-        for k in 0..m {
-            let raw = flat[k * inputs + i];
-            let blk = k / BLOCK;
-            let lane = k % BLOCK;
-            if raw.is_nan() {
-                fallback[blk][lane] = true;
-                values[i].set_f64(blk, lane, lo);
-            } else {
-                let mut v = raw;
-                if v < lo {
-                    v = lo;
-                } else if v > hi {
-                    v = hi;
+        if let ChunkBuf::F64(blocks) = &mut values[i] {
+            for b in 0..nb {
+                let base = b * BLOCK;
+                let take = m.saturating_sub(base).min(BLOCK);
+                let dst = &mut blocks[b];
+                let fb = &mut fallback[b];
+                for lane in 0..take {
+                    let raw = flat[(base + lane) * inputs + i];
+                    if raw.is_nan() {
+                        fb[lane] = true;
+                        dst[lane] = lo;
+                    } else {
+                        let mut v = raw;
+                        if v < lo {
+                            v = lo;
+                        } else if v > hi {
+                            v = hi;
+                        }
+                        dst[lane] = v;
+                    }
                 }
-                values[i].set_f64(blk, lane, v);
+            }
+        } else {
+            for k in 0..m {
+                let raw = flat[k * inputs + i];
+                let blk = k / BLOCK;
+                let lane = k % BLOCK;
+                if raw.is_nan() {
+                    fallback[blk][lane] = true;
+                    values[i].set_f64(blk, lane, lo);
+                } else {
+                    let mut v = raw;
+                    if v < lo {
+                        v = lo;
+                    } else if v > hi {
+                        v = hi;
+                    }
+                    values[i].set_f64(blk, lane, v);
+                }
             }
         }
     }
@@ -504,46 +528,59 @@ fn eval_chunk(
     }
 
     // Resultados de los carriles limpios.
-    for (k, slot_out) in out.iter_mut().enumerate() {
-        let blk = k / BLOCK;
-        let lane = k % BLOCK;
-        if fallback[blk][lane] {
-            *slot_out = None;
-            continue;
-        }
-        let mut ok = true;
-        let mut arr = [0.0f32; 3];
-        for j in 0..outputs {
-            let var = compiled.output_vars[j] as usize;
-            let raw = values[var].value_f64(blk, lane);
-            if !raw.is_finite() {
-                ok = false;
-                break;
+    let mut any_fallback = false;
+    for (b, fb) in fallback.iter_mut().enumerate() {
+        let base = b * BLOCK;
+        let take = m.saturating_sub(base).min(BLOCK);
+        let out_block = &mut out[base..base + take];
+        for (lane, slot_out) in out_block.iter_mut().enumerate() {
+            if fb[lane] {
+                any_fallback = true;
+                *slot_out = None;
+                continue;
             }
-            let (lo, hi) = compiled.range[j];
-            let v = if raw < lo {
-                lo
-            } else if raw > hi {
-                hi
+            let mut ok = true;
+            let mut arr = [0.0f32; 3];
+            for j in 0..outputs {
+                let var = compiled.output_vars[j] as usize;
+                let raw = values[var].value_f64(b, lane);
+                if !raw.is_finite() {
+                    ok = false;
+                    break;
+                }
+                let (lo, hi) = compiled.range[j];
+                let v = if raw < lo {
+                    lo
+                } else if raw > hi {
+                    hi
+                } else {
+                    raw
+                };
+                if j < 3 {
+                    arr[j] = v as f32;
+                }
+            }
+            if ok {
+                *slot_out = Some(arr);
             } else {
-                raw
-            };
-            if j < 3 {
-                arr[j] = v as f32;
+                fb[lane] = true;
+                any_fallback = true;
+                *slot_out = None;
             }
-        }
-        if ok {
-            *slot_out = Some(arr);
-        } else {
-            fallback[blk][lane] = true;
-            *slot_out = None;
         }
     }
     // Puntos dudosos: se recalcula todo con `eval`.
-    for (k, slot_out) in out.iter_mut().enumerate() {
-        if fallback[k / BLOCK][k % BLOCK] {
-            let inp = &flat[k * inputs..(k + 1) * inputs];
-            *slot_out = scalar_point(function, inp, scratch);
+    if any_fallback {
+        for (b, fb) in fallback.iter().enumerate() {
+            let base = b * BLOCK;
+            let take = m.saturating_sub(base).min(BLOCK);
+            for (lane, &is_fb) in fb.iter().enumerate().take(take) {
+                if is_fb {
+                    let k = base + lane;
+                    let inp = &flat[k * inputs..(k + 1) * inputs];
+                    out[k] = scalar_point(function, inp, scratch);
+                }
+            }
         }
     }
 }
