@@ -1082,3 +1082,39 @@ pub(crate) fn fused3<const RISKY: bool>(
         _ => type_mismatch(),
     }
 }
+
+/// Seno o coseno con reducción vectorial de dos carriles; el resultado difiere
+/// como mucho unas unidades del último bit respecto de libm.
+pub(crate) fn trig_fast(
+    is_sin: bool,
+    a: Src<'_>,
+    o: Dst<'_>,
+    bad: Option<&mut ArrBool>,
+    guard: Option<&ArrBool>,
+) {
+    let (Src::F64(a), Dst::F64(o)) = (a, o) else {
+        type_mismatch();
+    };
+    if is_sin {
+        crate::sys::sin_block(a, o);
+    } else {
+        crate::sys::cos_block(a, o);
+    }
+    let mut dummy = [false; BLOCK];
+    let bad: &mut ArrBool = match bad {
+        Some(b) => b,
+        None => &mut dummy,
+    };
+    match guard {
+        Some(g) => {
+            for i in 0..BLOCK {
+                bad[i] |= (!o[i].is_finite()) & g[i];
+            }
+        }
+        None => {
+            for i in 0..BLOCK {
+                bad[i] |= !o[i].is_finite();
+            }
+        }
+    }
+}

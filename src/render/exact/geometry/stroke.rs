@@ -839,7 +839,6 @@ struct PointGrid {
     inv_dy: f64,
     nx: usize,
     ny: usize,
-    pad: f64,
     boxes: Vec<Rect>,
     occupied: Vec<u64>,
     offsets: Vec<u32>,
@@ -855,7 +854,7 @@ impl PointGrid {
         let mut y0 = f64::INFINITY;
         let mut x1 = f64::NEG_INFINITY;
         let mut y1 = f64::NEG_INFINITY;
-        let boxes: Vec<Rect> = primitives
+        let mut boxes: Vec<Rect> = primitives
             .iter()
             .map(|prim| {
                 let rect = prim.bbox();
@@ -944,6 +943,14 @@ impl PointGrid {
                 occupied[cell >> 6] |= 1u64 << (cell & 63);
             }
         }
+        for rect in &mut boxes {
+            *rect = Rect::new(
+                rect.x0() - pad,
+                rect.y0() - pad,
+                rect.x1() + pad,
+                rect.y1() + pad,
+            );
+        }
         Some(Self {
             x0,
             x1,
@@ -953,7 +960,6 @@ impl PointGrid {
             inv_dy,
             nx,
             ny,
-            pad,
             boxes,
             occupied,
             offsets,
@@ -986,11 +992,7 @@ impl PointGrid {
         let end = self.offsets[cell + 1] as usize;
         for &raw in &self.entries[start..end] {
             let rect = self.boxes[raw as usize];
-            if px < rect.x0() - self.pad
-                || px > rect.x1() + self.pad
-                || py < rect.y0() - self.pad
-                || py > rect.y1() + self.pad
-            {
+            if px < rect.x0() || px > rect.x1() || py < rect.y0() || py > rect.y1() {
                 continue;
             }
             if primitives[raw as usize]
@@ -1105,6 +1107,186 @@ impl StrokeShape {
                 !out.is_empty()
             }
         }
+    }
+
+    /// Como `point_covered` para un solo punto de cada carril activo de `mask`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn point_covered_many(
+        &self,
+        points: &[crate::geom::Point],
+        origins: &[crate::geom::Point],
+        dir: crate::geom::Point,
+        xs: &[f64],
+        mask: [u64; 2],
+        scratch: &mut Scratch,
+        out: &mut Vec<Range<usize>>,
+    ) -> [u64; 2] {
+        let mut result = [0u64; 2];
+        let mut bits = [(mask[0], 0usize), (mask[1], 64usize)];
+        for (word, base_lane) in &mut bits {
+            let mut m = *word;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let lane = *base_lane + bit;
+                let origin = origins[lane];
+                let t = xs[lane];
+                let px = points[lane].x;
+                let py = points[lane].y;
+                let mut hit = false;
+                match &self.geometry {
+                    Geometry::Solid { primitives, .. } => {
+                        if let Some(grid) = &self.point_grid {
+                            if grid.contains_point(px, py) {
+                                let ix = (((px - grid.x0) * grid.inv_dx) as usize).min(grid.nx - 1);
+                                let iy = (((py - grid.y0) * grid.inv_dy) as usize).min(grid.ny - 1);
+                                let cell = iy * grid.nx + ix;
+                                if grid.occupied[cell >> 6] & (1u64 << (cell & 63)) != 0 {
+                                    let start = grid.offsets[cell] as usize;
+                                    let end = grid.offsets[cell + 1] as usize;
+                                    for &raw in &grid.entries[start..end] {
+                                        let rect = grid.boxes[raw as usize];
+                                        if px < rect.x0()
+                                            || px > rect.x1()
+                                            || py < rect.y0()
+                                            || py > rect.y1()
+                                        {
+                                            continue;
+                                        }
+                                        if primitives[raw as usize]
+                                            .clip(origin.x, origin.y, dir.x, dir.y, t, t)
+                                            .is_some()
+                                        {
+                                            hit = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let local = [t];
+                            let run = Run {
+                                origin,
+                                dir,
+                                t: &local,
+                            };
+                            if self.point_covered(&run, scratch, out) {
+                                hit = true;
+                            }
+                        }
+                    }
+                    Geometry::Dashed { .. } => {
+                        let local = [t];
+                        let run = Run {
+                            origin,
+                            dir,
+                            t: &local,
+                        };
+                        if self.point_covered(&run, scratch, out) {
+                            hit = true;
+                        }
+                    }
+                }
+                if hit {
+                    result[lane >> 6] |= 1u64 << (lane & 63);
+                }
+            }
+        }
+        result
+    }
+
+    /// Como `point_covered_many` para los primeros `points.len()` carriles contiguos.
+    pub(crate) fn point_covered_all(
+        &self,
+        points: &[crate::geom::Point],
+        origins: &[crate::geom::Point],
+        dir: crate::geom::Point,
+        xs: &[f64],
+        scratch: &mut Scratch,
+        out: &mut Vec<Range<usize>>,
+    ) -> [u64; 2] {
+        let mut result = [0u64; 2];
+        if let Geometry::Solid { primitives, .. } = &self.geometry
+            && let Some(grid) = &self.point_grid
+        {
+            let nx = grid.nx;
+            let inv_dx = grid.inv_dx;
+            let inv_dy = grid.inv_dy;
+            let gx0 = grid.x0;
+            let gy0 = grid.y0;
+            let gx1 = grid.x1;
+            let gy1 = grid.y1;
+            let occupied = &grid.occupied;
+            let offsets = &grid.offsets;
+            let entries = &grid.entries;
+            let boxes = &grid.boxes;
+            let n = points.len();
+            let mut i = 0usize;
+            while i < n {
+                let p0 = points[i];
+                let p1 = points[(i + 1).min(n - 1)];
+                let cells = crate::sys::grid_cells2(
+                    [(p0.x, p0.y), (p1.x, p1.y)],
+                    gx0,
+                    gx1,
+                    gy0,
+                    gy1,
+                    inv_dx,
+                    inv_dy,
+                    nx,
+                    grid.ny,
+                    false,
+                );
+                let count = if i + 1 < n { 2 } else { 1 };
+                for (k, &cellu) in cells.iter().enumerate().take(count) {
+                    if cellu == u64::MAX {
+                        continue;
+                    }
+                    let lane = i + k;
+                    let px = points[lane].x;
+                    let py = points[lane].y;
+                    let cell = cellu as usize;
+                    if occupied[cell >> 6] & (1u64 << (cell & 63)) == 0 {
+                        continue;
+                    }
+                    let start = offsets[cell] as usize;
+                    let end = offsets[cell + 1] as usize;
+                    let origin = origins[lane];
+                    let t = xs[lane];
+                    let mut hit = false;
+                    for &raw in &entries[start..end] {
+                        let rect = boxes[raw as usize];
+                        if px < rect.x0() || px > rect.x1() || py < rect.y0() || py > rect.y1() {
+                            continue;
+                        }
+                        if primitives[raw as usize]
+                            .clip(origin.x, origin.y, dir.x, dir.y, t, t)
+                            .is_some()
+                        {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if hit {
+                        result[lane >> 6] |= 1u64 << (lane & 63);
+                    }
+                }
+                i += 2;
+            }
+            return result;
+        }
+        for lane in 0..points.len() {
+            let local = [xs[lane]];
+            let run = Run {
+                origin: origins[lane],
+                dir,
+                t: &local,
+            };
+            if self.point_covered(&run, scratch, out) {
+                result[lane >> 6] |= 1u64 << (lane & 63);
+            }
+        }
+        result
     }
 
     /// Escribe en `out` (vaciándolo antes) los tramos de índices de muestra que están dentro:

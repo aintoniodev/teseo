@@ -17,10 +17,23 @@ struct Edge {
 }
 
 #[derive(Clone, Copy)]
+struct FastEdge {
+    ax: f64,
+    ay: f64,
+    dx: f64,
+    dy: f64,
+    o1: f64,
+    acx: f64,
+    acy: f64,
+    bcx: f64,
+    bcy: f64,
+    adxdy: f64,
+}
+
+#[derive(Clone, Copy)]
 struct Cell {
-    start: u32,
-    len: u32,
     base: i32,
+    len: u32,
 }
 
 fn path_bbox(segments: &[Segment]) -> Option<Rect> {
@@ -144,6 +157,32 @@ fn cell_of(pos: f64, origin: f64, inv_step: f64, cells: usize) -> usize {
     }
 }
 
+struct LanesTwo([u64; 2]);
+
+impl Iterator for LanesTwo {
+    type Item = usize;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        if self.0[0] != 0 {
+            let bit = self.0[0].trailing_zeros() as usize;
+            self.0[0] &= self.0[0] - 1;
+            return Some(bit);
+        }
+        if self.0[1] != 0 {
+            let bit = self.0[1].trailing_zeros() as usize;
+            self.0[1] &= self.0[1] - 1;
+            return Some(64 + bit);
+        }
+        None
+    }
+}
+
+#[inline(always)]
+fn lanes_two(mask: [u64; 2]) -> LanesTwo {
+    LanesTwo(mask)
+}
+
 /// Relleno puntual con rejilla uniforme: vueltas en el centro de cada celda y
 /// aristas locales para corregir el cambio de vueltas hasta el punto.
 pub(super) struct FastFill {
@@ -159,7 +198,10 @@ pub(super) struct FastFill {
     inv_dx: f64,
     inv_dy: f64,
     cells: Vec<Cell>,
+    compact: Option<Vec<u32>>,
+    starts: Vec<u32>,
     cell_entries: Vec<Edge>,
+    fast_edges: Vec<FastEdge>,
     degenerate: bool,
 }
 
@@ -250,7 +292,10 @@ impl FastFill {
             inv_dx: 0.0,
             inv_dy: 0.0,
             cells: Vec::new(),
+            compact: None,
+            starts: Vec::new(),
             cell_entries: Vec::new(),
+            fast_edges: Vec::new(),
             degenerate: true,
         };
         if edges.is_empty() {
@@ -327,11 +372,52 @@ impl FastFill {
             .iter()
             .enumerate()
             .map(|(cell, &len)| Cell {
-                start: cell_offsets[cell],
-                len,
                 base: cell_base[cell],
+                len,
             })
             .collect();
+        let starts = cell_offsets[..nx * ny].to_vec();
+        let mut fast_edges = Vec::with_capacity(cell_entries.len());
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let cell = iy * nx + ix;
+                let start = starts[cell] as usize;
+                let end = start + cells[cell].len as usize;
+                if start == end {
+                    continue;
+                }
+                let center = Point::new(
+                    x_min + (ix as f64 + 0.5) * dx,
+                    y_min + (iy as f64 + 0.5) * dy,
+                );
+                for &edge in &cell_entries[start..end] {
+                    let edx = edge.b.x - edge.a.x;
+                    let edy = edge.b.y - edge.a.y;
+                    let o1 = edx * (center.y - edge.a.y) - edy * (center.x - edge.a.x);
+                    fast_edges.push(FastEdge {
+                        ax: edge.a.x,
+                        ay: edge.a.y,
+                        dx: edx,
+                        dy: edy,
+                        o1,
+                        acx: edge.a.x - center.x,
+                        acy: edge.a.y - center.y,
+                        bcx: edge.b.x - center.x,
+                        bcy: edge.b.y - center.y,
+                        adxdy: edx.abs() + edy.abs(),
+                    });
+                }
+            }
+        }
+        let fits = cells.iter().all(|c| {
+            (i16::MIN as i32..=i16::MAX as i32).contains(&c.base) && c.len <= u16::MAX as u32
+        });
+        let compact = fits.then(|| {
+            cells
+                .iter()
+                .map(|c| ((c.base as i16 as u16 as u32) << 16) | (c.len & 0xffff))
+                .collect()
+        });
         Self {
             edges,
             x_min,
@@ -345,7 +431,10 @@ impl FastFill {
             inv_dx,
             inv_dy,
             cells,
+            compact,
+            starts,
             cell_entries,
+            fast_edges,
             degenerate: false,
         }
     }
@@ -403,6 +492,205 @@ impl FastFill {
         offsets
     }
 
+    /// Consulta puntual de los primeros `n` puntos (carriles contiguos).
+    pub(super) fn contains_all(&self, points: &[crate::geom::Point], rule: FillRule) -> [u64; 2] {
+        let mut out = [0u64; 2];
+        if self.edges.is_empty() {
+            return out;
+        }
+        if self.degenerate {
+            for (lane, &p) in points.iter().enumerate() {
+                if self.direct_contains(p, rule) {
+                    out[lane >> 6] |= 1u64 << (lane & 63);
+                }
+            }
+            return out;
+        }
+        let mut slow_mask = [0u64; 2];
+        let n = points.len();
+        let mut i = 0usize;
+        while i < n {
+            let p0 = points[i];
+            let p1 = points[(i + 1).min(n - 1)];
+            let cells = crate::sys::grid_cells2(
+                [(p0.x, p0.y), (p1.x, p1.y)],
+                self.x_min,
+                self.x_max,
+                self.y_min,
+                self.y_max,
+                self.inv_dx,
+                self.inv_dy,
+                self.nx,
+                self.ny,
+                true,
+            );
+            let count = if i + 1 < n { 2 } else { 1 };
+            for (k, &cellu) in cells.iter().enumerate().take(count) {
+                if cellu == u64::MAX {
+                    continue;
+                }
+                let lane = i + k;
+                let cell = cellu as usize;
+                let (base, len) = if let Some(compact) = &self.compact {
+                    let m = compact[cell];
+                    ((m >> 16) as u16 as i16 as i32, m & 0xffff)
+                } else {
+                    let info = self.cells[cell];
+                    (info.base, info.len)
+                };
+                if len == 0 {
+                    let inside = match rule {
+                        FillRule::NonZero => base != 0,
+                        FillRule::EvenOdd => base & 1 != 0,
+                    };
+                    if inside {
+                        out[lane >> 6] |= 1u64 << (lane & 63);
+                    }
+                } else {
+                    slow_mask[lane >> 6] |= 1u64 << (lane & 63);
+                }
+            }
+            i += 2;
+        }
+        if slow_mask == [0, 0] {
+            return out;
+        }
+        for lane in lanes_two(slow_mask) {
+            let p = points[lane];
+            let ix = (((p.x - self.x_min) * self.inv_dx) as usize).min(self.nx - 1);
+            let iy = (((p.y - self.y_min) * self.inv_dy) as usize).min(self.ny - 1);
+            let cell = iy * self.nx + ix;
+            let info = self.cells[cell];
+            let mut winding = info.base;
+            let start = self.starts[cell] as usize;
+            let end = start + info.len as usize;
+            let center = crate::geom::Point::new(
+                self.x_min + (ix as f64 + 0.5) * self.dx,
+                self.y_min + (iy as f64 + 0.5) * self.dy,
+            );
+            let vx = p.x - center.x;
+            let vy = p.y - center.y;
+            let mut fallback = false;
+            for edge in &self.fast_edges[start..end] {
+                let o2 = edge.dx * (p.y - edge.ay) - edge.dy * (p.x - edge.ax);
+                let scale = edge.adxdy * ((p.x - edge.ax).abs() + (p.y - edge.ay).abs() + 1.0);
+                if edge.o1 == 0.0 || o2.abs() <= 1e-12 * scale {
+                    fallback = true;
+                    break;
+                }
+                if (edge.o1 > 0.0) == (o2 > 0.0) {
+                    continue;
+                }
+                let q1 = vx * edge.acy - vy * edge.acx;
+                let q2 = vx * edge.bcy - vy * edge.bcx;
+                if (q1 > 0.0) == (q2 > 0.0) || q1 == 0.0 || q2 == 0.0 {
+                    continue;
+                }
+                let cross = vx * edge.dy - vy * edge.dx;
+                winding -= if cross > 0.0 { 1 } else { -1 };
+            }
+            let inside = if fallback {
+                self.direct_contains(p, rule)
+            } else {
+                match rule {
+                    FillRule::NonZero => winding != 0,
+                    FillRule::EvenOdd => winding & 1 != 0,
+                }
+            };
+            if inside {
+                out[lane >> 6] |= 1u64 << (lane & 63);
+            }
+        }
+        out
+    }
+
+    /// Consulta puntual de todos los carriles activos de `mask` con la misma aritmética.
+    pub(super) fn contains_mask(
+        &self,
+        points: &[crate::geom::Point],
+        mask: [u64; 2],
+        rule: FillRule,
+    ) -> [u64; 2] {
+        let mut out = [0u64; 2];
+        if self.edges.is_empty() {
+            return out;
+        }
+        let mut lanes = [(mask[0], 0usize), (mask[1], 64usize)];
+        for (bits, base_lane) in &mut lanes {
+            let mut m = *bits;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let lane = *base_lane + bit;
+                let p = points[lane];
+                if self.degenerate {
+                    if self.direct_contains(p, rule) {
+                        out[lane >> 6] |= 1u64 << (lane & 63);
+                    }
+                    continue;
+                }
+                if p.y <= self.y_min || p.y > self.y_max || p.x < self.x_min || p.x > self.x_max {
+                    continue;
+                }
+                let ix = (((p.x - self.x_min) * self.inv_dx) as usize).min(self.nx - 1);
+                let iy = (((p.y - self.y_min) * self.inv_dy) as usize).min(self.ny - 1);
+                let cell = iy * self.nx + ix;
+                let (base, len) = if let Some(compact) = &self.compact {
+                    let m = compact[cell];
+                    ((m >> 16) as u16 as i16 as i32, m & 0xffff)
+                } else {
+                    let info = self.cells[cell];
+                    (info.base, info.len)
+                };
+                let mut winding = base;
+                if len > 0 {
+                    let start = self.starts[cell] as usize;
+                    let end = start + len as usize;
+                    let center = crate::geom::Point::new(
+                        self.x_min + (ix as f64 + 0.5) * self.dx,
+                        self.y_min + (iy as f64 + 0.5) * self.dy,
+                    );
+                    let vx = p.x - center.x;
+                    let vy = p.y - center.y;
+                    let mut fallback = false;
+                    for edge in &self.fast_edges[start..end] {
+                        let o2 = edge.dx * (p.y - edge.ay) - edge.dy * (p.x - edge.ax);
+                        let scale =
+                            edge.adxdy * ((p.x - edge.ax).abs() + (p.y - edge.ay).abs() + 1.0);
+                        if edge.o1 == 0.0 || o2.abs() <= 1e-12 * scale {
+                            fallback = true;
+                            break;
+                        }
+                        if (edge.o1 > 0.0) == (o2 > 0.0) {
+                            continue;
+                        }
+                        let q1 = vx * edge.acy - vy * edge.acx;
+                        let q2 = vx * edge.bcy - vy * edge.bcx;
+                        if (q1 > 0.0) == (q2 > 0.0) || q1 == 0.0 || q2 == 0.0 {
+                            continue;
+                        }
+                        let cross = vx * edge.dy - vy * edge.dx;
+                        winding -= if cross > 0.0 { 1 } else { -1 };
+                    }
+                    if fallback {
+                        if self.direct_contains(p, rule) {
+                            out[lane >> 6] |= 1u64 << (lane & 63);
+                        }
+                        continue;
+                    }
+                }
+                let inside = match rule {
+                    FillRule::NonZero => winding != 0,
+                    FillRule::EvenOdd => winding & 1 != 0,
+                };
+                if inside {
+                    out[lane >> 6] |= 1u64 << (lane & 63);
+                }
+            }
+        }
+        out
+    }
+
     pub(super) fn bounds(&self) -> Option<Rect> {
         if self.edges.is_empty() || self.degenerate {
             None
@@ -422,7 +710,7 @@ impl FastFill {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn contains(&self, p: Point, rule: FillRule) -> bool {
         if self.edges.is_empty() {
             return false;
@@ -436,16 +724,22 @@ impl FastFill {
         let ix = (((p.x - self.x_min) * self.inv_dx) as usize).min(self.nx - 1);
         let iy = (((p.y - self.y_min) * self.inv_dy) as usize).min(self.ny - 1);
         let cell = iy * self.nx + ix;
-        let cell_info = self.cells[cell];
-        let mut winding = cell_info.base;
-        if cell_info.len == 0 {
+        let (base, len) = if let Some(compact) = &self.compact {
+            let m = compact[cell];
+            ((m >> 16) as u16 as i16 as i32, m & 0xffff)
+        } else {
+            let info = self.cells[cell];
+            (info.base, info.len)
+        };
+        let mut winding = base;
+        if len == 0 {
             return match rule {
                 FillRule::NonZero => winding != 0,
                 FillRule::EvenOdd => winding & 1 != 0,
             };
         }
-        let start = cell_info.start as usize;
-        let end = start + cell_info.len as usize;
+        let start = self.starts[cell] as usize;
+        let end = start + len as usize;
         let center = Point::new(
             self.x_min + (ix as f64 + 0.5) * self.dx,
             self.y_min + (iy as f64 + 0.5) * self.dy,

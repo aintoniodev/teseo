@@ -8,6 +8,7 @@ mod deferred;
 mod leaf;
 mod plan;
 mod render;
+mod tiled;
 
 pub(crate) use plan::{Plan, compile};
 pub use render::Timings;
