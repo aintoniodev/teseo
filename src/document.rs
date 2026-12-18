@@ -1,12 +1,13 @@
 //! Documento PDF: tabla de referencias cruzadas, flujos de objetos y caché.
 
 use crate::error::Error;
-use crate::pool::parallel_map;
+use crate::pool::{parallel_chunks, parallel_map};
 use crate::source::Source;
 use crate::syntax::{Dict, Lexer, Obj, ObjRef, Stream, Token};
 use crate::sys::Advice;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_OBJSTM_CACHE: usize = 256 * 1024 * 1024;
@@ -75,6 +76,50 @@ enum XrefStorage {
     Sparse(Vec<(u32, XrefEntry)>),
 }
 
+/// Object streams citados por una tabla densa. Con millones de entradas la
+/// lectura (16 bytes por entrada) se reparte entre hilos sobre un mapa de bits
+/// compartido; cada palabra se escribe solo la primera vez que aparece su
+/// flujo, así que los hilos casi no compiten.
+fn dense_compressed_streams(entries: &[XrefEntry], max_num: u32) -> Vec<u32> {
+    let words = (max_num as usize / 64 + 1).max(1);
+    let bits: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
+    let extra = Mutex::new(Vec::new());
+    parallel_chunks(entries.len(), XREF_CHUNK, |_, range| {
+        let mut local_extra = Vec::new();
+        for entry in &entries[range] {
+            if entry.tag() != 2 {
+                continue;
+            }
+            let stream = entry.stream();
+            if stream > max_num {
+                local_extra.push(stream);
+                continue;
+            }
+            let word = &bits[stream as usize / 64];
+            let bit = 1u64 << (stream % 64);
+            if word.load(Ordering::Relaxed) & bit == 0 {
+                word.fetch_or(bit, Ordering::Relaxed);
+            }
+        }
+        if !local_extra.is_empty() {
+            extra.lock().unwrap().append(&mut local_extra);
+        }
+    });
+    let mut out = Vec::new();
+    for (word_index, word) in bits.into_iter().enumerate() {
+        let mut word = word.into_inner();
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            out.push((word_index * 64 + bit) as u32);
+            word &= word - 1;
+        }
+    }
+    out.extend(extra.into_inner().unwrap());
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Tabla xref compacta: densa por número de objeto o dispersa ordenada.
 struct XrefTable {
     storage: XrefStorage,
@@ -107,35 +152,7 @@ impl XrefTable {
     /// Números de object stream distintos citados por entradas comprimidas.
     fn compressed_streams(&self) -> Vec<u32> {
         match &self.storage {
-            XrefStorage::Dense(entries) => {
-                let words = (self.max_num as usize / 64 + 1).max(1);
-                let mut bits = vec![0u64; words];
-                let mut extra = Vec::new();
-                for entry in entries {
-                    if entry.tag() != 2 {
-                        continue;
-                    }
-                    let stream = entry.stream();
-                    if stream <= self.max_num {
-                        bits[stream as usize / 64] |= 1u64 << (stream % 64);
-                    } else {
-                        extra.push(stream);
-                    }
-                }
-                let mut out = Vec::new();
-                for (word_index, &word) in bits.iter().enumerate() {
-                    let mut word = word;
-                    while word != 0 {
-                        let bit = word.trailing_zeros() as usize;
-                        out.push((word_index * 64 + bit) as u32);
-                        word &= word - 1;
-                    }
-                }
-                out.extend(extra);
-                out.sort_unstable();
-                out.dedup();
-                out
-            }
+            XrefStorage::Dense(entries) => dense_compressed_streams(entries, self.max_num),
             XrefStorage::Sparse(entries) => {
                 let mut out: Vec<u32> = entries
                     .iter()

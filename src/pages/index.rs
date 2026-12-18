@@ -13,7 +13,7 @@ use crate::pages::{
 };
 use crate::pool;
 use crate::syntax::{Dict, Lexer, Obj, ObjRef};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const TAG_LEAF: u32 = 1;
@@ -948,6 +948,10 @@ fn scan_record(data: &[u8], scratch: &mut Scratch) -> ScanOutcome {
 }
 
 const ZERO_REF: ObjRef = ObjRef { num: 0, r#gen: 0 };
+/// Bit que marca una casilla de página ya escrita en `SharedChain::pages`.
+const PAGE_PRESENT: u64 = 1 << 63;
+/// Profundidades por trozo al validar la cadena en paralelo.
+const VALIDATE_CHUNK: usize = 1 << 16;
 
 /// Nodo de la cadena extraído en un trabajador; los atributos van aparte
 /// porque casi ningún nodo los define.
@@ -960,19 +964,151 @@ struct NodeOut {
     kids_len: u8,
 }
 
+/// Atributos heredables por profundidad, que casi ningún nodo define.
 #[derive(Default)]
-struct StreamExtract {
-    nodes: Vec<NodeOut>,
+struct ChainAttrs {
     media: Vec<(u32, Rect)>,
     rotates: Vec<(u32, Rotate)>,
     resources: Vec<(u32, Obj)>,
-    ok: bool,
+}
+
+impl ChainAttrs {
+    fn append(&mut self, other: &mut Self) {
+        self.media.append(&mut other.media);
+        self.rotates.append(&mut other.rotates);
+        self.resources.append(&mut other.resources);
+    }
+}
+
+/// Lo que cada trabajador reutiliza de un object stream al siguiente: el
+/// búfer descomprimido (sin ponerlo a cero), el índice de pares y los
+/// atributos encontrados.
+#[derive(Default)]
+struct ChainScratch {
+    data: Vec<u8>,
+    pairs: Vec<(u32, u32)>,
+    attrs: ChainAttrs,
+}
+
+/// Cadena que los trabajadores rellenan a la vez, una casilla por profundidad
+/// (`total - /Count`). Así no hace falta juntar en serie un millón de nodos al
+/// final. Las casillas se escriben con almacenamientos sueltos, que no esperan
+/// a traer la línea de caché como haría un `compare_exchange`: un nodo
+/// repetido no se detecta al escribir, sino al validar, porque entonces se
+/// habrán colocado más nodos que profundidades.
+struct SharedChain {
+    total: u32,
+    max_num: u32,
+    /// Por profundidad: número del nodo (32 bits bajos) y del siguiente
+    /// (altos), y la página (`num`, `gen << 32` y `PAGE_PRESENT`).
+    slots: Vec<[AtomicU64; 2]>,
+    /// Marca de los números de objeto que son nodos de la cadena.
+    node_marks: Vec<AtomicU8>,
+    placed: AtomicU64,
+}
+
+fn unpack_page(packed: u64) -> ObjRef {
+    ObjRef {
+        num: packed as u32,
+        r#gen: (packed >> 32) as u16,
+    }
+}
+
+impl SharedChain {
+    fn new(total: u32, max_num: u32) -> Self {
+        Self {
+            total,
+            max_num,
+            slots: (0..total)
+                .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+                .collect(),
+            node_marks: (0..=max_num).map(|_| AtomicU8::new(0)).collect(),
+            placed: AtomicU64::new(0),
+        }
+    }
+
+    /// Coloca un nodo en su profundidad. Rechaza lo que la validación
+    /// rechazaría de todos modos: el siguiente nodo vive en un object stream,
+    /// así que su referencia tiene generación 0 y número no nulo.
+    fn place(&self, node: NodeOut) -> bool {
+        if node.count == 0 || node.count > self.total || node.num == 0 || node.num > self.max_num {
+            return false;
+        }
+        let expected = if node.count == 1 { 1 } else { 2 };
+        if u32::from(node.kids_len) != expected || node.kid0.num == 0 {
+            return false;
+        }
+        let next = if node.kids_len == 2 {
+            if node.kid1.r#gen != 0 || node.kid1.num == 0 {
+                return false;
+            }
+            node.kid1.num
+        } else {
+            0
+        };
+        let slot = &self.slots[(self.total - node.count) as usize];
+        let link = u64::from(node.num) | (u64::from(next) << 32);
+        let page = u64::from(node.kid0.num) | (u64::from(node.kid0.r#gen) << 32) | PAGE_PRESENT;
+        slot[0].store(link, Ordering::Relaxed);
+        slot[1].store(page, Ordering::Relaxed);
+        self.node_marks[node.num as usize].store(1, Ordering::Relaxed);
+        true
+    }
+
+    fn is_node(&self, num: u32) -> bool {
+        self.node_marks
+            .get(num as usize)
+            .is_some_and(|mark| mark.load(Ordering::Relaxed) != 0)
+    }
+
+    /// Cada profundidad tiene nodo y página, la página no es un nodo y el
+    /// nodo apunta al de la profundidad siguiente (o a ninguno al final).
+    fn valid_at(&self, depth: usize) -> bool {
+        let link = self.slots[depth][0].load(Ordering::Relaxed);
+        let page = unpack_page(self.slots[depth][1].load(Ordering::Relaxed));
+        if link as u32 == 0 || page.num == 0 || self.is_node(page.num) {
+            return false;
+        }
+        let next = (link >> 32) as u32;
+        match self.slots.get(depth + 1) {
+            Some(following) => next == following[0].load(Ordering::Relaxed) as u32,
+            None => next == 0,
+        }
+    }
+
+    /// Con tantos nodos colocados como profundidades y todas ocupadas, cada
+    /// profundidad tiene exactamente un nodo.
+    fn validate(&self, root: ObjRef) -> bool {
+        let first = self
+            .slots
+            .first()
+            .map(|slot| slot[0].load(Ordering::Relaxed) as u32);
+        if root.r#gen != 0
+            || first != Some(root.num)
+            || self.placed.load(Ordering::Relaxed) != u64::from(self.total)
+        {
+            return false;
+        }
+        let ok = AtomicBool::new(true);
+        pool::parallel_chunks(self.slots.len(), VALIDATE_CHUNK, |_, range| {
+            if ok.load(Ordering::Relaxed) && !range.into_iter().all(|depth| self.valid_at(depth)) {
+                ok.store(false, Ordering::Relaxed);
+            }
+        });
+        ok.into_inner()
+    }
+
+    fn page(&self, depth: usize) -> Option<ObjRef> {
+        self.slots
+            .get(depth)
+            .map(|slot| unpack_page(slot[1].load(Ordering::Relaxed)))
+    }
 }
 
 /// Índice de una cadena degenerada: la página `p` está en la profundidad
 /// `p - 1` y el `/Count` de cada nodo la sitúa sin recorrer en serie.
 pub(super) struct ChainIndex {
-    pages: Vec<ObjRef>,
+    chain: SharedChain,
     media: Vec<(u32, Rect)>,
     rotates: Vec<(u32, Rotate)>,
     resources: Vec<(u32, Obj)>,
@@ -983,57 +1119,28 @@ impl ChainIndex {
     /// `[hoja, nodo]` con un `/Count` por profundidad y todas las hojas
     /// apuntadas desde su nodo. Ante cualquier duda devuelve `None`.
     pub(super) fn build(doc: &Document, root: ObjRef, count: u32) -> Option<Self> {
+        // Cada profundidad necesita un objeto nodo distinto de la xref: un
+        // `/Count` mayor no puede ser una cadena y no merece reservar casillas.
+        if count == 0 || count as usize > doc.object_count() {
+            return None;
+        }
         let streams = doc.compressed_streams();
-        if streams.is_empty() || count == 0 {
+        if streams.is_empty() {
             return None;
         }
-        let max_num = doc.max_object_number() as usize;
-        let incremental = doc.is_incremental();
-        let collected = Mutex::new(Vec::<StreamExtract>::new());
-        let failed = AtomicBool::new(false);
-        pool::parallel_chunks(streams.len(), 4, |_, range| {
-            if failed.load(Ordering::Relaxed) {
-                return;
-            }
-            let mut chunk_out = StreamExtract {
-                ok: true,
-                ..StreamExtract::default()
-            };
-            for &stream_num in &streams[range] {
-                let part = extract_chain_stream(doc, stream_num, count, incremental);
-                if !part.ok {
-                    failed.store(true, Ordering::Relaxed);
-                    return;
-                }
-                if failed.load(Ordering::Relaxed) {
-                    return;
-                }
-                chunk_out.nodes.extend(part.nodes);
-                chunk_out.media.extend(part.media);
-                chunk_out.rotates.extend(part.rotates);
-                chunk_out.resources.extend(part.resources);
-            }
-            collected.lock().unwrap().push(chunk_out);
-        });
-        if failed.load(Ordering::Relaxed) {
+        let chain = SharedChain::new(count, doc.max_object_number());
+        let mut attrs = extract_all(doc, &streams, &chain)?;
+        if !chain.validate(root) {
             return None;
         }
-        let mut outs = collected.into_inner().unwrap();
-        let mut merged = merge_chain(nodes_capacity(count), max_num, &mut outs)?;
-        if root.r#gen != 0 || merged.nodes.first() != Some(&root) {
-            return None;
-        }
-        if !validate_chain(&merged.pages, &merged.nodes, &merged.next, &merged.is_node) {
-            return None;
-        }
-        merged.media.sort_by_key(|(depth, _)| *depth);
-        merged.rotates.sort_by_key(|(depth, _)| *depth);
-        merged.resources.sort_by_key(|(depth, _)| *depth);
+        attrs.media.sort_by_key(|(depth, _)| *depth);
+        attrs.rotates.sort_by_key(|(depth, _)| *depth);
+        attrs.resources.sort_by_key(|(depth, _)| *depth);
         Some(Self {
-            pages: merged.pages,
-            media: merged.media,
-            rotates: merged.rotates,
-            resources: merged.resources,
+            chain,
+            media: attrs.media,
+            rotates: attrs.rotates,
+            resources: attrs.resources,
         })
     }
 
@@ -1042,9 +1149,9 @@ impl ChainIndex {
         let depth = number
             .checked_sub(1)
             .ok_or_else(|| Error::Invalid(format!("página {number} fuera de rango")))?;
-        let page_ref = *self
-            .pages
-            .get(depth as usize)
+        let page_ref = self
+            .chain
+            .page(depth as usize)
             .ok_or_else(|| Error::Invalid(format!("página {number} fuera de rango")))?;
         let mut inherited_media = latest(&self.media, depth).map(|(_, rect)| *rect);
         let mut inherited_rotate = latest(&self.rotates, depth).map(|(_, rotate)| *rotate);
@@ -1095,60 +1202,6 @@ impl ChainIndex {
     }
 }
 
-struct ChainArrays {
-    pages: Vec<ObjRef>,
-    nodes: Vec<ObjRef>,
-    next: Vec<ObjRef>,
-    is_node: Vec<bool>,
-    media: Vec<(u32, Rect)>,
-    rotates: Vec<(u32, Rotate)>,
-    resources: Vec<(u32, Obj)>,
-}
-
-fn nodes_capacity(count: u32) -> usize {
-    count as usize
-}
-
-fn merge_chain(total: usize, max_num: usize, outs: &mut [StreamExtract]) -> Option<ChainArrays> {
-    let mut pages = vec![ZERO_REF; total];
-    let mut nodes = vec![ZERO_REF; total];
-    let mut next = vec![ZERO_REF; total];
-    let mut is_node = vec![false; max_num + 1];
-    let mut media = Vec::new();
-    let mut rotates = Vec::new();
-    let mut resources = Vec::new();
-    for out in outs.iter_mut() {
-        if !out.ok {
-            return None;
-        }
-        media.append(&mut out.media);
-        rotates.append(&mut out.rotates);
-        resources.append(&mut out.resources);
-        for node in out.nodes.drain(..) {
-            if !place_node(
-                node,
-                total as u32,
-                max_num,
-                &mut pages,
-                &mut nodes,
-                &mut next,
-                &mut is_node,
-            ) {
-                return None;
-            }
-        }
-    }
-    Some(ChainArrays {
-        pages,
-        nodes,
-        next,
-        is_node,
-        media,
-        rotates,
-        resources,
-    })
-}
-
 fn latest<T>(defs: &[(u32, T)], depth: u32) -> Option<&(u32, T)> {
     let end = defs.partition_point(|(d, _)| *d <= depth);
     defs[..end].last()
@@ -1177,61 +1230,6 @@ fn apply_page_attrs(
         *resources = Some(parse_resources(doc, v)?);
     }
     Ok(())
-}
-
-fn place_node(
-    node: NodeOut,
-    total: u32,
-    max_num: usize,
-    pages: &mut [ObjRef],
-    nodes: &mut [ObjRef],
-    next: &mut [ObjRef],
-    is_node: &mut [bool],
-) -> bool {
-    if node.count == 0 || node.count > total || node.num as usize > max_num {
-        return false;
-    }
-    let expected = if node.count == 1 { 1 } else { 2 };
-    if node.kids_len as u32 != expected {
-        return false;
-    }
-    let depth = (total - node.count) as usize;
-    if nodes[depth].num != 0 {
-        return false;
-    }
-    is_node[node.num as usize] = true;
-    nodes[depth] = ObjRef {
-        num: node.num,
-        r#gen: 0,
-    };
-    pages[depth] = node.kid0;
-    next[depth] = if node.kids_len == 2 {
-        node.kid1
-    } else {
-        ZERO_REF
-    };
-    true
-}
-
-fn validate_chain(pages: &[ObjRef], nodes: &[ObjRef], next: &[ObjRef], is_node: &[bool]) -> bool {
-    let total = pages.len();
-    for depth in 0..total {
-        if nodes[depth].num == 0 || pages[depth].num == 0 {
-            return false;
-        }
-        let page_num = pages[depth].num as usize;
-        if page_num < is_node.len() && is_node[page_num] {
-            return false;
-        }
-        if depth + 1 < total {
-            if next[depth] != nodes[depth + 1] {
-                return false;
-            }
-        } else if next[depth].num != 0 {
-            return false;
-        }
-    }
-    true
 }
 
 const KIND_KIDS: u8 = 0;
@@ -1271,13 +1269,14 @@ impl Default for NodeAcc {
 struct ScanState<'a> {
     doc: &'a Document,
     stream_num: u32,
-    total: u32,
+    chain: &'a SharedChain,
     incremental: bool,
     pairs: &'a [(u32, u32)],
     first: usize,
     pair_idx: usize,
     last_parsed: Option<usize>,
-    out: StreamExtract,
+    attrs: &'a mut ChainAttrs,
+    placed: u64,
 }
 
 impl ScanState<'_> {
@@ -1302,7 +1301,8 @@ impl ScanState<'_> {
         if start > end || end > data.len() || slash < start || slash >= end {
             return false;
         }
-        let acc = parse_node_object(&data[start..end]);
+        let object = &data[start..end];
+        let acc = parse_node_fast(object).unwrap_or_else(|| parse_node_object(object));
         let ok = self.finish_node(acc, self.pairs[self.pair_idx].0);
         self.last_parsed = Some(self.pair_idx);
         ok
@@ -1324,59 +1324,364 @@ impl ScanState<'_> {
         let Some(count) = acc.count else {
             return false;
         };
-        if count == 0 || count > self.total {
+        let total = self.chain.total;
+        if count == 0 || count > total {
             return false;
         }
-        let depth = self.total - count;
-        self.out.nodes.push(NodeOut {
+        let depth = total - count;
+        let placed = self.chain.place(NodeOut {
             num,
             count,
             kid0: acc.kids[0],
             kid1: acc.kids[1],
             kids_len: acc.kids_len,
         });
+        if !placed {
+            return false;
+        }
+        self.placed += 1;
         if let Some(rect) = acc.media {
-            self.out.media.push((depth, rect));
+            self.attrs.media.push((depth, rect));
         }
         if let Some(rotate) = acc.rotate {
-            self.out.rotates.push((depth, rotate));
+            self.attrs.rotates.push((depth, rotate));
         }
         if let Some(resources) = acc.resources.take() {
-            self.out.resources.push((depth, resources));
+            self.attrs.resources.push((depth, resources));
         }
         true
     }
 }
 
+/// Recorre todos los object streams en paralelo, de uno en uno para que el
+/// último trabajador no se quede con un trozo grande al final.
+fn extract_all(doc: &Document, streams: &[u32], chain: &SharedChain) -> Option<ChainAttrs> {
+    let incremental = doc.is_incremental();
+    let scratches: Vec<Mutex<ChainScratch>> = (0..pool::thread_count().max(1))
+        .map(|_| Mutex::default())
+        .collect();
+    let failed = AtomicBool::new(false);
+    pool::parallel_chunks(streams.len(), 1, |worker, range| {
+        if failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut scratch = scratches[worker % scratches.len()].lock().unwrap();
+        for &stream_num in &streams[range] {
+            if !extract_chain_stream(doc, stream_num, chain, incremental, &mut scratch) {
+                failed.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    });
+    if failed.into_inner() {
+        return None;
+    }
+    let mut attrs = ChainAttrs::default();
+    for scratch in scratches {
+        attrs.append(&mut scratch.into_inner().unwrap().attrs);
+    }
+    Some(attrs)
+}
+
 fn extract_chain_stream(
     doc: &Document,
     stream_num: u32,
-    total: u32,
+    chain: &SharedChain,
     incremental: bool,
-) -> StreamExtract {
-    let mut out = StreamExtract::default();
-    let Some((data, first, pairs)) = load_chain_stream(doc, stream_num) else {
-        return out;
+    scratch: &mut ChainScratch,
+) -> bool {
+    let ChainScratch { data, pairs, attrs } = scratch;
+    let Some((len, first)) = load_chain_stream(doc, stream_num, data, pairs) else {
+        return false;
     };
-    out.ok = true;
-    if data.len() > u32::MAX as usize {
-        return failed_extract();
+    if len > u32::MAX as usize {
+        return false;
     }
+    let data = &data[..len];
     let mut state = ScanState {
         doc,
         stream_num,
-        total,
+        chain,
         incremental,
-        pairs: &pairs,
+        pairs,
         first,
         pair_idx: 0,
         last_parsed: None,
-        out,
+        attrs,
+        placed: 0,
     };
-    if !scan_nodes(&data, first.min(data.len()), data.len(), &mut state) {
-        return failed_extract();
+    if !scan_nodes(data, first.min(len), len, &mut state) {
+        return false;
     }
-    state.out
+    chain.placed.fetch_add(state.placed, Ordering::Relaxed);
+    true
+}
+
+const CLASS_WHITE: u8 = 1;
+const CLASS_DELIMITER: u8 = 2;
+
+/// Clase de cada byte para el camino rápido: una consulta en vez de una
+/// cadena de comparaciones por byte. Coincide con `is_white` e `is_delimiter`.
+const BYTE_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
+        if matches!(b, 0x00 | 0x09 | 0x0a | 0x0c | 0x0d | 0x20) {
+            table[i] = CLASS_WHITE;
+        }
+        if matches!(
+            b,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        ) {
+            table[i] = CLASS_DELIMITER;
+        }
+        i += 1;
+    }
+    table
+};
+
+/// Lector de bytes del camino rápido de nodos: solo acepta valores con la
+/// forma habitual y devuelve `None` en cuanto algo no encaja.
+struct FastNode<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl FastNode<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.data.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) -> usize {
+        let start = self.pos;
+        while self
+            .peek()
+            .is_some_and(|b| BYTE_CLASS[usize::from(b)] == CLASS_WHITE)
+        {
+            self.pos += 1;
+        }
+        self.pos - start
+    }
+
+    fn at_boundary(&self) -> bool {
+        is_boundary_at(self.data, self.pos)
+    }
+
+    /// Entero sin signo seguido de blanco o delimitador, como `read_digits`.
+    fn digits(&mut self, max: u64) -> Option<u64> {
+        let start = self.pos;
+        let value = match self.data.get(start..start + 8).and_then(swar_digits) {
+            Some((value, len)) => {
+                self.pos += len;
+                value
+            }
+            None => {
+                let mut value = 0u64;
+                while let Some(b) = self.peek().filter(u8::is_ascii_digit) {
+                    value = value * 10 + u64::from(b - b'0');
+                    if value > max {
+                        return None;
+                    }
+                    self.pos += 1;
+                }
+                value
+            }
+        };
+        (self.pos > start && value <= max && self.at_boundary()).then_some(value)
+    }
+
+    /// `num gen R` separados por blancos, como `parse_reference_fast` sin
+    /// comentarios.
+    fn reference(&mut self) -> Option<ObjRef> {
+        let num = self.digits(u64::from(u32::MAX))?;
+        if self.skip_ws() == 0 {
+            return None;
+        }
+        let generation = self.digits(u64::from(u16::MAX))?;
+        if self.skip_ws() == 0 || self.peek()? != b'R' {
+            return None;
+        }
+        self.pos += 1;
+        if !self.at_boundary() {
+            return None;
+        }
+        Some(ObjRef {
+            num: num as u32,
+            r#gen: generation as u16,
+        })
+    }
+
+    /// `[` con una o dos referencias y `]`, como `parse_kids_fixed`.
+    fn kids(&mut self, acc: &mut NodeAcc) -> Option<()> {
+        self.skip_ws();
+        if self.peek()? != b'[' {
+            return None;
+        }
+        self.pos += 1;
+        loop {
+            self.skip_ws();
+            if self.peek()? == b']' {
+                break;
+            }
+            let reference = self.reference()?;
+            let slot = acc.kids.get_mut(usize::from(acc.kids_len))?;
+            *slot = reference;
+            acc.kids_len += 1;
+        }
+        acc.has_kids = acc.kids_len > 0;
+        acc.has_kids.then_some(())
+    }
+
+    fn count(&mut self, acc: &mut NodeAcc) -> Option<()> {
+        self.skip_ws();
+        acc.count = Some(self.digits(u64::from(u32::MAX))? as u32);
+        Some(())
+    }
+}
+
+/// Fin de un nombre o número: blanco, delimitador o fin de los datos.
+fn is_boundary_at(data: &[u8], pos: usize) -> bool {
+    data.get(pos)
+        .is_none_or(|&b| BYTE_CLASS[usize::from(b)] != 0)
+}
+
+/// Ocho bytes desde `pos`, con ceros más allá del final.
+fn load_word(data: &[u8], pos: usize) -> u64 {
+    if let Some(bytes) = data.get(pos..pos.wrapping_add(8))
+        && let Ok(bytes) = <[u8; 8]>::try_from(bytes)
+    {
+        return u64::from_le_bytes(bytes);
+    }
+    let mut bytes = [0u8; 8];
+    let tail = data.get(pos..).unwrap_or(&[]);
+    let n = tail.len().min(8);
+    bytes[..n].copy_from_slice(&tail[..n]);
+    u64::from_le_bytes(bytes)
+}
+
+/// Lee de una vez los dígitos iniciales de 8 bytes. Devuelve el valor y
+/// cuántos dígitos hay (de 0 a 7), o `None` si los 8 son dígitos y el número
+/// puede seguir. El primer byte no dígito es el más bajo con el bit alto en
+/// `b - '0'` o en `b + 0x46`: los acarreos solo suben hacia bytes posteriores.
+fn swar_digits(bytes: &[u8]) -> Option<(u64, usize)> {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let word = u64::from_le_bytes(bytes.try_into().ok()?);
+    let values = word.wrapping_sub(0x3030_3030_3030_3030);
+    let non_digit = (values | word.wrapping_add(0x4646_4646_4646_4646)) & HIGH;
+    if non_digit == 0 {
+        return None;
+    }
+    let len = (non_digit.trailing_zeros() / 8) as usize;
+    if len == 0 {
+        return Some((0, 0));
+    }
+    // Los dígitos pasan a los bytes altos; los bajos quedan como ceros a la
+    // izquierda. Después se suman por parejas, cuartetos y octetos.
+    let mut v = values << (8 * (8 - len));
+    v = (v.wrapping_mul(10) + (v >> 8)) & 0x00ff_00ff_00ff_00ff;
+    v = (v.wrapping_mul(100) + (v >> 16)) & 0x0000_ffff_0000_ffff;
+    v = (v.wrapping_mul(10_000) + (v >> 32)) & 0x0000_0000_ffff_ffff;
+    Some((v, len))
+}
+
+/// Bits altos en los bytes de `word` que pueden ser `/`. Puede marcar de más
+/// algún byte tras un `/` verdadero, nunca de menos: hay que comprobarlos.
+fn slash_candidates(word: u64) -> u64 {
+    const SLASHES: u64 = 0x2f2f_2f2f_2f2f_2f2f;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let x = word ^ SLASHES;
+    x.wrapping_sub(ONES) & !x & HIGHS
+}
+
+const fn name_word(name: &[u8]) -> u64 {
+    let mut word = 0u64;
+    let mut i = 0;
+    while i < name.len() {
+        word |= (name[i] as u64) << (8 * i);
+        i += 1;
+    }
+    word
+}
+
+/// Qué hace el camino rápido con el nombre que empieza tras un `/`.
+enum FastName {
+    Kids,
+    Count,
+    /// Nombre que `parse_node_object` también ignora.
+    Other,
+    /// Atributo heredable: lo analiza el analizador general.
+    Inherited,
+}
+
+/// Compara el nombre con las claves que mira `parse_node_object` sin
+/// recorrerlo byte a byte: ocho bytes de golpe y el byte que debe cerrarlo.
+fn classify_name(data: &[u8], start: usize) -> FastName {
+    const LOW4: u64 = 0xffff_ffff;
+    const LOW5: u64 = 0xff_ffff_ffff;
+    const LOW6: u64 = 0xffff_ffff_ffff;
+    let word = load_word(data, start);
+    let ends_at = |len: usize| is_boundary_at(data, start + len);
+    if word & LOW4 == name_word(b"Kids") && ends_at(4) {
+        FastName::Kids
+    } else if word & LOW5 == name_word(b"Count") && ends_at(5) {
+        FastName::Count
+    } else if (word == name_word(b"MediaBox") && ends_at(8))
+        || (word & LOW6 == name_word(b"Rotate") && ends_at(6))
+        || (word == name_word(b"Resource") && data.get(start + 8) == Some(&b's') && ends_at(9))
+    {
+        FastName::Inherited
+    } else {
+        FastName::Other
+    }
+}
+
+/// Mismo resultado que `parse_node_object`, que mira cada `/` del objeto como
+/// comienzo de nombre e interpreta el valor de las claves que conoce, pero
+/// sin recorrer el objeto byte a byte: los `/` se buscan de ocho en ocho y
+/// solo se leen los valores de `/Kids` y `/Count`. Devuelve `None` (y el
+/// llamador usa el analizador general) ante atributos heredables, claves
+/// repetidas o valores con otra forma.
+fn parse_node_fast(slice: &[u8]) -> Option<NodeAcc> {
+    let mut acc = NodeAcc::default();
+    let mut seen_kids = false;
+    let mut seen_count = false;
+    let mut base = 0usize;
+    while base < slice.len() {
+        let mut mask = slash_candidates(load_word(slice, base));
+        while mask != 0 {
+            let at = base + (mask.trailing_zeros() / 8) as usize;
+            mask &= mask - 1;
+            if slice.get(at) != Some(&b'/') {
+                continue;
+            }
+            let name_start = at + 1;
+            match classify_name(slice, name_start) {
+                FastName::Other => {}
+                FastName::Inherited => return None,
+                FastName::Kids if !seen_kids => {
+                    seen_kids = true;
+                    let mut reader = FastNode {
+                        data: slice,
+                        pos: name_start + 4,
+                    };
+                    reader.kids(&mut acc)?;
+                }
+                FastName::Count if !seen_count => {
+                    seen_count = true;
+                    let mut reader = FastNode {
+                        data: slice,
+                        pos: name_start + 5,
+                    };
+                    reader.count(&mut acc)?;
+                }
+                FastName::Kids | FastName::Count => return None,
+            }
+        }
+        base += 8;
+    }
+    Some(acc)
 }
 
 fn parse_node_object(slice: &[u8]) -> NodeAcc {
@@ -1502,28 +1807,33 @@ fn parse_u32_token(reader: &mut Reader<'_>) -> Option<u32> {
     }
 }
 
-fn failed_extract() -> StreamExtract {
-    StreamExtract {
-        ok: false,
-        ..StreamExtract::default()
-    }
-}
-
-type ChainStream = (Vec<u8>, usize, Vec<(u32, u32)>);
-
-fn load_chain_stream(doc: &Document, stream_num: u32) -> Option<ChainStream> {
-    if let Some(fast) = load_chain_stream_fast(doc, stream_num) {
+/// Deja en `data[..len]` el contenido del object stream y en `pairs` su
+/// índice; devuelve `(len, first)`.
+fn load_chain_stream(
+    doc: &Document,
+    stream_num: u32,
+    data: &mut Vec<u8>,
+    pairs: &mut Vec<(u32, u32)>,
+) -> Option<(usize, usize)> {
+    if let Some(fast) = load_chain_stream_fast(doc, stream_num, data, pairs) {
         return Some(fast);
     }
     let stream = doc.object_stream_for_index(stream_num).ok()?;
-    let mut pairs = Vec::with_capacity(stream.pairs.len());
+    pairs.clear();
     for &(num, offset) in &stream.pairs {
         pairs.push((num, u32::try_from(offset).ok()?));
     }
-    Some((stream.data.to_vec(), stream.first, pairs))
+    data.clear();
+    data.extend_from_slice(&stream.data);
+    Some((stream.data.len(), stream.first))
 }
 
-fn load_chain_stream_fast(doc: &Document, stream_num: u32) -> Option<ChainStream> {
+fn load_chain_stream_fast(
+    doc: &Document,
+    stream_num: u32,
+    data: &mut Vec<u8>,
+    pairs: &mut Vec<(u32, u32)>,
+) -> Option<(usize, usize)> {
     let stream = doc.direct_stream(stream_num).ok()?;
     let dict = &stream.dict;
     let count = match dict.get(b"N") {
@@ -1535,15 +1845,15 @@ fn load_chain_stream_fast(doc: &Document, stream_num: u32) -> Option<ChainStream
         _ => return None,
     };
     let raw = doc.raw_stream(&stream).ok()?;
-    let data = inflate_object_stream(dict, raw)?;
-    if first > data.len() {
+    let len = inflate_object_stream(dict, raw, data)?;
+    if first > len {
         return None;
     }
-    let pairs = parse_pairs_fast(&data[..first], count, first, data.len())?;
-    Some((data, first, pairs))
+    parse_pairs_fast(&data[..first], count, first, len, pairs)?;
+    Some((len, first))
 }
 
-fn inflate_object_stream(dict: &Dict, raw: &[u8]) -> Option<Vec<u8>> {
+fn inflate_object_stream(dict: &Dict, raw: &[u8], out: &mut Vec<u8>) -> Option<usize> {
     let flate = match dict.get(b"Filter") {
         None | Some(Obj::Null) => false,
         Some(Obj::Name(name)) if name.as_ref() == b"FlateDecode" => true,
@@ -1559,9 +1869,11 @@ fn inflate_object_stream(dict: &Dict, raw: &[u8]) -> Option<Vec<u8>> {
         _ => return None,
     }
     if !flate {
-        return Some(raw.to_vec());
+        out.clear();
+        out.extend_from_slice(raw);
+        return Some(raw.len());
     }
-    crate::flate::inflate(raw, None).ok()
+    crate::flate::inflate_reusing(raw, out).ok()
 }
 
 fn skip_ws_comment(data: &[u8], pos: &mut usize) {
@@ -1582,6 +1894,10 @@ fn skip_ws_comment(data: &[u8], pos: &mut usize) {
 fn read_u32_fast(data: &[u8], pos: &mut usize) -> Option<u32> {
     skip_ws_comment(data, pos);
     let start = *pos;
+    if let Some((value, len)) = data.get(start..start + 8).and_then(swar_digits) {
+        *pos += len;
+        return (len > 0).then_some(value as u32);
+    }
     let mut value = 0u64;
     while *pos < data.len() && data[*pos].is_ascii_digit() {
         value = value * 10 + u64::from(data[*pos] - b'0');
@@ -1601,12 +1917,13 @@ fn parse_pairs_fast(
     count: usize,
     first: usize,
     total_len: usize,
-) -> Option<Vec<(u32, u32)>> {
+    pairs: &mut Vec<(u32, u32)>,
+) -> Option<()> {
+    pairs.clear();
     if count > data.len() / 2 + 1 {
         return None;
     }
     let mut pos = 0usize;
-    let mut pairs = Vec::with_capacity(count);
     let mut previous = 0u32;
     for _ in 0..count {
         let num = read_u32_fast(data, &mut pos)?;
@@ -1623,18 +1940,15 @@ fn parse_pairs_fast(
         pairs.push((num, offset));
     }
     skip_ws_comment(data, &mut pos);
-    if pos != data.len() {
-        return None;
-    }
-    Some(pairs)
+    (pos == data.len()).then_some(())
 }
 
-fn kids_byte_mask(word: u64) -> u64 {
-    const K_BYTES: u64 = 0x4b4b_4b4b_4b4b_4b4b;
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGHS: u64 = 0x8080_8080_8080_8080;
-    let x = word ^ K_BYTES;
-    x.wrapping_sub(ONES) & !x & HIGHS
+/// Bytes por bloque al buscar `K`: el compilador vectoriza la comparación del
+/// bloque entero, y solo los bloques con alguna `K` se miran byte a byte.
+const KIDS_BLOCK: usize = 32;
+
+fn block_has_k(block: &[u8; KIDS_BLOCK]) -> bool {
+    block.iter().fold(false, |found, &b| found | (b == b'K'))
 }
 
 fn is_kids_start(data: &[u8], end: usize, at: usize) -> bool {
@@ -1652,27 +1966,16 @@ fn is_kids_start(data: &[u8], end: usize, at: usize) -> bool {
 }
 
 fn next_kids(data: &[u8], mut pos: usize, end: usize) -> Option<usize> {
-    while pos + 8 <= end {
-        let word = u64::from_le_bytes([
-            data[pos],
-            data[pos + 1],
-            data[pos + 2],
-            data[pos + 3],
-            data[pos + 4],
-            data[pos + 5],
-            data[pos + 6],
-            data[pos + 7],
-        ]);
-        let mut mask = kids_byte_mask(word);
-        while mask != 0 {
-            let lane = (mask.trailing_zeros() / 8) as usize;
-            let at = pos + lane;
-            if is_kids_start(data, end, at) {
-                return Some(at - 1);
+    while pos + KIDS_BLOCK <= end {
+        let block: &[u8; KIDS_BLOCK] = data[pos..pos + KIDS_BLOCK].try_into().ok()?;
+        if block_has_k(block) {
+            for (lane, &b) in block.iter().enumerate() {
+                if b == b'K' && is_kids_start(data, end, pos + lane) {
+                    return Some(pos + lane - 1);
+                }
             }
-            mask &= mask - 1;
         }
-        pos += 8;
+        pos += KIDS_BLOCK;
     }
     while pos + 4 <= end {
         if data[pos] == b'K' && is_kids_start(data, end, pos) {
@@ -1783,5 +2086,223 @@ impl Reader<'_> {
             };
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn same_acc(fast: &NodeAcc, general: &NodeAcc) -> bool {
+        !general.bad
+            && fast.has_kids == general.has_kids
+            && fast.kids_len == general.kids_len
+            && fast.kids[..usize::from(fast.kids_len.min(2))]
+                == general.kids[..usize::from(general.kids_len.min(2))]
+            && fast.count == general.count
+            && general.media.is_none()
+            && general.rotate.is_none()
+            && general.resources.is_none()
+    }
+
+    #[test]
+    fn fast_node_parser_accepts_usual_shapes() {
+        let usual: [&[u8]; 5] = [
+            b"<< /Parent 535303 0 R /Type /Pages /Kids [2718123 0 R 561898 0 R] /Count 995166 >>",
+            b"<</Count 986467/Parent 222541 0 R/Type/Pages/Kids[1666146 0 R 831548 0 R]>>",
+            b"<<\n/Count 1\n/Type /Pages\n/Kids [2655028 0 R]\n/Parent 723752 0 R\n>>",
+            b"<</Kids[1 0 R 2 0 R]/Count 4294967295>>",
+            b"<</Kids [12345678 0 R 1 65535 R] /Count 7/Foo<</Bar/Baz>>>>",
+        ];
+        for body in usual {
+            let fast = parse_node_fast(body).expect("forma habitual");
+            assert!(same_acc(&fast, &parse_node_object(body)));
+        }
+    }
+
+    #[test]
+    fn fast_node_parser_defers_unusual_shapes() {
+        let unusual: [&[u8]; 9] = [
+            b"<< /Kids % c\n[1 0 R 2 0 R] /Count 3 >>",
+            b"<< /Kids [1 0 R 2 0 R] /Count +3 >>",
+            b"<< /Kids [1 0 R 2 0 R] /Count 3.0 >>",
+            b"<< /Kids [1 0 R 2 0 R 3 0 R] /Count 3 >>",
+            b"<< /Kids [] /Count 3 >>",
+            b"<< /Kids null /Count 3 >>",
+            b"<< /Kids [1 0 R 2 0 R] /Count 4294967296 >>",
+            b"<< /Kids [1 0 R 2 0 R] /Count 3 /Kids [1 0 R] >>",
+            b"<< /Kids [1 0 R 2 0 R] /Count 3 /MediaBox [0 0 1 1] >>",
+        ];
+        for body in unusual {
+            assert!(
+                parse_node_fast(body).is_none(),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    /// Generador congruencial para mezclar piezas de nodos en las pruebas.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) as usize % n
+        }
+
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+    }
+
+    fn random_node(rng: &mut Lcg) -> String {
+        let seps = [" ", "\n", "\t", "\r\n", "", "  ", "%c\n", "\0"];
+        let numbers = [
+            "0",
+            "7",
+            "42",
+            "1234567",
+            "12345678",
+            "123456789",
+            "4294967295",
+            "4294967296",
+            "99999999999",
+            "+5",
+            "-1",
+            "3.0",
+            "007",
+        ];
+        let generations = ["0", "00", "65535", "65536", "1"];
+        let reference = |rng: &mut Lcg| {
+            format!(
+                "{}{}{}{}R",
+                rng.pick(&numbers),
+                rng.pick(&[" ", "\n", "", "  "]),
+                rng.pick(&generations),
+                rng.pick(&[" ", "\t", ""]),
+            )
+        };
+        let kids_len = rng.below(4);
+        let mut kids = String::from("[");
+        for i in 0..kids_len {
+            if i > 0 || rng.below(2) == 0 {
+                kids.push_str(rng.pick(&seps));
+            }
+            kids.push_str(&reference(rng));
+        }
+        kids.push_str(rng.pick(&["]", " ]", "\n]"]));
+        let kids_value = if rng.below(12) == 0 {
+            "null".to_string()
+        } else {
+            kids
+        };
+        let mut entries = vec![
+            format!("/Kids{}{kids_value}", rng.pick(&seps)),
+            format!("/Count{}{}", rng.pick(&[" ", "", "\n"]), rng.pick(&numbers)),
+            format!(
+                "/Type{}{}",
+                rng.pick(&seps),
+                rng.pick(&["/Pages", "/Page", "/Kids"])
+            ),
+            format!("/Parent {}", reference(rng)),
+        ];
+        let extras = [
+            "/MediaBox [0 0 1 1]",
+            "/Rotate 90",
+            "/Resources 5 0 R",
+            "/Kids [1 0 R]",
+            "/Count 9",
+            "/Foo (a /Kids b)",
+            "/Kidsx 3",
+            "/Coun 3",
+            "/MediaBoxes 1",
+            "/Resourcesx 1",
+            "/Rotat 1",
+            "/Bar << /Count 2 >>",
+        ];
+        for _ in 0..rng.below(3) {
+            entries.push(rng.pick(&extras).to_string());
+        }
+        for i in (1..entries.len()).rev() {
+            let j = rng.below(i + 1);
+            entries.swap(i, j);
+        }
+        let mut body = String::from("<<");
+        for entry in &entries {
+            body.push_str(rng.pick(&seps));
+            body.push_str(entry);
+        }
+        body.push_str(rng.pick(&[">>", " >>", "\n>>\n", ">>  "]));
+        body
+    }
+
+    #[test]
+    fn fast_node_parser_matches_general_on_random_nodes() {
+        let mut rng = Lcg(0x5eed);
+        let mut accepted = 0;
+        for _ in 0..200_000 {
+            let body = random_node(&mut rng);
+            let bytes = body.as_bytes();
+            if let Some(fast) = parse_node_fast(bytes) {
+                accepted += 1;
+                assert!(same_acc(&fast, &parse_node_object(bytes)), "{body:?}");
+            }
+            // Recortes: el objeto puede acabar en cualquier byte del flujo.
+            let cut = rng.below(bytes.len() + 1);
+            if let Some(fast) = parse_node_fast(&bytes[..cut]) {
+                assert!(
+                    same_acc(&fast, &parse_node_object(&bytes[..cut])),
+                    "{body:?} hasta {cut}"
+                );
+            }
+        }
+        assert!(
+            accepted > 1_000,
+            "el camino rápido casi nunca entra: {accepted}"
+        );
+    }
+
+    #[test]
+    fn swar_digits_matches_byte_loop() {
+        let mut rng = Lcg(7);
+        for _ in 0..100_000 {
+            let mut bytes = [0u8; 8];
+            for b in &mut bytes {
+                *b = match rng.below(4) {
+                    0 => b"0123456789 /]R\0\xff"[rng.below(16)],
+                    _ => b'0' + rng.below(10) as u8,
+                };
+            }
+            let len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            let value = bytes[..len]
+                .iter()
+                .fold(0u64, |v, &b| v * 10 + u64::from(b - b'0'));
+            let expected = (len < 8).then_some((value, len));
+            assert_eq!(swar_digits(&bytes), expected, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn kids_search_matches_byte_search() {
+        let mut rng = Lcg(11);
+        for _ in 0..2_000 {
+            let len = rng.below(200);
+            let data: Vec<u8> = (0..len)
+                .map(|_| b"/Kids K i d s/ \n["[rng.below(15)])
+                .collect();
+            let from = rng.below(len + 1);
+            let mut expected = None;
+            for at in from..len {
+                if at + 4 <= len && data[at] == b'K' && is_kids_start(&data, len, at) {
+                    expected = Some(at - 1);
+                    break;
+                }
+            }
+            assert_eq!(next_kids(&data, from, len), expected);
+        }
     }
 }
