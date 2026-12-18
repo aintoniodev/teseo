@@ -23,6 +23,7 @@ use eval::scalar_point;
 pub struct BatchFunction {
     function: Function,
     compiled: Option<Compiled>,
+    fast_trig: bool,
 }
 
 impl Function {
@@ -31,6 +32,16 @@ impl Function {
         BatchFunction {
             function: self.clone(),
             compiled: compile::compile(self, compile::Options::default()).ok(),
+            fast_trig: false,
+        }
+    }
+
+    /// Como `batch`, con seno y coseno vectoriales de precisión cercana a libm.
+    pub fn batch_fast(&self) -> BatchFunction {
+        BatchFunction {
+            function: self.clone(),
+            compiled: compile::compile(self, compile::Options::default()).ok(),
+            fast_trig: true,
         }
     }
 }
@@ -40,6 +51,7 @@ fn batch_with(function: &Function, options: compile::Options) -> BatchFunction {
     BatchFunction {
         function: function.clone(),
         compiled: compile::compile(function, options).ok(),
+        fast_trig: false,
     }
 }
 
@@ -94,7 +106,7 @@ impl BatchFunction {
 
     fn eval_flat_inner(&self, flat: &[f64], out: &mut [Option<[f32; 3]>]) {
         if let Some(compiled) = &self.compiled {
-            eval::eval_compiled(compiled, &self.function, flat, out);
+            eval::eval_compiled(compiled, &self.function, flat, out, self.fast_trig);
             return;
         }
         let stride = self.input_count();

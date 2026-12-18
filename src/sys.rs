@@ -430,9 +430,237 @@ pub fn edge_hits16(
     hits
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::excessive_precision)]
+fn reduce_pair_rad(
+    x: std::arch::aarch64::float64x2_t,
+) -> (
+    std::arch::aarch64::float64x2_t,
+    std::arch::aarch64::uint64x2_t,
+) {
+    unsafe {
+        use std::arch::aarch64::*;
+        let inv_pi2 = vdupq_n_f64(0.636_619_772_367_581_3);
+        let kf = vrndnq_f64(vmulq_f64(x, inv_pi2));
+        let ki = vcvtq_s64_f64(kf);
+        let p1 = vdupq_n_f64(1.570_796_326_734_125_6);
+        let p2 = vdupq_n_f64(6.077_100_506_303_966e-11);
+        let p3 = vdupq_n_f64(2.022_266_248_795_950_6e-21);
+        let mut r = vsubq_f64(x, vmulq_f64(kf, p1));
+        r = vsubq_f64(r, vmulq_f64(kf, p2));
+        r = vsubq_f64(r, vmulq_f64(kf, p3));
+        (r, vreinterpretq_u64_s64(ki))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::excessive_precision)]
+fn sin_pair_deg(x0: f64, x1: f64) -> [f64; 2] {
+    unsafe {
+        use std::arch::aarch64::*;
+        let input = [x0, x1];
+        let x = vmulq_f64(
+            vld1q_f64(input.as_ptr()),
+            vdupq_n_f64(0.017_453_292_519_943_295),
+        );
+        let (r, q) = reduce_pair_rad(x);
+        let z = vmulq_f64(r, r);
+        let s1 = vdupq_n_f64(-1.666_666_666_666_663_2e-1);
+        let s2 = vdupq_n_f64(8.333_333_333_322_49e-3);
+        let s3 = vdupq_n_f64(-1.984_126_982_985_795e-4);
+        let s4 = vdupq_n_f64(2.755_731_370_707_007e-6);
+        let s5 = vdupq_n_f64(-2.505_076_025_340_686_4e-8);
+        let s6 = vdupq_n_f64(1.589_690_995_211_550_2e-10);
+        let mut poly = vaddq_f64(s5, vmulq_f64(z, s6));
+        poly = vaddq_f64(s4, vmulq_f64(z, poly));
+        poly = vaddq_f64(s3, vmulq_f64(z, poly));
+        poly = vaddq_f64(s2, vmulq_f64(z, poly));
+        let sin_v = vaddq_f64(
+            r,
+            vmulq_f64(vmulq_f64(z, r), vaddq_f64(s1, vmulq_f64(z, poly))),
+        );
+        let one = vdupq_n_f64(1.0);
+        let c1 = vdupq_n_f64(4.166_666_666_666_660_6e-2);
+        let c2 = vdupq_n_f64(-1.388_888_888_887_411e-3);
+        let c3 = vdupq_n_f64(2.480_158_728_947_673e-5);
+        let c4 = vdupq_n_f64(-2.755_731_435_139_066_4e-7);
+        let c5 = vdupq_n_f64(2.087_572_321_298_174_8e-9);
+        let c6 = vdupq_n_f64(-1.135_964_755_778_819_5e-11);
+        let mut cpoly = vaddq_f64(c5, vmulq_f64(z, c6));
+        cpoly = vaddq_f64(c4, vmulq_f64(z, cpoly));
+        cpoly = vaddq_f64(c3, vmulq_f64(z, cpoly));
+        cpoly = vaddq_f64(c2, vmulq_f64(z, cpoly));
+        cpoly = vaddq_f64(c1, vmulq_f64(z, cpoly));
+        let cos_v = vsubq_f64(
+            one,
+            vsubq_f64(
+                vmulq_f64(vdupq_n_f64(0.5), z),
+                vmulq_f64(z, vmulq_f64(z, cpoly)),
+            ),
+        );
+        let one_u = vdupq_n_u64(1);
+        let zero_u = vdupq_n_u64(0);
+        let bit0 = vandq_u64(q, one_u);
+        let swap = vsubq_u64(zero_u, bit0);
+        let base = vbslq_f64(swap, cos_v, sin_v);
+        let bit1 = vandq_u64(vshrq_n_u64::<1>(q), one_u);
+        let neg = vsubq_u64(zero_u, bit1);
+        let val = vbslq_f64(neg, vnegq_f64(base), base);
+        let mut out = [0.0f64; 2];
+        vst1q_f64(out.as_mut_ptr(), val);
+        out
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::excessive_precision)]
+fn cos_pair_deg(x0: f64, x1: f64) -> [f64; 2] {
+    unsafe {
+        use std::arch::aarch64::*;
+        let input = [x0, x1];
+        let x = vmulq_f64(
+            vld1q_f64(input.as_ptr()),
+            vdupq_n_f64(0.017_453_292_519_943_295),
+        );
+        let (r, q) = reduce_pair_rad(x);
+        let z = vmulq_f64(r, r);
+        let s1 = vdupq_n_f64(-1.666_666_666_666_663_2e-1);
+        let s2 = vdupq_n_f64(8.333_333_333_322_49e-3);
+        let s3 = vdupq_n_f64(-1.984_126_982_985_795e-4);
+        let s4 = vdupq_n_f64(2.755_731_370_707_007e-6);
+        let s5 = vdupq_n_f64(-2.505_076_025_340_686_4e-8);
+        let s6 = vdupq_n_f64(1.589_690_995_211_550_2e-10);
+        let mut poly = vaddq_f64(s5, vmulq_f64(z, s6));
+        poly = vaddq_f64(s4, vmulq_f64(z, poly));
+        poly = vaddq_f64(s3, vmulq_f64(z, poly));
+        poly = vaddq_f64(s2, vmulq_f64(z, poly));
+        let sin_v = vaddq_f64(
+            r,
+            vmulq_f64(vmulq_f64(z, r), vaddq_f64(s1, vmulq_f64(z, poly))),
+        );
+        let one = vdupq_n_f64(1.0);
+        let c1 = vdupq_n_f64(4.166_666_666_666_660_6e-2);
+        let c2 = vdupq_n_f64(-1.388_888_888_887_411e-3);
+        let c3 = vdupq_n_f64(2.480_158_728_947_673e-5);
+        let c4 = vdupq_n_f64(-2.755_731_435_139_066_4e-7);
+        let c5 = vdupq_n_f64(2.087_572_321_298_174_8e-9);
+        let c6 = vdupq_n_f64(-1.135_964_755_778_819_5e-11);
+        let mut cpoly = vaddq_f64(c5, vmulq_f64(z, c6));
+        cpoly = vaddq_f64(c4, vmulq_f64(z, cpoly));
+        cpoly = vaddq_f64(c3, vmulq_f64(z, cpoly));
+        cpoly = vaddq_f64(c2, vmulq_f64(z, cpoly));
+        cpoly = vaddq_f64(c1, vmulq_f64(z, cpoly));
+        let cos_v = vsubq_f64(
+            one,
+            vsubq_f64(
+                vmulq_f64(vdupq_n_f64(0.5), z),
+                vmulq_f64(z, vmulq_f64(z, cpoly)),
+            ),
+        );
+        let one_u = vdupq_n_u64(1);
+        let zero_u = vdupq_n_u64(0);
+        let bit0 = vandq_u64(q, one_u);
+        let swap = vsubq_u64(zero_u, bit0);
+        let base = vbslq_f64(swap, sin_v, cos_v);
+        let bit1 = vandq_u64(vshrq_n_u64::<1>(q), one_u);
+        let neg_bit = veorq_u64(bit1, bit0);
+        let neg = vsubq_u64(zero_u, neg_bit);
+        let val = vbslq_f64(neg, vnegq_f64(base), base);
+        let mut out = [0.0f64; 2];
+        vst1q_f64(out.as_mut_ptr(), val);
+        out
+    }
+}
+
+/// Seno en grados de dos arrays de igual longitud; usa NEON en aarch64.
+pub fn sin_block(input: &[f64], output: &mut [f64]) {
+    assert_eq!(input.len(), output.len());
+    let n = input.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    while i + 1 < n {
+        let x0 = input[i];
+        let x1 = input[i + 1];
+        if x0.is_finite() && x1.is_finite() && x0.abs() <= 1.0e6 && x1.abs() <= 1.0e6 {
+            // SAFETY: los arrays tienen al menos dos elementos en i..
+            let r = sin_pair_deg(x0, x1);
+            output[i] = r[0];
+            output[i + 1] = r[1];
+        } else {
+            output[i] = x0.to_radians().sin();
+            output[i + 1] = x1.to_radians().sin();
+        }
+        i += 2;
+    }
+    while i < n {
+        output[i] = input[i].to_radians().sin();
+        i += 1;
+    }
+}
+
+/// Coseno en grados de dos arrays de igual longitud; usa NEON en aarch64.
+pub fn cos_block(input: &[f64], output: &mut [f64]) {
+    assert_eq!(input.len(), output.len());
+    let n = input.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    while i + 1 < n {
+        let x0 = input[i];
+        let x1 = input[i + 1];
+        if x0.is_finite() && x1.is_finite() && x0.abs() <= 1.0e6 && x1.abs() <= 1.0e6 {
+            // SAFETY: los arrays tienen al menos dos elementos en i..
+            let r = cos_pair_deg(x0, x1);
+            output[i] = r[0];
+            output[i + 1] = r[1];
+        } else {
+            output[i] = x0.to_radians().cos();
+            output[i + 1] = x1.to_radians().cos();
+        }
+        i += 2;
+    }
+    while i < n {
+        output[i] = input[i].to_radians().cos();
+        i += 1;
+    }
+}
+
+/// Celdas de rejilla de dos puntos a la vez con NEON en aarch64. Devuelve
+/// `u64::MAX` en un carril fuera de la caja. `strict_y_low` replica la
+/// condición `py > y0` (si no, `py >= y0`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn grid_cells2(
+    p: [(f64, f64); 2],
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    inv_dx: f64,
+    inv_dy: f64,
+    nx: usize,
+    ny: usize,
+    strict_y_low: bool,
+) -> [u64; 2] {
+    let mut out = [u64::MAX; 2];
+    for k in 0..2 {
+        let (px, py) = p[k];
+        let ok = px >= x0 && px <= x1 && py <= y1 && if strict_y_low { py > y0 } else { py >= y0 };
+        if !ok {
+            continue;
+        }
+        let ix = (((px - x0) * inv_dx) as usize).min(nx - 1);
+        let iy = (((py - y0) * inv_dy) as usize).min(ny - 1);
+        out[k] = (iy * nx + ix) as u64;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Advice, Mmap, ScatterVec};
+    use super::{Advice, Mmap, ScatterVec, cos_block, grid_cells2, sin_block};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -518,5 +746,65 @@ mod tests {
             v.write(i, 0);
         }
         drop(v.finish(70));
+    }
+    #[test]
+    fn sin_cos_block_match_libm_within_rounding() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        for _ in 0..200 {
+            let x: Vec<f64> = (0..64)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    ((seed >> 11) as f64 / (1u64 << 53) as f64 * 40.0 - 20.0).sin() * 300.0
+                })
+                .collect();
+            let mut s = vec![0.0; x.len()];
+            let mut c = vec![0.0; x.len()];
+            sin_block(&x, &mut s);
+            cos_block(&x, &mut c);
+            for (i, &v) in x.iter().enumerate() {
+                assert!((s[i] - v.to_radians().sin()).abs() <= 4.0 * f64::EPSILON);
+                assert!((c[i] - v.to_radians().cos()).abs() <= 4.0 * f64::EPSILON);
+            }
+        }
+    }
+    #[test]
+    fn grid_cells2_matches_scalar() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..2000 {
+            let mut vals = [0.0f64; 4];
+            for v in &mut vals {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *v = (seed >> 11) as f64 / (1u64 << 53) as f64 * 120.0 - 10.0;
+            }
+            let p = [(vals[0], vals[1]), (vals[2], vals[3])];
+            let nx = 257usize;
+            let ny = 251usize;
+            let got = grid_cells2(
+                p,
+                0.0,
+                100.0,
+                0.0,
+                100.0,
+                nx as f64 / 100.0,
+                ny as f64 / 100.0,
+                nx,
+                ny,
+                true,
+            );
+            for (k, &(px, py)) in p.iter().enumerate() {
+                let want = if (0.0..=100.0).contains(&px) && py > 0.0 && py <= 100.0 {
+                    let ix = (((px - 0.0) * (nx as f64 / 100.0)) as usize).min(nx - 1);
+                    let iy = (((py - 0.0) * (ny as f64 / 100.0)) as usize).min(ny - 1);
+                    (iy * nx + ix) as u64
+                } else {
+                    u64::MAX
+                };
+                assert_eq!(got[k], want, "p={p:?} k={k}");
+            }
+        }
     }
 }

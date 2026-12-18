@@ -211,8 +211,7 @@ pub(super) struct FlatBand {
     pub lut_scale_y: f64,
     pub table_scale: f64,
     pub usable: bool,
-    pub big: Vec<[f32; 3]>,
-    pub quad: Vec<[f32; 3]>,
+    pub big: Vec<[f32; 4]>,
     pub big_stride: usize,
     pub window_max: f64,
     pub max_color: f64,
@@ -473,16 +472,11 @@ impl Nest {
         for (_, part) in parts {
             block.extend_from_slice(&part);
         }
-        let mut expanded = vec![0u8; by * width * 3];
-        for row in 0..by {
-            let src_row = &block[row * bx * 3..(row + 1) * bx * 3];
-            let dst = &mut expanded[row * width * 3..(row + 1) * width * 3];
-            fill_periodic_row(dst, src_row);
-        }
-        let mut rgb = Vec::with_capacity(width * height * 3);
+        let mut rgb = vec![0u8; width * height * 3];
         for row in 0..height {
-            let base = (row % by) * width * 3;
-            rgb.extend_from_slice(&expanded[base..base + width * 3]);
+            let src_row = &block[(row % by) * bx * 3..(row % by + 1) * bx * 3];
+            let dst = &mut rgb[row * width * 3..(row + 1) * width * 3];
+            fill_periodic_row(dst, src_row);
         }
         Image {
             width: self.width,
