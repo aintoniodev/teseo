@@ -859,6 +859,7 @@ fn prepare_stroke_fast(
             plan.band_height,
             plan.width,
             plan.height,
+            None,
         );
         (step_index, fast)
     });
@@ -883,6 +884,7 @@ pub(super) fn build_rect_stroke(
     band_height: usize,
     width: u32,
     height: u32,
+    path_override: Option<&crate::scene::PathData>,
 ) -> Option<Arc<RectStroke>> {
     let Op::Stroke {
         path,
@@ -928,7 +930,10 @@ pub(super) fn build_rect_stroke(
     if !half_width.is_finite() {
         return None;
     }
-    let data = scene.paths.get(path)?;
+    let data = match path_override {
+        Some(data) => data.path_ref(),
+        None => scene.paths.get(path)?,
+    };
     let bands =
         rect_stroke::parse_grid(data, &m, half_width, band_count, band_height, width, height)?;
     Some(Arc::new(RectStroke {

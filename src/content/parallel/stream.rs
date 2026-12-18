@@ -19,20 +19,32 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::{Condvar, Mutex};
 
-/// Tamaño de bloque objetivo del contenido inflado.
-const TARGET_BLOCK: usize = 2 << 20;
 /// Tamaño de bloque del contenido ya inflado en paralelo.
 const SLICE_BLOCK: usize = 1 << 20;
-/// Tope de bytes de bloques esperando intérprete.
-const MAX_QUEUE_BYTES: usize = 8 << 20;
-/// Máximo de bloques por delante del que consume resultados.
-const MAX_AHEAD: usize = 12;
 /// Tope duro de un bloque si no aparece un corte seguro.
 const MAX_BLOCK: usize = 64 << 20;
 /// Tamaño del prefijo para predecir el estado inicial.
 const PREDICT_PREFIX: usize = 64 << 10;
 /// Tope de contenido comprimido para inflarlo entero en paralelo.
 const INFLATED_PARALLEL_LIMIT: usize = 16 << 20;
+
+/// Tamaños de la tubería de bloques.
+#[derive(Clone, Copy)]
+pub(super) struct PipelineLimits {
+    /// Tamaño de bloque objetivo del contenido inflado.
+    pub(super) target_block: usize,
+    /// Tope de bytes de bloques esperando intérprete.
+    pub(super) max_queue_bytes: usize,
+    /// Máximo de bloques por delante del que consume resultados.
+    pub(super) max_ahead: usize,
+}
+
+/// Límites para construir la escena entera: bloques grandes y mucha cola.
+const SCENE_LIMITS: PipelineLimits = PipelineLimits {
+    target_block: 2 << 20,
+    max_queue_bytes: 8 << 20,
+    max_ahead: 12,
+};
 
 #[derive(Default)]
 struct QueueState {
@@ -46,22 +58,25 @@ struct QueueState {
     results: HashMap<usize, SpecTry>,
 }
 
-struct Pipeline {
+pub(super) struct Pipeline {
     state: Mutex<QueueState>,
     cond: Condvar,
+    limits: PipelineLimits,
 }
 
 impl Pipeline {
-    fn new() -> Self {
+    pub(super) fn new(limits: PipelineLimits) -> Self {
         Self {
             state: Mutex::new(QueueState::default()),
             cond: Condvar::new(),
+            limits,
         }
     }
 
     fn push_block(&self, block: Vec<u8>) {
         let mut st = self.state.lock().unwrap();
-        while !st.aborted && st.queued_bytes >= MAX_QUEUE_BYTES && !st.queue.is_empty() {
+        while !st.aborted && st.queued_bytes >= self.limits.max_queue_bytes && !st.queue.is_empty()
+        {
             st = self.cond.wait(st).unwrap();
         }
         if st.aborted {
@@ -74,30 +89,30 @@ impl Pipeline {
         self.cond.notify_all();
     }
 
-    fn finish(&self) {
+    pub(super) fn finish(&self) {
         let mut st = self.state.lock().unwrap();
         st.finished = true;
         self.cond.notify_all();
     }
 
-    fn fail(&self) {
+    pub(super) fn fail(&self) {
         let mut st = self.state.lock().unwrap();
         st.aborted = true;
         self.cond.notify_all();
     }
 
-    fn aborted(&self) -> bool {
+    pub(super) fn aborted(&self) -> bool {
         self.state.lock().unwrap().aborted
     }
 
-    fn pop_block(&self) -> Option<(usize, Vec<u8>)> {
+    pub(super) fn pop_block(&self) -> Option<(usize, Vec<u8>)> {
         let mut st = self.state.lock().unwrap();
         loop {
             if st.aborted {
                 return None;
             }
             if let Some((index, _)) = st.queue.front()
-                && *index >= st.consumed + MAX_AHEAD
+                && *index >= st.consumed + self.limits.max_ahead
             {
                 st = self.cond.wait(st).unwrap();
                 continue;
@@ -115,13 +130,13 @@ impl Pipeline {
         }
     }
 
-    fn mark_consumed(&self, next: usize) {
+    pub(super) fn mark_consumed(&self, next: usize) {
         let mut st = self.state.lock().unwrap();
         st.consumed = next;
         self.cond.notify_all();
     }
 
-    fn put_result(&self, index: usize, result: SpecTry) {
+    pub(super) fn put_result(&self, index: usize, result: SpecTry) {
         let mut st = self.state.lock().unwrap();
         st.results.insert(index, result);
         st.active -= 1;
@@ -129,13 +144,13 @@ impl Pipeline {
     }
 }
 
-enum Wait {
+pub(super) enum Wait {
     Result(SpecTry),
     Done,
     Abort,
 }
 
-fn take_next(pipeline: &Pipeline, expected: usize) -> Wait {
+pub(super) fn take_next(pipeline: &Pipeline, expected: usize) -> Wait {
     let mut st = pipeline.state.lock().unwrap();
     loop {
         if let Some(result) = st.results.remove(&expected) {
@@ -252,7 +267,7 @@ impl<'a> Chunker<'a> {
     fn new(pipeline: &'a Pipeline) -> Self {
         Self {
             pipeline,
-            current: Vec::with_capacity(TARGET_BLOCK + (1 << 20)),
+            current: Vec::with_capacity(pipeline.limits.target_block + (1 << 20)),
         }
     }
 
@@ -261,11 +276,12 @@ impl<'a> Chunker<'a> {
             return;
         }
         self.current.extend_from_slice(piece);
+        let target = self.pipeline.limits.target_block;
         loop {
-            if self.current.len() < TARGET_BLOCK {
+            if self.current.len() < target {
                 break;
             }
-            if let Some(cut) = find_cut(&self.current, TARGET_BLOCK)
+            if let Some(cut) = find_cut(&self.current, target)
                 && cut > 0
                 && cut <= self.current.len()
             {
@@ -290,7 +306,7 @@ impl<'a> Chunker<'a> {
     }
 }
 
-fn produce_blocks(raws: &[&[u8]], pipeline: &Pipeline) {
+pub(super) fn produce_blocks(raws: &[&[u8]], pipeline: &Pipeline) {
     let mut chunker = Chunker::new(pipeline);
     let mut buf = vec![0u8; 256 << 10];
     let mut ok = true;
@@ -307,7 +323,10 @@ fn produce_blocks(raws: &[&[u8]], pipeline: &Pipeline) {
                 ok = false;
                 break;
             }
-            match decoder.read(&mut buf) {
+            let start = std::time::Instant::now();
+            let step = decoder.read(&mut buf);
+            super::render::add_phase(super::render::Phase::Inflate, start);
+            match step {
                 Ok(0) => break,
                 Ok(n) => chunker.feed(&buf[..n]),
                 Err(_) => {
@@ -329,7 +348,7 @@ fn produce_blocks(raws: &[&[u8]], pipeline: &Pipeline) {
 
 /// Infla los flujos de un contenido pequeño en paralelo; `None` si no toca
 /// o si algún flujo no se deja inflar.
-fn inflate_raws(raws: &[&[u8]]) -> Option<Vec<u8>> {
+pub(super) fn inflate_raws(raws: &[&[u8]]) -> Option<Vec<u8>> {
     let raw_total: usize = raws.iter().map(|r| r.len()).sum();
     if raw_total > INFLATED_PARALLEL_LIMIT {
         return None;
@@ -350,7 +369,7 @@ fn inflate_raws(raws: &[&[u8]]) -> Option<Vec<u8>> {
 
 /// Reparte un contenido ya inflado en bloques seguros y los entrega al
 /// intérprete; evita la descompresión en serie cuando el flujo es pequeño.
-fn produce_blocks_slice(data: &[u8], pipeline: &Pipeline) {
+pub(super) fn produce_blocks_slice(data: &[u8], pipeline: &Pipeline) {
     let mut pos = 0usize;
     while data.len() - pos > SLICE_BLOCK {
         let Some(cut) = find_cut(data, pos + SLICE_BLOCK) else {
@@ -375,7 +394,7 @@ fn produce_blocks_slice(data: &[u8], pipeline: &Pipeline) {
     pipeline.finish();
 }
 
-fn decode_prefix(raws: &[&[u8]]) -> Option<Vec<u8>> {
+pub(super) fn decode_prefix(raws: &[&[u8]]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(PREDICT_PREFIX + 1024);
     let mut buf = vec![0u8; PREDICT_PREFIX];
     for raw in raws {
@@ -419,7 +438,7 @@ pub(crate) fn build_scene_streaming(
     chunks.clear();
     let preloaded = inflate_raws(raws);
 
-    let pipeline = Pipeline::new();
+    let pipeline = Pipeline::new(SCENE_LIMITS);
     let mut session = Session {
         fonts: Vec::new(),
         patterns: Vec::new(),
@@ -444,7 +463,7 @@ pub(crate) fn build_scene_streaming(
                 produce_blocks(raws, pipeline_ref);
             }
         });
-        for _ in 0..threads.clamp(1, MAX_AHEAD) {
+        for _ in 0..threads.clamp(1, SCENE_LIMITS.max_ahead) {
             scope.spawn(|| {
                 while let Some((index, block)) = pipeline.pop_block() {
                     let scene = recycled.lock().unwrap().pop().unwrap_or_default();
@@ -470,7 +489,7 @@ pub(crate) fn build_scene_streaming(
     Ok(Some(scene))
 }
 
-fn run_stream_block(
+pub(super) fn run_stream_block(
     doc: &Document,
     page: &PageInfo,
     block: Vec<u8>,

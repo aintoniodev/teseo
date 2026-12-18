@@ -804,7 +804,7 @@ impl<'d> Builder<'d> {
 
     /// Devuelve los flujos en bruto si todo el contenido son FlateDecode sin
     /// predictor y suficientemente grandes para ir en flujo.
-    fn raw_flate_contents<'a>(&'a self, page: &PageInfo) -> Option<Vec<&'a [u8]>> {
+    pub(crate) fn raw_flate_contents<'a>(&'a self, page: &PageInfo) -> Option<Vec<&'a [u8]>> {
         const STREAM_MIN_COMPRESSED: usize = 8 << 20;
         if page.contents.is_empty() {
             return None;

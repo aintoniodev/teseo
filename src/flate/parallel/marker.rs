@@ -10,7 +10,7 @@ use super::super::{
     BitReader, DIST_EXTRA_SHIFT, DIST_PRIMARY_BITS, DIST_PRIMARY_SIZE, DIST_SUB_BITS,
     DIST_SUB_SIZE, DecodeTables, ENTRY_SHIFT, EOB, INVALID, LENGTH, LENGTH_EXTRA_SHIFT,
     LITERAL_ENTRY, LITLEN_PRIMARY_BITS, LITLEN_PRIMARY_SIZE, LITLEN_SUB_BITS, LITLEN_SUB_SIZE,
-    SUBTABLE,
+    SUBTABLE, refill,
 };
 use super::invalid;
 use crate::error::Error;
@@ -22,9 +22,14 @@ pub(super) const HISTORY: usize = 1 << 15;
 pub(super) const MARKER_BASE: u16 = 256;
 
 pub(super) enum ChunkBody {
-    /// Salida en `u16` con posibles marcas. `values` puede conservar una
-    /// longitud inicializada mayor que `len` para reutilizarlo.
-    U16 { values: Vec<u16>, len: usize },
+    /// Salida en `u16` con posibles marcas: `values[start..len]`. Delante
+    /// puede ir la historia heredada del trozo anterior, y `values` puede
+    /// conservar una longitud inicializada mayor que `len` para reutilizarlo.
+    U16 {
+        values: Vec<u16>,
+        start: usize,
+        len: usize,
+    },
     /// Prefijo con posibles marcas y resto ya en bytes (tras cambiar de modo).
     Split { old: Vec<u16>, tail: Vec<u8> },
     /// Salida ya resuelta en bytes.
@@ -77,6 +82,20 @@ impl<'a> U16Buf<'a> {
     pub(super) fn push(&mut self, value: u16) {
         self.values[self.len] = value;
         self.len += 1;
+    }
+
+    /// Empieza con los 32 KiB de historia en `u16` de un trozo anterior: las
+    /// copias leen de ella y ya no hacen falta marcas nuevas.
+    pub(super) fn with_history(
+        values: &'a mut Vec<u16>,
+        est_entries: usize,
+        history: &[u16],
+    ) -> Result<Self, Error> {
+        debug_assert_eq!(history.len(), HISTORY);
+        let mut out = Self::new(values, est_entries.saturating_add(HISTORY))?;
+        out.values[..HISTORY].copy_from_slice(history);
+        out.len = HISTORY;
+        Ok(out)
     }
 
     pub(super) fn as_slice(&self) -> &[u16] {
@@ -197,22 +216,19 @@ fn copy_values(values: &mut [u16], dst: usize, dist: usize, length: usize) {
 }
 
 /// Decodifica un símbolo reserva de la tabla combinada escribiendo en `u16`.
-/// Devuelve el final del bloque en el último elemento si el símbolo era `EOB`.
+/// Devuelve `true` si el símbolo era el fin de bloque.
 #[cold]
 #[inline(never)]
 fn decode_marker_fallback(
     tables: &DecodeTables,
     values: &mut [u16],
-    len: usize,
-    mut bitbuf: u64,
-    mut bitcount: u32,
-    inp: &mut &[u8],
-) -> Result<(usize, u64, u32, Option<usize>), Error> {
-    let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
-    let advance = ((63 - bitcount) >> 3) as usize;
-    bitbuf |= word << bitcount;
-    *inp = &inp[advance..];
-    bitcount |= 56;
+    state: &mut MarkerState,
+) -> Result<bool, Error> {
+    // La tanda acaba de recargar: hay al menos 56 bits y el peor símbolo con
+    // su distancia gasta 48.
+    debug_assert!(state.bitcount >= 56);
+    let mut bitbuf = state.bitbuf;
+    let len = state.len;
     let mut l_entry = tables.litlen[(bitbuf & (LITLEN_PRIMARY_SIZE as u64 - 1)) as usize];
     if l_entry & SUBTABLE != 0 {
         let offset = ((l_entry >> ENTRY_SHIFT) as usize) & (LITLEN_SUB_SIZE - 1);
@@ -222,14 +238,16 @@ fn decode_marker_fallback(
     if l_entry & INVALID != 0 {
         return Err(invalid("flate: código literal/longitud no válido"));
     }
-    if l_entry & EOB != 0 {
+    if l_entry & (EOB | LENGTH) == 0 || l_entry & EOB != 0 {
         let nb = l_entry as u8 as u32;
-        return Ok((len, bitbuf >> nb, bitcount - nb, Some(len)));
-    }
-    if l_entry & LENGTH == 0 {
-        let nb = l_entry as u8 as u32;
+        state.bitbuf = bitbuf >> nb;
+        state.bitcount -= nb;
+        if l_entry & EOB != 0 {
+            return Ok(true);
+        }
         values[len] = (l_entry >> ENTRY_SHIFT) as u16;
-        return Ok((len + 1, bitbuf >> nb, bitcount - nb, None));
+        state.len = len + 1;
+        return Ok(false);
     }
     let total_l = l_entry as u8 as u32;
     let extra_l = (l_entry >> LENGTH_EXTRA_SHIFT) & 0xF;
@@ -237,8 +255,6 @@ fn decode_marker_fallback(
     let base_l = ((l_entry >> ENTRY_SHIFT) & 0x1FF) as usize;
     let length = base_l + ((bitbuf >> code_l) & ((1u64 << extra_l) - 1)) as usize;
     bitbuf >>= total_l;
-    bitcount -= total_l;
-
     let mut d_entry = tables.dist[(bitbuf & (DIST_PRIMARY_SIZE as u64 - 1)) as usize];
     if d_entry & SUBTABLE != 0 {
         let offset = ((d_entry >> ENTRY_SHIFT) as usize) & (DIST_SUB_SIZE - 1);
@@ -253,13 +269,14 @@ fn decode_marker_fallback(
     let code_d = total_d - extra_d;
     let base_d = ((d_entry >> ENTRY_SHIFT) & 0x7FFF) as usize;
     let dist = base_d + ((bitbuf >> code_d) & ((1u64 << extra_d) - 1)) as usize;
-    bitbuf >>= total_d;
-    bitcount -= total_d;
+    state.bitbuf = bitbuf >> total_d;
+    state.bitcount -= total_l + total_d;
     if dist == 0 || dist > HISTORY {
         return Err(invalid("flate: código de distancia no válido"));
     }
     write_match(values, len, dist, length);
-    Ok((len + length, bitbuf, bitcount, None))
+    state.len = len + length;
+    Ok(false)
 }
 
 #[cold]
@@ -290,103 +307,158 @@ fn copy_long_u16(values: &mut [u16], start: usize, dist: usize, length: usize) {
 
 #[inline(always)]
 fn copy_combined_match(values: &mut [u16], start: usize, dist: usize, length: usize) {
+    // Las copias cortas sin solape son casi todas; copiar siempre 16 valores
+    // evita una rama por longitud que fallaba a menudo.
     if dist > start {
         copy_markers_u16(values, start, dist, length);
-    } else if length <= 8 {
-        if dist >= length {
-            let src = start - dist;
-            let chunk: [u16; 8] = values[src..src + 8].try_into().unwrap();
-            values[start..start + 8].copy_from_slice(&chunk);
-        } else {
-            copy_overlap_u16(values, start, dist, length);
-        }
+    } else if length <= 16 && dist >= length {
+        let src = start - dist;
+        let chunk: [u16; 16] = values[src..src + 16].try_into().unwrap();
+        values[start..start + 16].copy_from_slice(&chunk);
     } else if length <= 16 {
-        if dist >= length {
-            let src = start - dist;
-            let chunk: [u16; 16] = values[src..src + 16].try_into().unwrap();
-            values[start..start + 16].copy_from_slice(&chunk);
-        } else {
-            copy_overlap_u16(values, start, dist, length);
-        }
+        copy_overlap_u16(values, start, dist, length);
     } else {
         copy_long_u16(values, start, dist, length);
     }
 }
 
+/// Bucle con la tabla combinada. Como el de bytes: recarga sin ramas en cada
+/// vuelta y consulta el símbolo siguiente antes de hacer la copia. El búfer se
+/// agranda por tandas para que el bucle interior no relea el `Vec`.
 #[inline(never)]
 fn decode_marker_combined(
     input: &[u8],
     tables: &DecodeTables,
     out: &mut U16Buf,
     pos: usize,
-    mut bitbuf: u64,
-    mut bitcount: u32,
+    bitbuf: u64,
+    bitcount: u32,
 ) -> Result<(usize, u64, u32, bool), Error> {
-    let mut inp = &input[pos..];
-    let mut len = out.len;
-    'outer: while inp.len() >= 8 {
-        if out.values.len() - len < 1200 {
-            out.len = len;
-            out.ensure(1200)?;
-        }
-        {
-            let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
-            let advance = ((63 - bitcount) >> 3) as usize;
-            bitbuf |= word << bitcount;
-            inp = &inp[advance..];
-            bitcount |= 56;
-        }
-        let values: &mut [u16] = out.values;
-        for _ in 0..2 {
-            let entry = tables.combined[(bitbuf & (LITLEN_PRIMARY_SIZE as u64 - 1)) as usize];
-            if (entry as i64) < 0 {
-                if entry & LITERAL_ENTRY != 0 {
-                    let nb = (entry & 0x3F) as u32;
-                    bitbuf >>= nb;
-                    bitcount -= nb;
-                    values[len] = ((entry >> 10) & 0xFF) as u16;
-                    len += 1;
-                    continue;
+    const MASK: u64 = LITLEN_PRIMARY_SIZE as u64 - 1;
+    let mut state = MarkerState {
+        in_pos: pos,
+        bitbuf,
+        bitcount,
+        len: out.len,
+    };
+    if state.in_pos + 8 > input.len() {
+        return Ok((state.in_pos, state.bitbuf, state.bitcount, false));
+    }
+    refill(
+        input,
+        &mut state.in_pos,
+        &mut state.bitbuf,
+        &mut state.bitcount,
+    );
+    let mut entry = tables.combined[(state.bitbuf & MASK) as usize];
+    loop {
+        out.len = state.len;
+        out.ensure(MARKER_BATCH_ROOM)?;
+        let step = marker_batch(input, tables, out.values, &mut state, entry);
+        out.len = state.len;
+        match step {
+            BatchEnd::Room(next) => entry = next,
+            BatchEnd::Fallback => {
+                let eob = decode_marker_fallback(tables, out.values, &mut state)?;
+                out.len = state.len;
+                if eob {
+                    let clean = (1u64 << state.bitcount) - 1;
+                    return Ok((state.in_pos, state.bitbuf & clean, state.bitcount, true));
                 }
-                if inp.len() < 8 {
-                    out.len = len;
-                    let new_pos = input.len() - inp.len();
-                    let clean = (1u64 << bitcount) - 1;
-                    return Ok((new_pos, bitbuf & clean, bitcount, false));
+                if state.in_pos + 8 > input.len() {
+                    break;
                 }
-                let (new_len, new_buf, new_count, eob) =
-                    decode_marker_fallback(tables, values, len, bitbuf, bitcount, &mut inp)?;
-                len = new_len;
-                bitbuf = new_buf;
-                bitcount = new_count;
-                if eob.is_some() {
-                    out.len = len;
-                    let new_pos = input.len() - inp.len();
-                    let clean = (1u64 << bitcount) - 1;
-                    return Ok((new_pos, bitbuf & clean, bitcount, true));
-                }
-                continue 'outer;
+                refill(
+                    input,
+                    &mut state.in_pos,
+                    &mut state.bitbuf,
+                    &mut state.bitcount,
+                );
+                entry = tables.combined[(state.bitbuf & MASK) as usize];
             }
-            let total = (entry & 0x3F) as u32;
-            let prefix = ((entry >> 6) & 0xF) as u32;
-            let mask = (entry >> 10) & 0x1FFF;
-            let dbase = ((entry >> 23) & 0x7FFF) as usize;
-            let length = ((entry >> 38) & 0x1FF) as usize;
-            let dist = dbase + (((bitbuf >> prefix) & mask) as usize);
-            bitbuf >>= total;
-            bitcount -= total;
-            if dist == 0 || dist > HISTORY {
-                out.len = len;
-                return Err(invalid("flate: código de distancia no válido"));
-            }
-            copy_combined_match(values, len, dist, length);
-            len += length;
+            BatchEnd::Input => break,
         }
     }
-    out.len = len;
-    let new_pos = input.len() - inp.len();
-    let clean = (1u64 << bitcount) - 1;
-    Ok((new_pos, bitbuf & clean, bitcount, false))
+    let clean = (1u64 << state.bitcount) - 1;
+    Ok((state.in_pos, state.bitbuf & clean, state.bitcount, false))
+}
+
+/// Holgura que pide cada tanda: un símbolo escribe como mucho 258 valores más
+/// 16 de exceso, y la tanda para antes de quedarse sin ella.
+const MARKER_BATCH_ROOM: usize = 1 << 13;
+
+/// Estado del lector de bits y de la salida entre tandas.
+struct MarkerState {
+    in_pos: usize,
+    bitbuf: u64,
+    bitcount: u32,
+    len: usize,
+}
+
+enum BatchEnd {
+    /// Hace falta más sitio; lleva la consulta ya hecha del símbolo siguiente.
+    Room(u64),
+    /// El símbolo en curso no está en la tabla combinada.
+    Fallback,
+    /// Quedan menos de 8 bytes de entrada.
+    Input,
+}
+
+/// Decodifica símbolos de la tabla combinada mientras quepan en `values`.
+#[inline(always)]
+fn marker_batch(
+    input: &[u8],
+    tables: &DecodeTables,
+    values: &mut [u16],
+    state: &mut MarkerState,
+    mut entry: u64,
+) -> BatchEnd {
+    const MASK: u64 = LITLEN_PRIMARY_SIZE as u64 - 1;
+    let table = &tables.combined;
+    let limit = values.len().saturating_sub(300);
+    let mut in_pos = state.in_pos;
+    let mut bitbuf = state.bitbuf;
+    let mut bitcount = state.bitcount;
+    let mut len = state.len;
+    let end = loop {
+        if in_pos + 8 > input.len() {
+            break BatchEnd::Input;
+        }
+        if len > limit {
+            break BatchEnd::Room(entry);
+        }
+        refill(input, &mut in_pos, &mut bitbuf, &mut bitcount);
+        if (entry as i64) < 0 {
+            if entry & LITERAL_ENTRY == 0 {
+                break BatchEnd::Fallback;
+            }
+            let nb = (entry & 0x3F) as u32;
+            bitbuf >>= nb;
+            bitcount -= nb;
+            values[len] = ((entry >> 10) & 0xFF) as u16;
+            len += 1;
+            entry = table[(bitbuf & MASK) as usize];
+            continue;
+        }
+        let total = (entry & 0x3F) as u32;
+        let prefix = ((entry >> 6) & 0xF) as u32;
+        let mask = (entry >> 10) & 0x1FFF;
+        let dbase = ((entry >> 23) & 0x7FFF) as usize;
+        let length = ((entry >> 38) & 0x1FF) as usize;
+        let dist = dbase + (((bitbuf >> prefix) & mask) as usize);
+        bitbuf >>= total;
+        bitcount -= total;
+        entry = table[(bitbuf & MASK) as usize];
+        // La tabla combinada solo guarda distancias de 1 a 32768.
+        debug_assert!(dist != 0 && dist <= HISTORY);
+        copy_combined_match(values, len, dist, length);
+        len += length;
+    };
+    state.in_pos = in_pos;
+    state.bitbuf = bitbuf;
+    state.bitcount = bitcount;
+    state.len = len;
+    end
 }
 
 #[inline(never)]
@@ -643,7 +715,7 @@ pub(super) fn should_switch_slice(slice: &[u16]) -> bool {
 
 pub(super) fn body_len(body: &ChunkBody) -> usize {
     match body {
-        ChunkBody::U16 { len, .. } => *len,
+        ChunkBody::U16 { start, len, .. } => len - start,
         ChunkBody::Split { old, tail } => old.len() + tail.len(),
         ChunkBody::Plain(bytes) => bytes.len(),
     }
@@ -706,15 +778,32 @@ impl ResolveLut {
         let lut = &self.lut;
         let (vchunks, vrem) = values.as_chunks::<8>();
         let (dchunks, drem) = dest.as_chunks_mut::<8>();
+        // Ocho valores se leen como dos u64 y los ocho bytes se juntan en uno
+        // antes de escribir: menos cargas y escrituras que byte a byte.
         for (v, d) in vchunks.iter().zip(dchunks.iter_mut()) {
-            d[0] = lut[v[0] as usize];
-            d[1] = lut[v[1] as usize];
-            d[2] = lut[v[2] as usize];
-            d[3] = lut[v[3] as usize];
-            d[4] = lut[v[4] as usize];
-            d[5] = lut[v[5] as usize];
-            d[6] = lut[v[6] as usize];
-            d[7] = lut[v[7] as usize];
+            let lo = u64::from(v[0])
+                | u64::from(v[1]) << 16
+                | u64::from(v[2]) << 32
+                | u64::from(v[3]) << 48;
+            let hi = u64::from(v[4])
+                | u64::from(v[5]) << 16
+                | u64::from(v[6]) << 32
+                | u64::from(v[7]) << 48;
+            if (lo | hi) & 0xFF00_FF00_FF00_FF00 == 0 {
+                let mut out = 0u64;
+                for k in 0..4 {
+                    out |= ((lo >> (16 * k)) & 0xFF) << (8 * k);
+                    out |= ((hi >> (16 * k)) & 0xFF) << (8 * k + 32);
+                }
+                *d = out.to_le_bytes();
+                continue;
+            }
+            let mut out = 0u64;
+            for k in 0..4 {
+                out |= u64::from(lut[((lo >> (16 * k)) & 0xFFFF) as usize]) << (8 * k);
+                out |= u64::from(lut[((hi >> (16 * k)) & 0xFFFF) as usize]) << (8 * k + 32);
+            }
+            *d = out.to_le_bytes();
         }
         for (v, d) in vrem.iter().zip(drem.iter_mut()) {
             *d = lut[*v as usize];
@@ -753,7 +842,14 @@ pub(super) fn resolve_values_into(
     Ok(())
 }
 
-pub(super) fn window_after_body(body: &ChunkBody, window: &[u8]) -> Result<Vec<u8>, Error> {
+/// Ventana de bytes tras `body`. `window` es la ventana real antes del trozo
+/// y `marks` la ventana a la que apuntan sus marcas, que en un trozo que
+/// hereda la historia de otro es la de antes del primero de la tanda.
+pub(super) fn window_after_body(
+    body: &ChunkBody,
+    marks: &[u8],
+    window: &[u8],
+) -> Result<Vec<u8>, Error> {
     match body {
         ChunkBody::Plain(bytes) => {
             let mut next = window.to_vec();
@@ -767,27 +863,40 @@ pub(super) fn window_after_body(body: &ChunkBody, window: &[u8]) -> Result<Vec<u
                 let mut next = window.to_vec();
                 if !old.is_empty() {
                     let mut prefix = vec![0u8; old.len()];
-                    resolve_values_into(old, window, &mut prefix)?;
+                    resolve_values_into(old, marks, &mut prefix)?;
                     update_window_slice(&mut next, &prefix);
                 }
                 update_window_slice(&mut next, tail);
                 Ok(next)
             }
         }
-        ChunkBody::U16 { values, len } => {
-            let values = &values[..*len];
-            if values.len() >= HISTORY {
-                let suffix = &values[values.len() - HISTORY..];
-                let mut out = vec![0u8; HISTORY];
-                resolve_values_into(suffix, window, &mut out)?;
-                Ok(out)
-            } else {
-                let mut bytes = vec![0u8; values.len()];
-                resolve_values_into(values, window, &mut bytes)?;
-                let mut next = window.to_vec();
-                update_window_slice(&mut next, &bytes);
-                Ok(next)
+        ChunkBody::U16 { values, start, len } => {
+            let values = &values[*start..*len];
+            let keep = values.len().min(HISTORY);
+            let mut bytes = vec![0u8; keep];
+            resolve_values_into(&values[values.len() - keep..], marks, &mut bytes)?;
+            if keep == HISTORY {
+                return Ok(bytes);
             }
+            let mut next = window.to_vec();
+            update_window_slice(&mut next, &bytes);
+            Ok(next)
         }
     }
+}
+
+/// Últimos 32 KiB de `values` como historia de la continuación. Si hay menos,
+/// delante van las marcas de la ventana del primer trozo de la tanda, que es
+/// lo que ese trozo veía antes de su comienzo.
+pub(super) fn history_values(values: &[u16]) -> Vec<u16> {
+    if values.len() >= HISTORY {
+        return values[values.len() - HISTORY..].to_vec();
+    }
+    // La posición p < 0 del trozo es la marca 256 + 32768 + p; el índice i
+    // de la historia es la posición len - 32768 + i.
+    let missing = HISTORY - values.len();
+    let first = MARKER_BASE as usize + values.len();
+    let mut history: Vec<u16> = (0..missing).map(|i| (first + i) as u16).collect();
+    history.extend_from_slice(values);
+    history
 }

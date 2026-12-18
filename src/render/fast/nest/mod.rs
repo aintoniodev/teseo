@@ -10,6 +10,7 @@
 mod area;
 mod compile;
 mod green;
+mod phase;
 mod raster;
 #[cfg(test)]
 mod tests;
@@ -78,6 +79,8 @@ pub(super) struct TilingGeom {
     pub y_step: f64,
     pub(super) inv_x_step: f64,
     pub(super) inv_y_step: f64,
+    /// El paso es justo la caja: el mosaico llena el plano sin huecos.
+    pub(super) periodic: bool,
 }
 
 impl TilingGeom {
@@ -88,6 +91,7 @@ impl TilingGeom {
             y_step,
             inv_x_step: 1.0 / x_step,
             inv_y_step: 1.0 / y_step,
+            periodic: x_step == bbox.width() && y_step == bbox.height(),
         }
     }
 
@@ -151,6 +155,7 @@ pub(super) struct ChildRef {
     pub forward: Matrix,
     pub inv: Matrix,
     pub det_abs: f64,
+    pub inv_det_abs: f64,
     pub geom: TilingGeom,
 }
 
@@ -238,6 +243,7 @@ pub(super) struct Cell {
     pub flat_band: std::sync::OnceLock<FlatBand>,
     pub flat_ok: bool,
     pub flat_max_scale: f64,
+    pub phase_max_scale: f64,
     pub mean_scale: f64,
     pub mean: [f32; 3],
     pub coverage: f64,
@@ -255,7 +261,20 @@ impl Cell {
     pub(super) fn y_index(&self, value: f64) -> Option<usize> {
         grid_index(&self.ys, &self.y_lut, self.y_inv_span, value)
     }
+
+    #[inline(always)]
+    pub(super) fn x_index_inside(&self, value: f64) -> usize {
+        grid_index_inside(&self.xs, &self.x_lut, self.x_inv_span, value)
+    }
+
+    #[inline(always)]
+    pub(super) fn y_index_inside(&self, value: f64) -> usize {
+        grid_index_inside(&self.ys, &self.y_lut, self.y_inv_span, value)
+    }
 }
+
+/// Lado en píxeles de los bloques que comparten punto de partida.
+const TILE: usize = 16;
 
 /// Capa de la raíz: forma y color, o forma con el mosaico exterior.
 pub(super) struct RootLayer {
@@ -385,48 +404,102 @@ impl Nest {
     }
 
     fn render_full_green(&self, start: &Start) -> Image {
-        let width = self.width as usize;
-        let height = self.height as usize;
-        let threads = pool::thread_count();
-        let chunk = height.div_ceil(threads.saturating_mul(8).max(1)).max(1);
-        let linear = start.map.linear;
-        let origin = start.map.origin;
-        let quad_area = (linear.a * linear.d - linear.b * linear.c).abs();
-        let parts = std::sync::Mutex::new(Vec::new());
-        pool::parallel_chunks(height, chunk, |_worker, rows| {
-            let mut local = Vec::with_capacity((rows.end - rows.start) * width * 3);
-            let mut scratch = green::Scratch::default();
-            scratch.approx = true;
-            for row in rows.clone() {
-                let dy = row as f64 - origin.y;
-                let dx = -origin.x;
-                let mut px = linear.a * dx + linear.c * dy;
-                let mut py = linear.b * dx + linear.d * dy;
-                for _ in 0..width {
-                    let quad = [
-                        (px, py),
-                        (px + linear.a, py + linear.b),
-                        (px + linear.a + linear.c, py + linear.b + linear.d),
-                        (px + linear.c, py + linear.d),
-                    ];
-                    let rgb = self.pixel_area_green_quad(start, quad, quad_area, &mut scratch);
-                    local.extend_from_slice(&rgb);
-                    px += linear.a;
-                    py += linear.b;
-                }
-            }
-            parts.lock().unwrap().push((rows.start, local));
-        });
-        let mut parts = parts.into_inner().unwrap();
-        parts.sort_unstable_by_key(|(start, _)| *start);
-        let mut rgb = Vec::with_capacity(width * height * 3);
-        for (_, part) in parts {
-            rgb.extend_from_slice(&part);
-        }
+        let rgb = self.draw_block(start, self.width as usize, self.height as usize);
         Image {
             width: self.width,
             height: self.height,
             rgb,
+        }
+    }
+
+    /// Dibuja los `width × height` primeros píxeles en bloques de `TILE`
+    /// repartidos entre los hilos. Cada bloque parte de su propio nivel de la
+    /// cadena, así que el resultado no depende del número de hilos.
+    fn draw_block(&self, start: &Start, width: usize, height: usize) -> Vec<u8> {
+        let tiles_x = width.div_ceil(TILE);
+        let tiles = tiles_x * height.div_ceil(TILE);
+        let phases = self.phase_set_for(start, width * height);
+        let parts = pool::parallel_map(tiles, |index| {
+            let x0 = index % tiles_x * TILE;
+            let y0 = index / tiles_x * TILE;
+            let x1 = (x0 + TILE).min(width);
+            let y1 = (y0 + TILE).min(height);
+            let tile = self.tile_start(start, x0, y0, x1, y1);
+            let mut out = vec![0u8; (x1 - x0) * (y1 - y0) * 3];
+            let mut scratch = green::Scratch::default();
+            scratch.approx = true;
+            self.draw_tile(&tile, x0..x1, y0..y1, Some(&phases), &mut scratch, &mut out);
+            out
+        });
+        let mut rgb = vec![0u8; width * height * 3];
+        for (index, part) in parts.iter().enumerate() {
+            let x0 = index % tiles_x * TILE;
+            let y0 = index / tiles_x * TILE;
+            let span = part.len() / TILE.min(height - y0);
+            for (k, line) in part.chunks_exact(span).enumerate() {
+                let at = ((y0 + k) * width + x0) * 3;
+                rgb[at..at + span].copy_from_slice(line);
+            }
+        }
+        rgb
+    }
+
+    /// Punto de partida de un bloque de píxeles: baja por los hijos mientras
+    /// el bloque entero quepa en uno, sin pasar de los niveles en que un
+    /// píxel ya se resolvería por color medio, celda plana o tabla de fase.
+    fn tile_start(&self, start: &Start, x0: usize, y0: usize, x1: usize, y1: usize) -> Start {
+        let (x0, y0, x1, y1) = (x0 as f64, y0 as f64, x1 as f64, y1 as f64);
+        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        let mut tile = *start;
+        for _ in 0..=self.cells.len() {
+            let Some(cell) = self.cells.get(tile.cell as usize) else {
+                break;
+            };
+            let shortcut = cell.flat_max_scale.max(cell.phase_max_scale);
+            if tile.area <= cell.mean_scale
+                || (cell.flat_ok && tile.geom.periodic && tile.area <= shortcut)
+            {
+                break;
+            }
+            let Some(next) = self.tunnel_step(&tile, &corners) else {
+                break;
+            };
+            tile = next;
+        }
+        tile
+    }
+
+    /// Dibuja el bloque `cols × rows` en `out`, fila a fila.
+    fn draw_tile(
+        &self,
+        tile: &Start,
+        cols: std::ops::Range<usize>,
+        rows: std::ops::Range<usize>,
+        phases: Option<&phase::PhaseSet>,
+        scratch: &mut green::Scratch,
+        out: &mut [u8],
+    ) {
+        let linear = tile.map.linear;
+        let origin = tile.map.origin;
+        let quad_area = (linear.a * linear.d - linear.b * linear.c).abs();
+        let span = (cols.end - cols.start) * 3;
+        for (row, line) in rows.zip(out.chunks_exact_mut(span)) {
+            let dy = row as f64 - origin.y;
+            let dx = cols.start as f64 - origin.x;
+            let mut px = linear.a * dx + linear.c * dy;
+            let mut py = linear.b * dx + linear.d * dy;
+            for pixel in line.as_chunks_mut::<3>().0 {
+                let quad = [
+                    (px, py),
+                    (px + linear.a, py + linear.b),
+                    (px + linear.a + linear.c, py + linear.b + linear.d),
+                    (px + linear.c, py + linear.d),
+                ];
+                let rgb = self.pixel_area_green_quad(tile, quad, quad_area, phases, scratch);
+                *pixel = rgb;
+                px += linear.a;
+                py += linear.b;
+            }
         }
     }
 
@@ -436,42 +509,7 @@ impl Nest {
         let width = self.width as usize;
         let height = self.height as usize;
         let start = self.start_state();
-        let threads = pool::thread_count();
-        let chunk = by.div_ceil(threads.max(1)).max(1);
-        let linear = start.map.linear;
-        let origin = start.map.origin;
-        let quad_area = (linear.a * linear.d - linear.b * linear.c).abs();
-        let parts = std::sync::Mutex::new(Vec::new());
-        pool::parallel_chunks(by, chunk, |_worker, rows| {
-            let mut local = Vec::with_capacity((rows.end - rows.start) * bx * 3);
-            let mut scratch = green::Scratch::default();
-            scratch.approx = true;
-            for row in rows.clone() {
-                let dy = row as f64 - origin.y;
-                let dx = -origin.x;
-                let mut px = linear.a * dx + linear.c * dy;
-                let mut py = linear.b * dx + linear.d * dy;
-                for _ in 0..bx {
-                    let quad = [
-                        (px, py),
-                        (px + linear.a, py + linear.b),
-                        (px + linear.a + linear.c, py + linear.b + linear.d),
-                        (px + linear.c, py + linear.d),
-                    ];
-                    let rgb = self.pixel_area_green_quad(&start, quad, quad_area, &mut scratch);
-                    local.extend_from_slice(&rgb);
-                    px += linear.a;
-                    py += linear.b;
-                }
-            }
-            parts.lock().unwrap().push((rows.start, local));
-        });
-        let mut parts = parts.into_inner().unwrap();
-        parts.sort_unstable_by_key(|(start, _)| *start);
-        let mut block = Vec::with_capacity(bx * by * 3);
-        for (_, part) in parts {
-            block.extend_from_slice(&part);
-        }
+        let block = self.draw_block(&start, bx, by);
         let mut rgb = vec![0u8; width * height * 3];
         for row in 0..height {
             let src_row = &block[(row % by) * bx * 3..(row % by + 1) * bx * 3];
@@ -483,6 +521,17 @@ impl Nest {
             height: self.height,
             rgb,
         }
+    }
+
+    /// Tablas de fase de un dibujo de `pixels` píxeles.
+    fn phase_set_for(&self, start: &Start, pixels: usize) -> phase::PhaseSet {
+        let linear = start.map.linear;
+        let shape = phase::Shape {
+            u: (linear.a, linear.b),
+            v: (linear.c, linear.d),
+            area_scale: start.area,
+        };
+        self.phase_set(start.cell, start.geom, shape, pixels)
     }
 
     fn start_state(&self) -> Start {
@@ -758,7 +807,29 @@ pub(super) fn span_inverse(cuts: &[f64]) -> f64 {
     if span > 0.0 { 1.0 / span } else { 0.0 }
 }
 
+/// Como `grid_index`, para un valor que ya se sabe dentro de los cortes.
 #[inline(always)]
+fn grid_index_inside(cuts: &[f64], lut: &[u16], inv_span: f64, value: f64) -> usize {
+    let intervals = cuts.len() - 1;
+    if intervals <= 1 {
+        return 0;
+    }
+    let scaled = ((value - cuts[0]) * inv_span) * LUT_BINS as f64;
+    let bin = if scaled >= LUT_BINS as f64 {
+        LUT_BINS - 1
+    } else {
+        (scaled as usize).min(LUT_BINS - 1)
+    };
+    let mut index = lut[bin] as usize;
+    while index + 1 < cuts.len() && cuts[index + 1] <= value {
+        index += 1;
+    }
+    while index > 0 && cuts[index] > value {
+        index -= 1;
+    }
+    index.min(intervals - 1)
+}
+
 fn grid_index(cuts: &[f64], lut: &[u16], inv_span: f64, value: f64) -> Option<usize> {
     let first = *cuts.first()?;
     let last = *cuts.last()?;
