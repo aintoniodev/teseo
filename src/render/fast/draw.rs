@@ -784,28 +784,28 @@ impl<'a> BandWorker<'a> {
         let ry1 = region.y1 as f64;
         let rects = &fast.bands[band_index];
         for rect in rects {
-            let ox0 = rect.x0 - r;
-            let ox1 = rect.x1 + r;
-            let oy0 = rect.y0 - r;
-            let oy1 = rect.y1 + r;
+            let ox0 = f64::from(rect.x0) - r;
+            let ox1 = f64::from(rect.x1) + r;
+            let oy0 = f64::from(rect.y0) - r;
+            let oy1 = f64::from(rect.y1) + r;
             if oy1 <= ry0 || oy0 >= ry1 || ox1 <= rx0 || ox0 >= rx1 {
                 continue;
             }
             let srect = RectF {
-                x0: rect.x0 * 2.0,
-                y0: rect.y0 * 2.0,
-                x1: rect.x1 * 2.0,
-                y1: rect.y1 * 2.0,
+                x0: (f64::from(rect.x0) * 2.0) as f32,
+                y0: (f64::from(rect.y0) * 2.0) as f32,
+                x1: (f64::from(rect.x1) * 2.0) as f32,
+                y1: (f64::from(rect.y1) * 2.0) as f32,
             };
             let py0 = (oy0.floor() as i64).max(region.y0 as i64) as i32;
             let py1 = ((oy1.ceil() as i64) - 1).min(region.y1 as i64 - 1) as i32;
             if py0 > py1 {
                 continue;
             }
-            let ix0 = rect.x0 + r;
-            let ix1 = rect.x1 - r;
-            let iy0 = rect.y0 + r;
-            let iy1 = rect.y1 - r;
+            let ix0 = f64::from(rect.x0) + r;
+            let ix1 = f64::from(rect.x1) - r;
+            let iy0 = f64::from(rect.y0) + r;
+            let iy1 = f64::from(rect.y1) - r;
             let has_inner = ix1 > ix0 && iy1 > iy0;
             let narrow = has_inner && (ix1 - ix0) < 1.0;
             let full_px0 = (ox0.floor() as i64).max(region.x0 as i64) as i32;

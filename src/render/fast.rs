@@ -8,6 +8,7 @@ pub mod flatten;
 pub mod hatch;
 pub mod memo;
 pub mod nest;
+pub mod ovillo;
 pub mod stroke;
 mod subpixel;
 
@@ -67,6 +68,19 @@ pub fn render_timed(
             PhaseTimes::default(),
         ));
     }
+    if let Some(ovillo) = ovillo::recognize(scene, view) {
+        let start = Instant::now();
+        let (image, times) = ovillo.render_timed();
+        return Ok((
+            image,
+            PhaseTimes {
+                prepare: start
+                    .elapsed()
+                    .saturating_sub(times.accumulate + times.combine + times.fallback),
+                draw: times.accumulate + times.combine + times.fallback,
+            },
+        ));
+    }
     if let Some(hatch) = hatch::recognize(scene, view) {
         let start = Instant::now();
         let image = hatch.render();
@@ -85,6 +99,19 @@ pub fn render_timed(
             image,
             PhaseTimes {
                 prepare: Duration::ZERO,
+                draw: start.elapsed(),
+            },
+        ));
+    }
+    let start = Instant::now();
+    if let Some(simple) = subpixel::try_prepare(scene, view)? {
+        let prepare = start.elapsed();
+        let start = Instant::now();
+        let image = subpixel::render_simple(scene, &simple, view)?;
+        return Ok((
+            image,
+            PhaseTimes {
+                prepare,
                 draw: start.elapsed(),
             },
         ));
@@ -132,6 +159,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     }
     let materialized = stream_image::materialize(scene, view)?;
     let scene = materialized.as_ref().unwrap_or(scene);
+    if let Some(ovillo) = ovillo::recognize(scene, view) {
+        return Ok(ovillo.render());
+    }
     if let Some(hatch) = hatch::recognize(scene, view) {
         return Ok(hatch.render());
     }
@@ -146,6 +176,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     }
     if let Some(image) = mesh::try_render(scene, view)? {
         return Ok(image);
+    }
+    if let Some(simple) = subpixel::try_prepare(scene, view)? {
+        return subpixel::render_simple(scene, &simple, view);
     }
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
     if subpixel::eligible(scene, &plan) {
