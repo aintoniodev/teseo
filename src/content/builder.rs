@@ -4,7 +4,7 @@
 use crate::content::resources::{
     ExtGStateDef, FontDef, FormDef, FormResources, PaintType, ParsedPattern, ResourceScopeId,
     SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_extgstate, parse_font,
-    parse_form_def, parse_image, parse_pattern_header, parse_tiling_pattern_header,
+    parse_form_def, parse_image, parse_pattern_header,
 };
 use crate::content::state::{
     ColorSpace, ColorValue, ColorValueKey, FontDefId, GraphicsState, PatternColor, PatternColorKey,
@@ -20,10 +20,9 @@ use crate::scene::{
     Scene, ShadingId, SoftMask, State, StateId, StrokeId, StrokeStyle, Tiling, TilingId,
 };
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const MAX_DEPTH: usize = 300;
 
@@ -906,10 +905,9 @@ impl<'d> Builder<'d> {
     }
 
     fn prefetch_patterns(&mut self, page: &PageInfo) {
-        let Some(items) = collect_pattern_streams(self.doc, &page.resources) else {
-            return;
-        };
-        if let Some((streams, headers)) = decode_pattern_streams(self.doc, &items) {
+        if let Some((streams, headers)) =
+            crate::content::prefetch::prefetch_pattern_streams(self.doc, &page.resources)
+        {
             self.prefetched_streams = streams;
             self.prefetched_headers = headers;
         }
@@ -957,136 +955,4 @@ impl<'d> Builder<'d> {
             }
         }
     }
-}
-
-const PATTERN_PREFETCH_MIN: usize = 8;
-const PATTERN_PREFETCH_WORKERS: usize = 4;
-/// Desde cuántos patrones se descomprimen en paralelo. Con las tablas de
-/// Flate reutilizadas, unas decenas de flujos pequeños ya pagan los hilos.
-const PATTERN_PREFETCH_PARALLEL_MIN: usize = 32;
-
-fn push_pattern_refs(doc: &Document, resources: &Dict, out: &mut Vec<ObjRef>) -> Option<()> {
-    let Some(raw) = resources.get(b"Pattern") else {
-        return Some(());
-    };
-    let resolved = doc.deref(raw).ok()?;
-    let Obj::Dict(pattern_dict) = resolved else {
-        return None;
-    };
-    for (_, value) in pattern_dict.iter() {
-        if let Some(reference) = value.as_ref() {
-            out.push(reference);
-        }
-    }
-    Some(())
-}
-
-fn collect_pattern_streams(
-    doc: &Document,
-    resources: &Arc<Dict>,
-) -> Option<Vec<(ObjRef, Arc<Stream>)>> {
-    resources.get(b"Pattern")?;
-    let mut pending = Vec::new();
-    push_pattern_refs(doc, resources, &mut pending)?;
-    let mut seen = HashSet::new();
-    let mut streams = Vec::new();
-    while let Some(reference) = pending.pop() {
-        if !seen.insert(reference) {
-            continue;
-        }
-        let resolved = doc.resolve(reference).ok()?;
-        let Obj::Stream(stream) = resolved else {
-            return None;
-        };
-        let pattern_type = stream.dict.get(b"PatternType")?;
-        let pattern_type = doc.deref(pattern_type).ok()?;
-        if pattern_type.as_i64() != Some(1) {
-            return None;
-        }
-        if let Some(raw) = stream.dict.get(b"Resources") {
-            let resolved = doc.deref(raw).ok()?;
-            let Obj::Dict(own) = resolved else {
-                return None;
-            };
-            push_pattern_refs(doc, &own, &mut pending)?;
-        }
-        streams.push((reference, stream));
-    }
-    Some(streams)
-}
-
-type DecodedItems = Vec<(
-    usize,
-    Option<(Vec<u8>, crate::content::resources::PatternHeader)>,
-)>;
-
-type PrefetchedPatterns = (
-    HashMap<ObjRef, Vec<u8>>,
-    HashMap<ObjRef, crate::content::resources::PatternHeader>,
-);
-
-fn decode_pattern_streams(
-    doc: &Document,
-    items: &[(ObjRef, Arc<Stream>)],
-) -> Option<PrefetchedPatterns> {
-    if items.len() < PATTERN_PREFETCH_MIN {
-        return None;
-    }
-    let bytes_total: usize = items
-        .iter()
-        .map(|(_, stream)| stream.range.end.saturating_sub(stream.range.start) as usize)
-        .sum();
-    if items.len() < PATTERN_PREFETCH_PARALLEL_MIN && bytes_total < 1 << 20 {
-        let mut streams = HashMap::with_capacity(items.len());
-        let mut headers = HashMap::with_capacity(items.len());
-        for (reference, stream) in items {
-            let data = doc.stream_data_vec(stream).ok()?;
-            let header = parse_tiling_pattern_header(doc, *reference, stream.clone()).ok()?;
-            streams.insert(*reference, data);
-            headers.insert(*reference, header);
-        }
-        return Some((streams, headers));
-    }
-    let threads = crate::pool::thread_count()
-        .min(items.len())
-        .min(PATTERN_PREFETCH_WORKERS);
-    let next = AtomicUsize::new(0);
-    let results: Mutex<DecodedItems> = Mutex::new(Vec::with_capacity(items.len()));
-    let work = || {
-        let mut local = Vec::new();
-        loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            if index >= items.len() {
-                break;
-            }
-            let (reference, stream) = &items[index];
-            let value = doc.stream_data_vec(stream).ok().and_then(|data| {
-                let header = parse_tiling_pattern_header(doc, *reference, stream.clone()).ok()?;
-                Some((data, header))
-            });
-            local.push((index, value));
-        }
-        results.lock().unwrap().extend(local);
-    };
-    if threads <= 1 {
-        work();
-    } else {
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                let work = &work;
-                scope.spawn(work);
-            }
-        });
-    }
-    let mut collected = results.into_inner().unwrap();
-    collected.sort_unstable_by_key(|(index, _)| *index);
-    let mut streams = HashMap::with_capacity(items.len());
-    let mut headers = HashMap::with_capacity(items.len());
-    for (index, value) in collected {
-        let (data, header) = value?;
-        let (reference, _) = &items[index];
-        streams.insert(*reference, data);
-        headers.insert(*reference, header);
-    }
-    Some((streams, headers))
 }

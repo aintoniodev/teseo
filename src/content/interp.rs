@@ -386,7 +386,7 @@ impl<'d> Builder<'d> {
             last_font: None,
         };
         let mut lex = Lexer::new(chunks);
-        while let Some(tok) = lex.next()? {
+        while let Some(tok) = lex.next_common()? {
             match tok.kind {
                 TokenKind::Number(v) => exec.operands.push(Operand::Number(v)),
                 TokenKind::Name(n) => exec.operands.push(Operand::Name(n)),
@@ -668,14 +668,20 @@ impl<'d> Builder<'d> {
                 exec.operands.require(2, "d")?;
                 let (start, len) = exec.operands.array(1, "d")?;
                 let phase = exec.operands.number(0, "d")?;
-                let mut dash = Vec::with_capacity(len);
-                for item in &exec.arena[start..start + len] {
-                    match item {
-                        ArrayItem::Number(v) => dash.push(*v),
-                        _ => return Err(Error::Invalid("d espera números en el array".into())),
-                    }
+                let items = &exec.arena[start..start + len];
+                if !items
+                    .iter()
+                    .all(|item| matches!(item, ArrayItem::Number(_)))
+                {
+                    return Err(Error::Invalid("d espera números en el array".into()));
                 }
-                exec.state.dash = dash;
+                // Se reutiliza la memoria del guion anterior.
+                let dash = &mut exec.state.dash;
+                dash.clear();
+                dash.extend(items.iter().filter_map(|item| match item {
+                    ArrayItem::Number(v) => Some(*v),
+                    _ => None,
+                }));
                 exec.state.dash_phase = phase;
                 if SPEC {
                     Self::spec(exec).flags &= !INH_DASH;

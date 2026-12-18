@@ -19,14 +19,16 @@ const EPS: f64 = 1e-12;
 const COVARIANCE_SCALE: f32 = 0.99;
 const NONE_STRIP: u32 = u32::MAX;
 
+/// Lo que aporta una familia a un píxel: tinta, armónico (real e imaginario)
+/// y un hueco. Juntos en 16 bytes, cada píxel de borde se escribe de una vez.
+type Cell = [f32; 3];
+
 /// Frontera de una familia en x creciente: `x = x_base + offset(y)`.
 #[derive(Clone, Copy)]
 struct Transition {
     x_base: f64,
-    ink_left: f32,
-    ink_right: f32,
-    w_left: [f32; 2],
-    w_right: [f32; 2],
+    left: Cell,
+    right: Cell,
 }
 
 #[derive(Clone, Copy)]
@@ -70,12 +72,8 @@ struct StripBounds {
 }
 
 struct Worker {
-    p_a: Vec<f32>,
-    p_b: Vec<f32>,
-    wa_r: Vec<f32>,
-    wa_i: Vec<f32>,
-    wb_r: Vec<f32>,
-    wb_i: Vec<f32>,
+    cells_a: Vec<Cell>,
+    cells_b: Vec<Cell>,
     row_r: Vec<f32>,
     row_g: Vec<f32>,
     row_b: Vec<f32>,
@@ -138,55 +136,184 @@ pub(super) fn render_fast_single(hatch: &Hatch) -> Image {
 fn render_fast_with(hatch: &Hatch, force_threads: Option<usize>) -> Image {
     let width = hatch.width as usize;
     let height = hatch.height as usize;
+    let mut rgb = vec![0u8; width * height * 3];
     if width == 0 || height == 0 {
-        return Image {
-            width: hatch.width,
-            height: hatch.height,
-            rgb: Vec::new(),
-        };
+        return image_of(hatch, rgb);
     }
     let data = build_fast_data(hatch);
-    let mut rgb = vec![0u8; width * height * 3];
     let threads = force_threads.unwrap_or_else(pool::thread_count);
     if threads <= 1 || height <= 8 {
-        let mut worker = Worker::new(width);
-        for row in 0..height {
-            worker.render_row(&data, row, &mut rgb[row * width * 3..(row + 1) * width * 3]);
-        }
-        return Image {
-            width: hatch.width,
-            height: hatch.height,
-            rgb,
-        };
+        render_rows_single(&data, height, &mut rgb);
+        return image_of(hatch, rgb);
     }
-    // Franjas pequeñas repartidas a demanda: los núcleos de eficiencia van
-    // más despacio y con un reparto fijo el último en acabar marcaba el tiempo.
-    let row_bytes = width * 3;
-    let band_rows = DYNAMIC_BAND_ROWS.min(height.div_ceil(threads)).max(1);
-    let bands = std::sync::Mutex::new(rgb.chunks_mut(band_rows * row_bytes).enumerate());
-    let work = || {
-        let mut worker = Worker::new(width);
-        loop {
-            let next = bands.lock().unwrap().next();
-            let Some((band_index, chunk)) = next else {
-                break;
-            };
-            let start_row = band_index * band_rows;
-            for (row, slice) in chunk.chunks_exact_mut(row_bytes).enumerate() {
-                worker.render_row(&data, start_row + row, slice);
-            }
-        }
-    };
+    let bands = Bands::new(&mut rgb, width, height, threads);
     std::thread::scope(|scope| {
-        for _ in 1..threads.min(height.div_ceil(band_rows)) {
-            scope.spawn(work);
+        for _ in 1..bands.workers(threads) {
+            scope.spawn(|| bands.render(&data));
         }
-        work();
+        bands.render(&data);
     });
+    image_of(hatch, rgb)
+}
+
+fn image_of(hatch: &Hatch, rgb: Vec<u8>) -> Image {
     Image {
         width: hatch.width,
         height: hatch.height,
         rgb,
+    }
+}
+
+fn render_rows_single(data: &FastData, height: usize, rgb: &mut [u8]) {
+    let row_bytes = data.width * 3;
+    let mut worker = Worker::new(data.width);
+    for (row, slice) in rgb.chunks_exact_mut(row_bytes).take(height).enumerate() {
+        worker.render_row(data, row, slice);
+    }
+}
+
+/// Reconoce la trama con `recognize` y la dibuja. Mientras el hilo que llama
+/// reconoce, otro arranca los hilos del dibujo, que esperan los datos: así el
+/// arranque, que cuesta tanto como reconocer, no se suma al tiempo. Devuelve
+/// `None` si no hay trama.
+pub(super) fn render_recognizing(
+    view: &crate::view::View,
+    recognize: impl FnOnce() -> Option<Hatch>,
+) -> Option<Image> {
+    let width = view.width as usize;
+    let height = view.height as usize;
+    let threads = pool::thread_count();
+    if threads <= 1 || height <= 8 || width == 0 {
+        return recognize().map(|hatch| hatch.render());
+    }
+    let mut rgb = vec![0u8; width * height * 3];
+    let bands = Bands::new(&mut rgb, width, height, threads);
+    let gate = Gate::default();
+    let workers = bands.workers(threads);
+    let outcome = std::thread::scope(|scope| {
+        let wait_and_render = || {
+            if let Some(data) = gate.wait() {
+                bands.render(&data);
+            }
+        };
+        scope.spawn(move || {
+            for _ in 2..workers {
+                scope.spawn(wait_and_render);
+            }
+            wait_and_render();
+        });
+        // Si algo falla antes de abrir la puerta, los hilos no deben esperar
+        // para siempre: el guardián la cierra al salir.
+        let guard = GateGuard(&gate);
+        let hatch = recognize();
+        let outcome = match hatch {
+            Some(hatch) if hatch.fast && phases_synchronized(&hatch) => {
+                let data = std::sync::Arc::new(build_fast_data(&hatch));
+                gate.open(Some(data.clone()));
+                bands.render(&data);
+                None
+            }
+            other => Some(other),
+        };
+        drop(guard);
+        outcome
+    });
+    match outcome {
+        None => Some(Image {
+            width: view.width,
+            height: view.height,
+            rgb,
+        }),
+        Some(hatch) => hatch.map(|hatch| hatch.render()),
+    }
+}
+
+/// Franjas de la imagen repartidas a demanda entre los hilos.
+struct Bands<'a> {
+    /// Cada franja en su propio cerrojo, que nadie disputa: el turno lo da
+    /// `next`. Con un único cerrojo para todas, un hilo expulsado mientras lo
+    /// tenía dejaba a los demás esperando en el núcleo.
+    slots: Vec<std::sync::Mutex<Option<&'a mut [u8]>>>,
+    next: std::sync::atomic::AtomicUsize,
+    band_rows: usize,
+    width: usize,
+}
+
+impl<'a> Bands<'a> {
+    /// Franjas pequeñas: los núcleos de eficiencia van más despacio y con un
+    /// reparto fijo el último en acabar marcaba el tiempo.
+    fn new(rgb: &'a mut [u8], width: usize, height: usize, threads: usize) -> Self {
+        let row_bytes = width * 3;
+        let band_rows = DYNAMIC_BAND_ROWS.min(height.div_ceil(threads)).max(1);
+        Self {
+            slots: rgb
+                .chunks_mut(band_rows * row_bytes)
+                .map(|chunk| std::sync::Mutex::new(Some(chunk)))
+                .collect(),
+            next: std::sync::atomic::AtomicUsize::new(0),
+            band_rows,
+            width,
+        }
+    }
+
+    /// Hilos que tiene sentido usar, contando el que llama.
+    fn workers(&self, threads: usize) -> usize {
+        threads.min(self.slots.len())
+    }
+
+    fn render(&self, data: &FastData) {
+        let row_bytes = self.width * 3;
+        let mut worker = Worker::new(self.width);
+        loop {
+            let index = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(slot) = self.slots.get(index) else {
+                break;
+            };
+            let Some(chunk) = slot.lock().unwrap().take() else {
+                break;
+            };
+            let start_row = index * self.band_rows;
+            for (row, slice) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+                worker.render_row(data, start_row + row, slice);
+            }
+        }
+    }
+}
+
+/// Puerta por la que los hilos del dibujo reciben los datos de la trama, o
+/// el aviso de que no hay nada que dibujar.
+#[derive(Default)]
+struct Gate {
+    state: std::sync::Mutex<Option<Option<std::sync::Arc<FastData>>>>,
+    opened: std::sync::Condvar,
+}
+
+impl Gate {
+    fn open(&self, data: Option<std::sync::Arc<FastData>>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_none() {
+            *state = Some(data);
+            self.opened.notify_all();
+        }
+    }
+
+    fn wait(&self) -> Option<std::sync::Arc<FastData>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(data) = state.as_ref() {
+                return data.clone();
+            }
+            state = self.opened.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Cierra la puerta sin datos al salir, también si hay un pánico.
+struct GateGuard<'a>(&'a Gate);
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        self.0.open(None);
     }
 }
 
@@ -327,12 +454,14 @@ fn build_transitions(family: &super::Family, harmonic: &[[f32; 2]]) -> Vec<Trans
             } else {
                 (after, before)
             };
+            let cell = |strip: u32| {
+                let [w_re, w_im] = harmonic_at(strip);
+                [strip_ink(family, strip), w_re, w_im]
+            };
             transitions.push(Transition {
                 x_base: b * inv_nx,
-                ink_left: strip_ink(family, left),
-                ink_right: strip_ink(family, right),
-                w_left: harmonic_at(left),
-                w_right: harmonic_at(right),
+                left: cell(left),
+                right: cell(right),
             });
         }
         active = after;
@@ -357,12 +486,8 @@ impl Worker {
     fn new(width: usize) -> Self {
         let padded = MARGIN + width + TAIL;
         Self {
-            p_a: vec![0.0; padded],
-            p_b: vec![0.0; padded],
-            wa_r: vec![0.0; padded],
-            wa_i: vec![0.0; padded],
-            wb_r: vec![0.0; padded],
-            wb_i: vec![0.0; padded],
+            cells_a: vec![[0.0; 3]; padded],
+            cells_b: vec![[0.0; 3]; padded],
             row_r: vec![0.0; width],
             row_g: vec![0.0; width],
             row_b: vec![0.0; width],
@@ -407,23 +532,8 @@ impl Worker {
     fn fill_band(&mut self, data: &FastData, band: Band) {
         let [first, second] = data.slanted;
         let placed = &mut self.placed;
-        let mut row_a = FamilyRow {
-            p: &mut self.p_a,
-            wr: &mut self.wa_r,
-            wi: &mut self.wa_i,
-        };
-        let mut row_b = FamilyRow {
-            p: &mut self.p_b,
-            wr: &mut self.wb_r,
-            wi: &mut self.wb_i,
-        };
-        if data.has_relation {
-            fill_family::<true>(data, first, band, &mut row_a, placed);
-            fill_family::<true>(data, second, band, &mut row_b, placed);
-        } else {
-            fill_family::<false>(data, first, band, &mut row_a, placed);
-            fill_family::<false>(data, second, band, &mut row_b, placed);
-        }
+        fill_family(data, first, band, &mut self.cells_a, placed);
+        fill_family(data, second, band, &mut self.cells_b, placed);
     }
 
     fn accumulate_band(&mut self, data: &FastData, band: Band) {
@@ -504,7 +614,7 @@ const MARGIN: usize = 2;
 /// posterior al último píxel escriben ahí sin comprobar límites.
 const TAIL: usize = FILL_BLOCK + 4;
 /// Valores escritos de una vez al rellenar entre fronteras.
-const FILL_BLOCK: usize = 8;
+const FILL_BLOCK: usize = 4;
 
 /// Coberturas de una familia en la fila; `row` empieza `MARGIN` píxeles antes
 /// del primero.
@@ -514,12 +624,13 @@ const FILL_BLOCK: usize = 8;
 /// se escriben siempre dos píxeles y el relleno va por bloques fijos. El
 /// resultado es el mismo que escribir solo los píxeles de cada caso: lo que
 /// se escribe de más queda a la derecha de `pos` y una frontera o un relleno
-/// posterior lo sobrescribe.
-fn fill_family<const REL: bool>(
+/// posterior lo sobrescribe. Sin relación entre familias el armónico se
+/// escribe igual y la composición no lo lee.
+fn fill_family(
     data: &FastData,
     family: usize,
     band: Band,
-    row: &mut FamilyRow<'_>,
+    row: &mut [Cell],
     placed: &mut Placements,
 ) {
     let width = data.width as i64;
@@ -532,12 +643,10 @@ fn fill_family<const REL: bool>(
     let initial = find_active_strip(strips, probe);
     let table = &data.harmonic[family];
     let last = table.len() - 1;
-    let mut ink = initial.map_or(0.0, |index| data.fast_ink[family][index as usize]);
-    let mut w = if REL {
-        initial.map_or([0.0, 0.0], |index| table[(index as usize).min(last)])
-    } else {
-        [0.0, 0.0]
-    };
+    let mut current: Cell = initial.map_or([0.0; 3], |index| {
+        let [w_re, w_im] = table[(index as usize).min(last)];
+        [data.fast_ink[family][index as usize], w_re, w_im]
+    });
     let edge = EdgeShape::new(geometry.ny.abs() * band.h / geometry.u);
     let transitions = &data.transitions[family];
     let start = transitions.partition_point(|transition| transition.x_base + offset <= -1.0);
@@ -546,32 +655,65 @@ fn fill_family<const REL: bool>(
         + transitions[start..].partition_point(|transition| transition.x_base + offset < limit);
     let visible = &transitions[start..stop];
     edge.place_all(&data.transition_x[family][start..stop], offset, placed);
+    let count = visible.len();
+    let (idx, w0, w1, step) = (
+        &placed.idx[..count],
+        &placed.w0[..count],
+        &placed.w1[..count],
+        &placed.step[..count],
+    );
     // Índices desplazados `MARGIN`: el píxel `x` está en `x + MARGIN`.
     let mut pos = 0usize;
     for (k, transition) in visible.iter().enumerate() {
-        let idx = i64::from(placed.idx[k]);
-        if idx > width {
+        let at_pixel = i64::from(idx[k]);
+        if at_pixel > width {
             break;
         }
-        let at = (idx + MARGIN as i64) as usize;
-        row.fill_blocks::<REL>(pos, at, ink, w);
+        let at = (at_pixel + MARGIN as i64) as usize;
+        fill_blocks(row, pos, at, current);
         let filled = pos <= at;
-        let step = placed.step[k];
-        let edge = PlacedEdge {
-            right_only: step & RIGHT_ONLY != 0,
-            w0: placed.w0[k],
-            w1: placed.w1[k],
+        let step = step[k];
+        let pair = &mut row[at..at + 2];
+        // La frontera solo toca `at + 1`: `at` vale lo vigente si el relleno
+        // lo cubrió y lo ya escrito si no.
+        let kept = if filled { current } else { pair[0] };
+        let blended = blend(w0[k], &transition.left, &transition.right);
+        pair[0] = if step & RIGHT_ONLY != 0 {
+            kept
+        } else {
+            blended
         };
-        row.write_edge::<REL>(at, &edge, filled, transition, ink, w);
+        pair[1] = blend(w1[k], &transition.left, &transition.right);
         pos = at + usize::from(step & 3);
-        ink = transition.ink_right;
-        if REL {
-            w = transition.w_right;
-        }
+        current = transition.right;
     }
     let end = data.width + MARGIN;
     if pos < end {
-        row.fill::<REL>(pos..end, ink, w);
+        row[pos..end].fill(current);
+    }
+}
+
+/// Mezcla de los dos lados de una frontera con el peso `w` del izquierdo.
+#[inline(always)]
+fn blend(w: f32, left: &Cell, right: &Cell) -> Cell {
+    let rest = 1.0 - w;
+    [
+        w * left[0] + rest * right[0],
+        w * left[1] + rest * right[1],
+        w * left[2] + rest * right[2],
+    ]
+}
+
+/// Rellena desde `from` hasta pasado `to` por bloques fijos; lo que pasa de
+/// `to` queda a la derecha de `pos` y se sobrescribe después. El primer bloque
+/// se escribe siempre: casi todos los tramos caben en él.
+#[inline(always)]
+fn fill_blocks(row: &mut [Cell], from: usize, to: usize, value: Cell) {
+    row[from..from + FILL_BLOCK].fill(value);
+    let mut at = from + FILL_BLOCK;
+    while at < to {
+        row[at..at + FILL_BLOCK].fill(value);
+        at += FILL_BLOCK;
     }
 }
 
@@ -583,17 +725,6 @@ struct EdgeShape {
     inv_dx: f64,
     radius: f64,
     total: f64,
-}
-
-/// Dónde cae una frontera: pesos del lado izquierdo en el píxel `idx` y en el
-/// siguiente, y cuántos píxeles avanza `pos`.
-#[derive(Clone, Copy)]
-struct PlacedEdge {
-    /// La frontera solo toca `idx + 1`: `idx` queda con el valor vigente si el
-    /// relleno lo cubrió, o con el que ya tenía.
-    right_only: bool,
-    w0: f32,
-    w1: f32,
 }
 
 impl EdgeShape {
@@ -615,11 +746,34 @@ impl EdgeShape {
         out.w0.resize(count, 0.0);
         out.w1.resize(count, 0.0);
         out.step.resize(count, 0);
-        let (idx, w0, w1, step) = (
+        self.place_columns(
+            xs,
+            offset,
             &mut out.idx[..count],
             &mut out.w0[..count],
             &mut out.w1[..count],
             &mut out.step[..count],
+        );
+    }
+
+    /// El cálculo de `place_all`, aparte y con las columnas como préstamos
+    /// distintos: así el compilador sabe que no se solapan y lo vectoriza.
+    #[inline(never)]
+    fn place_columns(
+        &self,
+        xs: &[f64],
+        offset: f64,
+        idx: &mut [i32],
+        w0: &mut [f32],
+        w1: &mut [f32],
+        step: &mut [u8],
+    ) {
+        let count = xs.len();
+        let (idx, w0, w1, step) = (
+            &mut idx[..count],
+            &mut w0[..count],
+            &mut w1[..count],
+            &mut step[..count],
         );
         for k in 0..count {
             let x = xs[k] + offset;
@@ -657,82 +811,6 @@ impl EdgeShape {
             };
         }
     }
-}
-
-/// Tinta y armónico (real e imaginario) de una familia a lo largo de la fila.
-struct FamilyRow<'a> {
-    p: &'a mut [f32],
-    wr: &'a mut [f32],
-    wi: &'a mut [f32],
-}
-
-impl FamilyRow<'_> {
-    /// Rellena `range` con la tinta y el armónico vigentes entre dos fronteras.
-    #[inline(always)]
-    fn fill<const REL: bool>(&mut self, range: std::ops::Range<usize>, ink: f32, w: [f32; 2]) {
-        self.p[range.clone()].fill(ink);
-        if REL {
-            self.wr[range.clone()].fill(w[0]);
-            self.wi[range].fill(w[1]);
-        }
-    }
-
-    /// Rellena desde `from` hasta pasado `to` por bloques fijos; lo que pasa
-    /// de `to` queda a la derecha de `pos` y se sobrescribe después. El primer
-    /// bloque se escribe siempre: casi todos los tramos caben en él.
-    #[inline(always)]
-    fn fill_blocks<const REL: bool>(&mut self, from: usize, to: usize, ink: f32, w: [f32; 2]) {
-        self.fill::<REL>(from..from + FILL_BLOCK, ink, w);
-        let mut at = from + FILL_BLOCK;
-        while at < to {
-            self.fill::<REL>(at..at + FILL_BLOCK, ink, w);
-            at += FILL_BLOCK;
-        }
-    }
-
-    /// Escribe los dos píxeles de una frontera. Si la frontera solo toca
-    /// `idx + 1`, `idx` vale lo vigente si el relleno lo cubrió (`filled`) y
-    /// lo ya escrito si no. Si solo toca `idx`, `idx + 1` recibe el valor de
-    /// la derecha, que algo posterior sobrescribe.
-    #[inline(always)]
-    fn write_edge<const REL: bool>(
-        &mut self,
-        at: usize,
-        placed: &PlacedEdge,
-        filled: bool,
-        edge: &Transition,
-        ink: f32,
-        w: [f32; 2],
-    ) {
-        let w1 = placed.w1;
-        let right1 = 1.0 - w1;
-        pick(
-            &mut self.p[at],
-            placed,
-            filled,
-            ink,
-            edge.ink_left,
-            edge.ink_right,
-        );
-        self.p[at + 1] = w1 * edge.ink_left + right1 * edge.ink_right;
-        if REL {
-            let (left, right) = (edge.w_left, edge.w_right);
-            pick(&mut self.wr[at], placed, filled, w[0], left[0], right[0]);
-            pick(&mut self.wi[at], placed, filled, w[1], left[1], right[1]);
-            self.wr[at + 1] = left[0] * w1 + right[0] * right1;
-            self.wi[at + 1] = left[1] * w1 + right[1] * right1;
-        }
-    }
-}
-
-/// Valor de `slot` en el píxel `idx` de una frontera: la mezcla con el peso
-/// `w0` del lado izquierdo o, si la frontera no lo toca, lo vigente o lo ya
-/// escrito.
-#[inline(always)]
-fn pick(slot: &mut f32, placed: &PlacedEdge, filled: bool, current: f32, left: f32, right: f32) {
-    let blended = placed.w0 * left + (1.0 - placed.w0) * right;
-    let kept = if filled { current } else { *slot };
-    *slot = if placed.right_only { kept } else { blended };
 }
 
 #[inline(always)]
@@ -846,22 +924,20 @@ fn compose_row<const REL: bool>(data: &FastData, band: Band, worker: &Worker, ou
     let phase_cos = &data.phase_cos[..width];
     let phase_sin = &data.phase_sin[..width];
     let row = MARGIN..MARGIN + width;
-    let (p_a, p_b) = (&worker.p_a[row.clone()], &worker.p_b[row.clone()]);
-    let (wa_r, wa_i) = (&worker.wa_r[row.clone()], &worker.wa_i[row.clone()]);
-    let (wb_r, wb_i) = (&worker.wb_r[row.clone()], &worker.wb_i[row]);
+    let (cells_a, cells_b) = (&worker.cells_a[row.clone()], &worker.cells_b[row]);
     macro_rules! run {
         ($h:literal) => {
             for x in 0..width {
                 let mut wa = [0.0f32; 2];
                 let mut wb = [0.0f32; 2];
                 let mut phase = [1.0f32, 0.0f32];
+                let (a, b) = (cells_a[x], cells_b[x]);
                 if REL {
-                    wa = [wa_r[x], wa_i[x]];
-                    wb = [wb_r[x], wb_i[x]];
+                    wa = [a[1], a[2]];
+                    wb = [b[1], b[2]];
                     phase = [phase_cos[x], phase_sin[x]];
                 }
-                let color =
-                    compose_pixel::<$h, REL>(colors, &constants, p_a[x], p_b[x], wa, wb, phase);
+                let color = compose_pixel::<$h, REL>(colors, &constants, a[0], b[0], wa, wb, phase);
                 pixels[x] = [quantize(color[0]), quantize(color[1]), quantize(color[2])];
             }
         };
@@ -882,22 +958,20 @@ fn accumulate_row<const REL: bool>(data: &FastData, band: Band, worker: &mut Wor
     let phase_cos = &data.phase_cos[..width];
     let phase_sin = &data.phase_sin[..width];
     let row = MARGIN..MARGIN + width;
-    let (p_a, p_b) = (&worker.p_a[row.clone()], &worker.p_b[row.clone()]);
-    let (wa_r, wa_i) = (&worker.wa_r[row.clone()], &worker.wa_i[row.clone()]);
-    let (wb_r, wb_i) = (&worker.wb_r[row.clone()], &worker.wb_i[row]);
+    let (cells_a, cells_b) = (&worker.cells_a[row.clone()], &worker.cells_b[row]);
     macro_rules! run {
         ($h:literal) => {
             for x in 0..width {
                 let mut wa = [0.0f32; 2];
                 let mut wb = [0.0f32; 2];
                 let mut phase = [1.0f32, 0.0f32];
+                let (a, b) = (cells_a[x], cells_b[x]);
                 if REL {
-                    wa = [wa_r[x], wa_i[x]];
-                    wb = [wb_r[x], wb_i[x]];
+                    wa = [a[1], a[2]];
+                    wb = [b[1], b[2]];
                     phase = [phase_cos[x], phase_sin[x]];
                 }
-                let color =
-                    compose_pixel::<$h, REL>(colors, &constants, p_a[x], p_b[x], wa, wb, phase);
+                let color = compose_pixel::<$h, REL>(colors, &constants, a[0], b[0], wa, wb, phase);
                 worker.row_r[x] += color[0] * weight;
                 worker.row_g[x] += color[1] * weight;
                 worker.row_b[x] += color[2] * weight;
