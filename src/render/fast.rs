@@ -75,8 +75,8 @@ pub fn render_timed(
             PhaseTimes {
                 prepare: start
                     .elapsed()
-                    .saturating_sub(times.accumulate + times.combine),
-                draw: times.accumulate + times.combine,
+                    .saturating_sub(times.accumulate + times.combine + times.fallback),
+                draw: times.accumulate + times.combine + times.fallback,
             },
         ));
     }
