@@ -361,6 +361,43 @@ pub fn clip_key(clip: &Clip) -> ClipKey {
     }
 }
 
+/// Dispersión barata para claves hechas de enteros, como `StrokeKey`: SipHash
+/// costaba una quinta parte de montar una página con mil trazos distintos.
+/// Una colisión buscada solo hace más lenta la tabla, no la rompe.
+#[derive(Default)]
+pub struct WordHasher(u64);
+
+impl std::hash::Hasher for WordHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        // Mezcla de FxHash: rotar, combinar y multiplicar por una constante impar.
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+/// Tabla con claves de trazo dispersadas con `WordHasher`.
+pub type StrokeMap<V> =
+    std::collections::HashMap<StrokeKey, V, std::hash::BuildHasherDefault<WordHasher>>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StrokeKey {
     width: u64,
