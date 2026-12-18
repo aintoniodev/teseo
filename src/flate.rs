@@ -1475,6 +1475,42 @@ pub fn inflate(input: &[u8], size_hint: Option<usize>) -> Result<Vec<u8>, Error>
     }
 }
 
+/// Igual que `inflate`, pero escribe sobre `buf`, que se reutiliza entre
+/// llamadas sin volver a ponerlo a cero ni reservarlo: así quien descomprime
+/// muchos flujos seguidos no paga la reserva, la puesta a cero ni los fallos
+/// de página de cada uno. Devuelve la longitud descomprimida; solo
+/// `buf[..len]` es válido y el resto conserva restos de llamadas anteriores.
+pub fn inflate_reusing(input: &[u8], buf: &mut Vec<u8>) -> Result<usize, Error> {
+    let payload = parse_zlib_header(input)?;
+    let mut core = InflateCore::new(payload);
+    let mut adler = 1u32;
+    let mut start = 0usize;
+    loop {
+        let desired = start
+            .checked_add(BUF_SIZE)
+            .ok_or_else(|| invalid("flate: sin memoria"))?;
+        if buf.len() < desired {
+            let grown = desired.max(buf.len().saturating_mul(2));
+            reserve_output(buf, grown)?;
+            buf.resize(grown, 0);
+        }
+        // El búfer entero: un trozo más largo solo cambia dónde se pausa la
+        // decodificación, no lo que sale, y deja más tramo al camino rápido.
+        let chunk = core.decode_chunk(buf, start)?;
+        let end = chunk.end;
+        if end > start {
+            adler = adler32_update(adler, &buf[start..end]);
+        }
+        if chunk.finished {
+            if core.read_adler()? != adler {
+                return Err(invalid("flate: Adler-32 incorrecto"));
+            }
+            return Ok(end);
+        }
+        start = end;
+    }
+}
+
 /// Descompresor por trozos para flujos grandes.
 pub struct Decoder<'a> {
     core: InflateCore<'a>,
@@ -2041,6 +2077,38 @@ mod tests {
         let mut buf = [0u8; 8];
         assert_eq!(decoder.read(&mut buf).unwrap(), 0);
         assert_eq!(decoder.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn reusing_buffer_matches_inflate_with_stale_bytes() {
+        let mut inputs: Vec<Vec<u8>> = [
+            EMPTY_ZLIB,
+            STORED_ZLIB,
+            FIXED_ZLIB,
+            DYN_ZLIB,
+            DIST1_ZLIB,
+            DIST32768_ZLIB,
+        ]
+        .iter()
+        .map(|input| input.to_vec())
+        .collect();
+        for seed in 0..6u64 {
+            inputs.push(literal_run_stream(seed, (1, 2)).0);
+        }
+        // Un búfer sucio y de tamaño cambiante: grande, pequeño y grande otra vez.
+        let mut buf = vec![0xa5u8; 3];
+        for round in 0..2 {
+            for input in inputs.iter().rev().chain(inputs.iter()) {
+                let expected = inflate(input, None).unwrap();
+                let len = inflate_reusing(input, &mut buf).unwrap();
+                assert_eq!(&buf[..len], &expected[..], "vuelta {round}");
+            }
+            buf.iter_mut().for_each(|b| *b = 0x5a);
+        }
+        let mut corrupt = DYN_ZLIB.to_vec();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 1;
+        assert!(inflate_reusing(&corrupt, &mut buf).is_err());
     }
 
     #[test]

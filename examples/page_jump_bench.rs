@@ -30,6 +30,7 @@ fn main() {
     let mut open_times = Vec::new();
     let mut tree_times = Vec::new();
     let mut page_times: Vec<Vec<Duration>> = vec![Vec::new(); pages.len()];
+    let mut jump_times: Vec<Vec<Duration>> = vec![Vec::new(); pages.len()];
     let mut scene_times: Vec<Vec<Duration>> = vec![Vec::new(); pages.len()];
     let mut draw_times: Vec<Vec<Duration>> = vec![Vec::new(); pages.len()];
     let mut total_times: Vec<Vec<Duration>> = vec![Vec::new(); pages.len()];
@@ -55,6 +56,12 @@ fn main() {
             }
             draw_times[i].push(t.elapsed());
             total_times[i].push(page_start.elapsed());
+            // Segunda búsqueda de la misma página, fuera de la línea: con el
+            // índice ya hecho mide solo el salto; la diferencia es el índice.
+            let t = Instant::now();
+            let again = tree.page(&doc, number).unwrap();
+            jump_times[i].push(t.elapsed());
+            assert_eq!(again.contents, page.contents);
         }
     }
     let report = |name: &str, values: &mut Vec<Duration>| {
@@ -70,6 +77,7 @@ fn main() {
     report("abrir árbol", &mut tree_times);
     for (i, &number) in pages.iter().enumerate() {
         report(&format!("pagina p{number}"), &mut page_times[i]);
+        report(&format!("salto p{number}"), &mut jump_times[i]);
         report(&format!("escena p{number}"), &mut scene_times[i]);
         report(&format!("dibujo p{number}"), &mut draw_times[i]);
         report(&format!("linea pagina p{number}"), &mut total_times[i]);
