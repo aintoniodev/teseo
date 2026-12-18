@@ -82,6 +82,14 @@ impl PathData {
     pub fn bbox(&self) -> Option<Rect> {
         bbox_points(&self.points)
     }
+
+    /// Vista prestada del trazado sin copiarlo.
+    pub(crate) fn path_ref(&self) -> PathRef<'_> {
+        PathRef {
+            verbs: &self.verbs,
+            points: &self.points,
+        }
+    }
 }
 
 /// Constructor de un trazado.

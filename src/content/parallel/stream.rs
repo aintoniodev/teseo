@@ -20,13 +20,13 @@ use std::io::Read;
 use std::sync::{Condvar, Mutex};
 
 /// Tamaño de bloque objetivo del contenido inflado.
-const TARGET_BLOCK: usize = 2 << 20;
+const TARGET_BLOCK: usize = 256 << 10;
 /// Tamaño de bloque del contenido ya inflado en paralelo.
 const SLICE_BLOCK: usize = 1 << 20;
 /// Tope de bytes de bloques esperando intérprete.
-const MAX_QUEUE_BYTES: usize = 8 << 20;
+const MAX_QUEUE_BYTES: usize = 2 << 20;
 /// Máximo de bloques por delante del que consume resultados.
-const MAX_AHEAD: usize = 12;
+const MAX_AHEAD: usize = 4;
 /// Tope duro de un bloque si no aparece un corte seguro.
 const MAX_BLOCK: usize = 64 << 20;
 /// Tamaño del prefijo para predecir el estado inicial.
@@ -46,13 +46,13 @@ struct QueueState {
     results: HashMap<usize, SpecTry>,
 }
 
-struct Pipeline {
+pub(super) struct Pipeline {
     state: Mutex<QueueState>,
     cond: Condvar,
 }
 
 impl Pipeline {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             state: Mutex::new(QueueState::default()),
             cond: Condvar::new(),
@@ -74,23 +74,23 @@ impl Pipeline {
         self.cond.notify_all();
     }
 
-    fn finish(&self) {
+    pub(super) fn finish(&self) {
         let mut st = self.state.lock().unwrap();
         st.finished = true;
         self.cond.notify_all();
     }
 
-    fn fail(&self) {
+    pub(super) fn fail(&self) {
         let mut st = self.state.lock().unwrap();
         st.aborted = true;
         self.cond.notify_all();
     }
 
-    fn aborted(&self) -> bool {
+    pub(super) fn aborted(&self) -> bool {
         self.state.lock().unwrap().aborted
     }
 
-    fn pop_block(&self) -> Option<(usize, Vec<u8>)> {
+    pub(super) fn pop_block(&self) -> Option<(usize, Vec<u8>)> {
         let mut st = self.state.lock().unwrap();
         loop {
             if st.aborted {
@@ -115,13 +115,13 @@ impl Pipeline {
         }
     }
 
-    fn mark_consumed(&self, next: usize) {
+    pub(super) fn mark_consumed(&self, next: usize) {
         let mut st = self.state.lock().unwrap();
         st.consumed = next;
         self.cond.notify_all();
     }
 
-    fn put_result(&self, index: usize, result: SpecTry) {
+    pub(super) fn put_result(&self, index: usize, result: SpecTry) {
         let mut st = self.state.lock().unwrap();
         st.results.insert(index, result);
         st.active -= 1;
@@ -129,13 +129,13 @@ impl Pipeline {
     }
 }
 
-enum Wait {
+pub(super) enum Wait {
     Result(SpecTry),
     Done,
     Abort,
 }
 
-fn take_next(pipeline: &Pipeline, expected: usize) -> Wait {
+pub(super) fn take_next(pipeline: &Pipeline, expected: usize) -> Wait {
     let mut st = pipeline.state.lock().unwrap();
     loop {
         if let Some(result) = st.results.remove(&expected) {
@@ -290,7 +290,7 @@ impl<'a> Chunker<'a> {
     }
 }
 
-fn produce_blocks(raws: &[&[u8]], pipeline: &Pipeline) {
+pub(super) fn produce_blocks(raws: &[&[u8]], pipeline: &Pipeline) {
     let mut chunker = Chunker::new(pipeline);
     let mut buf = vec![0u8; 256 << 10];
     let mut ok = true;
@@ -307,7 +307,12 @@ fn produce_blocks(raws: &[&[u8]], pipeline: &Pipeline) {
                 ok = false;
                 break;
             }
-            match decoder.read(&mut buf) {
+            #[cfg(feature = "bench_phases")]
+            let t_read = std::time::Instant::now();
+            let step = decoder.read(&mut buf);
+            #[cfg(feature = "bench_phases")]
+            crate::content::parallel::render::add_phase("inflate", t_read.elapsed());
+            match step {
                 Ok(0) => break,
                 Ok(n) => chunker.feed(&buf[..n]),
                 Err(_) => {
@@ -329,7 +334,7 @@ fn produce_blocks(raws: &[&[u8]], pipeline: &Pipeline) {
 
 /// Infla los flujos de un contenido pequeño en paralelo; `None` si no toca
 /// o si algún flujo no se deja inflar.
-fn inflate_raws(raws: &[&[u8]]) -> Option<Vec<u8>> {
+pub(super) fn inflate_raws(raws: &[&[u8]]) -> Option<Vec<u8>> {
     let raw_total: usize = raws.iter().map(|r| r.len()).sum();
     if raw_total > INFLATED_PARALLEL_LIMIT {
         return None;
@@ -350,7 +355,7 @@ fn inflate_raws(raws: &[&[u8]]) -> Option<Vec<u8>> {
 
 /// Reparte un contenido ya inflado en bloques seguros y los entrega al
 /// intérprete; evita la descompresión en serie cuando el flujo es pequeño.
-fn produce_blocks_slice(data: &[u8], pipeline: &Pipeline) {
+pub(super) fn produce_blocks_slice(data: &[u8], pipeline: &Pipeline) {
     let mut pos = 0usize;
     while data.len() - pos > SLICE_BLOCK {
         let Some(cut) = find_cut(data, pos + SLICE_BLOCK) else {
@@ -375,7 +380,7 @@ fn produce_blocks_slice(data: &[u8], pipeline: &Pipeline) {
     pipeline.finish();
 }
 
-fn decode_prefix(raws: &[&[u8]]) -> Option<Vec<u8>> {
+pub(super) fn decode_prefix(raws: &[&[u8]]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(PREDICT_PREFIX + 1024);
     let mut buf = vec![0u8; PREDICT_PREFIX];
     for raw in raws {
@@ -470,7 +475,7 @@ pub(crate) fn build_scene_streaming(
     Ok(Some(scene))
 }
 
-fn run_stream_block(
+pub(super) fn run_stream_block(
     doc: &Document,
     page: &PageInfo,
     block: Vec<u8>,

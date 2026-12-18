@@ -195,8 +195,18 @@ fn draw_page(
     let start = Instant::now();
     let page = tree.page(doc, page_number)?;
     let view = View::new(&page, side);
-    let scene = build_scene(doc, &page)?;
-    let image = render::render(&scene, &view, options)?;
+    let image = if options.mode == Mode::Fast {
+        match teseo::content::render_page_streaming(doc, &page, &view)? {
+            Some(image) => image,
+            None => {
+                let scene = build_scene(doc, &page)?;
+                render::render(&scene, &view, options)?
+            }
+        }
+    } else {
+        let scene = build_scene(doc, &page)?;
+        render::render(&scene, &view, options)?
+    };
     let s = start.elapsed().as_secs_f64();
     let (wpt, hpt) = view::page_size_pt(&page);
     Ok(PageOk {

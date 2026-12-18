@@ -9,7 +9,11 @@
 
 mod index;
 mod merge;
+pub(crate) mod render;
 mod stream;
+
+pub(crate) use render::stream_accepted;
+pub use render::{StreamPhases, last_stream_phases};
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -466,6 +470,36 @@ fn default_bits_match(used: u32, state: &GraphicsState, predicted: &Predicted) -
     true
 }
 
+/// Alarga un trazado reservando de golpe cuando ya es grande. Así un
+/// contorno de millones de puntos no copia su cola varias veces al doblar.
+fn extend_path(
+    verbs: &mut Vec<u8>,
+    points: &mut Vec<Point>,
+    add_verbs: &[u8],
+    add_points: &[Point],
+) {
+    let need_points = points.len() + add_points.len();
+    if need_points > points.capacity() {
+        if need_points > (1 << 18) {
+            let target = (8 << 20).max(need_points);
+            points.reserve_exact(target - points.len());
+        } else {
+            points.reserve(add_points.len());
+        }
+    }
+    let need_verbs = verbs.len() + add_verbs.len();
+    if need_verbs > verbs.capacity() {
+        if need_verbs > (1 << 20) {
+            let target = (10 << 20).max(need_verbs);
+            verbs.reserve_exact(target - verbs.len());
+        } else {
+            verbs.reserve(add_verbs.len());
+        }
+    }
+    points.extend_from_slice(add_points);
+    verbs.extend_from_slice(add_verbs);
+}
+
 fn take_path_builder_parts(builder: PathBuilder) -> (Vec<u8>, Vec<Point>) {
     (builder.verbs, builder.points)
 }
@@ -708,8 +742,7 @@ impl Session {
             if meta.leading_virtual_close && verbs.last() != Some(&3) {
                 verbs.push(3);
             }
-            points.extend_from_slice(&local.points);
-            verbs.extend_from_slice(&local.verbs);
+            extend_path(&mut verbs, &mut points, &local.verbs, &local.points);
             path_override = Some((pid, PathData { verbs, points }));
         }
         chunk.path_override = path_override;
@@ -751,8 +784,8 @@ impl Session {
                     };
                     resolved_points[fixup.point_index] = resolved;
                 }
-                self.path.builder.verbs.extend_from_slice(&local_verbs);
-                self.path.builder.points.extend_from_slice(&resolved_points);
+                let builder = &mut self.path.builder;
+                extend_path(&mut builder.verbs, &mut builder.points, &local_verbs, &resolved_points);
                 self.path.has_path = true;
                 self.path.current = match spec.current_sym {
                     Some(PriorPoint::Current) => prior_current,
