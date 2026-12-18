@@ -446,7 +446,7 @@ fn compile_bottom(
         if leaf_node.group.is_some() {
             return None;
         }
-        let leaf_bbox = leaf_node.bbox?;
+        leaf_node.bbox?;
         let matrix = *scene.matrices.get(to_node.index())?;
         let inv = matrix.invert()?;
         let leaf_idx = if let Some(pos) = leaf_ids.iter().position(|&id| id == node.index()) {
@@ -457,10 +457,11 @@ fn compile_bottom(
             leaves.push(model);
             leaves.len() - 1
         };
+        let leaf_bounds = leaves[leaf_idx].content_bounds;
         bottom.push(BottomOp {
             leaf: leaf_idx,
             inv,
-            placed: leaf_bbox.transform_bbox(&matrix),
+            placed: leaf_bounds.transform_bbox(&matrix),
         });
     }
     if bottom.is_empty() {

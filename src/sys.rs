@@ -189,9 +189,250 @@ impl Drop for Mmap {
     }
 }
 
+/// Vector reservado sin inicializar cuyos huecos escriben varios hilos.
+///
+/// Cada índice se reclama en un mapa de bits atómico antes de escribirlo: una
+/// segunda escritura del mismo índice entra en pánico en lugar de competir, y
+/// `finish` comprueba que `[0, len)` está entero. Así la interfaz es segura.
+pub struct ScatterVec<T: Copy> {
+    ptr: std::ptr::NonNull<T>,
+    cap: usize,
+    claimed: Vec<std::sync::atomic::AtomicU64>,
+}
+
+// SAFETY: `write` reclama el índice con `fetch_or` antes de escribirlo, así que
+// cada posición la escribe un solo hilo y nunca se crean referencias al resto.
+unsafe impl<T: Copy + Send> Sync for ScatterVec<T> {}
+unsafe impl<T: Copy + Send> Send for ScatterVec<T> {}
+
+impl<T: Copy> ScatterVec<T> {
+    pub fn with_capacity(cap: usize) -> Self {
+        assert!(
+            std::mem::size_of::<T>() != 0,
+            "ScatterVec no admite tipos de tamaño cero"
+        );
+        let mut v: Vec<T> = Vec::with_capacity(cap);
+        // `from_raw_parts` pide la capacidad real de la reserva, que puede ser mayor.
+        let cap = v.capacity();
+        let ptr = std::ptr::NonNull::new(v.as_mut_ptr()).unwrap_or(std::ptr::NonNull::dangling());
+        std::mem::forget(v);
+        let claimed = (0..cap.div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
+        Self { ptr, cap, claimed }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Escribe `value` en `index`. Entra en pánico si el índice está fuera de
+    /// la reserva o ya se escribió.
+    pub fn write(&self, index: usize, value: T) {
+        assert!(index < self.cap, "índice fuera de la reserva");
+        let bit = 1u64 << (index % 64);
+        let prev = self.claimed[index / 64].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        assert!(prev & bit == 0, "índice escrito dos veces");
+        // SAFETY: el índice está dentro de la reserva viva, alineada para `T`,
+        // y este hilo acaba de reclamarlo: nadie más lo escribe.
+        unsafe {
+            self.ptr.as_ptr().add(index).write(value);
+        }
+    }
+
+    /// Fija la longitud y devuelve el vector. Entra en pánico si algún índice
+    /// de `[0, len)` no se escribió.
+    pub fn finish(self, len: usize) -> Vec<T> {
+        assert!(len <= self.cap, "longitud mayor que la reserva");
+        let full = len / 64;
+        let ok = self.claimed[..full]
+            .iter()
+            .all(|w| w.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX)
+            && (len.is_multiple_of(64) || {
+                let mask = (1u64 << (len % 64)) - 1;
+                self.claimed[full].load(std::sync::atomic::Ordering::Relaxed) & mask == mask
+            });
+        assert!(ok, "faltan índices por escribir");
+        let ptr = self.ptr.as_ptr();
+        let cap = self.cap;
+        // `self` se consume por valor: los hilos que escribieron ya terminaron.
+        let mut me = std::mem::ManuallyDrop::new(self);
+        drop(std::mem::take(&mut me.claimed));
+        // SAFETY: la memoria viene de un `Vec<T>` con capacidad `cap`, y los
+        // `len` primeros elementos están escritos (comprobado arriba).
+        unsafe { Vec::from_raw_parts(ptr, len, cap) }
+    }
+}
+
+impl<T: Copy> Drop for ScatterVec<T> {
+    fn drop(&mut self) {
+        // SAFETY: la memoria se reservó como `Vec<T>` con capacidad `self.cap`
+        // y no se ha liberado; se descarta con longitud cero (`T: Copy`).
+        unsafe {
+            drop(Vec::from_raw_parts(self.ptr.as_ptr(), 0, self.cap));
+        }
+    }
+}
+
+/// Clasifica cuatro píxeles a la vez: devuelve un bit por píxel si alguno de
+/// sus cuatro vértices empaquetados es el centinela o si la extensión de
+/// celdas supera `jump`. Los empaquetados son `(fila << 16) | columna`.
+pub fn fold4_u32(a: [u32; 4], b: [u32; 4], c: [u32; 4], d: [u32; 4], jump: u32) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: los arrays tienen longitud 4; las cargas y el almacén usan
+        // exactamente 4 elementos y las direcciones son válidas y alineadas.
+        unsafe {
+            let va = vld1q_u32(a.as_ptr());
+            let vb = vld1q_u32(b.as_ptr());
+            let vc = vld1q_u32(c.as_ptr());
+            let vd = vld1q_u32(d.as_ptr());
+            let low = vdupq_n_u32(0xffff);
+            let xmin = vminq_u32(
+                vminq_u32(vandq_u32(va, low), vandq_u32(vb, low)),
+                vminq_u32(vandq_u32(vc, low), vandq_u32(vd, low)),
+            );
+            let xmax = vmaxq_u32(
+                vmaxq_u32(vandq_u32(va, low), vandq_u32(vb, low)),
+                vmaxq_u32(vandq_u32(vc, low), vandq_u32(vd, low)),
+            );
+            let ymin = vminq_u32(
+                vminq_u32(vshrq_n_u32::<16>(va), vshrq_n_u32::<16>(vb)),
+                vminq_u32(vshrq_n_u32::<16>(vc), vshrq_n_u32::<16>(vd)),
+            );
+            let ymax = vmaxq_u32(
+                vmaxq_u32(vshrq_n_u32::<16>(va), vshrq_n_u32::<16>(vb)),
+                vmaxq_u32(vshrq_n_u32::<16>(vc), vshrq_n_u32::<16>(vd)),
+            );
+            let jumpv = vdupq_n_u32(jump);
+            let mut flag = vorrq_u32(
+                vcgtq_u32(vsubq_u32(xmax, xmin), jumpv),
+                vcgtq_u32(vsubq_u32(ymax, ymin), jumpv),
+            );
+            let ones = vdupq_n_u32(u32::MAX);
+            let sentinel = vorrq_u32(
+                vorrq_u32(vceqq_u32(va, ones), vceqq_u32(vb, ones)),
+                vorrq_u32(vceqq_u32(vc, ones), vceqq_u32(vd, ones)),
+            );
+            flag = vorrq_u32(flag, sentinel);
+            let mut lanes = [0u32; 4];
+            vst1q_u32(lanes.as_mut_ptr(), vshrq_n_u32::<31>(flag));
+            lanes[0] | (lanes[1] << 1) | (lanes[2] << 2) | (lanes[3] << 3)
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut mask = 0u32;
+        for k in 0..4 {
+            let corners = [a[k], b[k], c[k], d[k]];
+            let mut flag = corners.contains(&u32::MAX);
+            if !flag {
+                let mut min_x = u32::MAX;
+                let mut max_x = 0u32;
+                let mut min_y = u32::MAX;
+                let mut max_y = 0u32;
+                for &corner in &corners {
+                    let x = corner & 0xffff;
+                    let y = corner >> 16;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                flag = max_x - min_x > jump || max_y - min_y > jump;
+            }
+            if flag {
+                mask |= 1 << k;
+            }
+        }
+        mask
+    }
+}
+
+/// Prueba tres aristas (nueve coeficientes) contra 16 muestras en `f32` y
+/// escribe `key` en las visibilidades aún a cero que quedan dentro.
+/// Devuelve cuántas se marcaron. En aarch64 usa NEON con las mismas
+/// operaciones mul/add separadas que el camino escalar.
+pub fn edge_hits16(
+    c: &[f32; 9],
+    key: u32,
+    sample_x: &[f32; 16],
+    sample_y: &[f32; 16],
+    vis: &mut [u32; 16],
+) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    let hits = {
+        use std::arch::aarch64::*;
+        // SAFETY: los punteros vienen de arrays de longitud 16; `vld1q`/`vst1q`
+        // leen y escriben 4 elementos y se recorren 4 grupos dentro de rango;
+        // las visibilidades no se solapan con las entradas.
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            let keyv = vdupq_n_u32(key);
+            let mut hits = 0u32;
+            for group in 0..4 {
+                let base = group * 4;
+                let x = vld1q_f32(sample_x.as_ptr().add(base));
+                let y = vld1q_f32(sample_y.as_ptr().add(base));
+                let n0 = vaddq_f32(
+                    vaddq_f32(
+                        vmulq_f32(vdupq_n_f32(c[0]), x),
+                        vmulq_f32(vdupq_n_f32(c[1]), y),
+                    ),
+                    vdupq_n_f32(c[2]),
+                );
+                let n1 = vaddq_f32(
+                    vaddq_f32(
+                        vmulq_f32(vdupq_n_f32(c[3]), x),
+                        vmulq_f32(vdupq_n_f32(c[4]), y),
+                    ),
+                    vdupq_n_f32(c[5]),
+                );
+                let n2 = vaddq_f32(
+                    vaddq_f32(
+                        vmulq_f32(vdupq_n_f32(c[6]), x),
+                        vmulq_f32(vdupq_n_f32(c[7]), y),
+                    ),
+                    vdupq_n_f32(c[8]),
+                );
+                let inside = vandq_u32(
+                    vandq_u32(vcgeq_f32(n0, zero), vcgeq_f32(n1, zero)),
+                    vcgeq_f32(n2, zero),
+                );
+                let vptr = vis.as_mut_ptr().add(base);
+                let old = vld1q_u32(vptr);
+                let empty = vceqq_u32(old, vdupq_n_u32(0));
+                let hit = vandq_u32(inside, empty);
+                let new = vbslq_u32(hit, keyv, old);
+                vst1q_u32(vptr, new);
+                hits += vaddvq_u32(vshrq_n_u32::<31>(hit));
+            }
+            hits
+        }
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let hits = {
+        let mut hits = 0u32;
+        for k in 0..16 {
+            let x = sample_x[k];
+            let y = sample_y[k];
+            let n0 = c[0] * x + c[1] * y + c[2];
+            let n1 = c[3] * x + c[4] * y + c[5];
+            let n2 = c[6] * x + c[7] * y + c[8];
+            if n0 >= 0.0 && n1 >= 0.0 && n2 >= 0.0 && vis[k] == 0 {
+                vis[k] = key;
+                hits += 1;
+            }
+        }
+        hits
+    };
+    hits
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Advice, Mmap};
+    use super::{Advice, Mmap, ScatterVec};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -242,5 +483,40 @@ mod tests {
     fn missing_file() {
         let path = path("no-existe");
         assert!(Mmap::open(&path).is_err());
+    }
+
+    #[test]
+    fn scatter_vec_fills_from_threads() {
+        let v = ScatterVec::<u32>::with_capacity(1000);
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let v = &v;
+                s.spawn(move || {
+                    for i in (t..1000).step_by(4) {
+                        v.write(i, i as u32 * 3);
+                    }
+                });
+            }
+        });
+        let out = v.finish(1000);
+        assert!(out.iter().enumerate().all(|(i, &x)| x == i as u32 * 3));
+    }
+
+    #[test]
+    #[should_panic(expected = "índice escrito dos veces")]
+    fn scatter_vec_rejects_double_write() {
+        let v = ScatterVec::<u8>::with_capacity(10);
+        v.write(3, 1);
+        v.write(3, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "faltan índices por escribir")]
+    fn scatter_vec_rejects_gaps() {
+        let v = ScatterVec::<u8>::with_capacity(100);
+        for i in (0..70).filter(|&i| i != 65) {
+            v.write(i, 0);
+        }
+        drop(v.finish(70));
     }
 }

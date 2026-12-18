@@ -6,6 +6,7 @@ use super::super::types::{Sample, composite};
 use super::leaf::{LeafKindDef, LeafModelDef};
 use super::plan::{Plan, PyState, RootKind, RootOp};
 use crate::error::Error;
+use crate::function::BatchFunction;
 use crate::geom::{Matrix, Point, Rect};
 use crate::image::Image;
 use crate::pool;
@@ -41,7 +42,7 @@ fn sample_settings() -> (u32, u32) {
     (samples, seed)
 }
 
-fn frac(x: f64) -> f64 {
+pub(super) fn frac(x: f64) -> f64 {
     x - x.floor()
 }
 
@@ -52,11 +53,11 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn hash_unit(h: u64) -> f64 {
+pub(super) fn hash_unit(h: u64) -> f64 {
     (h >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
 }
 
-fn hash_ry(row: u32, seed: u32) -> u64 {
+pub(super) fn hash_ry(row: u32, seed: u32) -> u64 {
     let key = u64::from(seed)
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add(u64::from(row).wrapping_mul(0xD1B5_4A32_D192_ED03))
@@ -64,7 +65,7 @@ fn hash_ry(row: u32, seed: u32) -> u64 {
     mix64(key)
 }
 
-fn hash_rx(row: u32, col: u32, seed: u32) -> u64 {
+pub(super) fn hash_rx(row: u32, col: u32, seed: u32) -> u64 {
     let key = u64::from(seed)
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add(u64::from(row).wrapping_mul(0xD1B5_4A32_D192_ED03))
@@ -75,15 +76,15 @@ fn hash_rx(row: u32, col: u32, seed: u32) -> u64 {
 
 /// Muestra como recta del modo exacto: punto = origin + dir * t.
 #[derive(Clone, Copy)]
-struct RunState {
-    origin: Point,
-    dir: Point,
-    t: f64,
+pub(super) struct RunState {
+    pub(super) origin: Point,
+    pub(super) dir: Point,
+    pub(super) t: f64,
 }
 
 impl RunState {
     #[inline(always)]
-    fn point(&self) -> Point {
+    pub(super) fn point(&self) -> Point {
         Point::new(
             self.origin.x + self.dir.x * self.t,
             self.origin.y + self.dir.y * self.t,
@@ -91,7 +92,7 @@ impl RunState {
     }
 
     #[inline(always)]
-    fn transform(&self, m: &Matrix) -> Self {
+    pub(super) fn transform(&self, m: &Matrix) -> Self {
         Self {
             origin: m.apply(self.origin),
             dir: m.apply_vector(self.dir),
@@ -101,16 +102,16 @@ impl RunState {
 }
 
 #[inline(always)]
-fn rect_contains(rect: &Rect, p: Point) -> bool {
+pub(super) fn rect_contains(rect: &Rect, p: Point) -> bool {
     p.x >= rect.x0() && p.x <= rect.x1() && p.y >= rect.y0() && p.y <= rect.y1()
 }
 
 #[derive(Clone, Copy)]
-struct Prefix {
-    empty: bool,
-    depth: u8,
-    check_top: bool,
-    path: [u8; super::MAX_LEVELS],
+pub(super) struct Prefix {
+    pub(super) empty: bool,
+    pub(super) depth: u8,
+    pub(super) check_top: bool,
+    pub(super) path: [u8; super::MAX_LEVELS],
 }
 
 impl Prefix {
@@ -142,8 +143,8 @@ fn rect_disjoint(a: &Rect, b: &Rect) -> bool {
 // La tesela del píxel es un paralelogramo orientado; se transforma por sus
 // cuatro esquinas para que no crezca al girar en cada nivel.
 #[derive(Clone, Copy)]
-struct Tile {
-    p: [Point; 4],
+pub(super) struct Tile {
+    pub(super) p: [Point; 4],
 }
 
 impl Tile {
@@ -281,7 +282,7 @@ fn template_prefix(plan: &Plan, tile: &Rect) -> Prefix {
     }
 }
 
-fn pixel_prefix(plan: &Plan, col: usize, row: usize) -> (Prefix, Tile) {
+pub(super) fn pixel_prefix(plan: &Plan, col: usize, row: usize) -> (Prefix, Tile) {
     let x0 = col as f64;
     let y0 = row as f64;
     let x1 = x0 + 1.0;
@@ -307,41 +308,54 @@ fn pixel_prefix(plan: &Plan, col: usize, row: usize) -> (Prefix, Tile) {
 
 /// Nodo del árbol podado por píxel: nivel 0 es una lista de colocaciones de hoja.
 #[derive(Clone, Copy)]
-struct PruneNode {
-    level: u16,
-    start: u32,
-    count: u32,
+pub(super) struct PruneNode {
+    pub(super) level: u16,
+    pub(super) start: u32,
+    pub(super) count: u32,
 }
 
 /// Operación hija superviviente de un nodo podado; `child` es el nodo siguiente.
 #[derive(Clone, Copy)]
-struct PruneChild {
-    op: u8,
-    flags: u8,
-    child: u32,
-    dir: Point,
+pub(super) struct PruneChild {
+    pub(super) op: u8,
+    pub(super) flags: u8,
+    pub(super) child: u32,
+    pub(super) dir: Point,
 }
 
 const MAX_PRUNE_BRANCH: usize = 64;
 
 #[derive(Default)]
-struct Worker {
-    geom: GeomScratch,
-    ranges: Vec<std::ops::Range<usize>>,
-    nodes: Vec<PruneNode>,
-    edges: Vec<PruneChild>,
-    prefix_dirs: Vec<Point>,
+pub(super) struct Worker {
+    pub(super) geom: GeomScratch,
+    pub(super) ranges: Vec<std::ops::Range<usize>>,
+    pub(super) nodes: Vec<PruneNode>,
+    pub(super) edges: Vec<PruneChild>,
+    pub(super) prefix_dirs: Vec<Point>,
 }
 
-struct EvalCtx<'a> {
-    scene: &'a Scene,
-    plan: &'a Plan,
-    width: usize,
-    prune: bool,
+pub(super) struct EvalCtx<'a> {
+    pub(super) scene: &'a Scene,
+    pub(super) plan: &'a Plan,
+    pub(super) width: usize,
+    pub(super) prune: bool,
+    pub(super) batches: &'a [Option<BatchFunction>],
 }
 
-#[inline(always)]
-fn mask_value(masks: &[super::plan::MaskDef], mask: super::plan::MaskRef, run: RunState) -> f32 {
+/// Aplica la matriz al estado de la muestra; si es la identidad no toca la aritmética.
+pub(super) fn transform_run(run: RunState, m: &Matrix) -> RunState {
+    if m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == 0.0 && m.f == 0.0 {
+        run
+    } else {
+        run.transform(m)
+    }
+}
+
+pub(super) fn mask_value(
+    masks: &[super::plan::MaskDef],
+    mask: super::plan::MaskRef,
+    run: RunState,
+) -> f32 {
     let mask_run = run.transform(&mask.to_mask_node);
     let mp = mask_run.point();
     let Some(def) = masks.get(mask.mask) else {
@@ -367,7 +381,7 @@ fn mask_value(masks: &[super::plan::MaskDef], mask: super::plan::MaskRef, run: R
 }
 
 #[inline(always)]
-fn state_alpha(state: &PyState, run: RunState, masks: &[super::plan::MaskDef]) -> f32 {
+pub(super) fn state_alpha(state: &PyState, run: RunState, masks: &[super::plan::MaskDef]) -> f32 {
     let mask = match state.mask {
         Some(m) => mask_value(masks, m, run),
         None => 1.0,
@@ -376,7 +390,7 @@ fn state_alpha(state: &PyState, run: RunState, masks: &[super::plan::MaskDef]) -
 }
 
 #[inline(always)]
-fn exact_stroke_run(
+pub(super) fn exact_stroke_run(
     shape: &crate::render::exact::geometry::StrokeShape,
     run: RunState,
     worker: &mut Worker,
@@ -392,14 +406,14 @@ fn exact_stroke_run(
 }
 
 #[inline(always)]
-fn eval_clips(
+pub(super) fn eval_clips(
     state: &PyState,
     run: RunState,
     worker: &mut Worker,
     ranges: &mut Vec<std::ops::Range<usize>>,
 ) -> bool {
     for clip in &state.clips {
-        let clip_run = run.transform(&clip.inv);
+        let clip_run = transform_run(run, &clip.inv);
         let inside = if let Some(fast) = &clip.fast {
             fast.contains(clip_run.point(), clip.rule)
         } else if let Some(shape) = &clip.shape {
@@ -429,9 +443,15 @@ fn eval_leaf_ops(
     worker: &mut Worker,
     ranges: &mut Vec<std::ops::Range<usize>>,
 ) {
+    let run_point = run.point();
     for op in &leaf.ops {
         let state = &op.state;
         if state.alpha <= 0.0 {
+            continue;
+        }
+        if let Some(bounds) = op.bounds
+            && !bounds.contains(run_point)
+        {
             continue;
         }
         if !eval_clips(state, run, worker, ranges) {
@@ -448,26 +468,26 @@ fn eval_leaf_ops(
                 rule,
                 color,
             } => {
-                let q = run.transform(inv).point();
+                let q = transform_run(run, inv).point();
                 if fast.contains(q, *rule) {
                     composite(out, *color, alpha, state.blend);
                 }
             }
             LeafKindDef::Stroke { shape, inv, color } => {
-                let local = run.transform(inv);
+                let local = transform_run(run, inv);
                 if exact_stroke_run(shape, local, worker, ranges) {
                     composite(out, *color, alpha, state.blend);
                 }
             }
             LeafKindDef::Shade { eval } => {
-                let shade_run = run.transform(&eval.to_shade);
+                let shade_run = transform_run(run, &eval.to_shade);
                 let space = shade_run.point();
                 if let Some(bbox) = eval.bbox
                     && !bbox.contains(space)
                 {
                     continue;
                 }
-                let domain = run.transform(&eval.to_domain).point();
+                let domain = transform_run(run, &eval.to_domain).point();
                 let Some(shading) = ctx.scene.shadings.get(eval.shading) else {
                     continue;
                 };
@@ -495,7 +515,7 @@ fn eval_bottom(
         let child_run = run.transform(&op.inv);
         let q = child_run.point();
         let leaf = &plan.leaves[op.leaf];
-        if !rect_contains(&leaf.bbox, q) {
+        if !rect_contains(&leaf.content_bounds, q) {
             continue;
         }
         eval_leaf_ops(leaf, child_run, out, ctx, worker, ranges);
@@ -631,7 +651,7 @@ fn eval_root_op(
                 return;
             }
             for glyph in shapes {
-                let glyph_run = page.transform(&glyph.inv);
+                let glyph_run = transform_run(page, &glyph.inv);
                 let q = glyph_run.point();
                 if let Some(bbox) = glyph.bbox
                     && !rect_contains(&bbox, q)
@@ -656,7 +676,7 @@ fn eval_root_op(
             if alpha <= 0.0 {
                 return;
             }
-            let q = page.transform(inv).point();
+            let q = transform_run(page, inv).point();
             if fast.contains(q, *rule) {
                 composite(out, *color, alpha, state.blend);
             }
@@ -669,7 +689,7 @@ fn eval_root_op(
             if alpha <= 0.0 {
                 return;
             }
-            let local = page.transform(inv);
+            let local = transform_run(page, inv);
             if exact_stroke_run(shape, local, worker, ranges) {
                 composite(out, *color, alpha, state.blend);
             }
@@ -712,7 +732,7 @@ fn build_pruned_node(
             }
             let child_tile = tile.transform(&op.inv);
             let leaf = &plan.leaves[op.leaf];
-            if child_tile.disjoint_rect(&leaf.bbox) {
+            if child_tile.disjoint_rect(&leaf.content_bounds) {
                 continue;
             }
             if oi > u8::MAX as usize {
@@ -722,7 +742,7 @@ fn build_pruned_node(
             if tile.inside_rect(&op.placed) {
                 flags |= 1;
             }
-            if child_tile.inside_rect(&leaf.bbox) {
+            if child_tile.inside_rect(&leaf.content_bounds) {
                 flags |= 2;
             }
             let child_dir = op.inv.apply_vector(dir);
@@ -782,7 +802,7 @@ fn build_pruned_node(
 }
 
 /// Construye el árbol podado del píxel; devuelve el nodo raíz si queda algo.
-fn build_pixel_tree(
+pub(super) fn build_pixel_tree(
     ctx: &EvalCtx<'_>,
     prefix: &Prefix,
     tile: &Tile,
@@ -848,7 +868,7 @@ fn eval_pruned_node(
             if entry.flags & 2 == 0 {
                 let q = child_run.point();
                 let leaf = &ctx.plan.leaves[op.leaf];
-                if !rect_contains(&leaf.bbox, q) {
+                if !rect_contains(&leaf.content_bounds, q) {
                     continue;
                 }
             }
@@ -1087,6 +1107,8 @@ fn render_row(ctx: &EvalCtx<'_>, row: u32, samples: u32, seed: u32) -> Vec<u8> {
             accumulate_sample(&sample, &mut sums);
             push_pixel_bytes(&sums, 1.0, &mut out);
         }
+    } else if let Some(result) = super::deferred::render_row_batched(ctx, row, samples, seed) {
+        return result;
     } else {
         let n = f64::from(samples);
         let ry = hash_unit(hash_ry(row, seed));
@@ -1196,7 +1218,7 @@ fn render_row_legacy(ctx: &EvalCtx<'_>, row: u32, samples: u32, seed: u32) -> Ve
 }
 
 #[inline]
-fn accumulate_sample(sample: &[f32; 4], sums: &mut [f64; 3]) {
+pub(super) fn accumulate_sample(sample: &[f32; 4], sums: &mut [f64; 3]) {
     let alpha = sample[3].clamp(0.0, 1.0);
     for ch in 0..3 {
         let c = sample[ch].clamp(0.0, 1.0);
@@ -1206,7 +1228,7 @@ fn accumulate_sample(sample: &[f32; 4], sums: &mut [f64; 3]) {
 }
 
 #[inline]
-fn push_pixel_bytes(sums: &[f64; 3], inv: f64, out: &mut Vec<u8>) {
+pub(super) fn push_pixel_bytes(sums: &[f64; 3], inv: f64, out: &mut Vec<u8>) {
     for &value in sums {
         out.push((value * inv).round().clamp(0.0, 255.0) as u8);
     }
@@ -1300,11 +1322,21 @@ pub(crate) fn render_timed(
     timings.samples = samples;
     timings.seed = seed;
     let prune = choose_pruning(plan, view.width as usize, view.height as usize);
+    let batches: Vec<Option<BatchFunction>> = scene
+        .shadings
+        .iter()
+        .map(|shading| match &shading.kind {
+            crate::shading::ShadingKind::FunctionBased { function, .. }
+            | crate::shading::ShadingKind::Radial { function, .. } => Some(function.batch()),
+            crate::shading::ShadingKind::LatticeMesh { .. } => None,
+        })
+        .collect();
     let ctx = EvalCtx {
         scene,
         plan,
         width: view.width as usize,
         prune,
+        batches: &batches,
     };
     let t = Instant::now();
     let rows = pool::parallel_map(view.height as usize, |row| {
