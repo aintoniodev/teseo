@@ -62,23 +62,6 @@ pub(super) struct CompiledProgram {
     pub flat: Option<Vec<CShade>>,
 }
 
-/// Datos de un triángulo ya preparados para evaluar su color en otro punto:
-/// por canal, un polinomio afín en coordenadas de dispositivo.
-#[derive(Clone, Copy)]
-pub(super) struct TriCache {
-    pub key: u32,
-    pub coef: [[f64; 3]; 3],
-}
-
-impl Default for TriCache {
-    fn default() -> Self {
-        Self {
-            key: 0,
-            coef: [[0.0; 3]; 3],
-        }
-    }
-}
-
 /// Fuente del color de un triángulo visible en un punto de dispositivo.
 pub(super) trait GeometrySource: Sync {
     fn color(
@@ -168,7 +151,6 @@ pub(super) struct SampleScratch {
     canvases: Vec<Canvas>,
     color_valid: Vec<u8>,
     color_cache: Vec<[f32; 3]>,
-    pub(super) tri_cache: Vec<TriCache>,
 }
 
 impl SampleScratch {
@@ -177,7 +159,6 @@ impl SampleScratch {
             canvases: vec![Canvas::default(); 4],
             color_valid: vec![0; geom_count],
             color_cache: vec![[0.0; 3]; geom_count],
-            tri_cache: vec![TriCache::default(); geom_count],
         }
     }
 
@@ -185,7 +166,6 @@ impl SampleScratch {
         if self.color_valid.len() < geom_count {
             self.color_valid.resize(geom_count, 0);
             self.color_cache.resize(geom_count, [0.0; 3]);
-            self.tri_cache.resize(geom_count, TriCache::default());
         }
         self.color_valid[..geom_count].fill(0);
     }
@@ -194,6 +174,116 @@ impl SampleScratch {
         if self.canvases.len() <= depth {
             self.canvases.resize(depth + 1, Canvas::default());
         }
+    }
+}
+
+/// Comprueba que todos los sombreados planos son sencillos: sin recortes, sin
+/// caja propia y como mucho una máscara de un solo sombreado sin recortes.
+pub(super) fn simple_flat(program: &CompiledProgram) -> Option<&[CShade]> {
+    let flat = program.flat.as_deref()?;
+    let simple = flat.iter().all(|shade| {
+        shade.clips.is_empty()
+            && shade.shading_bbox.is_none()
+            && match &shade.mask {
+                None => true,
+                Some(mask) => mask.single.as_ref().is_some_and(|single| {
+                    single.clips.is_empty()
+                        && single.shading_bbox.is_none()
+                        && single.mask.is_none()
+                        && single.blend == Blend::Normal
+                }),
+            }
+    });
+    simple.then_some(flat)
+}
+
+/// Igual que `evaluate`, para una lista plana de sombreados ya comprobada con
+/// `simple_flat`. Evita el despacho por operaciones y las comprobaciones que
+/// no pueden fallar.
+pub(super) fn evaluate_simple<G: GeometrySource>(
+    flat: &[CShade],
+    vis: &[Vec<u32>],
+    sample_index: usize,
+    source: &G,
+    p_dev: Point,
+    scratch: &mut SampleScratch,
+) -> [f32; 3] {
+    let num = scratch.color_valid.len();
+    scratch.color_valid[..num].fill(0);
+    let mut canvas = Canvas::isolated();
+    let mut opaque = false;
+    let mut acc = [0.0f32; 3];
+    for shade in flat {
+        if shade.alpha <= 0.0 {
+            continue;
+        }
+        let mask = simple_mask_luminance(vis, sample_index, source, scratch, shade, p_dev);
+        let Some(color) = geometry_color(vis, sample_index, source, scratch, shade.geom, p_dev)
+        else {
+            continue;
+        };
+        let alpha = (shade.alpha * mask).clamp(0.0, 1.0);
+        if alpha <= 0.0 {
+            continue;
+        }
+        let source_color = [
+            color[0].clamp(0.0, 1.0),
+            color[1].clamp(0.0, 1.0),
+            color[2].clamp(0.0, 1.0),
+        ];
+        if opaque {
+            let mixed = if shade.blend == Blend::Normal {
+                source_color
+            } else {
+                crate::render::blend::blend(shade.blend, acc, source_color)
+            };
+            for ch in 0..3 {
+                acc[ch] = (1.0 - alpha) * acc[ch] + alpha * mixed[ch];
+            }
+            continue;
+        }
+        if shade.blend == Blend::Normal && alpha >= 1.0 {
+            acc = source_color;
+            opaque = true;
+            continue;
+        }
+        canvas.composite(source_color, alpha, shade.blend);
+    }
+    if opaque {
+        return [
+            acc[0].clamp(0.0, 1.0),
+            acc[1].clamp(0.0, 1.0),
+            acc[2].clamp(0.0, 1.0),
+        ];
+    }
+    finish_canvas(&canvas)
+}
+
+fn simple_mask_luminance<G: GeometrySource>(
+    vis: &[Vec<u32>],
+    sample_index: usize,
+    source: &G,
+    scratch: &mut SampleScratch,
+    shade: &CShade,
+    p_dev: Point,
+) -> f32 {
+    let Some(mask) = &shade.mask else {
+        return 1.0;
+    };
+    let single = mask.single.as_ref().expect("máscara sencilla");
+    let inside = mask
+        .node
+        .bbox
+        .is_none_or(|bbox| bbox.contains(mask.node.inv_device.apply(p_dev)));
+    if !inside || single.alpha <= 0.0 {
+        return 0.0;
+    }
+    match geometry_color(vis, sample_index, source, scratch, single.geom, p_dev) {
+        Some(color) => {
+            let lum = (0.30 * color[0] + 0.59 * color[1] + 0.11 * color[2]) * single.alpha;
+            lum.clamp(0.0, 1.0)
+        }
+        None => 0.0,
     }
 }
 
