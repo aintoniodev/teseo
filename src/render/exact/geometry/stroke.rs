@@ -967,13 +967,17 @@ impl PointGrid {
     }
 
     #[inline]
-    fn query(&self, primitives: &[Primitive], origin: Point, dir: Point, t: f64) -> bool {
-        let px = origin.x + dir.x * t;
-        let py = origin.y + dir.y * t;
-        let ix = (((px - self.x0) * self.inv_dx).floor() as isize).clamp(0, self.nx as isize - 1)
-            as usize;
-        let iy = (((py - self.y0) * self.inv_dy).floor() as isize).clamp(0, self.ny as isize - 1)
-            as usize;
+    fn query_at(
+        &self,
+        primitives: &[Primitive],
+        origin: Point,
+        dir: Point,
+        t: f64,
+        px: f64,
+        py: f64,
+    ) -> bool {
+        let ix = (((px - self.x0) * self.inv_dx) as usize).min(self.nx - 1);
+        let iy = (((py - self.y0) * self.inv_dy) as usize).min(self.ny - 1);
         let cell = iy * self.nx + ix;
         if self.occupied[cell >> 6] & (1u64 << (cell & 63)) == 0 {
             return false;
@@ -1064,6 +1068,15 @@ impl StrokeShape {
         })
     }
 
+    /// Caja que contiene todos los primitivos del trazo sólido.
+    pub(crate) fn bounds(&self) -> Option<Rect> {
+        if !matches!(self.geometry, Geometry::Solid { .. }) {
+            return None;
+        }
+        let grid = self.point_grid.as_ref()?;
+        Some(Rect::new(grid.x0, grid.y0, grid.x1, grid.y1))
+    }
+
     /// Indica si la muestra única de `run` cae dentro del trazo.
     pub(crate) fn point_covered(
         &self,
@@ -1081,9 +1094,8 @@ impl StrokeShape {
                 if let Some(grid) = &self.point_grid {
                     let px = run.origin.x + run.dir.x * t;
                     let py = run.origin.y + run.dir.y * t;
-                    if grid.contains_point(px, py) {
-                        return grid.query(primitives, run.origin, run.dir, t);
-                    }
+                    return grid.contains_point(px, py)
+                        && grid.query_at(primitives, run.origin, run.dir, t, px, py);
                 }
                 solid_cover(primitives, index, run, scratch, out);
                 !out.is_empty()

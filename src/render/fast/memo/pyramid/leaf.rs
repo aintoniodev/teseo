@@ -47,10 +47,11 @@ pub(crate) enum LeafKindDef {
 pub(crate) struct LeafOpDef {
     pub(super) kind: LeafKindDef,
     pub(super) state: PyState,
+    pub(super) bounds: Option<crate::geom::Rect>,
 }
 
 pub(crate) struct LeafModelDef {
-    pub(super) bbox: Rect,
+    pub(super) content_bounds: Rect,
     pub(super) ops: Vec<LeafOpDef>,
 }
 
@@ -122,6 +123,39 @@ fn paint_rgb(scene: &Scene, paint: crate::scene::PaintId) -> Option<[f32; 3]> {
     }
 }
 
+fn base_op_bounds(kind: &LeafKindDef) -> Option<Rect> {
+    match kind {
+        LeafKindDef::Fill { fast, inv, .. } => {
+            let bounds = fast.bounds()?;
+            Some(bounds.transform_bbox(&inv.invert()?))
+        }
+        LeafKindDef::Stroke { shape, inv, .. } => {
+            let bounds = shape.bounds()?;
+            Some(bounds.transform_bbox(&inv.invert()?))
+        }
+        LeafKindDef::Shade { eval } => {
+            let bbox = eval.bbox?;
+            let inv = eval.to_shade.invert()?;
+            Some(bbox.transform_bbox(&inv))
+        }
+    }
+}
+
+fn op_bounds(kind: &LeafKindDef, state: &PyState) -> Option<Rect> {
+    let mut bounds = base_op_bounds(kind);
+    for clip in &state.clips {
+        let fast = clip.fast.as_ref()?;
+        let local = fast.bounds()?;
+        let inv = clip.inv.invert()?;
+        let node_rect = local.transform_bbox(&inv);
+        bounds = Some(match bounds {
+            Some(existing) => existing.intersect(&node_rect)?,
+            None => node_rect,
+        });
+    }
+    bounds
+}
+
 fn compile_leaf_op(
     scene: &Scene,
     op: &Op,
@@ -142,14 +176,17 @@ fn compile_leaf_op(
             let color = paint_rgb(scene, paint)?;
             let fast = cache.fill(scene, path)?;
             let st = plan::compile_state(scene, state, false, Some(cache), masks, map)?;
+            let kind = LeafKindDef::Fill {
+                fast,
+                inv,
+                rule,
+                color,
+            };
+            let bounds = op_bounds(&kind, &st);
             Some(LeafOpDef {
-                kind: LeafKindDef::Fill {
-                    fast,
-                    inv,
-                    rule,
-                    color,
-                },
+                kind,
                 state: st,
+                bounds,
             })
         }
         Op::Stroke {
@@ -164,9 +201,12 @@ fn compile_leaf_op(
             let color = paint_rgb(scene, paint)?;
             let shape = cache.stroke(scene, path, style)?;
             let st = plan::compile_state(scene, state, true, Some(cache), masks, map)?;
+            let kind = LeafKindDef::Stroke { shape, inv, color };
+            let bounds = op_bounds(&kind, &st);
             Some(LeafOpDef {
-                kind: LeafKindDef::Stroke { shape, inv, color },
+                kind,
                 state: st,
+                bounds,
             })
         }
         Op::Shade {
@@ -177,9 +217,12 @@ fn compile_leaf_op(
             let matrix = *scene.matrices.get(to_node.index())?;
             let eval = make_shade_eval(scene, shading, matrix)?;
             let st = plan::compile_state(scene, state, false, Some(cache), masks, map)?;
+            let kind = LeafKindDef::Shade { eval };
+            let bounds = op_bounds(&kind, &st);
             Some(LeafOpDef {
-                kind: LeafKindDef::Shade { eval },
+                kind,
                 state: st,
+                bounds,
             })
         }
         _ => None,
@@ -211,5 +254,24 @@ pub(super) fn compile_leaf(
     if ops.is_empty() {
         return None;
     }
-    Some(LeafModelDef { bbox, ops })
+    let mut union: Option<Rect> = None;
+    for op in &ops {
+        let Some(bound) = op.bounds else {
+            return Some(LeafModelDef {
+                content_bounds: bbox,
+                ops,
+            });
+        };
+        union = Some(match union {
+            Some(existing) => existing.union(&bound),
+            None => bound,
+        });
+    }
+    let content_bounds = union
+        .and_then(|bounds| bounds.intersect(&bbox))
+        .unwrap_or(bbox);
+    Some(LeafModelDef {
+        content_bounds,
+        ops,
+    })
 }
