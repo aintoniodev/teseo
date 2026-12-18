@@ -12,7 +12,7 @@ use super::render::{
 use crate::geom::{Matrix, Point};
 use crate::scene::{Blend, FillRule};
 const MAX_LANES: usize = 128;
-const MAX_PIXEL_EVENTS: usize = 128;
+const MAX_PIXEL_EVENTS: usize = 1024;
 const NO_OFF: u32 = u32::MAX;
 const TILE_COLS: usize = 8;
 const BLOCK_COLS: usize = 1024;
@@ -1068,6 +1068,11 @@ impl<'a> TileRenderer<'a> {
             }
             let push_index = self.arena.events.len();
             self.emit_push(depth + 1, m);
+            // Si la lista de eventos del píxel se llenó, el push no entró:
+            // la página entera irá por el camino general.
+            if self.overflow {
+                return total;
+            }
             let child_used = self.visit_node(tree, entry.child, depth + 1, m, entry.dir, xs, col);
             if mask_empty(child_used) {
                 if self.arena.events.len() == push_index + 1 {
