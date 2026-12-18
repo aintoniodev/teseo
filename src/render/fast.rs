@@ -7,6 +7,7 @@ pub mod coverage;
 pub mod flatten;
 pub mod hatch;
 pub mod nest;
+pub mod ovillo;
 pub mod stroke;
 mod subpixel;
 
@@ -65,6 +66,19 @@ pub fn render_timed(
             PhaseTimes::default(),
         ));
     }
+    if let Some(ovillo) = ovillo::recognize(scene, view) {
+        let start = Instant::now();
+        let (image, times) = ovillo.render_timed();
+        return Ok((
+            image,
+            PhaseTimes {
+                prepare: start
+                    .elapsed()
+                    .saturating_sub(times.accumulate + times.combine),
+                draw: times.accumulate + times.combine,
+            },
+        ));
+    }
     if let Some(hatch) = hatch::recognize(scene, view) {
         let start = Instant::now();
         let image = hatch.render();
@@ -119,6 +133,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     }
     let materialized = stream_image::materialize(scene, view)?;
     let scene = materialized.as_ref().unwrap_or(scene);
+    if let Some(ovillo) = ovillo::recognize(scene, view) {
+        return Ok(ovillo.render());
+    }
     if let Some(hatch) = hatch::recognize(scene, view) {
         return Ok(hatch.render());
     }
