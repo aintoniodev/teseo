@@ -425,6 +425,7 @@ impl Nest {
                 .sum();
             eprintln!("fills={} exact={}", filled, width * height - filled);
         }
+        let debug_fills = std::env::var_os("TESEO_FILL_DEBUG").is_some();
         let parts = std::sync::Mutex::new(Vec::new());
         pool::parallel_chunks(height, chunk, |_worker, rows| {
             let mut local = Vec::with_capacity((rows.end - rows.start) * width * 3);
@@ -467,8 +468,33 @@ impl Nest {
                                     local.extend_from_slice(&rgb);
                                 }
                             } else {
-                                for _ in 0..run {
+                                for offset in 0..run {
                                     local.extend_from_slice(&seg.solid);
+                                    if debug_fills {
+                                        let qx = px + linear.a * offset as f64;
+                                        let qy = py + linear.b * offset as f64;
+                                        let quad = [
+                                            (qx, qy),
+                                            (qx + linear.a, qy + linear.b),
+                                            (qx + linear.a + linear.c, qy + linear.b + linear.d),
+                                            (qx + linear.c, qy + linear.d),
+                                        ];
+                                        let mut s2 = green::Scratch::default();
+                                        s2.approx = true;
+                                        let exact = self.pixel_area_green_quad(
+                                            start, quad, quad_area, &mut s2,
+                                        );
+                                        if exact != seg.solid {
+                                            eprintln!(
+                                                "solid ({},{}) fill {:?} exact {:?} area {}",
+                                                col + offset,
+                                                row,
+                                                seg.solid,
+                                                exact,
+                                                quad_area
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             px += linear.a * run as f64;

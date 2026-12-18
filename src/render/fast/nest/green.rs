@@ -2400,7 +2400,11 @@ impl Nest {
                 }
             }
         }
-        let raw_groups = crate::pool::parallel_map(tasks.len().max(1), |task_index| {
+        let no_phase = std::env::var_os("TESEO_NO_FILL_PHASE").is_some();
+        let raw_groups = if no_phase {
+            Vec::new()
+        } else {
+            crate::pool::parallel_map(tasks.len().max(1), |task_index| {
             let mut local = Vec::new();
             let Some(&(ox45, oy45, iy, ix)) = tasks.get(task_index) else {
                 return local;
@@ -2531,7 +2535,8 @@ impl Nest {
                 }
             }
             local
-        });
+        })
+        };
         for group in raw_groups {
             for raw in group {
                 let quad = Quad {
