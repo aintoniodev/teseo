@@ -72,10 +72,13 @@ impl<const N: usize> TinyPoly<N> {
             if c0 > c1 {
                 continue;
             }
+            // El borde derecho de una columna es el izquierdo de la siguiente:
+            // la integral se calcula una vez por borde.
+            let mut left = integral_at(c0 as f64, xa, xb, dy);
             for cx in c0..=c1 {
-                let left = integral_at(cx as f64, xa, xb, dy);
                 let right = integral_at(cx as f64 + 1.0, xa, xb, dy);
                 self.partial[row as usize][cx as usize] += orient * (right - left);
+                left = right;
             }
         }
     }

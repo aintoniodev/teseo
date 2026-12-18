@@ -174,18 +174,21 @@ fn huffman_once(weights: &[u64]) -> Vec<u8> {
 
 /// Elige los símbolos de un bloque Huffman y los añade a `text`.
 fn random_symbols(rng: &mut Rng, text: &mut Vec<u8>, count: usize, alphabet: u8) -> Vec<Symbol> {
+    // Proporción de literales del bloque: casi todo copias (como una imagen),
+    // mezcla, o casi todo literales (como un texto).
+    let literal_pct = [2, 30, 30, 70][rng.below(4)];
     let mut symbols = Vec::with_capacity(count);
     for _ in 0..count {
         let roll = rng.below(100);
-        if text.len() < 3 || roll < 30 {
+        if text.len() < 3 || roll < literal_pct {
             let byte = (rng.below(alphabet as usize + 1)) as u8;
             text.push(byte);
             symbols.push(Symbol::Literal(byte));
             continue;
         }
-        let length = match roll {
-            30..=79 => 3 + rng.below(14),
-            80..=94 => 17 + rng.below(100),
+        let length = match rng.below(100) {
+            0..=69 => 3 + rng.below(14),
+            70..=89 => 17 + rng.below(100),
             _ => 3 + rng.below(256),
         };
         let reach = text.len().min(HISTORY);
@@ -506,5 +509,29 @@ fn corrupt_streams_fail_alike_in_every_path() {
                 ),
             }
         }
+    }
+}
+
+/// Inflado en serie por el camino de referencia (el decodificador general,
+/// sin tabla combinada ni parejas de literales) en este hilo.
+fn reference(input: &[u8]) -> Result<Vec<u8>, String> {
+    super::super::REFERENCE_PATH.with(|flag| flag.set(true));
+    let out = serial(input);
+    super::super::REFERENCE_PATH.with(|flag| flag.set(false));
+    out
+}
+
+/// El camino rápido (tabla combinada, parejas de literales, tablas sin
+/// vaciar) frente al de referencia: la misma salida con flujos buenos y el
+/// mismo error con flujos cortados o estropeados.
+#[test]
+fn fast_path_matches_reference_path() {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    for case in 0..3000 {
+        let (mut input, text) = random_stream(&mut rng);
+        assert_eq!(reference(&input).as_deref(), Ok(&text[..]), "caso {case}");
+        assert_eq!(serial(&input).as_deref(), Ok(&text[..]), "caso {case}");
+        mutate(&mut rng, &mut input);
+        assert_eq!(serial(&input), reference(&input), "caso {case} estropeado");
     }
 }

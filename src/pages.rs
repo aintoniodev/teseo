@@ -21,8 +21,9 @@ const INDEX_STREAM_THRESHOLD: usize = 128;
 /// estimación más prudente de las dos: subestima el ahorro.
 const SAFE_WALK_NS_PER_NODE: u64 = 154_000;
 /// Coste medido de construir el índice de cadena con todos los hilos en
-/// `infinito`: mínimo 80 ms, mediana 95 ms. Se usa la mediana, la más prudente.
-const CHAIN_BUILD_NS: u64 = 95_000_000;
+/// `infinito` (10 núcleos, carga 7-10): mínimo 52 ms, mediana 53 ms. Se usa
+/// algo más que la mediana, 55 ms, la estimación más prudente.
+const CHAIN_BUILD_NS: u64 = 55_000_000;
 /// Margen: el índice debe costar al menos la mitad que el recorrido seguro.
 const CHAIN_BUILD_MARGIN: u64 = 2;
 
@@ -1740,7 +1741,8 @@ mod tests {
             chain: OnceLock::new(),
         };
         assert!(!tree.chain_pays_off(1));
-        assert!(!tree.chain_pays_off(1000));
+        assert!(!tree.chain_pays_off(500));
+        assert!(tree.chain_pays_off(1000));
         assert!(tree.chain_pays_off(500_000));
         assert!(tree.chain_pays_off(1_000_000));
         let small = PageTree {
@@ -1794,6 +1796,127 @@ mod tests {
                 let plain = tree.page_plain(&doc, number);
                 assert_same_page(&chain, &plain);
             }
+        }
+    }
+
+    fn assert_chain_matches_plain(doc: &Document, tree: &PageTree, count: usize) {
+        for number in 1..=count as u32 {
+            let chain = tree.page(doc, number);
+            let plain = tree.page_plain(doc, number);
+            assert_same_page(&chain, &plain);
+        }
+    }
+
+    #[test]
+    fn chain_with_nodes_the_fast_scanner_rejects() {
+        let count = 300usize;
+        let (nodes, pages, resources) = shuffled_chain_numbers(count);
+        let specs = chain_specs(count, &nodes, &pages, resources, |specs| {
+            // Formas que el camino rápido no reconoce y el analizador general
+            // sí: comentarios, signos, claves desconocidas, cadenas con `/`.
+            let shapes = [
+                "<< /Type /Pages % comentario /Otra\n/Kids % otro\n[{page} 0 R {next} 0 R] /Count {count} >>",
+                "<< /Count +{count} /Kids [{page} 0 R {next} 0 R] /Type /Pages >>",
+                "<< /Kids [{page} 0 R%x\n {next} 0 R] /Count {count} >>",
+                "<< /Kids [{page}\t0\tR {next}\r\n0\rR] /Count\t{count} /Extra (texto /Otra) >>",
+                "<</Kids[{page} 0 R {next} 0 R]/Count {count}/Parent<</Foo 1>>/Type/Pages>>",
+                "<< /Kids [{page} 00 R {next} 0 R] /Count 000{count} /Rotate 0 >>",
+            ];
+            for (i, k) in (40..100).step_by(7).enumerate() {
+                let body = shapes[i % shapes.len()]
+                    .replace("{page}", &pages[k].to_string())
+                    .replace("{next}", &nodes[k + 1].to_string())
+                    .replace("{count}", &(count - k).to_string());
+                let target = specs.iter_mut().find(|s| s.num == nodes[k]).unwrap();
+                target.body = body;
+            }
+        });
+        let (doc, tree) = chain_document(specs);
+        assert!(
+            force_chain(&doc, &tree),
+            "los nodos raros pasan por el analizador general"
+        );
+        assert_chain_matches_plain(&doc, &tree, count);
+    }
+
+    #[test]
+    fn chain_nodes_at_end_of_object_streams() {
+        let count = 300usize;
+        let (nodes, pages, resources) = shuffled_chain_numbers(count);
+        for split in [false, true] {
+            let specs = chain_specs(count, &nodes, &pages, resources, |specs| {
+                // Todos los nodos al final de su object stream; con `split`,
+                // los nodos de profundidad impar van a un segundo flujo. El
+                // último objeto de cada flujo es un nodo sin blanco detrás.
+                specs.sort_by_key(|s| nodes.contains(&s.num));
+                for s in specs.iter_mut() {
+                    let depth = nodes.iter().position(|&n| n == s.num);
+                    if split && depth.is_some_and(|d| d % 2 == 1) {
+                        s.place = Place::Stream(1);
+                    }
+                }
+            });
+            let (doc, tree) = chain_document(specs);
+            assert!(force_chain(&doc, &tree), "división {split}");
+            assert_chain_matches_plain(&doc, &tree, count);
+        }
+    }
+
+    fn update_nodes(base: &Built, updates: &[(u32, String)]) -> Document {
+        let mut bytes = base.bytes.clone();
+        let stream_num = base.xref_num + 1;
+        let xref_num = stream_num + 1;
+        let (stream_offset, locations) = write_object_stream(&mut bytes, stream_num, updates);
+        let mut ranges: Vec<(u32, Vec<TestEntry>)> = locations
+            .iter()
+            .map(|&(num, index)| (num, vec![TestEntry::Compressed(stream_num, index)]))
+            .collect();
+        ranges.sort_by_key(|(num, _)| *num);
+        ranges.push((stream_num, vec![TestEntry::Direct(stream_offset)]));
+        ranges.push((xref_num, vec![TestEntry::Here]));
+        write_xref_stream(
+            &mut bytes,
+            xref_num,
+            xref_num + 1,
+            1,
+            &ranges,
+            Some(base.xref_offset),
+        );
+        Document::from_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn chain_incremental_update_uses_only_the_current_copy() {
+        let count = 300usize;
+        let (nodes, pages, resources) = shuffled_chain_numbers(count);
+        let base = build_stream_pdf(&chain_specs(count, &nodes, &pages, resources, |_| {}));
+        let node_body = |k: usize, extra: &str, count_value: usize| {
+            format!(
+                "<< /Type /Pages /Kids [{} 0 R {} 0 R] /Count {count_value} /Parent {} 0 R{extra} >>",
+                pages[k],
+                nodes[k + 1],
+                nodes[k - 1]
+            )
+        };
+        // La copia nueva del nodo 100 añade un giro; la vieja sigue en el
+        // primer object stream con el mismo `/Count` y no debe contar dos veces.
+        let doc = update_nodes(&base, &[(nodes[100], node_body(100, " /Rotate 180", 200))]);
+        assert!(doc.is_incremental());
+        let tree = PageTree::open(&doc).unwrap();
+        assert!(force_chain(&doc, &tree), "la copia vieja se ignora");
+        assert_chain_matches_plain(&doc, &tree, count);
+        assert_eq!(tree.page(&doc, 101).unwrap().rotate, Rotate::Deg180);
+        assert_eq!(tree.page(&doc, 200).unwrap().rotate, Rotate::Deg180);
+        assert_eq!(tree.page(&doc, 201).unwrap().rotate, Rotate::Deg270);
+
+        // Si la copia nueva rompe la cadena, se cae al recorrido seguro.
+        let broken = update_nodes(&base, &[(nodes[100], node_body(100, "", 7))]);
+        let tree = PageTree::open(&broken).unwrap();
+        assert!(!force_chain(&broken, &tree));
+        for number in [1, 100, 101, 102, 300] {
+            let chain = tree.page(&broken, number);
+            let plain = tree.page_plain(&broken, number);
+            assert_same_page(&chain, &plain);
         }
     }
 

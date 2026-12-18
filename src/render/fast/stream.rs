@@ -10,15 +10,16 @@ use super::bbox;
 use super::flatten::Region;
 use super::glyphs::GlyphBBoxes;
 use super::plan;
-use super::rect_stroke::RectStroke;
+use super::rect_stroke::{GridSpill, RectStroke};
 use super::subpixel::{MIN_OPS, SIMPLE_BAND_HEIGHT, StreamBands};
 use super::tiny::invertible;
-use crate::content::parallel::render::{Phase, ScenePool, add_phase, reset_phases};
+use crate::content::parallel::OutputChunk;
+use crate::content::parallel::render::{OpenPath, Phase, ScenePool, add_phase, reset_phases};
 use crate::document::Document;
 use crate::error::Error;
 use crate::image::Image;
 use crate::pages::PageInfo;
-use crate::scene::{Blend, Op, Paint, PathData, PathId, Scene};
+use crate::scene::{Blend, Op, Paint, PathData, PathId, Scene, VERB_CUBIC, VERB_MOVE};
 use crate::view::View;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -27,7 +28,7 @@ use std::time::Instant;
 
 const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
 /// Bloques preparados que puede tener en cola cada hilo de bandas.
-const QUEUE_PER_WORKER: usize = 16;
+const QUEUE_PER_WORKER: usize = 4;
 /// Puntos como mucho de un relleno dibujado en flujo.
 const MAX_FILL_POINTS: usize = 1 << 14;
 /// Bloques tras los que se exige un mínimo de operaciones: con pocas, el
@@ -188,6 +189,7 @@ fn prepare_chunk(
     band_count: usize,
     band_height: usize,
     pool: &ScenePool,
+    mut prefix: Option<GridSpill>,
 ) -> Option<PreparedChunk> {
     if !scene_is_simple(&scene) {
         return None;
@@ -201,6 +203,9 @@ fn prepare_chunk(
                 if !invertible(&scene.matrices[to_node.index()]) {
                     return None;
                 }
+                if prefix.is_some() && ov.is_some_and(|(pid, _)| pid == path) {
+                    return None;
+                }
                 let data = match ov {
                     Some((pid, data)) if pid == path => data.path_ref(),
                     _ => scene.paths.get(path)?,
@@ -212,23 +217,28 @@ fn prepare_chunk(
                 }
                 strokes.push(None);
             }
-            Op::Stroke { to_node, .. } => {
+            Op::Stroke { path, to_node, .. } => {
                 if !invertible(&scene.matrices[to_node.index()]) {
                     return None;
                 }
-                let fast = plan::build_rect_stroke(
-                    &scene,
-                    op,
-                    &view.page_to_pixel,
-                    false,
-                    false,
-                    band_count,
-                    band_height,
-                    view.width,
-                    view.height,
-                    ov.map(|(_, data)| data),
-                )?;
+                let spill = match ov {
+                    Some((pid, _)) if pid == path => prefix.take(),
+                    _ => None,
+                };
+                let (fast, whole_page) =
+                    prepare_stroke(&scene, op, view, ov, spill, band_count, band_height)?;
                 strokes.push(Some(fast));
+                if whole_page {
+                    // Los rectángulos ya leídos no están en el trazado: la
+                    // caja es la página entera y cada banda mira los suyos.
+                    boxes.push(Region {
+                        x0: 0,
+                        y0: 0,
+                        x1: view.width as i32,
+                        y1: view.height as i32,
+                    });
+                    continue;
+                }
             }
             Op::Glyphs { run, .. } => {
                 let glyph_run = scene.runs.get(run.index())?;
@@ -254,12 +264,60 @@ fn prepare_chunk(
     })
 }
 
+/// Plan de un trazo de rectángulos. Con `spill`, los rectángulos ya leídos
+/// del trazado sustituido se dibujan desde la rejilla y la caja del trazo es
+/// la página entera (segundo valor `true`).
+fn prepare_stroke(
+    scene: &Scene,
+    op: &Op,
+    view: &View,
+    ov: Option<(PathId, &PathData)>,
+    spill: Option<GridSpill>,
+    band_count: usize,
+    band_height: usize,
+) -> Option<(Arc<RectStroke>, bool)> {
+    if let (Some(spill), Some((_, data))) = (spill, ov) {
+        let fast = plan::build_spilled_rect_stroke(
+            scene,
+            op,
+            &view.page_to_pixel,
+            spill,
+            data,
+            band_count,
+            band_height,
+            view.width,
+            view.height,
+        )?;
+        return Some((fast, true));
+    }
+    let fast = plan::build_rect_stroke(
+        scene,
+        op,
+        &view.page_to_pixel,
+        false,
+        false,
+        band_count,
+        band_height,
+        view.width,
+        view.height,
+        ov.map(|(_, data)| data),
+    )?;
+    Some((fast, false))
+}
+
 struct Splits {
     interpreters: usize,
     band_workers: usize,
 }
 
 fn split_threads(threads: usize) -> Splits {
+    if let Ok(v) = std::env::var("EXP_SPLIT") {
+        let mut it = v.split(',').map(|x| x.parse::<usize>().unwrap());
+        return Splits {
+            interpreters: it.next().unwrap(),
+            band_workers: it.next().unwrap(),
+        };
+    }
     if threads <= 3 {
         return Splits {
             interpreters: 1,
@@ -307,30 +365,39 @@ fn run_band_worker(
                 st = inbox.cond.wait(st).unwrap();
             }
         };
-        let Some(scene) = chunk.scene.as_ref() else {
-            abort_all(inboxes);
-            return None;
-        };
         let start = Instant::now();
-        let ok = bands
-            .draw_chunk(
-                scene,
-                &chunk.ops,
-                &chunk.boxes,
-                glyph_bbox,
-                &chunk.strokes,
-                view,
-                &chunk.band_offsets,
-                &chunk.band_ops,
-                chunk.path_override.as_ref().map(|(pid, data)| (*pid, data)),
-            )
-            .is_ok();
+        let ok = draw_prepared(&mut bands, &chunk, glyph_bbox, view);
         add_phase(Phase::Draw, start);
         if !ok {
             abort_all(inboxes);
             return None;
         }
     }
+}
+
+/// Dibuja un bloque preparado en las bandas; `false` si algo no encaja.
+fn draw_prepared(
+    bands: &mut StreamBands,
+    chunk: &PreparedChunk,
+    glyph_bbox: &GlyphBBoxes,
+    view: &View,
+) -> bool {
+    let Some(scene) = chunk.scene.as_ref() else {
+        return false;
+    };
+    bands
+        .draw_chunk(
+            scene,
+            &chunk.ops,
+            &chunk.boxes,
+            glyph_bbox,
+            &chunk.strokes,
+            view,
+            &chunk.band_offsets,
+            &chunk.band_ops,
+            chunk.path_override.as_ref().map(|(pid, data)| (*pid, data)),
+        )
+        .is_ok()
 }
 
 fn assemble_bands(
@@ -396,6 +463,82 @@ fn fits_streaming(page: &PageInfo, view: &View) -> bool {
         && view.height <= u32::from(u16::MAX)
 }
 
+/// Puntos del trazado abierto a partir de los que sus subtrazados completos se
+/// leen ya como rejilla de rectángulos, en vez de guardarlos.
+const SPILL_POINTS: usize = 1 << 16;
+
+/// Parte ya leída del trazado abierto, cuando es una rejilla enorme de
+/// rectángulos que cruza muchos bloques: se guarda un rectángulo de 16 bytes
+/// por subtrazado en vez de sus puntos.
+#[derive(Default)]
+struct PathSpill {
+    spill: Option<GridSpill>,
+}
+
+impl PathSpill {
+    /// Prefijo del trazado que acabó en este bloque. `None` si el bloque usa
+    /// el trazado leído de un modo que no se sabe dibujar.
+    fn ended(&mut self, chunk: &OutputChunk, open: &OpenPath<'_>) -> Option<Option<GridSpill>> {
+        if self.spill.is_none() {
+            return Some(None);
+        }
+        if !open.reset {
+            // Sigue abierto; si el bloque lo usara sin cerrarlo, faltarían
+            // los rectángulos ya leídos.
+            return chunk.path_override.is_none().then_some(None);
+        }
+        Some(self.spill.take())
+    }
+
+    /// Tras un bloque, lee los subtrazados completos de un trazado abierto
+    /// enorme y los quita de la sesión. `false` si no son una rejilla: ese
+    /// trazado no se podría dibujar en flujo de todos modos.
+    fn absorb(&mut self, open: OpenPath<'_>, view: &View) -> bool {
+        if !open.open || open.builder.points.len() < SPILL_POINTS {
+            return true;
+        }
+        let m = open.ctm.then(view.page_to_pixel);
+        if !invertible(&open.ctm) || !plan::grid_matrix(&m) {
+            return self.spill.is_none();
+        }
+        let spill = self.spill.get_or_insert_with(|| GridSpill::new(&m));
+        let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
+        let sm = spill.matrix();
+        if !(same(m.a, sm.a) && same(m.d, sm.d) && same(m.e, sm.e) && same(m.f, sm.f)) {
+            return false;
+        }
+        let verbs = &open.builder.verbs;
+        let Some(last) = verbs.iter().rposition(|&v| v == VERB_MOVE) else {
+            return true;
+        };
+        let points: usize = verbs[..last]
+            .iter()
+            .map(|&v| match v {
+                VERB_CUBIC => 3,
+                VERB_MOVE | crate::scene::VERB_LINE => 1,
+                _ => 0,
+            })
+            .sum();
+        if points > open.builder.points.len()
+            || spill
+                .feed(&verbs[..last], &open.builder.points[..points])
+                .is_none()
+        {
+            return false;
+        }
+        open.builder.verbs.drain(..last);
+        open.builder.points.drain(..points);
+        true
+    }
+}
+
+/// Bandas de la página: alto y número.
+#[derive(Clone, Copy)]
+struct BandLayout {
+    height: usize,
+    count: usize,
+}
+
 /// Intenta dibujar la página en flujo. Devuelve `None` si el contenido o la
 /// escena no encajan y conviene seguir por el camino general.
 pub(super) fn render_streaming(
@@ -406,69 +549,169 @@ pub(super) fn render_streaming(
 ) -> Result<Option<Image>, Error> {
     let start = Instant::now();
     reset_phases();
-    let threads = crate::pool::thread_count();
-    if threads < 2 || !fits_streaming(page, view) {
+    if !fits_streaming(page, view) {
         return Ok(None);
     }
     let Ok(glyph_bbox) = GlyphBBoxes::all_winansi(true) else {
         return Ok(None);
     };
-    let band_height = SIMPLE_BAND_HEIGHT;
-    let band_count = (view.height as usize).div_ceil(band_height);
-    if band_count == 0 {
+    let height = SIMPLE_BAND_HEIGHT;
+    let count = (view.height as usize).div_ceil(height);
+    if count == 0 {
         return Ok(None);
     }
+    let layout = BandLayout { height, count };
+    let threads = crate::pool::thread_count();
+    let image = if threads < 2 {
+        render_serial(doc, page, raws, view, layout, &glyph_bbox)
+    } else {
+        render_parallel(doc, page, raws, view, layout, &glyph_bbox, threads)
+    };
+    add_phase(Phase::Total, start);
+    Ok(image)
+}
+
+/// Lleva la cuenta de operaciones y bloques, y decide si seguir en flujo.
+#[derive(Default)]
+struct Progress {
+    ops: usize,
+    blocks: usize,
+}
+
+impl Progress {
+    /// Anota un bloque; `false` si tras los primeros hay pocas operaciones.
+    fn add(&mut self, ops: usize) -> bool {
+        self.ops += ops;
+        self.blocks += 1;
+        self.blocks < EARLY_BLOCKS || self.ops >= EARLY_MIN_OPS
+    }
+}
+
+/// Prepara un bloque aceptado, midiendo el tiempo.
+fn prepare_timed(
+    chunk: crate::content::parallel::OutputChunk,
+    glyph_bbox: &GlyphBBoxes,
+    view: &View,
+    layout: BandLayout,
+    pool: &ScenePool,
+    prefix: Option<GridSpill>,
+) -> Option<PreparedChunk> {
+    let start = Instant::now();
+    let prepared = prepare_chunk(
+        chunk.scene,
+        chunk.ops,
+        chunk.path_override,
+        glyph_bbox,
+        view,
+        layout.count,
+        layout.height,
+        pool,
+        prefix,
+    );
+    add_phase(Phase::Prepare, start);
+    prepared
+}
+
+/// Todo en el hilo que llama: con un solo hilo, mismo dibujo que en paralelo.
+fn render_serial(
+    doc: &Document,
+    page: &PageInfo,
+    raws: &[&[u8]],
+    view: &View,
+    layout: BandLayout,
+    glyph_bbox: &GlyphBBoxes,
+) -> Option<Image> {
+    let pool = crate::content::parallel::render::new_scene_pool();
+    let mut bands = StreamBands::new(view, 0, layout.count, layout.height);
+    let mut progress = Progress::default();
+    let mut spill = PathSpill::default();
+    let completed = crate::content::parallel::render::stream_accepted_serial(
+        doc,
+        page,
+        raws,
+        &pool,
+        |chunk, open| {
+            let Some(prefix) = spill.ended(&chunk, &open) else {
+                return false;
+            };
+            let Some(prepared) = prepare_timed(chunk, glyph_bbox, view, layout, &pool, prefix)
+            else {
+                return false;
+            };
+            if !progress.add(prepared.ops.len()) || !spill.absorb(open, view) {
+                return false;
+            }
+            let start = Instant::now();
+            let ok = draw_prepared(&mut bands, &prepared, glyph_bbox, view);
+            add_phase(Phase::Draw, start);
+            ok
+        },
+    );
+    if !completed || progress.ops < MIN_OPS {
+        return None;
+    }
+    let start = Instant::now();
+    let results = vec![bands.finish()];
+    add_phase(Phase::Finish, start);
+    assemble_bands(view, layout.count, layout.height, results)
+}
+
+/// Tubería con hilos de intérprete y de bandas.
+fn render_parallel(
+    doc: &Document,
+    page: &PageInfo,
+    raws: &[&[u8]],
+    view: &View,
+    layout: BandLayout,
+    glyph_bbox: &GlyphBBoxes,
+    threads: usize,
+) -> Option<Image> {
     let splits = split_threads(threads);
-    let workers = splits.band_workers.min(band_count).max(1);
+    let workers = splits.band_workers.min(layout.count).max(1);
     let ranges = (0..workers)
-        .map(|i| (band_count * i / workers, band_count * (i + 1) / workers))
+        .map(|i| (layout.count * i / workers, layout.count * (i + 1) / workers))
         .collect::<Vec<_>>();
     let inboxes: Vec<Arc<Inbox>> = (0..workers).map(|_| Arc::new(Inbox::new())).collect();
     let pool = crate::content::parallel::render::new_scene_pool();
-    let image = thread::scope(|scope| {
-        let pool_ref = &pool;
+    thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for (worker, &(first, end)) in ranges.iter().enumerate() {
             let inboxes = inboxes.clone();
-            let glyph = &glyph_bbox;
             let handle = thread::Builder::new()
                 .stack_size(WORKER_STACK_SIZE)
                 .spawn_scoped(scope, move || {
-                    run_band_worker(worker, &inboxes, first, end, view, band_height, glyph)
+                    run_band_worker(
+                        worker,
+                        &inboxes,
+                        first,
+                        end,
+                        view,
+                        layout.height,
+                        glyph_bbox,
+                    )
                 })
                 .expect("no se pudo crear un hilo de bandas");
             handles.push(handle);
         }
-        let mut total_ops = 0usize;
-        let mut blocks = 0usize;
+        let mut progress = Progress::default();
+        let mut spill = PathSpill::default();
         let completed = crate::content::parallel::stream_accepted(
             doc,
             page,
             raws,
             splits.interpreters,
-            pool_ref,
-            |chunk| {
-                let start = Instant::now();
-                let Some(prepared) = prepare_chunk(
-                    chunk.scene,
-                    chunk.ops,
-                    chunk.path_override,
-                    &glyph_bbox,
-                    view,
-                    band_count,
-                    band_height,
-                    pool_ref,
-                ) else {
+            &pool,
+            |chunk, open| {
+                let Some(prefix) = spill.ended(&chunk, &open) else {
                     return false;
                 };
-                add_phase(Phase::Prepare, start);
-                total_ops += prepared.ops.len();
-                blocks += 1;
-                if blocks >= EARLY_BLOCKS && total_ops < EARLY_MIN_OPS {
+                let Some(prepared) = prepare_timed(chunk, glyph_bbox, view, layout, &pool, prefix)
+                else {
                     return false;
-                }
-                let chunk = Arc::new(prepared);
-                push_all(&inboxes, &chunk)
+                };
+                progress.add(prepared.ops.len())
+                    && spill.absorb(open, view)
+                    && push_all(&inboxes, &Arc::new(prepared))
             },
         );
         if completed {
@@ -476,9 +719,7 @@ pub(super) fn render_streaming(
         } else {
             abort_all(&inboxes);
         }
-        let results = join_band_workers(handles, completed && total_ops >= MIN_OPS)?;
-        assemble_bands(view, band_count, band_height, results)
-    });
-    add_phase(Phase::Total, start);
-    Ok(image)
+        let results = join_band_workers(handles, completed && progress.ops >= MIN_OPS)?;
+        assemble_bands(view, layout.count, layout.height, results)
+    })
 }

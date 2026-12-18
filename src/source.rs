@@ -2,7 +2,9 @@
 
 use crate::error::Error;
 use crate::sys::{Advice, Mmap};
+use std::fs::File;
 use std::ops::{Deref, Range};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,22 +15,49 @@ pub struct Source {
 }
 
 enum Inner {
-    Mapped(Mmap),
+    /// El archivo sigue abierto para leer rangos sin tocar el mapeo.
+    Mapped(Mmap, File),
     Owned(Vec<u8>),
 }
 
 impl Source {
     /// Abre `path` mapeado en memoria en solo lectura.
     pub fn open(path: &Path) -> Result<Self, Error> {
+        let map = Mmap::open(path)?;
+        let file = File::open(path)?;
         Ok(Self {
-            inner: Arc::new(Inner::Mapped(Mmap::open(path)?)),
+            inner: Arc::new(Inner::Mapped(map, file)),
         })
+    }
+
+    /// Desplazamiento de `slice` dentro de estos bytes, si sale de ellos.
+    pub fn offset_of(&self, slice: &[u8]) -> Option<usize> {
+        let base = self.as_ptr() as usize;
+        let start = (slice.as_ptr() as usize).checked_sub(base)?;
+        (start.checked_add(slice.len())? <= self.len()).then_some(start)
+    }
+
+    /// Lee bytes desde `offset` sin pasar por el mapeo. Leer del archivo no
+    /// cuenta como memoria residente del proceso, y las páginas mapeadas sí:
+    /// sirve para recorrer una vez un rango enorme.
+    pub fn read_at(&self, offset: usize, out: &mut [u8]) -> Result<usize, Error> {
+        if offset > self.len() {
+            return Err(Error::Invalid("lectura fuera del archivo".into()));
+        }
+        let len = out.len().min(self.len() - offset);
+        match &*self.inner {
+            Inner::Mapped(_, file) => Ok(file.read_at(&mut out[..len], offset as u64)?),
+            Inner::Owned(bytes) => {
+                out[..len].copy_from_slice(&bytes[offset..offset + len]);
+                Ok(len)
+            }
+        }
     }
 
     /// Da un consejo al sistema sobre un rango. En memoria no hace nada.
     pub fn advise(&self, advice: Advice, range: Range<usize>) -> Result<(), Error> {
         match &*self.inner {
-            Inner::Mapped(mmap) => mmap.advise(advice, range),
+            Inner::Mapped(mmap, _) => mmap.advise(advice, range),
             Inner::Owned(_) => Ok(()),
         }
     }
@@ -39,7 +68,7 @@ impl Deref for Source {
 
     fn deref(&self) -> &[u8] {
         match &*self.inner {
-            Inner::Mapped(mmap) => mmap,
+            Inner::Mapped(mmap, _) => mmap,
             Inner::Owned(bytes) => bytes,
         }
     }
