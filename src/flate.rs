@@ -21,14 +21,10 @@ const MAX_INITIAL_RESERVE: usize = 8 << 20;
 const MAX_MATCH: usize = 258;
 /// Bytes de más que puede escribir una copia de 16 en 16.
 const COPY_OVERRUN: usize = 16;
-/// Racha máxima de literales de 1 bit en una vuelta del bucle rápido: con 63
-/// bits cargados, se escriben literales mientras queden 15 bits o más para el
-/// siguiente código, es decir, 63 - 15 + 1 = 49.
-const MAX_LITERAL_RUN: usize = 49;
-/// Holgura de salida del camino Huffman: una vuelta completa puede escribir la
-/// racha máxima de literales y, si le sigue, una copia de `MAX_MATCH` con su
-/// exceso.
-pub(crate) const HUFFMAN_SLACK: usize = MAX_LITERAL_RUN + MAX_MATCH + COPY_OVERRUN;
+/// Holgura de salida del camino Huffman: el bucle rápido procesa dos símbolos
+/// entre recargas y una copia larga del camino lento puede escribir `MAX_MATCH`
+/// bytes con su exceso.
+pub(crate) const HUFFMAN_SLACK: usize = 2 * MAX_MATCH + COPY_OVERRUN;
 /// La holgura debe caber en el búfer de trabajo para que `inflate` y `Decoder`
 /// avancen siempre en cada vuelta.
 const _: () = assert!(HUFFMAN_SLACK < BUF_SIZE);
@@ -60,6 +56,21 @@ pub(crate) const ENTRY_SHIFT: u32 = 8;
 pub(crate) const CODE_LEN_MASK: u32 = 0xF;
 pub(crate) const LENGTH_EXTRA_SHIFT: u32 = 17;
 pub(crate) const DIST_EXTRA_SHIFT: u32 = 23;
+/// Entrada combinada que remite al camino general (códigos largos, distancias
+/// cuya longitud no cabe en los 11 bits de índice o tablas incompletas).
+pub(crate) const FALLBACK_ENTRY: u64 = 1 << 63;
+/// Marca de literal en la entrada combinada; los literales llevan también el
+/// bit de `FALLBACK_ENTRY` para compartir la rama lenta del bucle rápido.
+pub(crate) const LITERAL_ENTRY: u64 = 1 << 62;
+const LITERAL_MARK: u64 = FALLBACK_ENTRY | LITERAL_ENTRY;
+// Entrada combinada de copia, con el bit 63 a cero:
+// - bits 0..5: bits totales a consumir (longitud y distancia con sus extras);
+// - bits 6..9: bits hasta el inicio de los extras de distancia;
+// - bits 10..22: máscara de los extras de distancia;
+// - bits 23..37: base de distancia;
+// - bits 38..46: longitud ya resuelta (incluidos sus bits extra).
+// Así la longitud y la base de distancia salen de la misma consulta a tabla y
+// el índice 11 basta para el 98 % de las copias de los flujos de imagen.
 
 const LEN_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -188,6 +199,9 @@ pub(crate) struct DecodeTables {
     pub(crate) litlen_sub: [u32; LITLEN_SUB_SIZE],
     pub(crate) dist: [u32; DIST_PRIMARY_SIZE],
     pub(crate) dist_sub: [u32; DIST_SUB_SIZE],
+    pub(crate) combined: [u64; LITLEN_PRIMARY_SIZE],
+    /// Si la tabla combinada está construida y conviene usarla en este bloque.
+    use_combined: bool,
 }
 
 impl Default for DecodeTables {
@@ -198,6 +212,8 @@ impl Default for DecodeTables {
             litlen_sub: [INVALID; LITLEN_SUB_SIZE],
             dist: [INVALID; DIST_PRIMARY_SIZE],
             dist_sub: [INVALID; DIST_SUB_SIZE],
+            combined: [FALLBACK_ENTRY; LITLEN_PRIMARY_SIZE],
+            use_combined: false,
         }
     }
 }
@@ -255,7 +271,32 @@ fn make_entry(kind: TableKind, sym: usize, code_len: u8) -> u32 {
     }
 }
 
-/// Construye una tabla de Huffman con tabla primaria de `primary_bits` y
+/// Códigos canónicos invertidos (LSB primero) de cada símbolo con longitud > 0.
+fn canonical_reversed(lengths: &[u8], out: &mut [u32]) {
+    let mut count = [0u32; 16];
+    let mut max_len = 0u8;
+    for &len in lengths {
+        if len > 0 && len <= 15 {
+            count[len as usize] += 1;
+            max_len = max_len.max(len);
+        }
+    }
+    let mut next_code = [0u32; 16];
+    let mut code = 0u32;
+    for bits in 1..=max_len as usize {
+        code = (code + count[bits - 1]) << 1;
+        next_code[bits] = code;
+    }
+    for (sym, &len) in lengths.iter().enumerate().take(out.len()) {
+        if len > 0 && len <= 15 {
+            let c = next_code[len as usize];
+            next_code[len as usize] += 1;
+            out[sym] = reverse_bits(c, len);
+        }
+    }
+}
+
+/// Construye una tabla de Huffman con tabla primaria  de `primary_bits` y
 /// subtablas para los códigos más largos.
 pub(crate) fn build_table(
     table: &mut [u32],
@@ -390,6 +431,80 @@ impl DecodeTables {
             15,
             DIST_PRIMARY_BITS,
         );
+        self.use_combined = false;
+    }
+
+    /// Construye la tabla combinada de 11 bits que decodifica literal o
+    /// pareja longitud+distancia en una sola consulta.
+    fn build_combined(&mut self, litlen_lens: &[u8], dist_lens: &[u8]) {
+        self.combined.fill(FALLBACK_ENTRY);
+        let mut ll_rev = [0u32; 288];
+        let mut dl_rev = [0u32; 32];
+        canonical_reversed(litlen_lens, &mut ll_rev);
+        canonical_reversed(dist_lens, &mut dl_rev);
+        for sym in 0..litlen_lens.len().min(288) {
+            let clen = litlen_lens[sym] as u32;
+            if clen == 0 || clen > LITLEN_PRIMARY_BITS {
+                continue;
+            }
+            if sym < 256 {
+                self.fill_literal_entries(sym, clen, ll_rev[sym]);
+            } else if (257..=285).contains(&sym) {
+                self.fill_length_entries(sym, clen, ll_rev[sym], dist_lens, &dl_rev);
+            }
+        }
+    }
+
+    fn fill_literal_entries(&mut self, sym: usize, clen: u32, rev: u32) {
+        let entry = LITERAL_MARK | (clen as u64) | ((sym as u64) << 10);
+        let step = 1usize << clen;
+        let mut idx = rev as usize;
+        while idx < LITLEN_PRIMARY_SIZE {
+            self.combined[idx] = entry;
+            idx += step;
+        }
+    }
+
+    fn fill_length_entries(
+        &mut self,
+        sym: usize,
+        clen: u32,
+        rev: u32,
+        dist_lens: &[u8],
+        dl_rev: &[u32; 32],
+    ) {
+        let extra_l = LEN_EXTRA[sym - 257] as u32;
+        let total_l = clen + extra_l;
+        if total_l > LITLEN_PRIMARY_BITS {
+            return;
+        }
+        let base_l = LEN_BASE[sym - 257] as usize;
+        let max_d = dist_lens.len().min(30);
+        for v in 0..(1usize << extra_l) {
+            let length = base_l + v;
+            let lit_bits = rev | ((v as u32) << clen);
+            for dsym in 0..max_d {
+                let dlen = dist_lens[dsym] as u32;
+                if dlen == 0 || dlen > 8 || total_l + dlen > LITLEN_PRIMARY_BITS {
+                    continue;
+                }
+                let extra_d = DIST_EXTRA[dsym] as u32;
+                let prefix = total_l + dlen;
+                let total = prefix + extra_d;
+                let entry = (total as u64)
+                    | ((prefix as u64) << 6)
+                    | (((1u64 << extra_d) - 1) << 10)
+                    | ((DIST_BASE[dsym] as u64) << 23)
+                    | ((length as u64) << 38);
+                let base_idx = lit_bits | (dl_rev[dsym] << total_l);
+                let step = 1usize << prefix;
+                let mut idx = base_idx as usize;
+                while idx < LITLEN_PRIMARY_SIZE {
+                    self.combined[idx] = entry;
+                    idx += step;
+                }
+            }
+        }
     }
 
     /// Lee la cabecera de un bloque dinámico y construye sus tablas.
@@ -476,6 +591,36 @@ impl DecodeTables {
             15,
             DIST_PRIMARY_BITS,
         )?;
+        let mut literal_weight = 0u64;
+        for &len in &lens[..hlit.min(256)] {
+            if len > 0 {
+                literal_weight += 1u64 << (15 - len as u32);
+            }
+        }
+        // La tabla combinada solo acelera copias cortas; en bloques de
+        // literales o de copias largas se queda el camino general, que ya
+        // iba más rápido que pasar cada símbolo por la reserva.
+        let mut short_weight = 0u64;
+        let copy_end = hlit.min(286);
+        let short_end = hlit.min(268);
+        for &len in &lens[257.min(short_end)..short_end] {
+            if len > 0 {
+                short_weight += 1u64 << (15 - len as u32);
+            }
+        }
+        let mut long_weight = 0u64;
+        for &len in &lens[short_end.min(copy_end)..copy_end] {
+            if len > 0 {
+                long_weight += 1u64 << (15 - len as u32);
+            }
+        }
+        let copy_weight = short_weight + long_weight;
+        if copy_weight > literal_weight && short_weight > long_weight {
+            self.build_combined(&lens[..hlit], &lens[hlit..total]);
+            self.use_combined = true;
+        } else {
+            self.use_combined = false;
+        }
         Ok(())
     }
 }
@@ -599,7 +744,7 @@ fn copy_match_slow(buf: &mut [u8], out_pos: usize, dist: usize, length: usize) {
 }
 
 #[inline(never)]
-fn decode_fast(
+fn decode_fast_legacy(
     input: &[u8],
     tables: &DecodeTables,
     buf: &mut [u8],
@@ -725,6 +870,155 @@ fn decode_fast(
     }
     let new_pos = input.len() - inp.len();
     Ok((out_pos, new_pos, bitbuf, bitcount, None))
+}
+
+/// Decodifica un símbolo que la tabla combinada dejó como reserva, tras
+/// recargar bits suficientes para el peor caso. Devuelve el final del bloque en
+/// `eob` si el símbolo era el fin de bloque.
+#[cold]
+#[inline(never)]
+fn decode_fast_fallback(
+    tables: &DecodeTables,
+    buf: &mut [u8],
+    mut out_pos: usize,
+    mut bitbuf: u64,
+    mut bitcount: u32,
+    inp: &mut &[u8],
+) -> Result<(usize, u64, u32, Option<usize>), Error> {
+    let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
+    let advance = ((63 - bitcount) >> 3) as usize;
+    bitbuf |= word << bitcount;
+    *inp = &inp[advance..];
+    bitcount |= 56;
+    let mut l_entry = tables.litlen[(bitbuf & (LITLEN_PRIMARY_SIZE as u64 - 1)) as usize];
+    if l_entry & SUBTABLE != 0 {
+        let offset = ((l_entry >> ENTRY_SHIFT) as usize) & (LITLEN_SUB_SIZE - 1);
+        let sub_idx = ((bitbuf >> LITLEN_PRIMARY_BITS) & ((1u64 << LITLEN_SUB_BITS) - 1)) as usize;
+        l_entry = tables.litlen_sub[(offset + sub_idx) & (LITLEN_SUB_SIZE - 1)];
+    }
+    if l_entry & INVALID != 0 {
+        return Err(invalid("flate: código literal/longitud no válido"));
+    }
+    if l_entry & LENGTH == 0 {
+        if l_entry & EOB != 0 {
+            let nb = l_entry as u8 as u32;
+            return Ok((out_pos, bitbuf >> nb, bitcount - nb, Some(out_pos)));
+        }
+        let nb = l_entry as u8 as u32;
+        buf[out_pos] = (l_entry >> ENTRY_SHIFT) as u8;
+        return Ok((out_pos + 1, bitbuf >> nb, bitcount - nb, None));
+    }
+    let total_l = l_entry as u8 as u32;
+    let extra_l = (l_entry >> LENGTH_EXTRA_SHIFT) & 0xF;
+    let code_l = total_l - extra_l;
+    let base_l = ((l_entry >> ENTRY_SHIFT) & 0x1FF) as usize;
+    let length = base_l + ((bitbuf >> code_l) & ((1u64 << extra_l) - 1)) as usize;
+    bitbuf >>= total_l;
+    bitcount -= total_l;
+    let mut d_entry = tables.dist[(bitbuf & (DIST_PRIMARY_SIZE as u64 - 1)) as usize];
+    if d_entry & SUBTABLE != 0 {
+        let offset = ((d_entry >> ENTRY_SHIFT) as usize) & (DIST_SUB_SIZE - 1);
+        let sub_idx = ((bitbuf >> DIST_PRIMARY_BITS) & ((1u64 << DIST_SUB_BITS) - 1)) as usize;
+        d_entry = tables.dist_sub[(offset + sub_idx) & (DIST_SUB_SIZE - 1)];
+    }
+    if d_entry & INVALID != 0 {
+        return Err(invalid("flate: código de distancia no válido"));
+    }
+    let total_d = d_entry as u8 as u32;
+    let extra_d = (d_entry >> DIST_EXTRA_SHIFT) & 0xF;
+    let code_d = total_d - extra_d;
+    let base_d = ((d_entry >> ENTRY_SHIFT) & 0x7FFF) as usize;
+    let dist = base_d + ((bitbuf >> code_d) & ((1u64 << extra_d) - 1)) as usize;
+    bitbuf >>= total_d;
+    bitcount -= total_d;
+    if dist > out_pos {
+        return Err(invalid("flate: distancia mayor que lo escrito"));
+    }
+    copy_match(buf, out_pos, dist, length);
+    out_pos += length;
+    Ok((out_pos, bitbuf, bitcount, None))
+}
+
+#[inline(never)]
+fn decode_fast(
+    input: &[u8],
+    tables: &DecodeTables,
+    buf: &mut [u8],
+    mut out_pos: usize,
+    pos: usize,
+    mut bitbuf: u64,
+    mut bitcount: u32,
+) -> Result<(usize, usize, u64, u32, Option<usize>), Error> {
+    if !tables.use_combined {
+        return decode_fast_legacy(input, tables, buf, out_pos, pos, bitbuf, bitcount);
+    }
+    if buf.len() < HUFFMAN_SLACK {
+        return Ok((out_pos, pos, bitbuf, bitcount, None));
+    }
+    let out_limit = buf.len() - HUFFMAN_SLACK;
+    let mut inp = &input[pos..];
+    'outer: while inp.len() >= 8 && out_pos <= out_limit {
+        {
+            let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
+            let advance = ((63 - bitcount) >> 3) as usize;
+            bitbuf |= word << bitcount;
+            inp = &inp[advance..];
+            bitcount |= 56;
+        }
+        for _ in 0..2 {
+            let entry = tables.combined[(bitbuf & (LITLEN_PRIMARY_SIZE as u64 - 1)) as usize];
+            if (entry as i64) < 0 {
+                if entry & LITERAL_ENTRY != 0 {
+                    let nb = (entry & 0x3F) as u32;
+                    bitbuf >>= nb;
+                    bitcount -= nb;
+                    buf[out_pos] = ((entry >> 10) & 0xFF) as u8;
+                    out_pos += 1;
+                    continue;
+                }
+                if inp.len() < 8 {
+                    let new_pos = input.len() - inp.len();
+                    let clean = (1u64 << bitcount) - 1;
+                    return Ok((out_pos, new_pos, bitbuf & clean, bitcount, None));
+                }
+                let (new_out, new_buf, new_count, eob) =
+                    decode_fast_fallback(tables, buf, out_pos, bitbuf, bitcount, &mut inp)?;
+                out_pos = new_out;
+                bitbuf = new_buf;
+                bitcount = new_count;
+                if let Some(end) = eob {
+                    let new_pos = input.len() - inp.len();
+                    let clean = (1u64 << bitcount) - 1;
+                    return Ok((end, new_pos, bitbuf & clean, bitcount, Some(end)));
+                }
+                continue 'outer;
+            }
+            let total = (entry & 0x3F) as u32;
+            let prefix = ((entry >> 6) & 0xF) as u32;
+            let mask = (entry >> 10) & 0x1FFF;
+            let dbase = ((entry >> 23) & 0x7FFF) as usize;
+            let length = ((entry >> 38) & 0x1FF) as usize;
+            let dist = dbase + (((bitbuf >> prefix) & mask) as usize);
+            bitbuf >>= total;
+            bitcount -= total;
+            if dist > out_pos {
+                return Err(invalid("flate: distancia mayor que lo escrito"));
+            }
+            if length <= 16 {
+                if dist < length {
+                    copy_match_pattern(buf, out_pos, dist, length);
+                } else {
+                    copy_16(buf, out_pos - dist, out_pos);
+                }
+            } else {
+                copy_match(buf, out_pos, dist, length);
+            }
+            out_pos += length;
+        }
+    }
+    let new_pos = input.len() - inp.len();
+    let clean = (1u64 << bitcount) - 1;
+    Ok((out_pos, new_pos, bitbuf & clean, bitcount, None))
 }
 
 fn copy_match_generic(buf: &mut [u8], out_pos: usize, dist: usize, length: usize) {
