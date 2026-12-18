@@ -173,6 +173,7 @@ pub enum PaintType {
     Uncolored,
 }
 
+#[derive(Clone)]
 pub struct PatternHeader {
     pub object: ObjRef,
     pub stream: Arc<Stream>,

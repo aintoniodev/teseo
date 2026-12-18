@@ -17,6 +17,7 @@ use crate::pool;
 use crate::scene::{Blend, ClipId, LineCap, Op, Paint, Scene, Segment};
 use crate::view::View;
 use cache::{ColorCache, DELTA_BINS, NO_STRIP, color_key};
+use std::sync::OnceLock;
 use torus::{torus_covariation_average, torus_intersection};
 
 const MAX_FAMILIES: usize = 3;
@@ -33,7 +34,10 @@ const FREQUENCY_TOLERANCE: f64 = 1e-12;
 pub struct Hatch {
     width: u32,
     height: u32,
-    subrows: usize,
+    view: View,
+    /// Subfilas del camino antiguo. Se eligen al usarlas: elegirlas costaba
+    /// casi la mitad del reconocimiento y el camino rápido no las necesita.
+    subrows: OnceLock<usize>,
     families: Vec<Family>,
     relation: Option<Relation>,
     fast: bool,
@@ -141,12 +145,12 @@ pub fn recognize(scene: &Scene, view: &View) -> Option<Hatch> {
     if let Some(relation) = &relation {
         apply_relation_shifts(&mut families, &relation.coeff);
     }
-    let subrows = choose_subrows(&families, relation.as_ref(), view);
     let fast = fast_eligible(&families, relation.as_ref(), view);
     Some(Hatch {
         width: view.width,
         height: view.height,
-        subrows,
+        view: *view,
+        subrows: OnceLock::new(),
         families,
         relation,
         fast,
@@ -298,12 +302,19 @@ impl Hatch {
         }
     }
 
+    fn subrows(&self) -> usize {
+        *self
+            .subrows
+            .get_or_init(|| choose_subrows(&self.families, self.relation.as_ref(), &self.view))
+    }
+
     fn render_row(&self, row: u32, sums: &mut [f32], cache: &mut ColorCache) {
         sums.fill(0.0);
-        let scale = 255.0 / self.subrows as f32;
-        let height = 1.0 / self.subrows as f64;
+        let subrows = self.subrows();
+        let scale = 255.0 / subrows as f32;
+        let height = 1.0 / subrows as f64;
         let y0 = f64::from(row);
-        for subrow in 0..self.subrows {
+        for subrow in 0..subrows {
             let y = y0 + (subrow as f64 + 0.5) * height;
             self.render_subrow(y, scale, sums, cache);
         }

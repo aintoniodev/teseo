@@ -14,6 +14,7 @@ mod phase;
 mod raster;
 #[cfg(test)]
 mod tests;
+mod tiles;
 
 use crate::geom::{Matrix, Point, Rect};
 use crate::image::Image;
@@ -404,44 +405,19 @@ impl Nest {
     }
 
     fn render_full_green(&self, start: &Start) -> Image {
-        let rgb = self.draw_block(start, self.width as usize, self.height as usize);
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let layout = tiles::Layout {
+            block_w: width,
+            block_h: height,
+            width,
+            height,
+        };
         Image {
             width: self.width,
             height: self.height,
-            rgb,
+            rgb: self.draw_tiled(start, layout),
         }
-    }
-
-    /// Dibuja los `width × height` primeros píxeles en bloques de `TILE`
-    /// repartidos entre los hilos. Cada bloque parte de su propio nivel de la
-    /// cadena, así que el resultado no depende del número de hilos.
-    fn draw_block(&self, start: &Start, width: usize, height: usize) -> Vec<u8> {
-        let tiles_x = width.div_ceil(TILE);
-        let tiles = tiles_x * height.div_ceil(TILE);
-        let phases = self.phase_set_for(start, width * height);
-        let parts = pool::parallel_map(tiles, |index| {
-            let x0 = index % tiles_x * TILE;
-            let y0 = index / tiles_x * TILE;
-            let x1 = (x0 + TILE).min(width);
-            let y1 = (y0 + TILE).min(height);
-            let tile = self.tile_start(start, x0, y0, x1, y1);
-            let mut out = vec![0u8; (x1 - x0) * (y1 - y0) * 3];
-            let mut scratch = green::Scratch::default();
-            scratch.approx = true;
-            self.draw_tile(&tile, x0..x1, y0..y1, Some(&phases), &mut scratch, &mut out);
-            out
-        });
-        let mut rgb = vec![0u8; width * height * 3];
-        for (index, part) in parts.iter().enumerate() {
-            let x0 = index % tiles_x * TILE;
-            let y0 = index / tiles_x * TILE;
-            let span = part.len() / TILE.min(height - y0);
-            for (k, line) in part.chunks_exact(span).enumerate() {
-                let at = ((y0 + k) * width + x0) * 3;
-                rgb[at..at + span].copy_from_slice(line);
-            }
-        }
-        rgb
     }
 
     /// Punto de partida de un bloque de píxeles: baja por los hijos mientras
@@ -504,22 +480,17 @@ impl Nest {
     }
 
     fn render_periodic_green(&self, period: Period) -> Image {
-        let bx = period.x as usize;
-        let by = period.y as usize;
-        let width = self.width as usize;
-        let height = self.height as usize;
         let start = self.start_state();
-        let block = self.draw_block(&start, bx, by);
-        let mut rgb = vec![0u8; width * height * 3];
-        for row in 0..height {
-            let src_row = &block[(row % by) * bx * 3..(row % by + 1) * bx * 3];
-            let dst = &mut rgb[row * width * 3..(row + 1) * width * 3];
-            fill_periodic_row(dst, src_row);
-        }
+        let layout = tiles::Layout {
+            block_w: period.x as usize,
+            block_h: period.y as usize,
+            width: self.width as usize,
+            height: self.height as usize,
+        };
         Image {
             width: self.width,
             height: self.height,
-            rgb,
+            rgb: self.draw_tiled(&start, layout),
         }
     }
 

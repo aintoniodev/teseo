@@ -78,6 +78,9 @@ struct Worker {
     row_b: Vec<f32>,
 }
 
+/// Filas de cada franja del reparto entre hilos.
+const DYNAMIC_BAND_ROWS: usize = 8;
+
 /// Dibuja la trama por el camino rápido de coberturas.
 pub(super) fn render_fast(hatch: &Hatch) -> Image {
     if !phases_synchronized(hatch) {
@@ -139,21 +142,29 @@ fn render_fast_with(hatch: &Hatch, force_threads: Option<usize>) -> Image {
             rgb,
         };
     }
-    let rows_per = height.div_ceil(threads).max(1);
+    // Franjas pequeñas repartidas a demanda: los núcleos de eficiencia van
+    // más despacio y con un reparto fijo el último en acabar marcaba el tiempo.
     let row_bytes = width * 3;
-    std::thread::scope(|scope| {
-        for (chunk_index, chunk) in rgb.chunks_mut(rows_per * row_bytes).enumerate() {
-            let start_row = chunk_index * rows_per;
-            let rows = chunk.len() / row_bytes;
-            let data = &data;
-            scope.spawn(move || {
-                let mut worker = Worker::new(width);
-                for row in 0..rows {
-                    let slice = &mut chunk[row * row_bytes..(row + 1) * row_bytes];
-                    worker.render_row(data, start_row + row, slice);
-                }
-            });
+    let band_rows = DYNAMIC_BAND_ROWS.min(height.div_ceil(threads)).max(1);
+    let bands = std::sync::Mutex::new(rgb.chunks_mut(band_rows * row_bytes).enumerate());
+    let work = || {
+        let mut worker = Worker::new(width);
+        loop {
+            let next = bands.lock().unwrap().next();
+            let Some((band_index, chunk)) = next else {
+                break;
+            };
+            let start_row = band_index * band_rows;
+            for (row, slice) in chunk.chunks_exact_mut(row_bytes).enumerate() {
+                worker.render_row(&data, start_row + row, slice);
+            }
         }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads.min(height.div_ceil(band_rows)) {
+            scope.spawn(work);
+        }
+        work();
     });
     Image {
         width: hatch.width,
