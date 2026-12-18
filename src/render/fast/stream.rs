@@ -26,6 +26,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
 
+#[cfg(test)]
+mod direct_tests;
+
 const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
 /// Bloques preparados que puede tener en cola cada hilo de bandas.
 const QUEUE_PER_WORKER: usize = 4;
@@ -300,7 +303,10 @@ fn prepare_stroke(
         band_height,
         view.width,
         view.height,
-        ov.map(|(_, data)| data),
+        // El trazado sustituido es solo el de su operación, no el de otros
+        // trazos del mismo bloque.
+        ov.filter(|(pid, _)| matches!(*op, Op::Stroke { path, .. } if path == *pid))
+            .map(|(_, data)| data),
     )?;
     Some((fast, false))
 }
@@ -541,39 +547,96 @@ pub(super) fn render_streaming(
     raws: &[&[u8]],
     view: &View,
 ) -> Result<Option<Image>, Error> {
+    let tuning = StreamTuning {
+        threads: crate::pool::thread_count(),
+        // TESEO_NO_DIRECT fuerza el lector general, para comparar ambos caminos.
+        direct: std::env::var_os("TESEO_NO_DIRECT").is_none(),
+        ..StreamTuning::default()
+    };
+    Ok(render_streaming_tuned(doc, page, raws, view, tuning).0)
+}
+
+/// Ajustes del dibujo en flujo. Las pruebas los bajan para que el camino en
+/// flujo se use también con contenidos pequeños.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StreamTuning {
+    pub(crate) threads: usize,
+    /// Probar primero el intérprete directo.
+    pub(crate) direct: bool,
+    /// Tamaño de bloque objetivo del intérprete directo.
+    pub(crate) block: usize,
+    /// Operaciones mínimas para quedarse con el dibujo en flujo.
+    pub(crate) min_ops: usize,
+    /// Operaciones mínimas tras los primeros bloques.
+    pub(crate) early_min_ops: usize,
+}
+
+impl Default for StreamTuning {
+    fn default() -> Self {
+        Self {
+            threads: 1,
+            direct: true,
+            block: crate::content::parallel::STREAM_BLOCK,
+            min_ops: MIN_OPS,
+            early_min_ops: EARLY_MIN_OPS,
+        }
+    }
+}
+
+/// Como `render_streaming`, con ajustes dados. Devuelve también si el dibujo
+/// salió del intérprete directo.
+pub(crate) fn render_streaming_tuned(
+    doc: &Document,
+    page: &PageInfo,
+    raws: &[&[u8]],
+    view: &View,
+    tuning: StreamTuning,
+) -> (Option<Image>, bool) {
     let start = Instant::now();
     reset_phases();
     if !fits_streaming(page, view) {
-        return Ok(None);
+        return (None, false);
     }
     let Ok(glyph_bbox) = GlyphBBoxes::all_winansi(true) else {
-        return Ok(None);
+        return (None, false);
     };
     let height = SIMPLE_BAND_HEIGHT;
     let count = (view.height as usize).div_ceil(height);
     if count == 0 {
-        return Ok(None);
+        return (None, false);
     }
     let layout = BandLayout { height, count };
-    let threads = crate::pool::thread_count();
-    let mut image = None;
+    let mut image = (None, false);
     for reader in [Reader::Direct, Reader::General] {
-        // TESEO_NO_DIRECT fuerza el lector general, para comparar ambos caminos.
-        if reader == Reader::Direct && std::env::var_os("TESEO_NO_DIRECT").is_some() {
+        if reader == Reader::Direct && !tuning.direct {
             continue;
         }
-        let attempt = if threads < 2 {
-            render_serial(doc, page, raws, view, layout, &glyph_bbox, reader)
+        let run = Run {
+            reader,
+            tuning,
+            layout,
+            glyph_bbox: &glyph_bbox,
+        };
+        let attempt = if tuning.threads < 2 {
+            render_serial(doc, page, raws, view, &run)
         } else {
-            render_parallel(doc, page, raws, view, layout, &glyph_bbox, threads, reader)
+            render_parallel(doc, page, raws, view, &run)
         };
         if let Some(result) = attempt {
-            image = result;
+            image = (result, reader == Reader::Direct);
             break;
         }
     }
     add_phase(Phase::Total, start);
-    Ok(image)
+    image
+}
+
+/// Lo que comparte un intento de dibujo en flujo con un intérprete.
+struct Run<'g> {
+    reader: Reader,
+    tuning: StreamTuning,
+    layout: BandLayout,
+    glyph_bbox: &'g GlyphBBoxes,
 }
 
 /// Intérprete con el que se lee el contenido en flujo.
@@ -585,10 +648,10 @@ enum Reader {
     General,
 }
 
-/// Recorre el contenido con el intérprete `reader`. `None` si el directo no
+/// Recorre el contenido con el intérprete de `run`. `None` si el directo no
 /// sabe leerlo; si no, si llegó al final.
 fn read_parallel(
-    reader: Reader,
+    run: &Run<'_>,
     doc: &Document,
     page: &PageInfo,
     raws: &[&[u8]],
@@ -596,8 +659,8 @@ fn read_parallel(
     pool: &ScenePool,
     on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
 ) -> Option<bool> {
-    use crate::content::parallel::{DirectEnd, stream_accepted, stream_direct};
-    match reader {
+    use crate::content::parallel::{stream_accepted, stream_direct};
+    match run.reader {
         Reader::General => Some(stream_accepted(
             doc,
             page,
@@ -606,17 +669,33 @@ fn read_parallel(
             pool,
             on_chunk,
         )),
-        Reader::Direct => match stream_direct(doc, page, raws, interpreters, pool, on_chunk) {
-            DirectEnd::Completed => Some(true),
-            DirectEnd::Stopped => Some(false),
-            DirectEnd::Unsupported => None,
-        },
+        Reader::Direct => {
+            let end = stream_direct(
+                doc,
+                page,
+                raws,
+                interpreters,
+                run.tuning.block,
+                pool,
+                on_chunk,
+            );
+            direct_read(end)
+        }
+    }
+}
+
+fn direct_read(end: crate::content::parallel::DirectEnd) -> Option<bool> {
+    use crate::content::parallel::DirectEnd;
+    match end {
+        DirectEnd::Completed => Some(true),
+        DirectEnd::Stopped => Some(false),
+        DirectEnd::Unsupported => None,
     }
 }
 
 /// Igual que `read_parallel`, todo en el hilo que llama.
 fn read_serial(
-    reader: Reader,
+    run: &Run<'_>,
     doc: &Document,
     page: &PageInfo,
     raws: &[&[u8]],
@@ -624,30 +703,41 @@ fn read_serial(
     on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
 ) -> Option<bool> {
     use crate::content::parallel::render::stream_accepted_serial;
-    use crate::content::parallel::{DirectEnd, stream_direct_serial};
-    match reader {
+    use crate::content::parallel::stream_direct_serial;
+    match run.reader {
         Reader::General => Some(stream_accepted_serial(doc, page, raws, pool, on_chunk)),
-        Reader::Direct => match stream_direct_serial(doc, page, raws, pool, on_chunk) {
-            DirectEnd::Completed => Some(true),
-            DirectEnd::Stopped => Some(false),
-            DirectEnd::Unsupported => None,
-        },
+        Reader::Direct => direct_read(stream_direct_serial(
+            doc,
+            page,
+            raws,
+            run.tuning.block,
+            pool,
+            on_chunk,
+        )),
     }
 }
 
 /// Lleva la cuenta de operaciones y bloques, y decide si seguir en flujo.
-#[derive(Default)]
 struct Progress {
     ops: usize,
     blocks: usize,
+    early_min_ops: usize,
 }
 
 impl Progress {
+    fn new(tuning: StreamTuning) -> Self {
+        Self {
+            ops: 0,
+            blocks: 0,
+            early_min_ops: tuning.early_min_ops,
+        }
+    }
+
     /// Anota un bloque; `false` si tras los primeros hay pocas operaciones.
     fn add(&mut self, ops: usize) -> bool {
         self.ops += ops;
         self.blocks += 1;
-        self.blocks < EARLY_BLOCKS || self.ops >= EARLY_MIN_OPS
+        self.blocks < EARLY_BLOCKS || self.ops >= self.early_min_ops
     }
 }
 
@@ -683,15 +773,14 @@ fn render_serial(
     page: &PageInfo,
     raws: &[&[u8]],
     view: &View,
-    layout: BandLayout,
-    glyph_bbox: &GlyphBBoxes,
-    reader: Reader,
+    run: &Run<'_>,
 ) -> Option<Option<Image>> {
+    let (layout, glyph_bbox) = (run.layout, run.glyph_bbox);
     let pool = crate::content::parallel::render::new_scene_pool();
     let mut bands = StreamBands::new(view, 0, layout.count, 1, layout.height);
-    let mut progress = Progress::default();
+    let mut progress = Progress::new(run.tuning);
     let mut spill = PathSpill::default();
-    let completed = read_serial(reader, doc, page, raws, &pool, |chunk, open| {
+    let completed = read_serial(run, doc, page, raws, &pool, |chunk, open| {
         let Some(prefix) = spill.ended(&chunk, &open) else {
             return false;
         };
@@ -706,7 +795,7 @@ fn render_serial(
         add_phase(Phase::Draw, start);
         ok
     })?;
-    if !completed || progress.ops < MIN_OPS {
+    if !completed || progress.ops < run.tuning.min_ops {
         return Some(None);
     }
     let start = Instant::now();
@@ -717,18 +806,15 @@ fn render_serial(
 
 /// Tubería con hilos de intérprete y de bandas. `None` si el intérprete
 /// directo no sabe leer el contenido.
-#[allow(clippy::too_many_arguments)]
 fn render_parallel(
     doc: &Document,
     page: &PageInfo,
     raws: &[&[u8]],
     view: &View,
-    layout: BandLayout,
-    glyph_bbox: &GlyphBBoxes,
-    threads: usize,
-    reader: Reader,
+    run: &Run<'_>,
 ) -> Option<Option<Image>> {
-    let splits = split_threads(threads);
+    let (layout, glyph_bbox) = (run.layout, run.glyph_bbox);
+    let splits = split_threads(run.tuning.threads);
     let workers = splits.band_workers.min(layout.count).max(1);
     // Cada hilo toma una banda de cada `workers`: el contenido suele ir por
     // zonas y así cada bloque reparte su dibujo entre varios hilos.
@@ -755,10 +841,10 @@ fn render_parallel(
                 .expect("no se pudo crear un hilo de bandas");
             handles.push(handle);
         }
-        let mut progress = Progress::default();
+        let mut progress = Progress::new(run.tuning);
         let mut spill = PathSpill::default();
         let read = read_parallel(
-            reader,
+            run,
             doc,
             page,
             raws,
@@ -782,7 +868,7 @@ fn render_parallel(
         } else {
             abort_all(&inboxes);
         }
-        let results = join_band_workers(handles, completed && progress.ops >= MIN_OPS);
+        let results = join_band_workers(handles, completed && progress.ops >= run.tuning.min_ops);
         read?;
         Some(results.and_then(|r| assemble_bands(view, layout.count, layout.height, r)))
     })

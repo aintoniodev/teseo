@@ -177,48 +177,11 @@ fn word_end(data: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// Potencias de diez enteras para unir tramos de cifras.
-const POW10_U64: [u64; 9] = [
-    1,
-    10,
-    100,
-    1_000,
-    10_000,
-    100_000,
-    1_000_000,
-    10_000_000,
-    100_000_000,
-];
-
-/// Lee de ocho en ocho las cifras desde `i`: devuelve dónde acaban y suma su
-/// valor a `mantissa` (con desbordamiento silencioso, como el léxico general;
-/// con más de quince cifras el valor se recalcula aparte).
+/// Lee las cifras desde `i`: devuelve dónde acaban y suma su valor a
+/// `mantissa` (con desbordamiento silencioso, como el léxico general; con más
+/// de quince cifras el valor se recalcula aparte).
 #[inline(always)]
 fn read_digits(data: &[u8], mut i: usize, mantissa: &mut u64) -> usize {
-    while let Some(chunk) = data.get(i..i + 8) {
-        let bytes: [u8; 8] = chunk.try_into().unwrap_or([0; 8]);
-        // Cada byte menos '0'; las cifras quedan en 0..=9.
-        let x = u64::from_le_bytes(bytes) ^ 0x3030_3030_3030_3030;
-        // Bit alto en los bytes que no son cifra: el primero es exacto.
-        let flags = (x.wrapping_add(0x7676_7676_7676_7676) | x) & 0x8080_8080_8080_8080;
-        let n = (flags.trailing_zeros() / 8) as usize;
-        if n > 0 {
-            let kept = if n == 8 {
-                x
-            } else {
-                x & ((1u64 << (8 * n)) - 1)
-            };
-            let mut v = kept << (8 * (8 - n));
-            v = (v.wrapping_mul(10 * 256 + 1) >> 8) & 0x00FF_00FF_00FF_00FF;
-            v = (v.wrapping_mul(100 * 65_536 + 1) >> 16) & 0x0000_FFFF_0000_FFFF;
-            v = v.wrapping_mul(10_000 * (1 << 32) + 1) >> 32;
-            *mantissa = mantissa.wrapping_mul(POW10_U64[n]).wrapping_add(v);
-        }
-        i += n;
-        if n < 8 {
-            return i;
-        }
-    }
     while let Some(&c) = data.get(i) {
         let d = c.wrapping_sub(b'0');
         if d > 9 {
@@ -334,34 +297,6 @@ mod tests {
         }
         let got: Vec<u64> = numbers(text).iter().map(|v| v.to_bits()).collect();
         assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn digit_blocks_match_byte_loop() {
-        let cases: [&[u8]; 9] = [
-            b"0 ",
-            b"7",
-            b"12345678 ",
-            b"123456789012345",
-            b"14133.2344 ",
-            b"1519.17190l",
-            b"00000000001.5 ",
-            b"98765432.87654321 ",
-            b"3.37500\nTf",
-        ];
-        for case in cases {
-            let mut fast = 0u64;
-            let end = read_digits(case, 0, &mut fast);
-            let mut slow = 0u64;
-            let mut i = 0;
-            while i < case.len() && case[i].is_ascii_digit() {
-                slow = slow
-                    .wrapping_mul(10)
-                    .wrapping_add(u64::from(case[i] - b'0'));
-                i += 1;
-            }
-            assert_eq!((end, fast), (i, slow), "{:?}", std::str::from_utf8(case));
-        }
     }
 
     #[test]

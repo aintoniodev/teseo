@@ -507,8 +507,6 @@ struct Worker {
     batch_cov: Vec<f32>,
     batch_color: Option<[f32; 3]>,
     batch_touched: Vec<usize>,
-    /// Solapes por columna del rectángulo que se está trazando.
-    ring_columns: Vec<([f64; 4], [f64; 4])>,
 }
 
 impl Worker {
@@ -829,22 +827,14 @@ fn draw_coverage(
 fn draw_rect_stroke(worker: &mut Worker, fast: &RectStroke, band: usize, color: [f32; 3]) {
     worker.ensure_batch_color(color);
     let region = worker.band.band_region;
-    // Los solapes por columna no dependen de la fila: se calculan una vez
-    // por rectángulo y se reutilizan en todas sus filas.
-    let mut columns = std::mem::take(&mut worker.ring_columns);
     for rect in &fast.bands[band] {
         let Some(span) = RingSpan::new(rect, fast.half_width, &region) else {
             continue;
         };
-        columns.clear();
-        columns.extend(
-            (span.px0..=span.px1).map(|px| ring_axis(rect.x0, rect.x1, fast.half_width, px)),
-        );
         for py in span.py0..=span.py1 {
-            draw_ring_row(worker, fast, rect, &span, &columns, py);
+            draw_ring_row(worker, fast, rect, &span, py);
         }
     }
-    worker.ring_columns = columns;
 }
 
 /// Píxeles que toca el anillo de un rectángulo dentro de la banda.
@@ -877,14 +867,7 @@ impl RingSpan {
 }
 
 /// Una fila de píxeles del anillo: salta el hueco y recorta las esquinas.
-fn draw_ring_row(
-    worker: &mut Worker,
-    fast: &RectStroke,
-    rect: &RectF,
-    span: &RingSpan,
-    columns: &[([f64; 4], [f64; 4])],
-    py: i32,
-) {
+fn draw_ring_row(worker: &mut Worker, fast: &RectStroke, rect: &RectF, span: &RingSpan, py: i32) {
     let r = fast.half_width;
     let cut = fast.corner != Corner::Miter && r >= 0.08;
     let row = ring_axis(rect.y0, rect.y1, r, py);
@@ -896,7 +879,7 @@ fn draw_ring_row(
     let pyf = py as f64;
     let hole_row = has_hole && pyf >= iy0 && pyf + 1.0 <= iy1;
     let near_y = cut && ((pyf < cy0 && pyf + 1.0 > cy0 - r) || (pyf < cy1 + r && pyf + 1.0 > cy1));
-    for (px, column) in (span.px0..=span.px1).zip(columns) {
+    for px in span.px0..=span.px1 {
         let pxf = px as f64;
         if hole_row && pxf >= ix0 && pxf + 1.0 <= ix1 {
             continue;
@@ -911,7 +894,7 @@ fn draw_ring_row(
             };
             pixel_subcov16(&srect, r * 4.0, fast.corner, px, py, true)
         } else {
-            ring_cells(column, &row)
+            ring_cells(&ring_axis(rect.x0, rect.x1, r, px), &row)
         };
         for (index, &cov) in sub.iter().enumerate() {
             if cov > 0.0 {

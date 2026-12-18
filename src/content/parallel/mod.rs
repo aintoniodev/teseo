@@ -14,7 +14,7 @@ pub(crate) mod render;
 mod stream;
 
 pub(crate) use direct::{DirectEnd, stream_direct, stream_direct_serial};
-pub(crate) use render::stream_accepted;
+pub(crate) use render::{STREAM_BLOCK, stream_accepted};
 pub use render::{StreamPhases, last_stream_phases};
 mod sync;
 #[cfg(test)]

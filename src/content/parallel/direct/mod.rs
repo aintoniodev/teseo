@@ -17,8 +17,12 @@ mod session;
 mod text;
 
 use super::OutputChunk;
-use super::render::{OpenPath, Phase, STREAM_LIMITS, ScenePool, add_phase, count_block};
-use super::stream::{Pipeline, SinkFn, Wait, inflate_blocks, produce_blocks, take_next};
+use super::render::{
+    OpenPath, Phase, STREAM_LIMITS, ScenePool, add_phase, count_block, count_redo,
+};
+use super::stream::{
+    Pipeline, PipelineLimits, SinkFn, Wait, inflate_blocks, produce_blocks, take_next,
+};
 use crate::document::Document;
 use crate::pages::PageInfo;
 use exec::{BlockOut, Fail, run_block};
@@ -57,11 +61,15 @@ fn run_exact(
     session: &Session,
     block: &[u8],
     pool: &ScenePool,
+    phase: Phase,
 ) -> Result<BlockOut, Fail> {
     let start = Instant::now();
     let exact = session.exact_start();
     let result = run_block(res, block, take_scene(pool), Some(&exact));
-    add_phase(Phase::Interpret, start);
+    add_phase(phase, start);
+    if let Phase::Redo = phase {
+        count_redo();
+    }
     result.map_err(|_| Fail::Unsupported)
 }
 
@@ -80,12 +88,12 @@ fn deliver(
         Ok(out) if session.matches(&out) => (out, false),
         Ok(out) => {
             super::render::return_scene(pool, out.scene);
-            match run_exact(res, session, &tried.block, pool) {
+            match run_exact(res, session, &tried.block, pool, Phase::Redo) {
                 Ok(out) => (out, true),
                 Err(_) => return DirectEnd::Unsupported,
             }
         }
-        Err(Fail::NotReady) => match run_exact(res, session, &tried.block, pool) {
+        Err(Fail::NotReady) => match run_exact(res, session, &tried.block, pool, Phase::Redo) {
             Ok(out) => (out, true),
             Err(_) => return DirectEnd::Unsupported,
         },
@@ -114,11 +122,15 @@ pub(crate) fn stream_direct(
     page: &PageInfo,
     raws: &[&[u8]],
     interpreters: usize,
+    block: usize,
     pool: &ScenePool,
     mut on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
 ) -> DirectEnd {
     let res = Resources::new(doc, page);
-    let pipeline: Pipeline<Tried> = Pipeline::new(STREAM_LIMITS);
+    let pipeline: Pipeline<Tried> = Pipeline::new(PipelineLimits {
+        target_block: block,
+        ..STREAM_LIMITS
+    });
     thread::scope(|scope| {
         let pipeline = &pipeline;
         let res = &res;
@@ -167,6 +179,7 @@ pub(crate) fn stream_direct_serial(
     doc: &Document,
     page: &PageInfo,
     raws: &[&[u8]],
+    block: usize,
     pool: &ScenePool,
     mut on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
 ) -> DirectEnd {
@@ -175,7 +188,7 @@ pub(crate) fn stream_direct_serial(
     let mut end = DirectEnd::Completed;
     let sink = SinkFn::new(|block: Vec<u8>| {
         count_block();
-        let result = run_exact(&res, &session, &block, pool);
+        let result = run_exact(&res, &session, &block, pool, Phase::Interpret);
         let tried = Tried {
             result: Err(Fail::NotReady),
             block,
@@ -184,7 +197,7 @@ pub(crate) fn stream_direct_serial(
         end = deliver(&res, &mut session, &tried, result, pool, &mut on_chunk);
         (end == DirectEnd::Completed).then_some(tried.block)
     });
-    let completed = inflate_blocks(doc.source(), raws, STREAM_LIMITS.target_block, sink);
+    let completed = inflate_blocks(doc.source(), raws, block, sink);
     match end {
         DirectEnd::Completed if !completed => DirectEnd::Stopped,
         other => other,

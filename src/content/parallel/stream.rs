@@ -366,22 +366,22 @@ impl<S: BlockSink> Chunker<S> {
     /// destino no quiere más o no aparece un corte seguro.
     fn feed(&mut self, piece: &[u8]) -> bool {
         self.current.extend_from_slice(piece);
-        if self.current.len() < self.target {
-            return true;
-        }
-        if let Some(cut) = find_cut(&self.current, self.target)
-            && cut > 0
-            && cut <= self.current.len()
-        {
+        // Con bloques más pequeños que una pieza, salen varios por pieza.
+        while self.current.len() >= self.target {
+            let Some(cut) = find_cut(&self.current, self.target) else {
+                return self.current.len() < MAX_BLOCK;
+            };
             let mut next = self.sink.spare();
             next.clear();
             next.reserve(self.target + 2 * PIECE);
             next.extend_from_slice(&self.current[cut..]);
             self.current.truncate(cut);
             let block = std::mem::replace(&mut self.current, next);
-            return self.sink.push(block);
+            if !self.sink.push(block) {
+                return false;
+            }
         }
-        self.current.len() < MAX_BLOCK
+        true
     }
 
     fn finish(&mut self) -> bool {
