@@ -22,6 +22,35 @@ fn is_delimiter(b: u8) -> bool {
     )
 }
 
+/// Tabla de bytes que cortan un número o una palabra: espacio o delimitador.
+const fn break_table() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        table[i] = b == 0x00
+            || b == 0x09
+            || b == 0x0a
+            || b == 0x0c
+            || b == 0x0d
+            || b == 0x20
+            || b == b'('
+            || b == b')'
+            || b == b'<'
+            || b == b'>'
+            || b == b'['
+            || b == b']'
+            || b == b'{'
+            || b == b'}'
+            || b == b'/'
+            || b == b'%';
+        i += 1;
+    }
+    table
+}
+
+static BREAK: [bool; 256] = break_table();
+
 fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -157,41 +186,56 @@ impl<'a, const B: bool> Lexer<'a, B> {
             if B && self.offset() >= self.limit {
                 return;
             }
-            let Some(data) = self.current_chunk() else {
+            let Some(data) = self.chunks.get(self.chunk) else {
                 return;
             };
-            if self.pos >= data.len() {
-                self.offset_base += data.len() as u64;
-                self.chunk += 1;
-                self.pos = 0;
-                continue;
-            }
-            let b = data[self.pos];
-            if is_white(b) {
-                self.pos += 1;
-                continue;
-            }
-            if b == b'%' {
-                self.pos += 1;
-                while self.pos < data.len() {
-                    if B && self.offset_base + self.pos as u64 >= self.limit {
-                        break;
-                    }
-                    if matches!(data[self.pos], b'\r' | b'\n') {
-                        break;
-                    }
-                    self.pos += 1;
-                }
-                if B && self.offset_base + self.pos as u64 >= self.limit
-                    && self.pos < data.len()
-                    && !matches!(data[self.pos], b'\r' | b'\n')
-                {
-                    self.boundary_bad = true;
+            let data_len = data.len();
+            let mut pos = self.pos;
+            loop {
+                if B && self.offset_base + pos as u64 >= self.limit {
+                    self.pos = pos;
                     return;
                 }
-                continue;
+                if pos >= data_len {
+                    self.pos = pos;
+                    if B && self.offset_base + data_len as u64 >= self.limit {
+                        return;
+                    }
+                    self.offset_base += data_len as u64;
+                    self.chunk += 1;
+                    self.pos = 0;
+                    break;
+                }
+                let b = data[pos];
+                if is_white(b) {
+                    pos += 1;
+                    continue;
+                }
+                if b == b'%' {
+                    pos += 1;
+                    while pos < data_len {
+                        if B && self.offset_base + pos as u64 >= self.limit {
+                            break;
+                        }
+                        let c = data[pos];
+                        if c == b'\r' || c == b'\n' {
+                            break;
+                        }
+                        pos += 1;
+                    }
+                    self.pos = pos;
+                    if B && self.offset_base + pos as u64 >= self.limit
+                        && pos < data_len
+                        && !matches!(data[pos], b'\r' | b'\n')
+                    {
+                        self.boundary_bad = true;
+                        return;
+                    }
+                    continue;
+                }
+                self.pos = pos;
+                return;
             }
-            return;
         }
     }
 
@@ -306,11 +350,7 @@ impl<'a, const B: bool> Lexer<'a, B> {
             b'/' => {
                 self.pos = start + 1;
                 let name_start = self.pos;
-                while self.pos < view.len() {
-                    let c = view[self.pos];
-                    if is_white(c) || is_delimiter(c) {
-                        break;
-                    }
+                while self.pos < view.len() && !BREAK[view[self.pos] as usize] {
                     self.pos += 1;
                 }
                 if artificial
@@ -345,33 +385,26 @@ impl<'a, const B: bool> Lexer<'a, B> {
                     }
                     while i < view.len() {
                         let c = view[i];
-                        if is_white(c) || is_delimiter(c) {
+                        if c.wrapping_sub(b'0') <= 9 {
+                            saw_digit = true;
+                            total_digits = total_digits.saturating_add(1);
+                            if total_digits <= 15 {
+                                mantissa = mantissa * 10 + u64::from(c - b'0');
+                            }
+                            if after_dot {
+                                frac_digits = frac_digits.saturating_add(1);
+                            }
+                        } else if c == b'.' && !after_dot {
+                            after_dot = true;
+                        } else if BREAK[c as usize] {
                             break;
-                        }
-                        match c {
-                            b'0'..=b'9' => {
-                                saw_digit = true;
-                                total_digits = total_digits.saturating_add(1);
-                                if total_digits <= 15 {
-                                    mantissa = mantissa * 10 + u64::from(c - b'0');
-                                }
-                                if after_dot {
-                                    frac_digits = frac_digits.saturating_add(1);
-                                }
-                            }
-                            b'.' if !after_dot => after_dot = true,
-                            _ => {
-                                numeric = false;
+                        } else {
+                            numeric = false;
+                            i += 1;
+                            while i < view.len() && !BREAK[view[i] as usize] {
                                 i += 1;
-                                while i < view.len() {
-                                    let c = view[i];
-                                    if is_white(c) || is_delimiter(c) {
-                                        break;
-                                    }
-                                    i += 1;
-                                }
-                                break;
                             }
+                            break;
                         }
                         i += 1;
                     }
@@ -404,11 +437,7 @@ impl<'a, const B: bool> Lexer<'a, B> {
                     }
                 } else {
                     let mut i = start;
-                    while i < view.len() {
-                        let c = view[i];
-                        if is_white(c) || is_delimiter(c) {
-                            break;
-                        }
+                    while i < view.len() && !BREAK[view[i] as usize] {
                         i += 1;
                     }
                     if artificial

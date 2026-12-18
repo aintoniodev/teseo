@@ -839,87 +839,159 @@ fn prepare_stroke_fast(
     scene: &Scene,
     stroke_steps: &[u32],
 ) -> HashMap<u32, Arc<RectStroke>> {
-    let mut out = HashMap::new();
     let band_count = (plan.height as usize).div_ceil(plan.band_height);
-    for &step_index in stroke_steps {
-        let Step::Draw {
-            op:
-                Op::Stroke {
-                    path,
-                    to_node,
-                    style,
-                    paint,
-                    state,
-                },
-            ctx,
-            clip,
-        } = plan.steps[step_index as usize]
-        else {
-            continue;
+    let items: Vec<(u32, Option<Arc<RectStroke>>)> = pool::parallel_map(stroke_steps.len(), |i| {
+        let step_index = stroke_steps[i];
+        let Step::Draw { op, ctx, clip } = plan.steps[step_index as usize] else {
+            return (step_index, None);
         };
         if clip != CLIP_NONE {
-            continue;
-        }
-        let Some(state) = scene.states.get(state.index()) else {
-            continue;
-        };
-        if state.soft_mask.is_some() {
-            continue;
-        }
-        if !matches!(scene.paints.get(paint.index()), Some(Paint::Rgb(_))) {
-            continue;
+            return (step_index, None);
         }
         let context = &plan.contexts[ctx as usize];
-        if context.in_cell || context.bounds.is_some() {
-            continue;
-        }
-        let Some(style) = scene.strokes.get(style.index()) else {
-            continue;
-        };
-        if !style.dash.is_empty()
-            || !style.width.is_finite()
-            || style.width <= 0.0
-            || !style.dash_phase.is_finite()
-        {
-            continue;
-        }
-        let to_mat = scene.matrices[to_node.index()];
-        if !invertible(&to_mat) {
-            continue;
-        }
-        let m = to_mat.then(context.node_to_device);
-        if m.b != 0.0 || m.c != 0.0 || m.a == 0.0 || m.a.abs() != m.d.abs() {
-            continue;
-        }
-        if !m.e.is_finite() || !m.f.is_finite() {
-            continue;
-        }
-        let half_width = style.width * 0.5 * m.a.abs();
-        if !half_width.is_finite() {
-            continue;
-        }
-        let Some(data) = scene.paths.get(path) else {
-            continue;
-        };
-        let Some(bands) = rect_stroke::parse_grid(
-            data,
-            &m,
-            half_width,
+        let fast = build_rect_stroke(
+            scene,
+            &op,
+            &context.node_to_device,
+            context.in_cell,
+            context.bounds.is_some(),
             band_count,
             plan.band_height,
             plan.width,
             plan.height,
-        ) else {
-            continue;
-        };
-        out.insert(
-            step_index,
-            Arc::new(RectStroke {
-                half_width,
-                corner: rect_stroke::corner_for(style),
-                bands,
-            }),
         );
+        (step_index, fast)
+    });
+    let mut out = HashMap::with_capacity(items.len());
+    for (step_index, fast) in items {
+        if let Some(fast) = fast {
+            out.insert(step_index, fast);
+        }
     }
     out
+}
+
+/// Prepara un trazo que sea una rejilla de rectángulos alineados con los ejes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_rect_stroke(
+    scene: &Scene,
+    op: &Op,
+    node_to_device: &Matrix,
+    in_cell: bool,
+    has_bounds: bool,
+    band_count: usize,
+    band_height: usize,
+    width: u32,
+    height: u32,
+) -> Option<Arc<RectStroke>> {
+    let Op::Stroke {
+        path,
+        to_node,
+        style,
+        paint,
+        state,
+        ..
+    } = *op
+    else {
+        return None;
+    };
+    let state = scene.states.get(state.index())?;
+    if state.soft_mask.is_some() {
+        return None;
+    }
+    if !matches!(scene.paints.get(paint.index()), Some(Paint::Rgb(_))) {
+        return None;
+    }
+    if in_cell || has_bounds {
+        return None;
+    }
+    let style = scene.strokes.get(style.index())?;
+    if !style.dash.is_empty()
+        || !style.width.is_finite()
+        || style.width <= 0.0
+        || !style.dash_phase.is_finite()
+    {
+        return None;
+    }
+    let to_mat = scene.matrices[to_node.index()];
+    if !invertible(&to_mat) {
+        return None;
+    }
+    let m = to_mat.then(*node_to_device);
+    if m.b != 0.0 || m.c != 0.0 || m.a == 0.0 || m.a.abs() != m.d.abs() {
+        return None;
+    }
+    if !m.e.is_finite() || !m.f.is_finite() {
+        return None;
+    }
+    let half_width = style.width * 0.5 * m.a.abs();
+    if !half_width.is_finite() {
+        return None;
+    }
+    let data = scene.paths.get(path)?;
+    let bands =
+        rect_stroke::parse_grid(data, &m, half_width, band_count, band_height, width, height)?;
+    Some(Arc::new(RectStroke {
+        half_width,
+        corner: rect_stroke::corner_for(style),
+        bands,
+    }))
+}
+
+/// Reparte cajas por bandas horizontales, en paralelo cuando hay muchas.
+pub(super) fn route_compact_bands(
+    boxes: &[[u16; 4]],
+    band_count: usize,
+    band_height: usize,
+) -> Vec<Vec<u32>> {
+    let bh = band_height.max(1);
+    let len = boxes.len();
+    if band_count == 0 {
+        return Vec::new();
+    }
+    if len > 50_000 && pool::thread_count() > 1 {
+        let threads = pool::thread_count();
+        let chunks = (threads * 4).min(len.div_ceil(10_000)).max(1);
+        if chunks > 1 {
+            let chunk_len = len.div_ceil(chunks);
+            let parts: Vec<Vec<Vec<u32>>> = pool::parallel_map(chunks, |ci| {
+                let mut local: Vec<Vec<u32>> = (0..band_count).map(|_| Vec::new()).collect();
+                let start = ci * chunk_len;
+                if start >= len {
+                    return local;
+                }
+                let end = (start + chunk_len).min(len);
+                for (i, b) in boxes[start..end].iter().enumerate() {
+                    if b[2] <= b[0] || b[3] <= b[1] {
+                        continue;
+                    }
+                    let b0 = (b[1] as usize) / bh;
+                    let b1 = (((b[3].max(1) as usize) - 1) / bh).min(band_count - 1);
+                    for slot in &mut local[b0..=b1] {
+                        slot.push((start + i) as u32);
+                    }
+                }
+                local
+            });
+            let mut bands: Vec<Vec<u32>> = (0..band_count).map(|_| Vec::new()).collect();
+            for part in parts {
+                for (band, values) in bands.iter_mut().zip(part) {
+                    band.extend_from_slice(&values);
+                }
+            }
+            return bands;
+        }
+    }
+    let mut bands: Vec<Vec<u32>> = vec![Vec::new(); band_count];
+    for (i, b) in boxes.iter().enumerate() {
+        if b[2] <= b[0] || b[3] <= b[1] {
+            continue;
+        }
+        let b0 = (b[1] as usize) / bh;
+        let b1 = (((b[3].max(1) as usize) - 1) / bh).min(band_count.saturating_sub(1));
+        for slot in &mut bands[b0..=b1] {
+            slot.push(i as u32);
+        }
+    }
+    bands
 }

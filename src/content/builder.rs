@@ -794,8 +794,55 @@ impl<'d> Builder<'d> {
         crate::content::parallel::build_scene_parallel_stats(self.doc, page, chunks, options)
     }
 
+    /// Devuelve los flujos en bruto si todo el contenido son FlateDecode sin
+    /// predictor y suficientemente grandes para ir en flujo.
+    fn raw_flate_contents<'a>(&'a self, page: &PageInfo) -> Option<Vec<&'a [u8]>> {
+        const STREAM_MIN_COMPRESSED: usize = 16 << 20;
+        if page.contents.is_empty() {
+            return None;
+        }
+        let mut raws = Vec::with_capacity(page.contents.len());
+        let mut total = 0usize;
+        for reference in &page.contents {
+            let resolved = self.doc.resolve(*reference).ok()?;
+            let stream = resolved.as_stream()?;
+            if let Some(parms) = stream.dict.get(b"DecodeParms") {
+                let parms = self.doc.deref(parms).ok()?;
+                if !matches!(parms, Obj::Null) {
+                    return None;
+                }
+            }
+            let filter = stream.dict.get(b"Filter")?;
+            let filter = self.doc.deref(filter).ok()?;
+            let flate = match &filter {
+                Obj::Name(name) => name.as_ref() == b"FlateDecode",
+                Obj::Array(items) => {
+                    items.len() == 1
+                        && matches!(&items[0], Obj::Name(name) if name.as_ref() == b"FlateDecode")
+                }
+                _ => false,
+            };
+            if !flate {
+                return None;
+            }
+            let raw = self.doc.raw_stream(stream).ok()?;
+            total = total.saturating_add(raw.len());
+            raws.push(raw);
+        }
+        if total < STREAM_MIN_COMPRESSED {
+            return None;
+        }
+        Some(raws)
+    }
+
     pub fn build_page_scene(mut self, page: &PageInfo) -> Result<Scene, Error> {
         self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
+        if let Some(raws) = self.raw_flate_contents(page)
+            && let Some(scene) =
+                crate::content::parallel::build_scene_streaming(self.doc, page, &raws)?
+        {
+            return Ok(scene);
+        }
         let chunks = self.load_content_chunks(page)?;
         let total: usize = chunks.iter().map(|c| c.len()).sum();
         if total >= 8 << 20 {

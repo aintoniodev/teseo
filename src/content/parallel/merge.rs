@@ -331,3 +331,116 @@ pub(crate) fn merge_outputs(
         glyphs,
     }
 }
+
+fn append_growing<T>(dst: &mut Vec<T>, src: &mut Vec<T>) {
+    let need = dst.len().saturating_add(src.len());
+    if need > dst.capacity() {
+        let grown = dst.capacity().saturating_mul(3) / 2;
+        let target = grown.max(need).max(256);
+        let extra = target.saturating_sub(dst.len());
+        dst.reserve_exact(extra);
+    }
+    dst.append(src);
+}
+
+fn extend_growing<T: Copy>(dst: &mut Vec<T>, src: &[T]) {
+    let need = dst.len().saturating_add(src.len());
+    if need > dst.capacity() {
+        let grown = dst.capacity().saturating_mul(3) / 2;
+        let target = grown.max(need).max(256);
+        let extra = target.saturating_sub(dst.len());
+        dst.reserve_exact(extra);
+    }
+    dst.extend_from_slice(src);
+}
+
+/// Unión incremental de trozos ya validados en una escena que crece en orden.
+///
+/// Sustituye a `merge_outputs` cuando los trozos llegan de un flujo y se
+/// quieren soltar en cuanto quedan copiados, sin duplicar las tablas.
+pub(crate) struct IncrementalMerge {
+    scene: crate::scene::Scene,
+}
+
+impl IncrementalMerge {
+    pub(crate) fn new() -> Self {
+        Self {
+            scene: crate::scene::Scene::new(),
+        }
+    }
+
+    /// Copia un trozo en la escena acumulada y devuelve su escena vacía,
+    /// conservando las capacidades reservadas para reutilizarla.
+    pub(crate) fn append(&mut self, mut chunk: OutputChunk) -> crate::scene::Scene {
+        remap_chunk(&mut chunk);
+        self.append_paths(&mut chunk);
+        append_growing(&mut self.scene.glyphs, &mut chunk.scene.glyphs);
+        append_growing(&mut self.scene.runs, &mut chunk.scene.runs);
+        append_growing(&mut self.scene.nodes[0].ops, &mut chunk.ops);
+        append_growing(&mut self.scene.paints, &mut chunk.scene.paints);
+        append_growing(&mut self.scene.states, &mut chunk.scene.states);
+        append_growing(&mut self.scene.clips, &mut chunk.scene.clips);
+        append_growing(&mut self.scene.strokes, &mut chunk.scene.strokes);
+        if !chunk.scene.matrices.is_empty() {
+            chunk.scene.matrices.remove(0);
+        }
+        append_growing(&mut self.scene.matrices, &mut chunk.scene.matrices);
+        append_growing(&mut self.scene.shadings, &mut chunk.scene.shadings);
+        append_growing(&mut self.scene.images, &mut chunk.scene.images);
+        append_growing(&mut self.scene.tilings, &mut chunk.scene.tilings);
+        if chunk.scene.nodes.len() > 1 {
+            let mut extra: Vec<crate::scene::Node> = chunk.scene.nodes.drain(1..).collect();
+            self.scene.nodes.append(&mut extra);
+        }
+        chunk.scene
+    }
+
+    fn append_paths(&mut self, chunk: &mut OutputChunk) {
+        let override_idx = chunk
+            .path_override
+            .take()
+            .map(|(pid, data)| (pid.index(), data));
+        let count = chunk.scene.paths.spans.len();
+        for local_idx in 0..count {
+            let verb_start = self.scene.paths.verbs.len();
+            let point_start = self.scene.paths.points.len();
+            if let Some((pid, ref data)) = override_idx
+                && pid == local_idx
+            {
+                extend_growing(&mut self.scene.paths.verbs, &data.verbs);
+                extend_growing(&mut self.scene.paths.points, &data.points);
+            } else {
+                let span = chunk.scene.paths.spans[local_idx].clone();
+                extend_growing(
+                    &mut self.scene.paths.verbs,
+                    &chunk.scene.paths.verbs[span.verbs],
+                );
+                extend_growing(
+                    &mut self.scene.paths.points,
+                    &chunk.scene.paths.points[span.points],
+                );
+            }
+            let span = crate::scene::PathSpan {
+                verbs: verb_start..self.scene.paths.verbs.len(),
+                points: point_start..self.scene.paths.points.len(),
+            };
+            if self.scene.paths.spans.len() == self.scene.paths.spans.capacity() {
+                let extra = self.scene.paths.spans.capacity() / 2 + 16;
+                self.scene.paths.spans.reserve_exact(extra);
+            }
+            self.scene.paths.spans.push(span);
+        }
+        chunk.scene.paths.verbs.clear();
+        chunk.scene.paths.points.clear();
+        chunk.scene.paths.spans.clear();
+    }
+
+    /// Termina la escena con el grupo del nodo raíz.
+    pub(crate) fn finish(mut self, group: Option<crate::scene::Group>) -> crate::scene::Scene {
+        if self.scene.nodes.is_empty() {
+            self.scene.nodes.push(crate::scene::Node::default());
+        }
+        self.scene.nodes[0].group = group;
+        self.scene
+    }
+}

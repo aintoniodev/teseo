@@ -216,6 +216,107 @@ pub(super) fn polygon_coverage(
     grid.finish()
 }
 
+/// Rejilla pequeña de hasta 4×4 subceldas para un polígono de una sola vuelta.
+pub(super) struct SmallGrid {
+    pub ox: i32,
+    pub oy: i32,
+    pub width: usize,
+    pub height: usize,
+    pub cells: [[f32; 4]; 4],
+}
+
+/// Cobertura de un polígono lineal cerrado en subceldas de cuarto de píxel,
+/// con hasta 16 vértices y caja de como mucho 4×4 subceldas.
+pub(super) fn polygon_small_grid(
+    path: PathRef<'_>,
+    m4: &Matrix,
+    rule: FillRule,
+) -> Option<SmallGrid> {
+    if rule != FillRule::NonZero {
+        return None;
+    }
+    let mut points = [Point::new(0.0, 0.0); 16];
+    let mut count = 0usize;
+    let mut moves = 0usize;
+    let mut closed = false;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for segment in path.segments() {
+        match segment {
+            Segment::Move(p) => {
+                if moves > 0 || closed {
+                    return None;
+                }
+                moves += 1;
+                let q = m4.apply(p);
+                if !q.x.is_finite() || !q.y.is_finite() || count >= points.len() {
+                    return None;
+                }
+                points[count] = q;
+                count += 1;
+                min_x = min_x.min(q.x);
+                max_x = max_x.max(q.x);
+                min_y = min_y.min(q.y);
+                max_y = max_y.max(q.y);
+            }
+            Segment::Line(p) => {
+                if closed || moves == 0 {
+                    return None;
+                }
+                let q = m4.apply(p);
+                if !q.x.is_finite() || !q.y.is_finite() || count >= points.len() {
+                    return None;
+                }
+                points[count] = q;
+                count += 1;
+                min_x = min_x.min(q.x);
+                max_x = max_x.max(q.x);
+                min_y = min_y.min(q.y);
+                max_y = max_y.max(q.y);
+            }
+            Segment::Cubic(..) => return None,
+            Segment::Close => {
+                if closed {
+                    return None;
+                }
+                closed = true;
+            }
+        }
+    }
+    if moves != 1 || count < 3 || !min_x.is_finite() {
+        return None;
+    }
+    let ox = min_x.floor() as i32;
+    let oy = min_y.floor() as i32;
+    let width = (max_x.ceil() as i32) - ox;
+    let height = (max_y.ceil() as i32) - oy;
+    if width <= 0 || height <= 0 || width > 4 || height > 4 {
+        return None;
+    }
+    let mut grid = TinyPoly::<4>::new(width as usize, height as usize);
+    for i in 0..count {
+        let a = points[i];
+        let b = points[(i + 1) % count];
+        let ax = a.x - ox as f64;
+        let ay = a.y - oy as f64;
+        let bx = b.x - ox as f64;
+        let by = b.y - oy as f64;
+        if ax != bx || ay != by {
+            grid.add_edge(ax, ay, bx, by);
+        }
+    }
+    let cells = grid.finish()?;
+    Some(SmallGrid {
+        ox,
+        oy,
+        width: width as usize,
+        height: height as usize,
+        cells,
+    })
+}
+
 /// Rejilla de cobertura de un polígono para subpíxeles de cuarto de píxel.
 pub(super) struct SubGrid {
     pub ox: i32,
