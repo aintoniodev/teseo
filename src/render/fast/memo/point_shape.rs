@@ -16,6 +16,13 @@ struct Edge {
     b: Point,
 }
 
+#[derive(Clone, Copy)]
+struct Cell {
+    start: u32,
+    len: u32,
+    base: i32,
+}
+
 fn path_bbox(segments: &[Segment]) -> Option<Rect> {
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -151,9 +158,8 @@ pub(super) struct FastFill {
     dy: f64,
     inv_dx: f64,
     inv_dy: f64,
-    cell_offsets: Vec<u32>,
-    cell_entries: Vec<u32>,
-    cell_base: Vec<i32>,
+    cells: Vec<Cell>,
+    cell_entries: Vec<Edge>,
     degenerate: bool,
 }
 
@@ -243,9 +249,8 @@ impl FastFill {
             dy: 0.0,
             inv_dx: 0.0,
             inv_dy: 0.0,
-            cell_offsets: vec![0],
+            cells: Vec::new(),
             cell_entries: Vec::new(),
-            cell_base: Vec::new(),
             degenerate: true,
         };
         if edges.is_empty() {
@@ -296,8 +301,15 @@ impl FastFill {
         }
         let cell_offsets = Self::prefix_offsets(&counts);
         let mut cursor = cell_offsets[..total].to_vec();
-        let mut cell_entries = vec![0u32; cell_offsets[total] as usize];
+        let mut cell_entries = vec![
+            Edge {
+                a: Point::new(0.0, 0.0),
+                b: Point::new(0.0, 0.0),
+            };
+            cell_offsets[total] as usize
+        ];
         for (raw, &(ix0, ix1, iy0, iy1)) in ranges.iter().enumerate() {
+            let edge = edges[raw];
             for iy in iy0..=iy1 {
                 for slot in cursor
                     .iter_mut()
@@ -305,12 +317,21 @@ impl FastFill {
                     .skip(iy * nx + ix0)
                 {
                     let pos = *slot as usize;
-                    cell_entries[pos] = raw as u32;
+                    cell_entries[pos] = edge;
                     *slot += 1;
                 }
             }
         }
         let cell_base = Self::base_winding(&edges, x_min, y_min, nx, ny, dx, dy);
+        let cells: Vec<Cell> = counts
+            .iter()
+            .enumerate()
+            .map(|(cell, &len)| Cell {
+                start: cell_offsets[cell],
+                len,
+                base: cell_base[cell],
+            })
+            .collect();
         Self {
             edges,
             x_min,
@@ -323,9 +344,8 @@ impl FastFill {
             dy,
             inv_dx,
             inv_dy,
-            cell_offsets,
+            cells,
             cell_entries,
-            cell_base,
             degenerate: false,
         }
     }
@@ -383,6 +403,14 @@ impl FastFill {
         offsets
     }
 
+    pub(super) fn bounds(&self) -> Option<Rect> {
+        if self.edges.is_empty() || self.degenerate {
+            None
+        } else {
+            Some(Rect::new(self.x_min, self.y_min, self.x_max, self.y_max))
+        }
+    }
+
     fn direct_contains(&self, p: Point, rule: FillRule) -> bool {
         let mut winding = 0i32;
         for &edge in &self.edges {
@@ -405,26 +433,26 @@ impl FastFill {
         if p.y <= self.y_min || p.y > self.y_max || p.x < self.x_min || p.x > self.x_max {
             return false;
         }
-        let ix = cell_of(p.x, self.x_min, self.inv_dx, self.nx);
-        let iy = cell_of(p.y, self.y_min, self.inv_dy, self.ny);
+        let ix = (((p.x - self.x_min) * self.inv_dx) as usize).min(self.nx - 1);
+        let iy = (((p.y - self.y_min) * self.inv_dy) as usize).min(self.ny - 1);
         let cell = iy * self.nx + ix;
-        let start = self.cell_offsets[cell] as usize;
-        let end = self.cell_offsets[cell + 1] as usize;
-        let mut winding = self.cell_base[cell];
-        if start == end {
+        let cell_info = self.cells[cell];
+        let mut winding = cell_info.base;
+        if cell_info.len == 0 {
             return match rule {
                 FillRule::NonZero => winding != 0,
                 FillRule::EvenOdd => winding & 1 != 0,
             };
         }
+        let start = cell_info.start as usize;
+        let end = start + cell_info.len as usize;
         let center = Point::new(
             self.x_min + (ix as f64 + 0.5) * self.dx,
             self.y_min + (iy as f64 + 0.5) * self.dy,
         );
         let vx = p.x - center.x;
         let vy = p.y - center.y;
-        for &raw in &self.cell_entries[start..end] {
-            let edge = self.edges[raw as usize];
+        for &edge in &self.cell_entries[start..end] {
             let dx = edge.b.x - edge.a.x;
             let dy = edge.b.y - edge.a.y;
             let o1 = dx * (center.y - edge.a.y) - dy * (center.x - edge.a.x);

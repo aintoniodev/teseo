@@ -4,6 +4,7 @@
 //! nivel anterior. Se calcula una textura por nivel, de la hoja hacia arriba, y
 //! el nivel superior se muestrea directamente sobre la rejilla de píxeles.
 
+mod deferred;
 mod leaf;
 mod plan;
 mod render;
