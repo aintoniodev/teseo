@@ -6,6 +6,7 @@
 pub mod coverage;
 pub mod flatten;
 pub mod hatch;
+pub mod memo;
 pub mod nest;
 pub mod stroke;
 mod subpixel;
@@ -124,6 +125,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     }
     if let Some(nest) = nest::recognize(scene, view) {
         return Ok(nest.render());
+    }
+    if let Some(memo) = memo::recognize(scene, view) {
+        return memo.render();
     }
     if let Some(image) = mesh::try_render(scene, view)? {
         return Ok(image);
