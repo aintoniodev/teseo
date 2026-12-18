@@ -96,7 +96,6 @@ impl MeshBlocks {
                     device,
                     cols,
                     cells_x,
-                    cells_y,
                     bi * BLOCK_CELLS,
                     ((bi + 1) * BLOCK_CELLS).min(total),
                 ));
@@ -196,12 +195,10 @@ impl MeshBlocks {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn block_cells_bbox(
     device: &[[f32; 2]],
     cols: usize,
     cells_x: usize,
-    cells_y: usize,
     start: usize,
     end: usize,
 ) -> BBox {
@@ -224,7 +221,6 @@ fn block_cells_bbox(
         cy += 1;
         cx = 0;
     }
-    let _ = cells_y;
     bbox
 }
 

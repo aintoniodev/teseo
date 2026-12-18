@@ -189,60 +189,85 @@ impl Drop for Mmap {
     }
 }
 
-/// Vector reservado sin inicializar cuyos huecos los escriben varios hilos.
+/// Vector reservado sin inicializar cuyos huecos escriben varios hilos.
 ///
-/// Quien lo use debe garantizar que dos hilos nunca escriben el mismo índice y
-/// que antes de `finish` todos los índices `[0, len)` se escribieron una vez.
+/// Cada índice se reclama en un mapa de bits atómico antes de escribirlo: una
+/// segunda escritura del mismo índice entra en pánico en lugar de competir, y
+/// `finish` comprueba que `[0, len)` está entero. Así la interfaz es segura.
 pub struct ScatterVec<T: Copy> {
     ptr: std::ptr::NonNull<T>,
     cap: usize,
+    claimed: Vec<std::sync::atomic::AtomicU64>,
 }
 
-// SAFETY: `write` solo escribe un elemento concreto y no crea referencias al
-// resto; el llamador garantiza índices disjuntos entre hilos.
+// SAFETY: `write` reclama el índice con `fetch_or` antes de escribirlo, así que
+// cada posición la escribe un solo hilo y nunca se crean referencias al resto.
 unsafe impl<T: Copy + Send> Sync for ScatterVec<T> {}
 unsafe impl<T: Copy + Send> Send for ScatterVec<T> {}
 
 impl<T: Copy> ScatterVec<T> {
     pub fn with_capacity(cap: usize) -> Self {
+        assert!(
+            std::mem::size_of::<T>() != 0,
+            "ScatterVec no admite tipos de tamaño cero"
+        );
         let mut v: Vec<T> = Vec::with_capacity(cap);
+        // `from_raw_parts` pide la capacidad real de la reserva, que puede ser mayor.
+        let cap = v.capacity();
         let ptr = std::ptr::NonNull::new(v.as_mut_ptr()).unwrap_or(std::ptr::NonNull::dangling());
         std::mem::forget(v);
-        Self { ptr, cap }
+        let claimed = (0..cap.div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
+        Self { ptr, cap, claimed }
     }
 
     pub fn capacity(&self) -> usize {
         self.cap
     }
 
-    /// Escribe `value` en `index`; el llamador garantiza que nadie más lo
-    /// escribe y que `index < capacity()`.
+    /// Escribe `value` en `index`. Entra en pánico si el índice está fuera de
+    /// la reserva o ya se escribió.
     pub fn write(&self, index: usize, value: T) {
         assert!(index < self.cap, "índice fuera de la reserva");
+        let bit = 1u64 << (index % 64);
+        let prev = self.claimed[index / 64].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        assert!(prev & bit == 0, "índice escrito dos veces");
         // SAFETY: el índice está dentro de la reserva viva, alineada para `T`,
-        // y la única escritura de esa posición la hace este llamador.
+        // y este hilo acaba de reclamarlo: nadie más lo escribe.
         unsafe {
             self.ptr.as_ptr().add(index).write(value);
         }
     }
 
-    /// Fija la longitud y devuelve el vector; los primeros `len` elementos
-    /// deben estar inicializados.
+    /// Fija la longitud y devuelve el vector. Entra en pánico si algún índice
+    /// de `[0, len)` no se escribió.
     pub fn finish(self, len: usize) -> Vec<T> {
         assert!(len <= self.cap, "longitud mayor que la reserva");
+        let full = len / 64;
+        let ok = self.claimed[..full]
+            .iter()
+            .all(|w| w.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX)
+            && (len.is_multiple_of(64) || {
+                let mask = (1u64 << (len % 64)) - 1;
+                self.claimed[full].load(std::sync::atomic::Ordering::Relaxed) & mask == mask
+            });
+        assert!(ok, "faltan índices por escribir");
         let ptr = self.ptr.as_ptr();
         let cap = self.cap;
-        std::mem::forget(self);
-        // SAFETY: la memoria viene de `Vec::with_capacity(cap)` con la misma
-        // capacidad y alineación, y `len` elementos están inicializados.
+        // `self` se consume por valor: los hilos que escribieron ya terminaron.
+        let mut me = std::mem::ManuallyDrop::new(self);
+        drop(std::mem::take(&mut me.claimed));
+        // SAFETY: la memoria viene de un `Vec<T>` con capacidad `cap`, y los
+        // `len` primeros elementos están escritos (comprobado arriba).
         unsafe { Vec::from_raw_parts(ptr, len, cap) }
     }
 }
 
 impl<T: Copy> Drop for ScatterVec<T> {
     fn drop(&mut self) {
-        // SAFETY: la memoria se reservó con `Vec::with_capacity(self.cap)` y no
-        // se ha liberado todavía; se descarta con longitud cero.
+        // SAFETY: la memoria se reservó como `Vec<T>` con capacidad `self.cap`
+        // y no se ha liberado; se descarta con longitud cero (`T: Copy`).
         unsafe {
             drop(Vec::from_raw_parts(self.ptr.as_ptr(), 0, self.cap));
         }
@@ -407,7 +432,7 @@ pub fn edge_hits16(
 
 #[cfg(test)]
 mod tests {
-    use super::{Advice, Mmap};
+    use super::{Advice, Mmap, ScatterVec};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -458,5 +483,40 @@ mod tests {
     fn missing_file() {
         let path = path("no-existe");
         assert!(Mmap::open(&path).is_err());
+    }
+
+    #[test]
+    fn scatter_vec_fills_from_threads() {
+        let v = ScatterVec::<u32>::with_capacity(1000);
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let v = &v;
+                s.spawn(move || {
+                    for i in (t..1000).step_by(4) {
+                        v.write(i, i as u32 * 3);
+                    }
+                });
+            }
+        });
+        let out = v.finish(1000);
+        assert!(out.iter().enumerate().all(|(i, &x)| x == i as u32 * 3));
+    }
+
+    #[test]
+    #[should_panic(expected = "índice escrito dos veces")]
+    fn scatter_vec_rejects_double_write() {
+        let v = ScatterVec::<u8>::with_capacity(10);
+        v.write(3, 1);
+        v.write(3, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "faltan índices por escribir")]
+    fn scatter_vec_rejects_gaps() {
+        let v = ScatterVec::<u8>::with_capacity(100);
+        for i in (0..70).filter(|&i| i != 65) {
+            v.write(i, 0);
+        }
+        drop(v.finish(70));
     }
 }
