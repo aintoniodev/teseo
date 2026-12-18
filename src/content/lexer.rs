@@ -329,39 +329,99 @@ impl<'a, const B: bool> Lexer<'a, B> {
                 TokenKind::Keyword(&view[start..self.pos])
             }
             _ => {
-                let mut i = start;
-                while i < view.len() {
-                    let c = view[i];
-                    if is_white(c) || is_delimiter(c) {
-                        break;
+                let first = view[start];
+                if first.is_ascii_digit() || matches!(first, b'+' | b'-' | b'.') {
+                    let mut i = start;
+                    let mut negative = false;
+                    let mut saw_digit = false;
+                    let mut after_dot = false;
+                    let mut mantissa: u64 = 0;
+                    let mut total_digits: u32 = 0;
+                    let mut frac_digits: u32 = 0;
+                    let mut numeric = true;
+                    if matches!(first, b'+' | b'-') {
+                        negative = first == b'-';
+                        i += 1;
                     }
-                    i += 1;
-                }
-                if artificial
-                    && i == view.len()
-                    && let Some(&next) = data.get(allowed)
-                    && !is_white(next)
-                    && !is_delimiter(next)
-                {
-                    self.boundary_bad = true;
-                    return Ok(None);
-                }
-                self.pos = i;
-                let word = &view[start..i];
-                match word {
-                    b"true" | b"false" | b"null" => TokenKind::Keyword(word),
-                    _ => {
-                        let first = word[0];
-                        if first.is_ascii_digit() || matches!(first, b'+' | b'-' | b'.') {
-                            if let Some(v) = parse_number_word(word, offset)? {
-                                TokenKind::Number(v)
-                            } else {
-                                TokenKind::Keyword(word)
+                    while i < view.len() {
+                        let c = view[i];
+                        if is_white(c) || is_delimiter(c) {
+                            break;
+                        }
+                        match c {
+                            b'0'..=b'9' => {
+                                saw_digit = true;
+                                total_digits = total_digits.saturating_add(1);
+                                if total_digits <= 15 {
+                                    mantissa = mantissa * 10 + u64::from(c - b'0');
+                                }
+                                if after_dot {
+                                    frac_digits = frac_digits.saturating_add(1);
+                                }
                             }
+                            b'.' if !after_dot => after_dot = true,
+                            _ => {
+                                numeric = false;
+                                i += 1;
+                                while i < view.len() {
+                                    let c = view[i];
+                                    if is_white(c) || is_delimiter(c) {
+                                        break;
+                                    }
+                                    i += 1;
+                                }
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                    if artificial
+                        && i == view.len()
+                        && let Some(&next) = data.get(allowed)
+                        && !is_white(next)
+                        && !is_delimiter(next)
+                    {
+                        self.boundary_bad = true;
+                        return Ok(None);
+                    }
+                    self.pos = i;
+                    let word = &view[start..i];
+                    if numeric && saw_digit {
+                        if total_digits <= 15 && frac_digits <= 15 {
+                            let value = if frac_digits == 0 {
+                                mantissa as f64
+                            } else {
+                                mantissa as f64 / POW10[frac_digits as usize]
+                            };
+                            TokenKind::Number(if negative { -value } else { value })
+                        } else if let Some(v) = parse_number_word(word, offset)? {
+                            TokenKind::Number(v)
                         } else {
                             TokenKind::Keyword(word)
                         }
+                    } else {
+                        TokenKind::Keyword(word)
                     }
+                } else {
+                    let mut i = start;
+                    while i < view.len() {
+                        let c = view[i];
+                        if is_white(c) || is_delimiter(c) {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if artificial
+                        && i == view.len()
+                        && let Some(&next) = data.get(allowed)
+                        && !is_white(next)
+                        && !is_delimiter(next)
+                    {
+                        self.boundary_bad = true;
+                        return Ok(None);
+                    }
+                    self.pos = i;
+                    TokenKind::Keyword(&view[start..i])
                 }
             }
         };

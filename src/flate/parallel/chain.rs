@@ -16,8 +16,8 @@ use super::super::{
     BitReader, DecodeTables, HUFFMAN_SLACK, adler32_update, decode_huffman_block, parse_zlib_header,
 };
 use super::marker::{
-    ChunkBody, HISTORY, U16Buf, body_len, decode_marker_huffman, needs_window, resolve_values_into,
-    should_switch, window_after_body,
+    ChunkBody, HISTORY, ResolveLut, U16Buf, body_len, decode_marker_huffman, needs_window,
+    resolve_values_into, resolve_values_lut, should_switch, window_after_body,
 };
 use super::search::find_candidate;
 use super::{
@@ -1184,9 +1184,11 @@ fn deliver_bytes(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver_values(
     values: &[u16],
     window: &[u8],
+    lut: Option<&ResolveLut>,
     base_offset: u64,
     written: &mut usize,
     adler: &mut u32,
@@ -1195,7 +1197,10 @@ fn deliver_values(
 ) -> Result<(), Error> {
     for slice in values.chunks(DELIVERY_SLICE) {
         let n = slice.len();
-        resolve_values_into(slice, window, &mut buf[..n])?;
+        match lut {
+            Some(lut) => resolve_values_lut(slice, lut, &mut buf[..n]),
+            None => resolve_values_into(slice, window, &mut buf[..n])?,
+        }
         *adler = adler32_update(*adler, &buf[..n]);
         callback(base_offset + *written as u64, &buf[..n]);
         *written += n;
@@ -1246,12 +1251,16 @@ fn perform_delivery(
                 return_u8(pools, bytes);
             }
             ChunkBody::U16 { values, len } => {
+                let lut = ResolveLut::new(&window_before);
                 let mut values_left = &values[..len];
                 let mut rest = dest;
                 while !values_left.is_empty() {
                     let n = values_left.len().min(DELIVERY_SLICE);
                     let (to, tail) = rest.split_at_mut(n);
-                    resolve_values_into(&values_left[..n], &window_before, to)?;
+                    match &lut {
+                        Some(lut) => resolve_values_lut(&values_left[..n], lut, to),
+                        None => resolve_values_into(&values_left[..n], &window_before, to)?,
+                    }
                     adler = adler32_update(adler, to);
                     values_left = &values_left[n..];
                     rest = tail;
@@ -1259,12 +1268,16 @@ fn perform_delivery(
                 return_u16(pools, values);
             }
             ChunkBody::Split { old, tail } => {
+                let lut = ResolveLut::new(&window_before);
                 let mut rest = dest;
                 let mut old_left = &old[..];
                 while !old_left.is_empty() {
                     let n = old_left.len().min(DELIVERY_SLICE);
                     let (to, rest_tail) = rest.split_at_mut(n);
-                    resolve_values_into(&old_left[..n], &window_before, to)?;
+                    match &lut {
+                        Some(lut) => resolve_values_lut(&old_left[..n], lut, to),
+                        None => resolve_values_into(&old_left[..n], &window_before, to)?,
+                    }
                     adler = adler32_update(adler, to);
                     old_left = &old_left[n..];
                     rest = rest_tail;
@@ -1296,9 +1309,11 @@ fn perform_delivery(
             if !old.is_empty() {
                 let want = old.len().min(DELIVERY_SLICE);
                 let mut buf = delivery_buffer(pools, want)?;
+                let lut = ResolveLut::new(&window_before);
                 let result = deliver_values(
                     &old,
                     &window_before,
+                    lut.as_ref(),
                     offset,
                     &mut written,
                     &mut adler,
@@ -1315,9 +1330,11 @@ fn perform_delivery(
         ChunkBody::U16 { values, len } => {
             let want = len.min(DELIVERY_SLICE);
             let mut buf = delivery_buffer(pools, want)?;
+            let lut = ResolveLut::new(&window_before);
             let result = deliver_values(
                 &values[..len],
                 &window_before,
+                lut.as_ref(),
                 offset,
                 &mut written,
                 &mut adler,
