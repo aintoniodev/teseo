@@ -4,7 +4,7 @@
 use crate::content::resources::{
     ExtGStateDef, FontDef, FormDef, FormResources, PaintType, ParsedPattern, ResourceScopeId,
     SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_extgstate, parse_font,
-    parse_form_def, parse_image, parse_pattern_header,
+    parse_form_def, parse_image, parse_pattern_header, parse_tiling_pattern_header,
 };
 use crate::content::state::{
     ColorSpace, ColorValue, ColorValueKey, FontDefId, GraphicsState, PatternColor, PatternColorKey,
@@ -20,8 +20,9 @@ use crate::scene::{
     Scene, ShadingId, SoftMask, State, StateId, StrokeId, StrokeStyle, Tiling, TilingId,
 };
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub const MAX_DEPTH: usize = 300;
 
@@ -30,7 +31,7 @@ pub struct ResourceTable {
     pub dict: Arc<Dict>,
     pub fonts: HashMap<Vec<u8>, FontDefId>,
     pub extgstates: HashMap<Vec<u8>, Arc<ExtGStateDef>>,
-    pub patterns: HashMap<Vec<u8>, PatternDefId>,
+    pub patterns: Vec<(Vec<u8>, PatternDefId)>,
     pub colorspaces: HashMap<Vec<u8>, ColorSpace>,
     pub shadings: HashMap<Vec<u8>, ShadingId>,
     pub xobjects: HashMap<Vec<u8>, Obj>,
@@ -42,7 +43,7 @@ impl ResourceTable {
             dict,
             fonts: HashMap::new(),
             extgstates: HashMap::new(),
-            patterns: HashMap::new(),
+            patterns: Vec::new(),
             colorspaces: HashMap::new(),
             shadings: HashMap::new(),
             xobjects: HashMap::new(),
@@ -165,6 +166,8 @@ pub struct Builder<'d> {
     patterns: Vec<PatternInfo>,
     shading_refs: HashMap<ObjRef, ShadingId>,
     image_refs: HashMap<ObjRef, ImageId>,
+    prefetched_streams: HashMap<ObjRef, Vec<u8>>,
+    prefetched_headers: HashMap<ObjRef, crate::content::resources::PatternHeader>,
 }
 
 impl<'d> Builder<'d> {
@@ -201,6 +204,8 @@ impl<'d> Builder<'d> {
             patterns,
             shading_refs: HashMap::new(),
             image_refs: HashMap::new(),
+            prefetched_streams: HashMap::new(),
+            prefetched_headers: HashMap::new(),
         }
     }
 
@@ -415,16 +420,11 @@ impl<'d> Builder<'d> {
         {
             return Ok(cs);
         }
-        let found = if let Some(dict) = self.category_dict(scope, b"ColorSpace")? {
-            match dict.get(name) {
-                Some(raw) => Some(parse_color_space_obj(self.doc, raw)?),
-                None => None,
-            }
-        } else {
-            None
+        let Some(dict) = self.category_dict(scope, b"ColorSpace")? else {
+            return parse_color_space_name(name);
         };
-        let cs = match found {
-            Some(cs) => cs,
+        let cs = match dict.get(name) {
+            Some(raw) => parse_color_space_obj(self.doc, raw)?,
             None => parse_color_space_name(name)?,
         };
         if let Some(table) = self.resource_tables.get_mut(&scope) {
@@ -545,8 +545,8 @@ impl<'d> Builder<'d> {
         if let Some(id) = self
             .resource_tables
             .get(&scope)
-            .and_then(|t| t.patterns.get(name))
-            .copied()
+            .and_then(|t| t.patterns.iter().find(|(key, _)| key.as_slice() == name))
+            .map(|(_, id)| *id)
         {
             return Ok(id);
         }
@@ -562,7 +562,13 @@ impl<'d> Builder<'d> {
                 String::from_utf8_lossy(name)
             ))
         })?;
-        let parsed = parse_pattern_header(self.doc, raw)?;
+        let cached = raw
+            .as_ref()
+            .and_then(|reference| self.prefetched_headers.remove(&reference));
+        let parsed = match cached {
+            Some(header) => ParsedPattern::Tiling(header),
+            None => parse_pattern_header(self.doc, raw)?,
+        };
         let id = match parsed {
             ParsedPattern::Tiling(header) => {
                 let effective_scope = match &header.resources {
@@ -598,7 +604,7 @@ impl<'d> Builder<'d> {
             }
         };
         if let Some(table) = self.resource_tables.get_mut(&scope) {
-            table.patterns.insert(name.to_vec(), id);
+            table.patterns.push((name.to_vec(), id));
         }
         Ok(id)
     }
@@ -740,8 +746,12 @@ impl<'d> Builder<'d> {
             initial.stroke_color = ColorValue::Rgb(chosen.rgb);
         }
         self.active.push(object);
+        let decoded = self.prefetched_streams.get(&object).cloned();
         let result = (|| -> Result<Vec<Op>, Error> {
-            let bytes = self.doc.stream_data_vec(&stream)?;
+            let bytes = match decoded {
+                Some(bytes) => bytes,
+                None => self.doc.stream_data_vec(&stream)?,
+            };
             let chunks = [bytes];
             self.execute_content(&chunks, effective_scope, initial, depth)
         })();
@@ -795,6 +805,10 @@ impl<'d> Builder<'d> {
         if let Some(options) = crate::content::parallel::options_for_total(total) {
             return crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options);
         }
+        if total < 1 << 20 {
+            self.prefetch_patterns(page);
+            self.reserve_pattern_tables();
+        }
         self.scene.nodes[0].bbox = None;
         self.scene.nodes[0].group = page.group;
         let initial = GraphicsState::default();
@@ -802,6 +816,33 @@ impl<'d> Builder<'d> {
         self.scene.nodes[0].ops = ops;
         self.scene.validate()?;
         Ok(self.scene)
+    }
+
+    fn prefetch_patterns(&mut self, page: &PageInfo) {
+        let Some(items) = collect_pattern_streams(self.doc, &page.resources) else {
+            return;
+        };
+        if let Some((streams, headers)) = decode_pattern_streams(self.doc, &items) {
+            self.prefetched_streams = streams;
+            self.prefetched_headers = headers;
+        }
+    }
+
+    fn reserve_pattern_tables(&mut self) {
+        let count = self.prefetched_streams.len();
+        if count == 0 {
+            return;
+        }
+        self.scene.nodes.reserve(count + 1);
+        self.scene.matrices.reserve(count * 2 + 16);
+        self.scene.paints.reserve(count * 4 + 16);
+        self.scene.tilings.reserve(count * 2 + 16);
+        self.scene.paths.spans.reserve(count * 4 + 16);
+        self.scene.paths.verbs.reserve(count * 24);
+        self.scene.paths.points.reserve(count * 32);
+        self.resource_tables.reserve(count * 2);
+        self.node_cache.reserve(count * 2);
+        self.patterns.reserve(count);
     }
 
     pub fn apply_soft_mask_action(
@@ -829,4 +870,118 @@ impl<'d> Builder<'d> {
             }
         }
     }
+}
+
+const PATTERN_PREFETCH_MIN: usize = 8;
+const PATTERN_PREFETCH_WORKERS: usize = 4;
+
+fn push_pattern_refs(doc: &Document, resources: &Dict, out: &mut Vec<ObjRef>) -> Option<()> {
+    let Some(raw) = resources.get(b"Pattern") else {
+        return Some(());
+    };
+    let resolved = doc.deref(raw).ok()?;
+    let Obj::Dict(pattern_dict) = resolved else {
+        return None;
+    };
+    for (_, value) in pattern_dict.iter() {
+        if let Some(reference) = value.as_ref() {
+            out.push(reference);
+        }
+    }
+    Some(())
+}
+
+fn collect_pattern_streams(
+    doc: &Document,
+    resources: &Arc<Dict>,
+) -> Option<Vec<(ObjRef, Arc<Stream>)>> {
+    resources.get(b"Pattern")?;
+    let mut pending = Vec::new();
+    push_pattern_refs(doc, resources, &mut pending)?;
+    let mut seen = HashSet::new();
+    let mut streams = Vec::new();
+    while let Some(reference) = pending.pop() {
+        if !seen.insert(reference) {
+            continue;
+        }
+        let resolved = doc.resolve(reference).ok()?;
+        let Obj::Stream(stream) = resolved else {
+            return None;
+        };
+        let pattern_type = stream.dict.get(b"PatternType")?;
+        let pattern_type = doc.deref(pattern_type).ok()?;
+        if pattern_type.as_i64() != Some(1) {
+            return None;
+        }
+        if let Some(raw) = stream.dict.get(b"Resources") {
+            let resolved = doc.deref(raw).ok()?;
+            let Obj::Dict(own) = resolved else {
+                return None;
+            };
+            push_pattern_refs(doc, &own, &mut pending)?;
+        }
+        streams.push((reference, stream));
+    }
+    Some(streams)
+}
+
+type DecodedItems = Vec<(
+    usize,
+    Option<(Vec<u8>, crate::content::resources::PatternHeader)>,
+)>;
+
+type PrefetchedPatterns = (
+    HashMap<ObjRef, Vec<u8>>,
+    HashMap<ObjRef, crate::content::resources::PatternHeader>,
+);
+
+fn decode_pattern_streams(
+    doc: &Document,
+    items: &[(ObjRef, Arc<Stream>)],
+) -> Option<PrefetchedPatterns> {
+    if items.len() < PATTERN_PREFETCH_MIN {
+        return None;
+    }
+    let threads = crate::pool::thread_count()
+        .min(items.len())
+        .min(PATTERN_PREFETCH_WORKERS);
+    let next = AtomicUsize::new(0);
+    let results: Mutex<DecodedItems> = Mutex::new(Vec::with_capacity(items.len()));
+    let work = || {
+        let mut local = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= items.len() {
+                break;
+            }
+            let (reference, stream) = &items[index];
+            let value = doc.stream_data_vec(stream).ok().and_then(|data| {
+                let header = parse_tiling_pattern_header(doc, *reference, stream.clone()).ok()?;
+                Some((data, header))
+            });
+            local.push((index, value));
+        }
+        results.lock().unwrap().extend(local);
+    };
+    if threads <= 1 {
+        work();
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let work = &work;
+                scope.spawn(work);
+            }
+        });
+    }
+    let mut collected = results.into_inner().unwrap();
+    collected.sort_unstable_by_key(|(index, _)| *index);
+    let mut streams = HashMap::with_capacity(items.len());
+    let mut headers = HashMap::with_capacity(items.len());
+    for (index, value) in collected {
+        let (data, header) = value?;
+        let (reference, _) = &items[index];
+        streams.insert(*reference, data);
+        headers.insert(*reference, header);
+    }
+    Some((streams, headers))
 }
