@@ -15,6 +15,7 @@ use crate::document::Document;
 use crate::error::Error;
 use crate::pages::PageInfo;
 use crate::scene::Scene;
+use crate::source::Source;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::{Condvar, Mutex};
@@ -62,7 +63,13 @@ pub(super) struct Pipeline {
     state: Mutex<QueueState>,
     cond: Condvar,
     limits: PipelineLimits,
+    /// Búferes de bloques ya interpretados, para no pedir memoria nueva por
+    /// cada bloque.
+    spare: Mutex<Vec<Vec<u8>>>,
 }
+
+/// Búferes de bloque que se guardan para reutilizar.
+const SPARE_BLOCKS: usize = 8;
 
 impl Pipeline {
     pub(super) fn new(limits: PipelineLimits) -> Self {
@@ -70,6 +77,15 @@ impl Pipeline {
             state: Mutex::new(QueueState::default()),
             cond: Condvar::new(),
             limits,
+            spare: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Devuelve el búfer de un bloque ya interpretado.
+    pub(super) fn recycle(&self, block: Vec<u8>) {
+        let mut spare = self.spare.lock().unwrap();
+        if spare.len() < SPARE_BLOCKS {
+            spare.push(block);
         }
     }
 
@@ -258,92 +274,167 @@ fn find_cut(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-struct Chunker<'a> {
-    pipeline: &'a Pipeline,
+/// Trozo de salida inflada que se pide cada vez al descompresor: pequeño,
+/// para que el resto que pasa al bloque siguiente tras un corte sea corto.
+const PIECE: usize = 64 << 10;
+
+/// Destino de los bloques ya cortados: la tubería o un consumidor en serie.
+pub(super) trait BlockSink {
+    /// Entrega un bloque; `false` si hay que dejar de producir.
+    fn push(&mut self, block: Vec<u8>) -> bool;
+    /// Búfer vacío para el bloque siguiente, si hay alguno para reutilizar.
+    fn spare(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+/// Consumidor en serie: cada bloque se procesa en cuanto se corta y la
+/// función devuelve su búfer para el siguiente, o `None` si hay que parar.
+pub(super) struct SinkFn<F> {
+    consume: F,
+    spare: Vec<u8>,
+}
+
+impl<F: FnMut(Vec<u8>) -> Option<Vec<u8>>> SinkFn<F> {
+    pub(super) fn new(consume: F) -> Self {
+        Self {
+            consume,
+            spare: Vec::new(),
+        }
+    }
+}
+
+impl<F: FnMut(Vec<u8>) -> Option<Vec<u8>>> BlockSink for SinkFn<F> {
+    fn push(&mut self, block: Vec<u8>) -> bool {
+        match (self.consume)(block) {
+            Some(spare) => {
+                self.spare = spare;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn spare(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.spare)
+    }
+}
+
+impl BlockSink for &Pipeline {
+    fn push(&mut self, block: Vec<u8>) -> bool {
+        self.push_block(block);
+        !self.aborted()
+    }
+
+    fn spare(&mut self) -> Vec<u8> {
+        self.spare.lock().unwrap().pop().unwrap_or_default()
+    }
+}
+
+struct Chunker<S> {
+    sink: S,
+    target: usize,
     current: Vec<u8>,
 }
 
-impl<'a> Chunker<'a> {
-    fn new(pipeline: &'a Pipeline) -> Self {
+impl<S: BlockSink> Chunker<S> {
+    fn new(sink: S, target: usize) -> Self {
         Self {
-            pipeline,
-            current: Vec::with_capacity(pipeline.limits.target_block + (1 << 20)),
+            sink,
+            target,
+            current: Vec::with_capacity(target + 2 * PIECE),
         }
     }
 
-    fn feed(&mut self, piece: &[u8]) {
-        if self.pipeline.aborted() {
-            return;
-        }
+    /// Añade inflado y corta un bloque si ya hay bastante; `false` si el
+    /// destino no quiere más o no aparece un corte seguro.
+    fn feed(&mut self, piece: &[u8]) -> bool {
         self.current.extend_from_slice(piece);
-        let target = self.pipeline.limits.target_block;
-        loop {
-            if self.current.len() < target {
-                break;
-            }
-            if let Some(cut) = find_cut(&self.current, target)
-                && cut > 0
-                && cut <= self.current.len()
-            {
-                let suffix = self.current.split_off(cut);
-                let block = std::mem::replace(&mut self.current, suffix);
-                self.pipeline.push_block(block);
-                continue;
-            }
-            if self.current.len() >= MAX_BLOCK {
-                self.pipeline.fail();
-            }
-            break;
+        if self.current.len() < self.target {
+            return true;
         }
+        if let Some(cut) = find_cut(&self.current, self.target)
+            && cut > 0
+            && cut <= self.current.len()
+        {
+            let mut next = self.sink.spare();
+            next.clear();
+            next.reserve(self.target + 2 * PIECE);
+            next.extend_from_slice(&self.current[cut..]);
+            self.current.truncate(cut);
+            let block = std::mem::replace(&mut self.current, next);
+            return self.sink.push(block);
+        }
+        self.current.len() < MAX_BLOCK
     }
 
-    fn finish(&mut self) {
-        if !self.current.is_empty() {
-            let block = std::mem::take(&mut self.current);
-            self.pipeline.push_block(block);
+    fn finish(&mut self) -> bool {
+        if self.current.is_empty() {
+            return true;
         }
-        self.pipeline.finish();
+        let block = std::mem::take(&mut self.current);
+        self.sink.push(block)
     }
 }
 
-pub(super) fn produce_blocks(raws: &[&[u8]], pipeline: &Pipeline) {
-    let mut chunker = Chunker::new(pipeline);
-    let mut buf = vec![0u8; 256 << 10];
-    let mut ok = true;
-    for raw in raws {
-        let mut decoder = match crate::flate::Decoder::new(raw) {
-            Ok(decoder) => decoder,
-            Err(_) => {
-                ok = false;
-                break;
-            }
-        };
-        loop {
-            if pipeline.aborted() {
-                ok = false;
-                break;
-            }
-            let start = std::time::Instant::now();
-            let step = decoder.read(&mut buf);
-            super::render::add_phase(super::render::Phase::Inflate, start);
-            match step {
-                Ok(0) => break,
-                Ok(n) => chunker.feed(&buf[..n]),
-                Err(_) => {
-                    ok = false;
-                    break;
+/// Infla `reader` entero y lo entrega por bloques; `false` si falla.
+fn pump<S: BlockSink>(reader: &mut impl Read, chunker: &mut Chunker<S>, buf: &mut [u8]) -> bool {
+    loop {
+        let start = std::time::Instant::now();
+        let step = reader.read(buf);
+        super::render::add_phase(super::render::Phase::Inflate, start);
+        match step {
+            Ok(0) => return true,
+            Ok(n) => {
+                if !chunker.feed(&buf[..n]) {
+                    return false;
                 }
             }
+            Err(_) => return false,
         }
+    }
+}
+
+/// Infla los flujos y los corta en bloques seguros de unos `target` bytes.
+/// Si un flujo sale del archivo, se lee por ventanas con `read_at` en vez de
+/// por el mapeo, para que el contenido comprimido no quede en memoria
+/// residente. Devuelve `false` si algo falla o el destino se detiene.
+pub(super) fn inflate_blocks(
+    source: &Source,
+    raws: &[&[u8]],
+    target: usize,
+    sink: impl BlockSink,
+) -> bool {
+    let mut chunker = Chunker::new(sink, target);
+    let mut buf = vec![0u8; PIECE];
+    for raw in raws {
+        let ok = match source.offset_of(raw) {
+            Some(offset) => {
+                let fetch = |at: usize, out: &mut [u8]| source.read_at(offset + at, out);
+                match crate::flate::WindowDecoder::new(raw.len(), fetch) {
+                    Ok(mut decoder) => pump(&mut decoder, &mut chunker, &mut buf),
+                    Err(_) => false,
+                }
+            }
+            None => match crate::flate::Decoder::new(raw) {
+                Ok(mut decoder) => pump(&mut decoder, &mut chunker, &mut buf),
+                Err(_) => false,
+            },
+        };
         if !ok {
-            break;
+            return false;
         }
     }
-    if !ok || pipeline.aborted() {
+    chunker.finish()
+}
+
+/// Productor de la tubería: infla, corta y avisa del final o del fallo.
+pub(super) fn produce_blocks(source: &Source, raws: &[&[u8]], pipeline: &Pipeline) {
+    if inflate_blocks(source, raws, pipeline.limits.target_block, pipeline) && !pipeline.aborted() {
+        pipeline.finish();
+    } else {
         pipeline.fail();
-        return;
     }
-    chunker.finish();
 }
 
 /// Infla los flujos de un contenido pequeño en paralelo; `None` si no toca
@@ -370,28 +461,31 @@ pub(super) fn inflate_raws(raws: &[&[u8]]) -> Option<Vec<u8>> {
 /// Reparte un contenido ya inflado en bloques seguros y los entrega al
 /// intérprete; evita la descompresión en serie cuando el flujo es pequeño.
 pub(super) fn produce_blocks_slice(data: &[u8], pipeline: &Pipeline) {
+    if slice_blocks(data, pipeline) && !pipeline.aborted() {
+        pipeline.finish();
+    } else {
+        pipeline.fail();
+    }
+}
+
+/// Corta un contenido ya inflado en bloques seguros de `SLICE_BLOCK` bytes.
+pub(super) fn slice_blocks(data: &[u8], mut sink: impl BlockSink) -> bool {
     let mut pos = 0usize;
     while data.len() - pos > SLICE_BLOCK {
         let Some(cut) = find_cut(data, pos + SLICE_BLOCK) else {
             // Sin operador seguro hasta el final: el resto va en un bloque,
             // con el mismo tope que el camino en streaming.
             if data.len() - pos >= MAX_BLOCK {
-                pipeline.fail();
-                return;
+                return false;
             }
             break;
         };
-        if cut <= pos || cut > data.len() {
-            pipeline.fail();
-            return;
+        if cut <= pos || cut > data.len() || !sink.push(data[pos..cut].to_vec()) {
+            return false;
         }
-        pipeline.push_block(data[pos..cut].to_vec());
         pos = cut;
     }
-    if pos < data.len() {
-        pipeline.push_block(data[pos..].to_vec());
-    }
-    pipeline.finish();
+    pos >= data.len() || sink.push(data[pos..].to_vec())
 }
 
 pub(super) fn decode_prefix(raws: &[&[u8]]) -> Option<Vec<u8>> {
@@ -460,14 +554,15 @@ pub(crate) fn build_scene_streaming(
             if let Some(data) = preloaded_ref {
                 produce_blocks_slice(data, pipeline_ref);
             } else {
-                produce_blocks(raws, pipeline_ref);
+                produce_blocks(doc.source(), raws, pipeline_ref);
             }
         });
         for _ in 0..threads.clamp(1, SCENE_LIMITS.max_ahead) {
             scope.spawn(|| {
                 while let Some((index, block)) = pipeline.pop_block() {
                     let scene = recycled.lock().unwrap().pop().unwrap_or_default();
-                    let result = run_stream_block(doc, page, block, &predicted, scene);
+                    let (result, block) = run_stream_block(doc, page, block, &predicted, scene);
+                    pipeline.recycle(block);
                     pipeline.put_result(index, result);
                 }
             });
@@ -495,7 +590,7 @@ pub(super) fn run_stream_block(
     block: Vec<u8>,
     predicted: &Predicted,
     mut scene: Scene,
-) -> SpecTry {
+) -> (SpecTry, Vec<u8>) {
     scene.matrices.clear();
     scene.matrices.push(crate::geom::Matrix::identity());
     scene.nodes.truncate(1);
@@ -503,7 +598,9 @@ pub(super) fn run_stream_block(
     let end = block.len() as u64;
     let chunks = [block];
     let range = super::ExecRange { start: 0, end };
-    super::run_spec_chunk_scene(doc, page, &chunks, &range, predicted, scene, false)
+    let result = super::run_spec_chunk_scene(doc, page, &chunks, &range, predicted, scene, false);
+    let [block] = chunks;
+    (result, block)
 }
 
 fn consume_results(
