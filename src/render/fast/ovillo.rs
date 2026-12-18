@@ -33,10 +33,6 @@ const FALLBACK_PACKED_SUM: f32 = 0.8;
 const FALLBACK_PACKED_DOMINANCE: f32 = 0.70;
 /// Profundidad máxima dentro de la mancha saturada que se barre con exactitud.
 const FALLBACK_DEPTH: usize = 1;
-/// Filas por banda del barrido exacto; acota la memoria de las listas.
-const FALLBACK_BAND_ROWS: usize = 500;
-/// Tareas por banda para repartir las agujas.
-const BAND_TASKS: usize = 32;
 /// Bandas horizontales del acumulador para repartir trabajo fino.
 const ACCUM_BANDS: usize = 5;
 
@@ -50,12 +46,12 @@ pub struct RenderTimes {
 
 #[derive(Debug, Clone, Copy)]
 struct Needle {
-    base_x: f64,
-    base_y: f64,
-    apex_x: f64,
-    apex_y: f64,
-    half_width: f64,
-    length: f64,
+    base_x: f32,
+    base_y: f32,
+    ux: f32,
+    uy: f32,
+    half_width: f32,
+    length: f32,
 }
 
 /// Bits máximos del índice de triángulo en las entradas.
@@ -222,8 +218,8 @@ fn parse_color(rgb: [f32; 3]) -> Option<[f32; 3]> {
 }
 
 fn needle_bin(needle: &Needle) -> usize {
-    let dx = needle.apex_x - needle.base_x;
-    let dy = needle.apex_y - needle.base_y;
+    let dx = f64::from(needle.ux);
+    let dy = f64::from(needle.uy);
     let angle = dy.atan2(dx).rem_euclid(std::f64::consts::TAU);
     let mut bin = (angle / std::f64::consts::TAU * DIRECTION_BINS as f64).floor() as usize;
     if bin >= DIRECTION_BINS {
@@ -311,12 +307,12 @@ fn build_needle(p: [Point; 3], area: f64) -> Option<Option<Needle>> {
         return None;
     }
     Some(Some(Needle {
-        base_x,
-        base_y,
-        apex_x: apex.x,
-        apex_y: apex.y,
-        half_width,
-        length,
+        base_x: base_x as f32,
+        base_y: base_y as f32,
+        ux: (dx / length) as f32,
+        uy: (dy / length) as f32,
+        half_width: half_width as f32,
+        length: length as f32,
     }))
 }
 
@@ -359,7 +355,7 @@ impl Ovillo {
     fn accumulate(&self, _total: usize) -> Vec<Vec<f32>> {
         let width = self.width as usize;
         let height = self.height as usize;
-        let width_f = width as f64;
+        let width_f = width as f32;
         let band_rows = height.div_ceil(ACCUM_BANDS);
         let needles = &self.needles;
         pool::parallel_map(ACCUM_BANDS * DIRECTION_BINS, |task| {
@@ -521,40 +517,50 @@ impl Ovillo {
         let height = self.height as usize;
         let total = width * height;
         let selected = self.boundary_pixels(flagged, total);
-        let pixel_of = selected.as_slice();
-        let need = pixel_of.len();
+        let need = selected.len();
         if need == 0 {
             return;
         }
         let mut slot_of = vec![u32::MAX; total];
-        for (slot, &pixel) in pixel_of.iter().enumerate() {
+        for (slot, &pixel) in selected.iter().enumerate() {
             slot_of[pixel as usize] = slot as u32;
         }
+        let mut slot_swap = vec![0u8; need];
+        for (slot, &pixel) in selected.iter().enumerate() {
+            slot_swap[slot] = swap_flags[pixel as usize];
+        }
+        const BAND_ROWS: usize = 500;
+        const MAX_SLOTS: usize = 1 << 16;
+        let width_f = width as f32;
         let mut coverage = vec![0.0f32; need];
-        let mut start_slot = 0usize;
-        while start_slot < need {
-            let row0 = pixel_of[start_slot] as usize / width;
-            let row_end = (row0 + FALLBACK_BAND_ROWS).min(height);
-            let mut end_slot = start_slot + 1;
-            while end_slot < need && (pixel_of[end_slot] as usize / width) < row_end {
-                end_slot += 1;
+        let mut band_start = 0usize;
+        while band_start < need {
+            let row0 = selected[band_start] as usize / width;
+            let row_end = (row0 + BAND_ROWS).min(height);
+            let mut band_end = band_start;
+            while band_end < need
+                && band_end - band_start < MAX_SLOTS
+                && (selected[band_end] as usize / width) < row_end
+            {
+                band_end += 1;
             }
             let band = self.scan_band(
-                pixel_of,
-                start_slot..end_slot,
+                &selected[band_start..band_end],
+                band_start,
                 &slot_of,
-                swap_flags,
+                &slot_swap,
                 row0,
                 row_end,
                 width,
+                width_f,
             );
-            coverage[start_slot..end_slot].copy_from_slice(&band);
-            start_slot = end_slot;
+            coverage[band_start..band_end].copy_from_slice(&band);
+            band_start = band_end;
         }
         let color = self.color.map(f64::from);
-        for (slot, &pixel) in pixel_of.iter().enumerate() {
-            let pixel = pixel as usize;
+        for (slot, &pixel) in selected.iter().enumerate() {
             let coverage = f64::from(coverage[slot].clamp(0.0, 1.0));
+            let pixel = pixel as usize;
             let base = pixel * 3;
             for channel in 0..3 {
                 let value = (1.0 - coverage + coverage * color[channel]) * 255.0;
@@ -566,24 +572,23 @@ impl Ovillo {
     #[allow(clippy::too_many_arguments)]
     fn scan_band(
         &self,
-        pixel_of: &[u32],
-        slots: std::ops::Range<usize>,
+        pixels: &[u32],
+        slot0: usize,
         slot_of: &[u32],
-        swap_flags: &[u8],
+        slot_swap: &[u8],
         row0: usize,
         row_end: usize,
         width: usize,
+        width_f: f32,
     ) -> Vec<f32> {
-        let s0 = slots.start;
-        let need = slots.end - slots.start;
-        let width_f = width as f64;
+        let need = pixels.len();
         let needles = &self.needles;
         let needle_count = needles.len();
         const BLOCK: usize = 8;
         let block_cols = width.div_ceil(BLOCK);
         let block_rows = (row_end - row0).div_ceil(BLOCK);
         let mut occupied = vec![0u64; block_cols * block_rows];
-        for &pixel in &pixel_of[slots.clone()] {
+        for &pixel in pixels {
             let pixel = pixel as usize;
             let col = pixel % width;
             let row = pixel / width - row0;
@@ -592,40 +597,26 @@ impl Ovillo {
             let bit = (row - block_row * BLOCK) * BLOCK + (col - block_col * BLOCK);
             occupied[block_row * block_cols + block_col] |= 1u64 << bit;
         }
-        let tasks = BAND_TASKS.max(needle_count.div_ceil(65536));
+        let tasks = 40usize.max(needle_count.div_ceil(65536));
         let parts: Vec<BandPart> = pool::parallel_map(tasks, |task| {
-            let start = needle_count * task / tasks;
-            let end = needle_count * (task + 1) / tasks;
             collect_band_part(
-                &BandArgs {
-                    needles,
-                    width,
-                    width_f,
-                    row0,
-                    row_end,
-                    block_cols,
-                    block_rows,
-                    occupied: &occupied,
-                    slot_of,
-                    s0,
-                    need,
-                },
-                start,
-                end,
+                needles, width, width_f, row0, row_end, BLOCK, block_cols, block_rows, &occupied,
+                slot_of, slot0, need, task, tasks,
             )
         });
-        const SLOT_CHUNK: usize = 256;
+        const SLOT_CHUNK: usize = 128;
         let chunks = need.div_ceil(SLOT_CHUNK);
         let chunks_out: Vec<Vec<f32>> = pool::parallel_map(chunks, |batch| {
             let start = batch * SLOT_CHUNK;
             let end = (start + SLOT_CHUNK).min(need);
             let mut workspace = ScanWorkspace::default();
             let mut out = Vec::with_capacity(end - start);
-            for slot in start..end {
-                let pixel = pixel_of[s0 + slot] as usize;
-                let col = (pixel % width) as f64;
-                let row = (pixel / width) as f64;
-                let swap = swap_flags[pixel] != 0;
+            for (offset, &pixel) in pixels[start..end].iter().enumerate() {
+                let slot = start + offset;
+                let pixel = pixel as usize;
+                let col = (pixel % width) as f32;
+                let row = (pixel / width) as f32;
+                let swap = slot_swap[slot0 + slot] != 0;
                 out.push(workspace.scan_parts(
                     &self.scan_x,
                     &self.scan_y,
@@ -646,73 +637,82 @@ impl Ovillo {
     }
 }
 
-struct BandArgs<'a> {
-    needles: &'a [Needle],
-    width: usize,
-    width_f: f64,
-    row0: usize,
-    row_end: usize,
-    block_cols: usize,
-    block_rows: usize,
-    occupied: &'a [u64],
-    slot_of: &'a [u32],
-    s0: usize,
-    need: usize,
-}
-
-fn collect_band_part(args: &BandArgs<'_>, start: usize, end: usize) -> BandPart {
-    const BLOCK: usize = 8;
-    let mut pairs: Vec<u32> =
-        Vec::with_capacity((end - start) * (args.row_end - args.row0) / 12 + 16);
-    for (offset, needle) in args.needles[start..end].iter().enumerate() {
-        walk_needle_band(
-            needle,
-            args.width,
-            args.width_f,
-            args.row0,
-            args.row_end,
-            BLOCK,
-            args.occupied,
-            args.block_cols,
-            args.block_rows,
-            |pixel| {
-                let slot = args.slot_of[pixel];
-                if slot != u32::MAX {
-                    let local = slot as usize - args.s0;
-                    if local < args.need {
-                        pairs.push(((local as u32) << 16) | offset as u32);
-                    }
-                }
-            },
-        );
-    }
-    let mut starts = vec![0u32; args.need + 1];
-    for &pair in &pairs {
-        starts[(pair >> 16) as usize + 1] += 1;
-    }
-    for slot in 1..=args.need {
-        starts[slot] += starts[slot - 1];
-    }
-    let mut cursor = starts.clone();
-    let mut entries = vec![0u32; pairs.len()];
-    for pair in pairs {
-        let local = (pair >> 16) as usize;
-        let pos = &mut cursor[local];
-        entries[*pos as usize] = start as u32 + (pair & 0xffff);
-        *pos += 1;
-    }
-    BandPart { starts, entries }
-}
-
 struct BandPart {
     starts: Vec<u32>,
     entries: Vec<u32>,
 }
 
-fn triangle_axis(needle: &Needle) -> (f64, f64, f64, f64) {
-    let dx = needle.apex_x - needle.base_x;
-    let dy = needle.apex_y - needle.base_y;
-    (dx / needle.length, dy / needle.length, dx, dy)
+#[allow(clippy::too_many_arguments)]
+fn collect_band_part(
+    needles: &[Needle],
+    width: usize,
+    width_f: f32,
+    row0: usize,
+    row_end: usize,
+    block: usize,
+    block_cols: usize,
+    block_rows: usize,
+    occupied: &[u64],
+    slot_of: &[u32],
+    slot0: usize,
+    need: usize,
+    task: usize,
+    tasks: usize,
+) -> BandPart {
+    const CHUNK: usize = 256;
+    let mut pairs: Vec<u32> = Vec::new();
+    let mut offset = 0usize;
+    let chunk_count = needles.len().div_ceil(CHUNK);
+    let mut chunk = task;
+    while chunk < chunk_count {
+        let start = chunk * CHUNK;
+        let end = (start + CHUNK).min(needles.len());
+        for needle in &needles[start..end] {
+            walk_needle_band(
+                needle,
+                width,
+                width_f,
+                row0,
+                row_end,
+                block,
+                occupied,
+                block_cols,
+                block_rows,
+                |pixel| {
+                    let slot = slot_of[pixel];
+                    if slot == u32::MAX {
+                        return;
+                    }
+                    let local = slot as usize - slot0;
+                    if local < need {
+                        pairs.push(((local as u32) << 16) | offset as u32);
+                    }
+                },
+            );
+            offset += 1;
+        }
+        chunk += tasks;
+    }
+    let mut starts = vec![0u32; need + 1];
+    for &pair in &pairs {
+        starts[(pair >> 16) as usize + 1] += 1;
+    }
+    for slot in 1..=need {
+        starts[slot] += starts[slot - 1];
+    }
+    let pair_count = pairs.len();
+    let mut cursor = starts.clone();
+    let mut entries = vec![0u32; pair_count];
+    for pair in pairs {
+        let local = (pair >> 16) as usize;
+        let pos = &mut cursor[local];
+        let off = (pair & 0xffff) as usize;
+        let round = off / CHUNK;
+        let within = off - round * CHUNK;
+        entries[*pos as usize] = ((task + round * tasks) * CHUNK + within) as u32;
+        *pos += 1;
+    }
+    BandPart { starts, entries }
 }
 
 /// Recorre las celdas del eje de una aguja dentro de una banda de filas,
@@ -721,7 +721,7 @@ fn triangle_axis(needle: &Needle) -> (f64, f64, f64, f64) {
 fn walk_needle_band(
     needle: &Needle,
     width: usize,
-    width_f: f64,
+    width_f: f32,
     row0: usize,
     row1: usize,
     block: usize,
@@ -733,7 +733,8 @@ fn walk_needle_band(
     if needle.length <= 0.0 || needle.half_width <= 0.0 {
         return;
     }
-    let (ux, uy, _, _) = triangle_axis(needle);
+    let ux = needle.ux;
+    let uy = needle.uy;
     let margin = 2.0 + needle.half_width;
     let Some((t0, t1)) = clip_to_view(
         needle.base_x,
@@ -743,19 +744,19 @@ fn walk_needle_band(
         needle.length,
         -margin,
         width_f + margin,
-        row0 as f64,
-        row1 as f64,
+        row0 as f32,
+        row1 as f32,
     ) else {
         return;
     };
-    let step_x = if ux > 0.0 {
+    let step_x: i64 = if ux > 0.0 {
         1
     } else if ux < 0.0 {
         -1
     } else {
         0
     };
-    let step_y = if uy > 0.0 {
+    let step_y: i64 = if uy > 0.0 {
         1
     } else if uy < 0.0 {
         -1
@@ -766,26 +767,26 @@ fn walk_needle_band(
     let inv_y = if step_y != 0 { 1.0 / uy } else { 0.0 };
     let delta_px = inv_x.abs();
     let delta_py = inv_y.abs();
-    let block_f = block as f64;
-    let row0_f = row0 as f64;
+    let block_f = block as f32;
+    let row0_f = row0 as f32;
     let mut t = t0;
     let x = needle.base_x + ux * t0;
     let y = needle.base_y + uy * t0;
     let mut bx = (x / block_f).floor() as i64;
     let mut by = ((y - row0_f) / block_f).floor() as i64;
     let mut max_bx = if step_x > 0 {
-        t0 + ((bx + 1) as f64 * block_f - x) * inv_x
+        t0 + ((bx + 1) as f32 * block_f - x) * inv_x
     } else if step_x < 0 {
-        t0 + (bx as f64 * block_f - x) * inv_x
+        t0 + (bx as f32 * block_f - x) * inv_x
     } else {
-        f64::INFINITY
+        f32::INFINITY
     };
     let mut max_by = if step_y > 0 {
-        t0 + (row0_f + (by + 1) as f64 * block_f - y) * inv_y
+        t0 + (row0_f + (by + 1) as f32 * block_f - y) * inv_y
     } else if step_y < 0 {
-        t0 + (row0_f + by as f64 * block_f - y) * inv_y
+        t0 + (row0_f + by as f32 * block_f - y) * inv_y
     } else {
-        f64::INFINITY
+        f32::INFINITY
     };
     let block_dx = block_f * delta_px;
     let block_dy = block_f * delta_py;
@@ -796,8 +797,10 @@ fn walk_needle_band(
     while t < t1 {
         let next = max_bx.min(max_by).min(t1);
         let mut block_mask = 0u64;
+        let mut full = false;
         if bx >= 0 && bx < block_cols as i64 && by >= 0 && by < block_rows as i64 {
             block_mask = occupied[by as usize * block_cols + bx as usize];
+            full = (bx + 1) * block as i64 <= width_i && row0_i + (by + 1) * block as i64 <= row1_i;
         }
         if block_mask != 0 {
             let xs = needle.base_x + ux * t;
@@ -805,22 +808,22 @@ fn walk_needle_band(
             let mut ix = xs.floor() as i64;
             let mut iy = ys.floor() as i64;
             let mut max_x = if step_x > 0 {
-                t + ((ix + 1) as f64 - xs) * inv_x
+                t + ((ix + 1) as f32 - xs) * inv_x
             } else if step_x < 0 {
-                t + (ix as f64 - xs) * inv_x
+                t + (ix as f32 - xs) * inv_x
             } else {
-                f64::INFINITY
+                f32::INFINITY
             };
             let mut max_y = if step_y > 0 {
-                t + ((iy + 1) as f64 - ys) * inv_y
+                t + ((iy + 1) as f32 - ys) * inv_y
             } else if step_y < 0 {
-                t + (iy as f64 - ys) * inv_y
+                t + (iy as f32 - ys) * inv_y
             } else {
-                f64::INFINITY
+                f32::INFINITY
             };
             let mut cur = t;
             while cur < next {
-                if ix >= 0 && ix < width_i && iy >= row0_i && iy < row1_i {
+                if full || (ix >= 0 && ix < width_i && iy >= row0_i && iy < row1_i) {
                     let bit = (((iy - row0_i) & 7) << 3 | (ix & 7)) as u32;
                     if block_mask >> bit & 1 != 0 {
                         let pixel = iy * width_i + ix;
@@ -861,74 +864,6 @@ fn walk_needle_band(
     }
 }
 
-struct DdaWalk {
-    ix: i64,
-    iy: i64,
-    step_x: i64,
-    step_y: i64,
-    max_x: f64,
-    max_y: f64,
-    delta_x: f64,
-    delta_y: f64,
-}
-
-impl DdaWalk {
-    fn new(needle: &Needle, ux: f64, uy: f64, t0: f64) -> Self {
-        let x = needle.base_x + ux * t0;
-        let y = needle.base_y + uy * t0;
-        let ix = x.floor() as i64;
-        let iy = y.floor() as i64;
-        let step_x = if ux > 0.0 {
-            1
-        } else if ux < 0.0 {
-            -1
-        } else {
-            0
-        };
-        let step_y = if uy > 0.0 {
-            1
-        } else if uy < 0.0 {
-            -1
-        } else {
-            0
-        };
-        let delta_x = if step_x != 0 {
-            (1.0 / ux).abs()
-        } else {
-            f64::INFINITY
-        };
-        let delta_y = if step_y != 0 {
-            (1.0 / uy).abs()
-        } else {
-            f64::INFINITY
-        };
-        let max_x = if step_x > 0 {
-            (ix as f64 + 1.0 - x) / ux + t0
-        } else if step_x < 0 {
-            (ix as f64 - x) / ux + t0
-        } else {
-            f64::INFINITY
-        };
-        let max_y = if step_y > 0 {
-            (iy as f64 + 1.0 - y) / uy + t0
-        } else if step_y < 0 {
-            (iy as f64 - y) / uy + t0
-        } else {
-            f64::INFINITY
-        };
-        Self {
-            ix,
-            iy,
-            step_x,
-            step_y,
-            max_x,
-            max_y,
-            delta_x,
-            delta_y,
-        }
-    }
-}
-
 /// Reparte el área de una aguja por los píxeles de una banda de filas.
 fn rasterize_needle_band(
     needle: &Needle,
@@ -936,54 +871,269 @@ fn rasterize_needle_band(
     width: usize,
     row0: usize,
     row1: usize,
-    width_f: f64,
+    width_f: f32,
 ) {
     if needle.length <= 0.0 || needle.half_width <= 0.0 {
         return;
     }
-    let (ux, uy, _, _) = triangle_axis(needle);
-    let margin = 2.0 + needle.half_width;
-    let Some((t0, t1)) = clip_to_view(
+    let dx = needle.ux * needle.length;
+    let dy = needle.uy * needle.length;
+    let Some((s0, s1)) = clip_to_view(
         needle.base_x,
         needle.base_y,
-        ux,
-        uy,
-        needle.length,
-        -margin,
-        width_f + margin,
-        row0 as f64,
-        row1 as f64,
+        dx,
+        dy,
+        1.0,
+        0.0,
+        width_f,
+        row0 as f32,
+        row1 as f32,
     ) else {
         return;
     };
-    let mut walk = DdaWalk::new(needle, ux, uy, t0);
-    let half_width = needle.half_width;
-    let base_step = 2.0 * half_width / needle.length;
-    let width_limit = 2.0 * half_width;
-    let wmax = width as i64;
-    let lo = row0 as i64;
-    let hi = row1 as i64;
-    let mut t = t0;
-    loop {
-        let next = walk.max_x.min(walk.max_y).min(t1);
-        let ds = next - t;
-        let ix = walk.ix;
-        let iy = walk.iy;
-        if ix >= 0 && ix < wmax && iy >= lo && iy < hi {
-            let width_here = (width_limit - base_step * 0.5 * (t + next)).max(0.0);
-            buffer[(iy - lo) as usize * width + ix as usize] += (width_here * ds) as f32;
-        }
-        if next >= t1 {
-            break;
-        }
-        t = next;
-        if walk.max_x < walk.max_y {
-            walk.max_x += walk.delta_x;
-            walk.ix += walk.step_x;
+    if s1 <= s0 {
+        return;
+    }
+    let area2 = 2.0 * needle.half_width * needle.length;
+    if dx.abs() > dy.abs() {
+        rasterize_columns(needle, dx, dy, area2, s0, s1, buffer, width, row0, row1);
+    } else {
+        rasterize_rows(needle, dx, dy, area2, s0, s1, buffer, width, row0, row1);
+    }
+}
+
+#[inline]
+fn add_cell(
+    buffer: &mut [f32],
+    width: usize,
+    row0: usize,
+    row1: usize,
+    ix: i64,
+    iy: i64,
+    amount: f32,
+) {
+    if ix >= 0 && ix < width as i64 && iy >= row0 as i64 && iy < row1 as i64 {
+        let index = (iy - row0 as i64) as usize * width + ix as usize;
+        buffer[index] += amount;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deposit_row_segment(
+    base_x: f32,
+    dx: f32,
+    area2: f32,
+    s_a: f32,
+    s_b: f32,
+    iy: i64,
+    buffer: &mut [f32],
+    width: usize,
+    row0: usize,
+    row1: usize,
+) {
+    if s_b <= s_a {
+        return;
+    }
+    let xa = base_x + dx * s_a;
+    let xb = base_x + dx * s_b;
+    let ixa = xa.floor() as i64;
+    let ixb = xb.floor() as i64;
+    let total = area2 * (s_b - s_a) * (1.0 - 0.5 * (s_a + s_b));
+    if ixa == ixb {
+        add_cell(buffer, width, row0, row1, ixa, iy, total);
+        return;
+    }
+    let bnd = if dx > 0.0 { ixb } else { ixa } as f32;
+    let sc = ((bnd - base_x) * (1.0 / dx)).clamp(s_a, s_b);
+    let first = area2 * (sc - s_a) * (1.0 - 0.5 * (s_a + sc));
+    add_cell(buffer, width, row0, row1, ixa, iy, first);
+    add_cell(buffer, width, row0, row1, ixb, iy, total - first);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_rows(
+    needle: &Needle,
+    dx: f32,
+    dy: f32,
+    area2: f32,
+    s0: f32,
+    s1: f32,
+    buffer: &mut [f32],
+    width: usize,
+    row0: usize,
+    row1: usize,
+) {
+    let base_y = needle.base_y;
+    let base_x = needle.base_x;
+    let step_y: i64 = if dy > 0.0 { 1 } else { -1 };
+    let inv_dy = 1.0 / dy;
+    let ds_step = inv_dy.abs();
+    let mut iy = (base_y + dy * s0).floor() as i64;
+    let boundary = if dy > 0.0 { iy as f32 + 1.0 } else { iy as f32 };
+    let mut s_exit = (boundary - base_y) * inv_dy;
+    let first_end = s_exit.min(s1);
+    deposit_row_segment(
+        base_x, dx, area2, s0, first_end, iy, buffer, width, row0, row1,
+    );
+    if s_exit >= s1 {
+        return;
+    }
+    let mut s_cur = s_exit;
+    let x_step = dx * ds_step;
+    let mut x_cur = base_x + dx * s_cur;
+    iy += step_y;
+    s_exit += ds_step;
+    let inv_dx = if dx != 0.0 { 1.0 / dx } else { 0.0 };
+    let dw = area2 * ds_step * ds_step;
+    let mut w_full = area2 * ds_step * (1.0 - s_cur - 0.5 * ds_step);
+    let width_f = width as f32;
+    let x_end = base_x + dx * s1;
+    let fast = x_cur >= 0.1 && x_end >= 0.1 && x_cur < width_f - 0.1 && x_end < width_f - 0.1;
+    let width_i = width as i64;
+    let mut row_offset = (iy - row0 as i64) * width_i;
+    while s_exit <= s1 {
+        let x_next = x_cur + x_step;
+        let ixa = x_cur.floor() as i64;
+        let ixb = x_next.floor() as i64;
+        if ixa == ixb {
+            if fast {
+                buffer[row_offset as usize + ixa as usize] += w_full;
+            } else {
+                add_cell(buffer, width, row0, row1, ixa, iy, w_full);
+            }
         } else {
-            walk.max_y += walk.delta_y;
-            walk.iy += walk.step_y;
+            let bnd = if dx > 0.0 { ixb } else { ixa } as f32;
+            let ds1 = ((bnd - x_cur) * inv_dx).clamp(0.0, ds_step);
+            let first = area2 * ds1 * (1.0 - s_cur - 0.5 * ds1);
+            if fast {
+                buffer[row_offset as usize + ixa as usize] += first;
+                buffer[row_offset as usize + ixb as usize] += w_full - first;
+            } else {
+                add_cell(buffer, width, row0, row1, ixa, iy, first);
+                add_cell(buffer, width, row0, row1, ixb, iy, w_full - first);
+            }
         }
+        s_cur = s_exit;
+        x_cur = x_next;
+        iy += step_y;
+        row_offset += step_y * width_i;
+        s_exit += ds_step;
+        w_full -= dw;
+    }
+    if s_cur < s1 {
+        deposit_row_segment(base_x, dx, area2, s_cur, s1, iy, buffer, width, row0, row1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deposit_col_segment(
+    base_y: f32,
+    dy: f32,
+    area2: f32,
+    s_a: f32,
+    s_b: f32,
+    ix: i64,
+    buffer: &mut [f32],
+    width: usize,
+    row0: usize,
+    row1: usize,
+) {
+    if s_b <= s_a {
+        return;
+    }
+    let ya = base_y + dy * s_a;
+    let yb = base_y + dy * s_b;
+    let iya = ya.floor() as i64;
+    let iyb = yb.floor() as i64;
+    let total = area2 * (s_b - s_a) * (1.0 - 0.5 * (s_a + s_b));
+    if iya == iyb {
+        add_cell(buffer, width, row0, row1, ix, iya, total);
+        return;
+    }
+    let bnd = if dy > 0.0 { iyb } else { iya } as f32;
+    let sc = ((bnd - base_y) * (1.0 / dy)).clamp(s_a, s_b);
+    let first = area2 * (sc - s_a) * (1.0 - 0.5 * (s_a + sc));
+    add_cell(buffer, width, row0, row1, ix, iya, first);
+    add_cell(buffer, width, row0, row1, ix, iyb, total - first);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_columns(
+    needle: &Needle,
+    dx: f32,
+    dy: f32,
+    area2: f32,
+    s0: f32,
+    s1: f32,
+    buffer: &mut [f32],
+    width: usize,
+    row0: usize,
+    row1: usize,
+) {
+    let base_x = needle.base_x;
+    let base_y = needle.base_y;
+    let step_x: i64 = if dx > 0.0 { 1 } else { -1 };
+    let inv_dx = 1.0 / dx;
+    let ds_step = inv_dx.abs();
+    let mut ix = (base_x + dx * s0).floor() as i64;
+    let boundary = if dx > 0.0 { ix as f32 + 1.0 } else { ix as f32 };
+    let mut s_exit = (boundary - base_x) * inv_dx;
+    let first_end = s_exit.min(s1);
+    deposit_col_segment(
+        base_y, dy, area2, s0, first_end, ix, buffer, width, row0, row1,
+    );
+    if s_exit >= s1 {
+        return;
+    }
+    let mut s_cur = s_exit;
+    let y_step = dy * ds_step;
+    let mut y_cur = base_y + dy * s_cur;
+    ix += step_x;
+    s_exit += ds_step;
+    let inv_dy = if dy != 0.0 { 1.0 / dy } else { 0.0 };
+    let dw = area2 * ds_step * ds_step;
+    let mut w_full = area2 * ds_step * (1.0 - s_cur - 0.5 * ds_step);
+    let y_end = base_y + dy * s1;
+    let y_lo = row0 as f32;
+    let y_hi = row1 as f32;
+    let fast = y_cur >= y_lo + 0.1
+        && y_end >= y_lo + 0.1
+        && y_cur < y_hi - 0.1
+        && y_end < y_hi - 0.1
+        && ix >= 0
+        && (base_x + dx * s1) < width as f32;
+    let width_i = width as i64;
+    let row_base = row0 as i64 * width_i;
+    while s_exit <= s1 {
+        let y_next = y_cur + y_step;
+        let iya = y_cur.floor() as i64;
+        let iyb = y_next.floor() as i64;
+        if iya == iyb {
+            if fast && ix >= 0 && ix < width_i {
+                buffer[(iya * width_i - row_base) as usize + ix as usize] += w_full;
+            } else {
+                add_cell(buffer, width, row0, row1, ix, iya, w_full);
+            }
+        } else {
+            let bnd = if dy > 0.0 { iyb } else { iya } as f32;
+            let ds1 = ((bnd - y_cur) * inv_dy).clamp(0.0, ds_step);
+            let first = area2 * ds1 * (1.0 - s_cur - 0.5 * ds1);
+            if fast && ix >= 0 && ix < width_i {
+                buffer[(iya * width_i - row_base) as usize + ix as usize] += first;
+                buffer[(iyb * width_i - row_base) as usize + ix as usize] += w_full - first;
+            } else {
+                add_cell(buffer, width, row0, row1, ix, iya, first);
+                add_cell(buffer, width, row0, row1, ix, iyb, w_full - first);
+            }
+        }
+        s_cur = s_exit;
+        y_cur = y_next;
+        ix += step_x;
+        s_exit += ds_step;
+        w_full -= dw;
+    }
+    if s_cur < s1 {
+        deposit_col_segment(base_y, dy, area2, s_cur, s1, ix, buffer, width, row0, row1);
     }
 }
 
@@ -1072,8 +1222,8 @@ impl ScanWorkspace {
         parts: &[BandPart],
         slot: usize,
         swap: bool,
-        px: f64,
-        py: f64,
+        px: f32,
+        py: f32,
     ) -> f64 {
         let (tris, origin_x, origin_y) = if swap {
             (scan_y, py, px)
@@ -1081,9 +1231,8 @@ impl ScanWorkspace {
             (scan_x, px, py)
         };
         self.bits = [[0u64; SCAN_WORDS]; SCAN_SUBROWS];
-        let y0 = origin_y as f32 + 0.25;
-        let y1 = origin_y as f32 + 0.75;
-        let origin_x = origin_x as f32;
+        let y0 = origin_y + 0.25;
+        let y1 = origin_y + 0.75;
         for part in parts {
             let lo = part.starts[slot] as usize;
             let hi = part.starts[slot + 1] as usize;
@@ -1092,6 +1241,9 @@ impl ScanWorkspace {
                 let v0y = tri.v0y;
                 let v1y = tri.v1y;
                 let v2y = tri.v2y;
+                if y1 < v0y || y0 > v2y {
+                    continue;
+                }
                 if y0 >= v0y && y0 <= v2y {
                     let x02 = y0 * tri.m02 + tri.b02;
                     let other = if tri.v1y == v2y || y0 < v1y {
@@ -1175,17 +1327,17 @@ fn set_bits_range(bits: &mut [u64; SCAN_WORDS], start: usize, end: usize) {
 
 #[allow(clippy::too_many_arguments)]
 fn clip_to_view(
-    ax: f64,
-    ay: f64,
-    ux: f64,
-    uy: f64,
-    length: f64,
-    min_x: f64,
-    max_x: f64,
-    min_y: f64,
-    max_y: f64,
-) -> Option<(f64, f64)> {
-    let mut start = 0.0f64;
+    ax: f32,
+    ay: f32,
+    ux: f32,
+    uy: f32,
+    length: f32,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Option<(f32, f32)> {
+    let mut start = 0.0f32;
     let mut end = length;
     for (origin, direction, lo, hi) in [(ax, ux, min_x, max_x), (ay, uy, min_y, max_y)] {
         if direction == 0.0 {
