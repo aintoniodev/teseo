@@ -806,38 +806,33 @@ impl Nest {
     ) -> Accum {
         let nx = cell.xs.len() - 1;
         let poly_area = poly.area();
-        let mut ids = [u16::MAX; 32];
-        let mut count = 0usize;
-        let mut overflow = false;
-        'outer: for iy in iy0..=iy1 {
-            for ix in ix0..=ix1 {
-                let id = cell.slot_rect[iy * nx + ix];
-                if id != u16::MAX && !ids[..count].contains(&id) {
-                    if count == ids.len() {
-                        overflow = true;
-                        break 'outer;
-                    }
-                    ids[count] = id;
-                    count += 1;
-                }
-            }
-        }
         let mut out = Accum::default();
-        if overflow {
+        if cell.rects.len() > 64 {
             for rect in &cell.rects {
                 self.integrate_one_rect(
                     cell, poly, poly_area, min_x, min_y, max_x, max_y, rect, area_scale, scratch,
                     &mut out,
                 );
             }
-        } else {
-            for index in 0..count {
-                let rect = &cell.rects[ids[index] as usize];
-                self.integrate_one_rect(
-                    cell, poly, poly_area, min_x, min_y, max_x, max_y, rect, area_scale, scratch,
-                    &mut out,
-                );
+            return out;
+        }
+        let mut mask = 0u64;
+        for iy in iy0..=iy1 {
+            for ix in ix0..=ix1 {
+                let id = cell.slot_rect[iy * nx + ix];
+                if id != u16::MAX {
+                    mask |= 1u64 << id;
+                }
             }
+        }
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let rect = &cell.rects[index];
+            self.integrate_one_rect(
+                cell, poly, poly_area, min_x, min_y, max_x, max_y, rect, area_scale, scratch,
+                &mut out,
+            );
         }
         out
     }
@@ -1227,7 +1222,6 @@ fn build_band(cell: &Cell) -> super::FlatBand {
         0.0
     };
     let mut big = Vec::new();
-    let mut quad = Vec::new();
     let mut max_color = 0.0f64;
     for color in &cell.flat_colors {
         for &value in color {
@@ -1236,7 +1230,6 @@ fn build_band(cell: &Cell) -> super::FlatBand {
     }
     if usable && step_x > 0.0 {
         big.reserve(ny * stride);
-        quad.reserve(ny * (stride - 1));
         for iy in 0..ny {
             for kk in 0..stride {
                 let x = x0 + kk as f64 * h;
@@ -1247,7 +1240,7 @@ fn build_band(cell: &Cell) -> super::FlatBand {
                 let index = iy * nx + ix;
                 let a = k;
                 let b = k * (r + 0.5 * step_x * (k - 1.0));
-                let mut out = [0.0f32; 3];
+                let mut out = [0.0f32; 4];
                 for ch in 0..3 {
                     let value = a * q[iy][ch]
                         + b * s[iy][ch]
@@ -1256,21 +1249,6 @@ fn build_band(cell: &Cell) -> super::FlatBand {
                     out[ch] = value as f32;
                 }
                 big.push(out);
-            }
-            for kk in 0..stride - 1 {
-                let r_left = (kk as f64 * h).rem_euclid(step_x);
-                let r_mid = (r_left + 0.5 * h).min(step_x - 1e-12);
-                let ix = cell.x_index(x0 + r_mid).unwrap_or(nx - 1);
-                let left = cell.xs[ix] - x0;
-                let right = cell.xs[ix + 1] - x0;
-                let r_right = r_left + h;
-                let out = if r_right <= step_x + 1e-12 && r_left >= left && r_right <= right {
-                    let color = cell.flat_colors[iy * nx + ix];
-                    [color[0] as f32, color[1] as f32, color[2] as f32]
-                } else {
-                    [f32::NAN, f32::NAN, f32::NAN]
-                };
-                quad.push(out);
             }
         }
     }
@@ -1291,7 +1269,6 @@ fn build_band(cell: &Cell) -> super::FlatBand {
         table_scale: inv_step_x * TABLE_RATE as f64,
         usable,
         big,
-        quad,
         big_stride: stride,
         window_max: x0 + h * (stride - 2) as f64,
         max_color,
@@ -1373,31 +1350,6 @@ fn row_f(cell: &Cell, band: &super::FlatBand, iy: usize, x: f64) -> [f64; 3] {
 }
 
 #[inline(always)]
-fn row_g_table(cell: &Cell, band: &super::FlatBand, iy: usize, x: f64) -> [f64; 3] {
-    let stride = band.big_stride;
-    let pos = (x - band.x0) * band.table_scale;
-    let max_idx = stride - 2;
-    let idx = (pos.max(0.0) as usize).min(max_idx);
-    let row = &band.big[iy * stride..(iy + 1) * stride];
-    let f = band.quad[iy * (stride - 1) + idx];
-    if f[0].is_nan() {
-        let q = band.q[iy];
-        let s = band.s[iy];
-        return row_g_at(cell, band, iy, x, &q, &s);
-    }
-    let frac = pos - idx as f64;
-    let t0 = row[idx];
-    let t1 = row[idx + 1];
-    let dxa = frac * band.step_x / TABLE_RATE as f64;
-    let corr = 0.5 * dxa * (dxa - band.step_x / TABLE_RATE as f64);
-    [
-        f64::from(t0[0]) + (f64::from(t1[0]) - f64::from(t0[0])) * frac + f64::from(f[0]) * corr,
-        f64::from(t0[1]) + (f64::from(t1[1]) - f64::from(t0[1])) * frac + f64::from(f[1]) * corr,
-        f64::from(t0[2]) + (f64::from(t1[2]) - f64::from(t0[2])) * frac + f64::from(f[2]) * corr,
-    ]
-}
-
-#[inline(always)]
 fn edge_row_band(
     cell: &Cell,
     band: &super::FlatBand,
@@ -1456,6 +1408,23 @@ fn edge_row_band(
 }
 
 #[inline(always)]
+fn table_g(band: &super::FlatBand, iy: usize, x: f64) -> [f32; 4] {
+    let stride = band.big_stride;
+    let pos = (x - band.x0) * band.table_scale;
+    let idx = (pos.max(0.0) as usize).min(stride - 2);
+    let frac = (pos - idx as f64) as f32;
+    let row = &band.big[iy * stride..iy * stride + stride];
+    let a = row[idx];
+    let b = row[idx + 1];
+    [
+        a[0] + (b[0] - a[0]) * frac,
+        a[1] + (b[1] - a[1]) * frac,
+        a[2] + (b[2] - a[2]) * frac,
+        0.0,
+    ]
+}
+
+#[inline(always)]
 fn edge_row_band_table(
     cell: &Cell,
     band: &super::FlatBand,
@@ -1493,11 +1462,11 @@ fn edge_row_band_table(
         loop {
             let tn = if ty < 1.0 { ty } else { 1.0 };
             if tn > t0 {
-                let g1 = row_g_table(cell, band, iy, a.0 + dx * tn);
-                let g0 = row_g_table(cell, band, iy, a.0 + dx * t0);
+                let g1 = table_g(band, iy, a.0 + dx * tn);
+                let g0 = table_g(band, iy, a.0 + dx * t0);
                 *bound += per_band;
                 for ch in 0..3 {
-                    out[ch] = factor.mul_add(g1[ch] - g0[ch], out[ch]);
+                    out[ch] = factor.mul_add(f64::from(g1[ch]) - f64::from(g0[ch]), out[ch]);
                 }
             }
             t0 = tn;

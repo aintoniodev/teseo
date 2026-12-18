@@ -227,6 +227,7 @@ pub(crate) fn eval_compiled(
     function: &Function,
     flat: &[f64],
     out: &mut [Option<[f32; 3]>],
+    fast_trig: bool,
 ) {
     let inputs = compiled.inputs;
     let n = out.len();
@@ -243,6 +244,7 @@ pub(crate) fn eval_compiled(
             nb,
             &mut out[chunk_start..chunk_start + m],
             &mut scratch,
+            fast_trig,
         );
     }
 }
@@ -256,6 +258,7 @@ fn eval_chunk(
     nb: usize,
     out: &mut [Option<[f32; 3]>],
     scratch: &mut [f64],
+    fast_trig: bool,
 ) {
     let inputs = compiled.inputs;
     let outputs = compiled.outputs;
@@ -319,7 +322,17 @@ fn eval_chunk(
                             let av = outer_var(*a);
                             let src = prefix[av as usize].block_src(b);
                             let dst = rest[0].block_dst(b);
-                            if num && matches!(o, crate::function::Op::Neg) {
+                            if fast_trig
+                                && matches!(o, crate::function::Op::Sin | crate::function::Op::Cos)
+                            {
+                                kernels::trig_fast(
+                                    *o == crate::function::Op::Sin,
+                                    src,
+                                    dst,
+                                    Some(&mut *bad),
+                                    guard_arr,
+                                );
+                            } else if num && matches!(o, crate::function::Op::Neg) {
                                 kernels::unary::<true>(*o, src, dst, Some(&mut *bad), guard_arr);
                             } else {
                                 kernels::unary::<false>(*o, src, dst, Some(&mut *bad), guard_arr);
