@@ -6,6 +6,7 @@ mod geometry;
 mod program;
 #[cfg(test)]
 mod tests;
+mod tiles;
 
 use super::band::BandWorker;
 use super::canvas::intersect;
@@ -16,7 +17,7 @@ use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::pool;
 use crate::scene::{Blend, Scene, ShadingId, State};
-use crate::shading::{MeshVertex, ShadingKind};
+use crate::shading::{MeshVertex, ShadingKind, VertexSource};
 use std::sync::Arc;
 
 use crate::image::Image;
@@ -102,8 +103,8 @@ fn transform_xy(m: &Matrix, v: &MeshVertex) -> (f64, f64) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_partition(
-    vertices: &[MeshVertex],
+fn build_partition<V: VertexSource + ?Sized>(
+    vertices: &V,
     cols: usize,
     rows: usize,
     m: &Matrix,
@@ -112,13 +113,13 @@ fn build_partition(
     band_height: usize,
     band_count: usize,
 ) -> Result<MeshPartition, Error> {
-    let nv = vertices.len();
+    let nv = vertices.vertex_count();
     let dev_parts = pool::parallel_map(nv.div_ceil(65_536), |chunk| {
         let start = chunk * 65_536;
         let end = (start + 65_536).min(nv);
         let mut out = Vec::with_capacity(end - start);
-        for v in &vertices[start..end] {
-            let (x, y) = transform_xy(m, v);
+        for i in start..end {
+            let (x, y) = transform_xy(m, &vertices.vertex(i));
             out.push([x as f32, y as f32]);
         }
         out
@@ -365,8 +366,8 @@ impl BandWorker<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rasterize_band(
-    vertices: &[MeshVertex],
+fn rasterize_band<V: VertexSource + ?Sized>(
+    vertices: &V,
     device: &[[f32; 2]],
     cols: usize,
     _m: &Matrix,
@@ -400,7 +401,11 @@ fn rasterize_band(
         } else {
             (i00, i01, i10)
         };
-        let (va, vb, vc) = (&vertices[ia], &vertices[ib], &vertices[ic]);
+        let (va, vb, vc) = (
+            vertices.vertex(ia),
+            vertices.vertex(ib),
+            vertices.vertex(ic),
+        );
         let (ax, ay) = (f64::from(device[ia][0]), f64::from(device[ia][1]));
         let (bx, by) = (f64::from(device[ib][0]), f64::from(device[ib][1]));
         let (cxp, cyp) = (f64::from(device[ic][0]), f64::from(device[ic][1]));

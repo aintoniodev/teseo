@@ -13,7 +13,7 @@ use crate::scene::{
     Blend, ClipId, FillRule, GlyphId, ImageData, ImageId, Node, NodeId, Op, Paint, PaintId, PathId,
     RunId, Scene, ShadingId, StateId, StrokeId,
 };
-use crate::shading::{MeshVertex, ShadingKind};
+use crate::shading::ShadingKind;
 use crate::view::View;
 use geometry::{BoxIndex, FillShape, MeshShape, Run, Scratch, StrokeShape};
 use std::cell::RefCell;
@@ -654,7 +654,7 @@ fn op_bbox(scene: &Scene, prepared: &Prepared, op: &Op) -> Result<Option<Rect>, 
             let local = if let Some(bbox) = shade.bbox {
                 Some(bbox)
             } else if let ShadingKind::LatticeMesh { vertices, .. } = &shade.kind {
-                vertices_bbox(vertices)
+                vertices.bounds()
             } else {
                 None
             };
@@ -695,23 +695,6 @@ fn op_bbox(scene: &Scene, prepared: &Prepared, op: &Op) -> Result<Option<Rect>, 
             Ok(child.bbox.map(|r| r.transform_bbox(to_node)))
         }
     }
-}
-
-fn vertices_bbox(vertices: &[MeshVertex]) -> Option<Rect> {
-    let first = vertices.first()?;
-    let mut min_x = f64::from(first.x);
-    let mut max_x = min_x;
-    let mut min_y = f64::from(first.y);
-    let mut max_y = min_y;
-    for v in &vertices[1..] {
-        let x = f64::from(v.x);
-        let y = f64::from(v.y);
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-    }
-    Some(Rect::new(min_x, min_y, max_x, max_y))
 }
 
 impl<'a> Renderer<'a> {
@@ -1793,7 +1776,7 @@ impl<'a> Renderer<'a> {
                     ..
                 } = self;
                 let shading = &scene.shadings[shading_id.index()];
-                let vertices: &[MeshVertex] = match &shading.kind {
+                let vertices = match &shading.kind {
                     ShadingKind::LatticeMesh { vertices, .. } => vertices,
                     _ => unreachable!(),
                 };
@@ -3696,7 +3679,7 @@ mod tests {
             kind: ShadingKind::LatticeMesh {
                 columns: 2,
                 rows: 2,
-                vertices,
+                vertices: vertices.into(),
             },
             background: None,
             bbox: None,

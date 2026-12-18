@@ -134,7 +134,7 @@ fn add_mesh_shading(
         kind: ShadingKind::LatticeMesh {
             columns: cols,
             rows,
-            vertices,
+            vertices: vertices.into(),
         },
         background: None,
         bbox: None,
@@ -451,4 +451,96 @@ fn scene_with_other_operations_uses_general_path() {
     let got = fast(&scene, &view);
     let want = exact(&scene, &view, 64, 44);
     assert_close(&got, &want, "escena general");
+}
+
+/// Codifica `vertices` como un flujo de tipo 5 de 16 bits por coordenada y 8
+/// por componente y lo lee: da la malla empaquetada y sus vértices ya
+/// convertidos, iguales uno a uno.
+fn packed_and_decoded(
+    vertices: &[MeshVertex],
+    cols: u32,
+) -> (crate::shading::MeshVertices, Vec<MeshVertex>) {
+    let (lo, hi) = (-4.0f64, 28.0f64);
+    let mut bytes = Vec::with_capacity(vertices.len() * 7);
+    for v in vertices {
+        for c in [v.x, v.y] {
+            let raw = ((f64::from(c) - lo) / (hi - lo) * 65535.0)
+                .round()
+                .clamp(0.0, 65535.0);
+            bytes.extend_from_slice(&(raw as u16).to_be_bytes());
+        }
+        bytes.extend_from_slice(&v.color);
+    }
+    let params = crate::shading::MeshParams {
+        bits_per_coordinate: 16,
+        bits_per_component: 8,
+        components: 3,
+        decode: vec![(lo, hi), (lo, hi), (0.0, 1.0), (0.0, 1.0), (0.0, 1.0)],
+        vertices_per_row: cols,
+    };
+    let mesh = crate::shading::LatticeMesh::decode(&bytes, &params).expect("malla");
+    assert!(matches!(
+        mesh.vertices,
+        crate::shading::MeshVertices::Packed(_)
+    ));
+    let decoded = mesh.vertices.to_vec();
+    let plain = crate::shading::MeshVertices::from(decoded.clone());
+    assert_eq!(
+        mesh.vertices
+            .bounds()
+            .map(|r| [r.x0(), r.y0(), r.x1(), r.y1()]),
+        plain.bounds().map(|r| [r.x0(), r.y0(), r.x1(), r.y1()])
+    );
+    (mesh.vertices, decoded)
+}
+
+#[test]
+fn packed_meshes_draw_like_decoded_ones() {
+    let mut rng = Rng::new(0x7ac4_e11e);
+    let area = Rect::new(-2.0, -2.0, 26.0, 26.0);
+    let views = [
+        view_of(24, 24),
+        View {
+            width: 31,
+            height: 27,
+            page_to_pixel: Matrix::new(1.3, 0.0, 0.0, -1.1, 0.4, 26.0),
+        },
+        View {
+            width: 30,
+            height: 30,
+            page_to_pixel: Matrix::new(0.9, 0.35, -0.3, 0.95, 6.0, -2.0),
+        },
+    ];
+    for case in 0..6u32 {
+        let (cols, rows) = (6 + case % 3, 5 + case % 4);
+        let first = folded_vertices(&mut rng, cols, rows, area, 0.5 + case as f64, 0.55);
+        let second = folded_vertices(&mut rng, cols, rows, area, 2.1 + case as f64, 0.55);
+        let (packed0, decoded0) = packed_and_decoded(&first, cols);
+        let (packed1, decoded1) = packed_and_decoded(&second, cols);
+        let blend = if case & 1 != 0 {
+            Blend::Hue
+        } else {
+            Blend::Normal
+        };
+        let mut packed = pair_scene(
+            cols,
+            rows,
+            decoded0.clone(),
+            decoded1.clone(),
+            blend,
+            0.8,
+            true,
+        );
+        for (shade, vertices) in packed.shadings.iter_mut().zip([packed0, packed1]) {
+            if let ShadingKind::LatticeMesh { vertices: slot, .. } = &mut shade.kind {
+                *slot = vertices;
+            }
+        }
+        let decoded = pair_scene(cols, rows, decoded0, decoded1, blend, 0.8, true);
+        for view in &views {
+            let got = fast(&packed, view);
+            let want = fast(&decoded, view);
+            assert_eq!(got.rgb, want.rgb, "caso {case}");
+        }
+    }
 }
