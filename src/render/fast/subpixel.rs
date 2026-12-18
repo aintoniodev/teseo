@@ -36,23 +36,12 @@ fn unpack_region(b: [u16; 4]) -> Region {
     }
 }
 
-/// Rectángulo y densidad ya resueltos de una serie de etiquetas minúsculas.
-#[derive(Clone, Copy, Default)]
-pub(super) struct LabelData {
-    dxl: f64,
-    dxr: f64,
-    dyt: f64,
-    dyb: f64,
-    density: f64,
-}
-
 /// Plano compacto para una escena simple: sin pasos expandidos ni contextos.
 pub(super) struct SimplePlan {
     boxes: Vec<[u16; 4]>,
     bands: Vec<Vec<u32>>,
     band_height: usize,
     glyph_bbox: GlyphBBoxes,
-    labels: Vec<LabelData>,
     stroke_fast: HashMap<u32, Arc<RectStroke>>,
     node_to_device: Matrix,
 }
@@ -110,10 +99,7 @@ pub(super) fn try_prepare(scene: &Scene, view: &View) -> Result<Option<SimplePla
         }
     }
     let glyph_bbox = GlyphBBoxes::from_scene(scene, want_areas)?;
-    let (run_boxes, labels) = build_run_info(scene, &glyph_bbox, view);
-    let boxes =
-        super::bbox::compute_simple_boxes_compact(scene, &glyph_bbox, view, Some(&run_boxes));
-    drop(run_boxes);
+    let boxes = super::bbox::compute_simple_boxes_compact(scene, &glyph_bbox, view);
     let band_height = SIMPLE_BAND_HEIGHT;
     let band_count = (view.height as usize).div_ceil(band_height);
     let stroke_indices: Vec<usize> = node
@@ -155,188 +141,130 @@ pub(super) fn try_prepare(scene: &Scene, view: &View) -> Result<Option<SimplePla
         bands,
         band_height,
         glyph_bbox,
-        labels,
         stroke_fast,
         node_to_device: view.page_to_pixel,
     }))
 }
 
-type RunPart<'a> = (
-    &'a [crate::scene::GlyphRun],
-    &'a mut [[u16; 4]],
-    &'a mut [LabelData],
-);
-
-#[allow(clippy::too_many_arguments)]
-fn finish_run_box(
-    invertible: bool,
-    any: bool,
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-    r: &Matrix,
-    width: u32,
-    height: u32,
-) -> [u16; 4] {
-    if !(invertible && any) {
-        return [0; 4];
+/// Caja en dispositivo de un trazado que es un único rectángulo alineado con
+/// los ejes, si la matriz no lo gira ni lo inclina.
+fn axis_rect_device(path: &crate::scene::PathRef<'_>, m: &Matrix) -> Option<(f64, f64, f64, f64)> {
+    if m.b != 0.0 || m.c != 0.0 {
+        return None;
     }
-    let union = Rect::new(min_x, min_y, max_x, max_y);
-    let rect = union.transform_bbox(r);
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return [0; 4];
+    let mut points = [Point::new(0.0, 0.0); 4];
+    let mut count = 0usize;
+    let mut closes = 0usize;
+    for segment in path.segments() {
+        match segment {
+            crate::scene::Segment::Move(p) => {
+                if count != 0 {
+                    return None;
+                }
+                points[count] = p;
+                count += 1;
+            }
+            crate::scene::Segment::Line(p) => {
+                if count == 0 || count >= points.len() {
+                    return None;
+                }
+                points[count] = p;
+                count += 1;
+            }
+            crate::scene::Segment::Close => closes += 1,
+            crate::scene::Segment::Cubic(..) => return None,
+        }
     }
-    let region = super::canvas::pixel_box(rect, width, height);
-    [
-        region.x0.clamp(0, i32::from(u16::MAX)) as u16,
-        region.y0.clamp(0, i32::from(u16::MAX)) as u16,
-        region.x1.clamp(0, i32::from(u16::MAX)) as u16,
-        region.y1.clamp(0, i32::from(u16::MAX)) as u16,
-    ]
+    if count != 4 || closes > 1 {
+        return None;
+    }
+    let [a, b, c, d] = points;
+    let aligned = (a.x == b.x || a.y == b.y)
+        && (b.x == c.x || b.y == c.y)
+        && (c.x == d.x || c.y == d.y)
+        && (d.x == a.x || d.y == a.y);
+    if !aligned {
+        return None;
+    }
+    let xs = [a.x, b.x, c.x, d.x];
+    let ys = [a.y, b.y, c.y, d.y];
+    let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !(min_x < max_x && min_y < max_y) {
+        return None;
+    }
+    let dx0 = m.a * min_x + m.e;
+    let dx1 = m.a * max_x + m.e;
+    let dy0 = m.d * min_y + m.f;
+    let dy1 = m.d * max_y + m.f;
+    let (x0, x1) = if dx0 <= dx1 { (dx0, dx1) } else { (dx1, dx0) };
+    let (y0, y1) = if dy0 <= dy1 { (dy0, dy1) } else { (dy1, dy0) };
+    if !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) {
+        return None;
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((x0, x1, y0, y1))
 }
 
-fn finish_label(
-    eligible: bool,
-    area_em: f64,
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-    r: &Matrix,
-) -> LabelData {
-    if !(eligible && area_em > 0.0 && max_x > min_x && max_y > min_y) {
-        return LabelData::default();
+/// Acumula el área de un rectángulo alineado con los ejes directamente en las
+/// celdas de subpíxel, sin pasar por el rasterizador general.
+fn fill_axis_rect(
+    worker: &mut Worker,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    color: [f32; 3],
+    region: Region,
+) {
+    let px0 = (x0.floor() as i64).max(region.x0 as i64) as i32;
+    let px1 = ((x1.ceil() as i64) - 1).min(region.x1 as i64 - 1) as i32;
+    let py0 = (y0.floor() as i64).max(region.y0 as i64) as i32;
+    let py1 = ((y1.ceil() as i64) - 1).min(region.y1 as i64 - 1) as i32;
+    if px0 > px1 || py0 > py1 {
+        return;
     }
-    let bx0 = r.a * min_x + r.e;
-    let bx1 = r.a * max_x + r.e;
-    let (dxl, dxr) = if bx0 <= bx1 { (bx0, bx1) } else { (bx1, bx0) };
-    let by0 = r.d * min_y + r.f;
-    let by1 = r.d * max_y + r.f;
-    let (dyt, dyb) = if by0 <= by1 { (by0, by1) } else { (by1, by0) };
-    let density = area_em / ((max_x - min_x) * (max_y - min_y));
-    LabelData {
-        dxl,
-        dxr,
-        dyt,
-        dyb,
-        density,
-    }
-}
-
-struct RunScan {
-    box_region: [u16; 4],
-    label: LabelData,
-}
-
-fn scan_run(
-    run: &crate::scene::GlyphRun,
-    glyphs: &[crate::scene::RunGlyph],
-    tables: &GlyphBBoxes,
-    dense: Option<&[Option<Rect>]>,
-    view: &View,
-    width: u32,
-    height: u32,
-) -> RunScan {
-    let r = run.to_node.then(view.page_to_pixel);
-    let scale = r.a.abs().max(r.d.abs());
-    let eligible =
-        tables.has_areas() && r.b == 0.0 && r.c == 0.0 && scale > 0.0 && scale < LABEL_MAX;
-    let invertible = super::tiny::invertible(&run.to_node);
-    let start = run.glyphs.start as usize;
-    let end = run.glyphs.end as usize;
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    let mut any = false;
-    let mut area_em = 0.0f64;
-    let mut lmin_x = f64::INFINITY;
-    let mut lmax_x = f64::NEG_INFINITY;
-    let mut lmin_y = f64::INFINITY;
-    let mut lmax_y = f64::NEG_INFINITY;
-    if invertible && start < end {
-        for gi in start..end {
-            let Some(item) = glyphs.get(gi) else {
-                continue;
-            };
-            let bbox = match dense {
-                Some(d) if (item.glyph.0 as usize) < d.len() => d[item.glyph.0 as usize],
-                _ => tables.get(item.glyph),
-            };
-            let Some(bbox) = bbox else {
-                continue;
-            };
-            any = true;
-            let x = f64::from(item.x);
-            min_x = min_x.min(x + bbox.x0());
-            max_x = max_x.max(x + bbox.x1());
-            min_y = min_y.min(bbox.y0());
-            max_y = max_y.max(bbox.y1());
-            if eligible && let Some(info) = tables.area(item.glyph) {
-                let a = f64::from(info.area_em);
-                if a > 0.0 {
-                    area_em += a;
-                    let lb = info.bbox;
-                    lmin_x = lmin_x.min(x + lb.x0());
-                    lmax_x = lmax_x.max(x + lb.x1());
-                    lmin_y = lmin_y.min(lb.y0());
-                    lmax_y = lmax_y.max(lb.y1());
+    worker.flush_batch();
+    let width = worker.width;
+    for py in py0..=py1 {
+        if !worker.row_ok(py) {
+            continue;
+        }
+        let pyf = py as f64;
+        let mut oy = [0.0f64; 4];
+        for (i, slot) in oy.iter_mut().enumerate() {
+            let ay = pyf + i as f64 * 0.25;
+            *slot = (y1.min(ay + 0.25) - y0.max(ay)).max(0.0);
+        }
+        let row = (py - worker.band_top) as usize;
+        for px in px0..=px1 {
+            let pxf = px as f64;
+            let mut ox = [0.0f64; 4];
+            for (i, slot) in ox.iter_mut().enumerate() {
+                let ax = pxf + i as f64 * 0.25;
+                *slot = (x1.min(ax + 0.25) - x0.max(ax)).max(0.0);
+            }
+            let pixel = (row * width + px as usize) * SUB;
+            for (iy, &oyv) in oy.iter().enumerate() {
+                if oyv <= 0.0 {
+                    continue;
+                }
+                for (ix, &oxv) in ox.iter().enumerate() {
+                    if oxv <= 0.0 {
+                        continue;
+                    }
+                    let cov = (oxv * oyv * 16.0).clamp(0.0, 1.0) as f32;
+                    if cov > 0.0 {
+                        worker.composite_sub_index(pixel + iy * 4 + ix, color, cov);
+                    }
                 }
             }
         }
     }
-    RunScan {
-        box_region: finish_run_box(
-            invertible, any, min_x, min_y, max_x, max_y, &r, width, height,
-        ),
-        label: finish_label(eligible, area_em, lmin_x, lmin_y, lmax_x, lmax_y, &r),
-    }
-}
-
-fn build_run_info(
-    scene: &Scene,
-    tables: &GlyphBBoxes,
-    view: &View,
-) -> (Vec<[u16; 4]>, Vec<LabelData>) {
-    let runs = &scene.runs;
-    let len = runs.len();
-    let mut run_boxes = vec![[0u16; 4]; len];
-    let mut labels = vec![LabelData::default(); len];
-    if len == 0 {
-        return (run_boxes, labels);
-    }
-    let threads = pool::thread_count().max(1).min(len);
-    let chunk = len.div_ceil(threads).max(1);
-    let dense = tables.dense();
-    let glyphs = &scene.glyphs;
-    let width = view.width;
-    let height = view.height;
-    let mut parts: Vec<RunPart<'_>> = Vec::new();
-    let mut runs_iter = runs.chunks(chunk);
-    let mut boxes_iter = run_boxes.chunks_mut(chunk);
-    let mut labels_iter = labels.chunks_mut(chunk);
-    while let (Some(rc), Some(bc), Some(lc)) =
-        (runs_iter.next(), boxes_iter.next(), labels_iter.next())
-    {
-        parts.push((rc, bc, lc));
-    }
-    std::thread::scope(|scope| {
-        for (run_chunk, box_chunk, label_chunk) in parts {
-            scope.spawn(move || {
-                for ((run, out_box), out_label) in run_chunk
-                    .iter()
-                    .zip(box_chunk.iter_mut())
-                    .zip(label_chunk.iter_mut())
-                {
-                    let scan = scan_run(run, glyphs, tables, dense, view, width, height);
-                    *out_box = scan.box_region;
-                    *out_label = scan.label;
-                }
-            });
-        }
-    });
-    (run_boxes, labels)
 }
 
 /// Dibuja con el plano compacto de una escena simple.
@@ -418,7 +346,6 @@ fn render_simple_band(
                     plan.node_to_device,
                     run,
                     hint,
-                    Some(&plan.labels),
                 )?;
             }
             _ => return Err(Error::Invalid("operación inesperada en subpíxeles".into())),
@@ -814,7 +741,6 @@ fn render_band(
                     context.node_to_device,
                     run,
                     hint,
-                    None,
                 )?;
             }
             _ => return Err(Error::Invalid("operación inesperada en subpíxeles".into())),
@@ -842,6 +768,10 @@ fn draw_fill(
     };
     let region = super::canvas::intersect(worker.band_region, hint);
     if region.is_empty() {
+        return;
+    }
+    if let Some((x0, x1, y0, y1)) = axis_rect_device(&data, &m) {
+        fill_axis_rect(worker, x0, x1, y0, y1, color, region);
         return;
     }
     if rule == FillRule::NonZero {
@@ -995,7 +925,7 @@ fn draw_rect_stroke(worker: &mut Worker, fast: &RectStroke, band: usize, color: 
                     outer_y[i] = overlap_range_fast(c, d, oy0d, oy1d);
                     inner_y[i] = overlap_range_fast(c, d, iy0d, iy1d);
                 }
-                for px in px0..=px1 {
+                let paint_column = |worker: &mut Worker, px: i32| {
                     let cx = px as f64;
                     let mut outer_x = [0.0f64; 4];
                     let mut inner_x = [0.0f64; 4];
@@ -1014,6 +944,29 @@ fn draw_rect_stroke(worker: &mut Worker, fast: &RectStroke, band: usize, color: 
                                 worker.add_batch_ready(px, py, iy * 4 + ix, cov);
                             }
                         }
+                    }
+                };
+                let flat_rows = ix0d < ix1d && outer_y == inner_y;
+                if flat_rows {
+                    let l0 = (ox0d.floor() as i64).max(px0 as i64);
+                    let l1 = (ix0d.floor() as i64).min(px1 as i64);
+                    let r0 = (ix1d.floor() as i64).max(px0 as i64);
+                    let r1 = (ox1d.floor() as i64).min(px1 as i64);
+                    if l1 < r0 {
+                        for px in l0..=l1 {
+                            paint_column(worker, px as i32);
+                        }
+                        for px in r0..=r1 {
+                            paint_column(worker, px as i32);
+                        }
+                    } else {
+                        for px in l0.min(r0)..=l1.max(r1) {
+                            paint_column(worker, px as i32);
+                        }
+                    }
+                } else {
+                    for px in px0..=px1 {
+                        paint_column(worker, px);
                     }
                 }
             }
@@ -1139,7 +1092,6 @@ fn draw_glyphs(
     node_to_device: Matrix,
     run_id: crate::scene::RunId,
     hint: Region,
-    prepared: Option<&[LabelData]>,
 ) -> Result<(), Error> {
     let run = &scene.runs[run_id.index()];
     let start = run.glyphs.start as usize;
@@ -1157,20 +1109,14 @@ fn draw_glyphs(
         let scale_px = r.a.abs().max(r.d.abs());
         if scale_px > 0.0 && scale_px < TINY_GLYPH_MAX {
             if scale_px < LABEL_MAX {
-                if let Some(data) = prepared.and_then(|labels| labels.get(run_id.index())) {
-                    if data.density > 0.0 {
-                        draw_label_prepared(worker, data, region, color);
-                    }
-                } else {
-                    draw_label_run(
-                        worker,
-                        glyph_bbox,
-                        &scene.glyphs[start..end],
-                        &r,
-                        region,
-                        color,
-                    );
-                }
+                draw_label_run(
+                    worker,
+                    glyph_bbox,
+                    &scene.glyphs[start..end],
+                    &r,
+                    region,
+                    color,
+                );
             } else {
                 draw_tiny_glyphs(
                     worker,
@@ -1188,31 +1134,6 @@ fn draw_glyphs(
         draw_one_glyph(worker, item, &r, color, &region)?;
     }
     Ok(())
-}
-
-fn draw_label_prepared(worker: &mut Worker, data: &LabelData, region: Region, color: [f32; 3]) {
-    if data.density <= 0.0 {
-        return;
-    }
-    let px0 = (data.dxl.floor() as i64).max(region.x0 as i64) as i32;
-    let px1 = ((data.dxr.ceil() as i64) - 1).min(region.x1 as i64 - 1) as i32;
-    let py0 = (data.dyt.floor() as i64).max(region.y0 as i64) as i32;
-    let py1 = ((data.dyb.ceil() as i64) - 1).min(region.y1 as i64 - 1) as i32;
-    worker.ensure_batch_color(color);
-    for py in py0..=py1 {
-        for px in px0..=px1 {
-            worker.composite_rect(
-                px,
-                py,
-                data.dxl,
-                data.dxr,
-                data.dyt,
-                data.dyb,
-                data.density,
-                color,
-            );
-        }
-    }
 }
 
 fn draw_label_run(

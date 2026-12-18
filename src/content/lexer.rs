@@ -100,6 +100,127 @@ pub struct Lexer<'a, const B: bool = false> {
     boundary_bad: bool,
 }
 
+/// Pieza del léxico rápido de tramos numéricos y de texto.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FastToken<'a> {
+    Number(f64),
+    Name(&'a [u8]),
+    Literal(&'a [u8]),
+    Keyword(&'a [u8]),
+}
+
+/// Lee la siguiente pieza de un tramo rápido. Solo salta blancos; cualquier
+/// pieza que no sea un número corto, un nombre, una cadena literal o una
+/// palabra deja el cursor intacto y devuelve `None` para volver al léxico
+/// general, que conserva los errores y los casos raros.
+pub fn fast_token<'a>(data: &'a [u8], pos: usize) -> Option<(usize, FastToken<'a>)> {
+    let len = data.len();
+    let mut p = pos;
+    while p < len && is_white(data[p]) {
+        p += 1;
+    }
+    if p >= len {
+        return None;
+    }
+    let b = data[p];
+    if b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.') {
+        let (end, value) = fast_number(data, p)?;
+        return Some((end, FastToken::Number(value)));
+    }
+    if b == b'/' {
+        let start = p + 1;
+        let mut e = start;
+        while e < len && !BREAK[data[e] as usize] {
+            e += 1;
+        }
+        return Some((e, FastToken::Name(&data[start..e])));
+    }
+    if b == b'(' {
+        let inside = p + 1;
+        let mut e = inside;
+        let mut depth = 1usize;
+        while e < len {
+            let c = data[e];
+            e += 1;
+            match c {
+                b'\\' => {
+                    if e < len {
+                        e += 1;
+                    }
+                }
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((e, FastToken::Literal(&data[inside..e - 1])));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+    if BREAK[b as usize] {
+        return None;
+    }
+    let start = p;
+    while p < len && !BREAK[data[p] as usize] {
+        p += 1;
+    }
+    Some((p, FastToken::Keyword(&data[start..p])))
+}
+
+/// Número PDF del camino corto: mismo redondeo que `single_number` y `None`
+/// si tiene más de 15 dígitos o caracteres que obliguen al camino general.
+fn fast_number(data: &[u8], start: usize) -> Option<(usize, f64)> {
+    let len = data.len();
+    let first = data[start];
+    let mut i = start;
+    let mut negative = false;
+    let mut saw_digit = false;
+    let mut after_dot = false;
+    let mut mantissa: u64 = 0;
+    let mut total_digits: u32 = 0;
+    let mut frac_digits: u32 = 0;
+    if matches!(first, b'+' | b'-') {
+        negative = first == b'-';
+        i += 1;
+    }
+    while i < len {
+        let c = data[i];
+        if c.wrapping_sub(b'0') <= 9 {
+            saw_digit = true;
+            total_digits += 1;
+            if total_digits > 15 {
+                return None;
+            }
+            mantissa = mantissa * 10 + u64::from(c - b'0');
+            if after_dot {
+                frac_digits += 1;
+                if frac_digits > 15 {
+                    return None;
+                }
+            }
+        } else if c == b'.' && !after_dot {
+            after_dot = true;
+        } else if BREAK[c as usize] {
+            break;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if !saw_digit {
+        return None;
+    }
+    let value = if frac_digits == 0 {
+        mantissa as f64
+    } else {
+        mantissa as f64 / POW10[frac_digits as usize]
+    };
+    Some((i, if negative { -value } else { value }))
+}
+
 impl<'a> Lexer<'a, false> {
     pub fn new(chunks: &'a [Vec<u8>]) -> Self {
         Self {
@@ -155,6 +276,22 @@ impl<'a, const B: bool> Lexer<'a, B> {
 }
 
 impl<'a, const B: bool> Lexer<'a, B> {
+    /// Acceso al flujo único para el intérprete especializado; `None` si hay
+    /// varios flujos o un límite artificial que el camino rápido no respeta.
+    pub fn fast_cursor(&self) -> Option<(&'a [u8], usize)> {
+        if self.chunks.len() != 1 || self.offset_base != 0 {
+            return None;
+        }
+        if B && (self.limit < self.total_len || self.boundary_bad) {
+            return None;
+        }
+        Some((self.chunks[0].as_slice(), self.pos))
+    }
+
+    pub fn set_fast_pos(&mut self, pos: usize) {
+        self.pos = pos;
+    }
+
     /// Indica si un token, cadena, comentario o array cruzaba el límite
     /// artificial y quedó cortado por él.
     pub fn boundary_bad(&self) -> bool {

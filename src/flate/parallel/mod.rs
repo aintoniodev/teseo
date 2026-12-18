@@ -34,7 +34,7 @@ pub(super) const SERIAL_THRESHOLD: usize = 1 << 10;
 /// Tamaño mínimo de trozo cuando se elige de forma adaptativa.
 const MIN_CHUNK: usize = 64;
 /// Tamaño máximo de trozo cuando se elige de forma adaptativa.
-const MAX_CHUNK: usize = 2 << 20;
+const MAX_CHUNK: usize = 1 << 20;
 /// Estimación inicial de expansión al reservar la salida de un trozo.
 const EXPANSION_ESTIMATE: usize = 3;
 /// Tope de la reserva inicial por trozo para no inflar la memoria con datos basura.
@@ -55,7 +55,7 @@ const MIN_DECODE_RESERVE: usize = 4 << 20;
 /// Memoria que conservan los grupos de búferes reutilizables entre llamadas
 /// para que las arenas del asignador de los hilos no acumulen reservas nuevas
 /// en cada flujo.
-pub(super) const U16_POOL_BUDGET: usize = 64 << 20;
+pub(super) const U16_POOL_BUDGET: usize = 16 << 20;
 pub(super) const U8_POOL_BUDGET: usize = 8 << 20;
 
 /// Reserva por decodificación en curso. Un trozo puede pasarse de
@@ -107,7 +107,7 @@ pub(super) struct Config {
 }
 
 fn choose_chunk_bytes(payload_len: usize, threads: usize) -> usize {
-    let target = payload_len.div_ceil(threads.saturating_mul(8).max(1));
+    let target = payload_len.div_ceil(threads.saturating_mul(32).max(1));
     // Con un solo hilo no hay reparto que equilibrar y trozos algo mayores
     // ahorran búsquedas; con más hilos se prioriza que quepan en caché.
     let max_chunk = if threads == 1 { 3 << 20 } else { MAX_CHUNK };
@@ -133,6 +133,9 @@ pub(super) fn config_for_threads(payload_len: usize, threads: usize) -> Config {
     // que ahorran cabeceras y entregas en flujos muy comprimidos.
     let max_output = if payload_len > 208 << 20 {
         (MEMORY_BUDGET / threads.max(1).saturating_mul(30).max(1))
+            .clamp(MIN_CHUNK_OUTPUT_CAP, MAX_CHUNK_OUTPUT_CAP)
+    } else if payload_len > 8 << 20 {
+        (MEMORY_BUDGET / threads.max(1).saturating_mul(100).max(1))
             .clamp(MIN_CHUNK_OUTPUT_CAP, MAX_CHUNK_OUTPUT_CAP)
     } else {
         default_max_output(threads)

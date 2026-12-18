@@ -1,7 +1,9 @@
 //! Intérprete de operadores de contenido PDF a operaciones de `Scene`.
 
 use crate::content::builder::{Builder, PatternInfo};
-use crate::content::lexer::{Lexer, StringKind, TokenKind, decode_name, decode_string};
+use crate::content::lexer::{
+    FastToken, Lexer, StringKind, TokenKind, decode_name, decode_string, fast_token,
+};
 use crate::content::operands::{ArrayItem, Operand, OperandStack, parse_array, skip_dict};
 use crate::content::resources::{ExtGStateDef, PaintType, ResourceScopeId};
 use crate::content::state::{
@@ -506,6 +508,13 @@ impl<'d> Builder<'d> {
             }
         };
         loop {
+            if let Some((data, mut pos)) = lex.fast_cursor() {
+                let outcome = self.fast_run::<SPEC>(&mut exec, data, &mut pos)?;
+                lex.set_fast_pos(pos);
+                if outcome {
+                    break;
+                }
+            }
             let tok = match lex.next() {
                 Ok(Some(tok)) => tok,
                 Ok(None) => break,
@@ -570,6 +579,45 @@ impl<'d> Builder<'d> {
         }
         let boundary_bad = lex.boundary_bad();
         Ok(finish(exec, boundary_bad))
+    }
+
+    /// Intérprete especializado para tramos de números con operadores de
+    /// trazado, color y texto. Devuelve `true` si el trozo especulativo
+    /// renuncia; lo que no es un número corto, nombre, cadena o uno de estos
+    /// operadores queda para el intérprete general en la misma posición.
+    fn fast_run<'a, const SPEC: bool>(
+        &mut self,
+        exec: &mut Exec<'a>,
+        data: &'a [u8],
+        pos: &mut usize,
+    ) -> Result<bool, Error> {
+        let mut cursor = *pos;
+        while let Some((end, token)) = fast_token(data, cursor) {
+            match token {
+                FastToken::Number(value) => {
+                    exec.operands.push(Operand::Number(value));
+                }
+                FastToken::Name(name) => exec.operands.push(Operand::Name(name)),
+                FastToken::Literal(text) => {
+                    exec.operands.push(Operand::Str(text, StringKind::Literal))
+                }
+                FastToken::Keyword(word) => {
+                    if !fast_operator(word) {
+                        break;
+                    }
+                    self.handle_operator::<SPEC>(exec, word, 0)?;
+                    exec.operands.reset();
+                    exec.arena.clear();
+                    if SPEC && exec.spec.as_ref().is_some_and(|s| s.renounced) {
+                        *pos = end;
+                        return Ok(true);
+                    }
+                }
+            }
+            cursor = end;
+        }
+        *pos = cursor;
+        Ok(false)
     }
 
     #[inline]
@@ -2319,6 +2367,60 @@ impl<'d> Builder<'d> {
         exec.path.builder = builder;
         Ok(())
     }
+}
+
+/// Operadores que atiende el intérprete especializado.
+fn fast_operator(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"m" | b"l"
+            | b"c"
+            | b"v"
+            | b"y"
+            | b"h"
+            | b"re"
+            | b"f"
+            | b"f*"
+            | b"S"
+            | b"s"
+            | b"n"
+            | b"B"
+            | b"b"
+            | b"rg"
+            | b"RG"
+            | b"g"
+            | b"G"
+            | b"cs"
+            | b"CS"
+            | b"sc"
+            | b"SC"
+            | b"scn"
+            | b"SCN"
+            | b"w"
+            | b"J"
+            | b"j"
+            | b"M"
+            | b"d"
+            | b"q"
+            | b"Q"
+            | b"BT"
+            | b"ET"
+            | b"Tf"
+            | b"Td"
+            | b"TD"
+            | b"Tm"
+            | b"T*"
+            | b"Tj"
+            | b"TJ"
+            | b"Tc"
+            | b"Tw"
+            | b"Tz"
+            | b"TL"
+            | b"Tr"
+            | b"Ts"
+            | b"'"
+            | b"\""
+    )
 }
 
 fn word_name(word: &[u8]) -> &'static str {

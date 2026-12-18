@@ -75,7 +75,7 @@ const TARGET_BLOCK: usize = 2 << 20;
 /// Tamaño de bloque del contenido ya inflado en paralelo.
 const SLICE_BLOCK: usize = 1 << 20;
 /// Tope de bytes de bloques esperando intérprete.
-const MAX_QUEUE_BYTES: usize = 8 << 20;
+const MAX_QUEUE_BYTES: usize = 4 << 20;
 /// Máximo de bloques por delante del que consume resultados.
 const MAX_AHEAD: usize = 12;
 /// Tope duro de un bloque si no aparece un corte seguro.
@@ -87,7 +87,7 @@ const INFLATED_PARALLEL_LIMIT: usize = 16 << 20;
 /// Tope de bytes inflados esperando recomposición en orden. El trozo que la
 /// recomposición necesita ahora siempre puede entrar, así que la espera no
 /// puede bloquearse.
-const MAX_PENDING_BYTES: usize = 8 << 20;
+const MAX_PENDING_BYTES: usize = 4 << 20;
 
 #[derive(Default)]
 struct QueueState {
@@ -104,6 +104,7 @@ struct QueueState {
 struct Pipeline {
     state: Mutex<QueueState>,
     cond: Condvar,
+    buffers: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Pipeline {
@@ -111,6 +112,29 @@ impl Pipeline {
         Self {
             state: Mutex::new(QueueState::default()),
             cond: Condvar::new(),
+            buffers: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Reutiliza búferes de bloque para no dejar basura en el asignador.
+    fn take_buffer(&self, min_capacity: usize) -> Vec<u8> {
+        let mut pool = self.buffers.lock().unwrap();
+        if let Some(index) = pool.iter().position(|b| b.capacity() >= min_capacity) {
+            let mut buf = pool.swap_remove(index);
+            buf.clear();
+            return buf;
+        }
+        Vec::with_capacity(min_capacity)
+    }
+
+    fn recycle_buffer(&self, mut buf: Vec<u8>) {
+        if buf.capacity() > 4 << 20 || buf.capacity() < TARGET_BLOCK {
+            return;
+        }
+        buf.clear();
+        let mut pool = self.buffers.lock().unwrap();
+        if pool.len() < 6 {
+            pool.push(buf);
         }
     }
 
@@ -307,6 +331,7 @@ struct Reorder {
 #[derive(Default)]
 struct ReorderState {
     pending: BTreeMap<u64, Vec<u8>>,
+    free: Vec<Vec<u8>>,
     next: u64,
     bytes: usize,
     done: bool,
@@ -337,11 +362,26 @@ impl Reorder {
         }
         #[cfg(feature = "bench_phases")]
         let t = Instant::now();
-        st.bytes += bytes.len();
-        st.pending.insert(offset, bytes.to_vec());
+        let mut buffer = st.free.pop().unwrap_or_default();
+        buffer.clear();
+        buffer.extend_from_slice(bytes);
+        st.bytes += buffer.len();
+        st.pending.insert(offset, buffer);
         #[cfg(feature = "bench_phases")]
         C_COPY.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.cond.notify_all();
+    }
+
+    /// Devuelve al montón un búfer ya copiado para no crear basura.
+    fn release(&self, mut buffer: Vec<u8>) {
+        let mut st = self.state.lock().unwrap();
+        if st.free.len() < 64
+            && st.free.iter().map(Vec::capacity).sum::<usize>() + buffer.capacity()
+                <= MAX_PENDING_BYTES
+        {
+            buffer.clear();
+            st.free.push(buffer);
+        }
     }
 
     fn take(&self) -> Option<Vec<u8>> {
@@ -374,8 +414,14 @@ impl Reorder {
         let mut st = self.state.lock().unwrap();
         st.cancelled = true;
         st.pending.clear();
+        st.free.clear();
         self.cond.notify_all();
     }
+}
+
+/// Hilos dedicados al inflado dentro del camino en flujo.
+fn inflate_threads_for(threads: usize) -> usize {
+    (threads / 5).clamp(2, 3)
 }
 
 /// Infla en paralelo y entrega bloques seguros en orden a la tubería.
@@ -388,7 +434,7 @@ fn produce_blocks_parallel(raws: &[&[u8]], pipeline: &Pipeline) -> bool {
         let threads = crate::pool::thread_count().max(1);
         // Deja núcleos para el intérprete; el inflado no debe acumular
         // demasiados bloques por delante.
-        let inflate_threads = (threads * 3).div_ceil(5).max(2);
+        let inflate_threads = inflate_threads_for(threads);
         for raw in raws {
             let start = base;
             #[cfg(feature = "bench_phases")]
@@ -420,15 +466,12 @@ fn produce_blocks_parallel(raws: &[&[u8]], pipeline: &Pipeline) -> bool {
 }
 
 fn assemble_blocks(reorder: &Reorder, pipeline: &Pipeline) -> bool {
-    let mut current: Vec<u8> = Vec::with_capacity(TARGET_BLOCK + (1 << 20));
+    let mut current: Vec<u8> = pipeline.take_buffer(TARGET_BLOCK + (1 << 20));
     #[cfg(feature = "bench_phases")]
     let tcut = Instant::now();
     while let Some(piece) = reorder.take() {
-        if current.is_empty() {
-            current = piece;
-        } else {
-            current.extend_from_slice(&piece);
-        }
+        current.extend_from_slice(&piece);
+        reorder.release(piece);
         loop {
             if current.len() < TARGET_BLOCK {
                 break;
@@ -437,8 +480,10 @@ fn assemble_blocks(reorder: &Reorder, pipeline: &Pipeline) -> bool {
                 && cut > 0
                 && cut <= current.len()
             {
-                let suffix = current.split_off(cut);
-                let block = std::mem::replace(&mut current, suffix);
+                let mut next = pipeline.take_buffer(TARGET_BLOCK + (1 << 20));
+                next.extend_from_slice(&current[cut..]);
+                current.truncate(cut);
+                let block = std::mem::replace(&mut current, next);
                 pipeline.push_block(block);
                 if pipeline.aborted() {
                     reorder.cancel();
@@ -462,6 +507,8 @@ fn assemble_blocks(reorder: &Reorder, pipeline: &Pipeline) -> bool {
     }
     if !current.is_empty() {
         pipeline.push_block(current);
+    } else {
+        pipeline.recycle_buffer(current);
     }
     pipeline.finish();
     true
@@ -600,7 +647,10 @@ pub(crate) fn build_scene_streaming(
                 produce_blocks_parallel(raws, pipeline_ref);
             }
         });
-        for _ in 0..threads.clamp(1, MAX_AHEAD) {
+        let workers = threads
+            .saturating_sub(inflate_threads_for(threads) + 1)
+            .clamp(1, MAX_AHEAD);
+        for _ in 0..workers {
             scope.spawn(|| {
                 while let Some((index, block)) = pipeline.pop_block() {
                     #[cfg(feature = "bench_phases")]
@@ -610,7 +660,8 @@ pub(crate) fn build_scene_streaming(
                     #[cfg(feature = "bench_phases")]
                     C_BYTES.fetch_add(block.len() as u64, Ordering::Relaxed);
                     let scene = recycled.lock().unwrap().pop().unwrap_or_default();
-                    let result = run_stream_block(doc, page, block, &predicted, scene);
+                    let result =
+                        run_stream_block(doc, page, block, &predicted, scene, pipeline_ref);
                     #[cfg(feature = "bench_phases")]
                     C_INTERP.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     pipeline.put_result(index, result);
@@ -652,6 +703,7 @@ fn run_stream_block(
     block: Vec<u8>,
     predicted: &Predicted,
     mut scene: Scene,
+    pipeline: &Pipeline,
 ) -> SpecTry {
     scene.matrices.clear();
     scene.matrices.push(crate::geom::Matrix::identity());
@@ -660,7 +712,10 @@ fn run_stream_block(
     let end = block.len() as u64;
     let chunks = [block];
     let range = super::ExecRange { start: 0, end };
-    super::run_spec_chunk_scene(doc, page, &chunks, &range, predicted, scene, false)
+    let result = super::run_spec_chunk_scene(doc, page, &chunks, &range, predicted, scene, false);
+    let [block] = chunks;
+    pipeline.recycle_buffer(block);
+    result
 }
 
 fn consume_results(

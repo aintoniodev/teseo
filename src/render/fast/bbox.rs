@@ -254,7 +254,6 @@ pub(super) fn compute_simple_boxes_compact(
     scene: &Scene,
     glyph_bbox: &GlyphBBoxes,
     view: &View,
-    run_boxes: Option<&[[u16; 4]]>,
 ) -> Vec<[u16; 4]> {
     let ops = &scene.nodes[scene.root.index()].ops;
     if ops.is_empty() {
@@ -267,12 +266,6 @@ pub(super) fn compute_simple_boxes_compact(
         bounds: None,
     };
     pool::parallel_map(ops.len(), |i| {
-        if let Some(boxes) = run_boxes
-            && let Op::Glyphs { run, .. } = &ops[i]
-            && let Some(region) = boxes.get(run.index())
-        {
-            return *region;
-        }
         pack_region(op_box(
             glyph_bbox,
             scene,
