@@ -987,3 +987,147 @@ fn byte_identical_with_one_thread_and_all() {
     let hatch = recognize(&synthesized, &base_view()).expect("trama");
     assert_eq!(hatch.render(), render_one_thread(&hatch));
 }
+
+fn synchronized_three_family_fixture(
+    width: f64,
+    spacing: f64,
+    dash: &[f64],
+    phase: f64,
+    cap: LineCap,
+) -> Scene {
+    let angles = [
+        0.0f64,
+        -std::f64::consts::FRAC_PI_3,
+        -2.0 * std::f64::consts::FRAC_PI_3,
+    ];
+    let corners = sample_corners(16.0, 16.0);
+    let mut scene = Scene::new();
+    let state = scene.add_state(State::default());
+    let palette = [[0.85, 0.15, 0.2], [0.1, 0.7, 0.25], [0.15, 0.25, 0.85]];
+    for (family, angle) in angles.into_iter().enumerate() {
+        let dir = Point::new(angle.cos(), angle.sin());
+        let normal = Point::new(-dir.y, dir.x);
+        let mut min_n = f64::INFINITY;
+        let mut max_n = f64::NEG_INFINITY;
+        for &corner in &corners {
+            let value = normal.x * corner.x + normal.y * corner.y;
+            min_n = min_n.min(value);
+            max_n = max_n.max(value);
+        }
+        let count = ((max_n - min_n) / spacing).ceil() as usize + 3;
+        let base = min_n - spacing;
+        let paint = scene.add_paint(Paint::Rgb(palette[family]));
+        let mut lines = Vec::with_capacity(count);
+        for index in 0..count {
+            let offset = base + index as f64 * spacing;
+            lines.push(FamilyLine {
+                center: Point::new(normal.x * offset, normal.y * offset),
+                dir,
+                period: dash.iter().sum::<f64>() / (dash.len().max(2) as f64 / 2.0),
+                phase,
+                ink: 0.5,
+            });
+        }
+        for line in &lines {
+            let a = line.center - line.dir * 100.0;
+            let b = line.center + line.dir * 100.0;
+            let mut path = PathBuilder::new();
+            path.move_to(a);
+            path.line_to(b);
+            let path_id = scene.add_path(path.finish());
+            let style = scene.add_stroke(StrokeStyle {
+                width,
+                cap,
+                join: LineJoin::Miter,
+                miter_limit: 10.0,
+                dash: dash.to_vec(),
+                dash_phase: line.phase,
+            });
+            scene.nodes[0].ops.push(Op::Stroke {
+                path: path_id,
+                to_node: MatrixId(0),
+                style,
+                paint,
+                state,
+            });
+        }
+    }
+    scene
+}
+
+#[test]
+fn synchronized_phases_use_coverage_path_and_match_exact() {
+    let view = identity_view(12, 12);
+    let scene = synchronized_three_family_fixture(2.5, 2.5, &[0.0006, 0.0004], 0.37, LineCap::Butt);
+    let hatch = recognize(&scene, &view).expect("trama");
+    assert!(hatch.fast);
+    assert!(fast::phases_synchronized(&hatch));
+    let image = hatch.render();
+    assert_eq!(image, render_one_thread(&hatch));
+    let exact = crate::render::render(
+        &scene,
+        &view,
+        &Options {
+            mode: Mode::Exact {
+                samples: 16_384,
+                seed: 23,
+            },
+        },
+    )
+    .unwrap();
+    let (mean, p99, max) = metrics(&image, &exact);
+    assert!(
+        mean <= 1.0 && p99 <= 8,
+        "sincronizada: mean={mean} p99={p99} max={max}"
+    );
+}
+
+#[test]
+fn dash_period_just_below_and_above_threshold() {
+    let view = identity_view(12, 12);
+    let mut rng = Random(0x5EED_0005);
+    for (factor, recognized) in [(0.98, true), (1.02, false)] {
+        let period = MAX_PERIOD_PX * factor;
+        let dash = [0.7 * period, 0.3 * period];
+        let scene = three_family_fixture(&mut rng, 2.5, 2.5, &dash, 0.13, LineCap::Butt);
+        let hatch = recognize(&scene, &view);
+        assert_eq!(
+            hatch.is_some(),
+            recognized,
+            "periodo {period} px: se esperaba recognized={recognized}"
+        );
+        if let Some(hatch) = hatch {
+            let image = hatch.render();
+            assert_eq!(image.rgb.len(), 12 * 12 * 3);
+        } else {
+            let general = crate::render::render(&scene, &view, &Options::default()).unwrap();
+            assert_eq!(general.rgb.len(), 12 * 12 * 3);
+        }
+    }
+}
+
+fn dummy_family(g: Point) -> Family {
+    Family {
+        normal: Point::new(0.0, 1.0),
+        inv_nx: 0.0,
+        g: Some(g),
+        strips: Vec::new(),
+        bounds: Vec::new(),
+        fast_ink: Vec::new(),
+        fast_shift: Vec::new(),
+    }
+}
+
+#[test]
+fn two_families_with_related_phases_fall_back_to_general_path() {
+    let related = vec![
+        dummy_family(Point::new(1000.0, 0.0)),
+        dummy_family(Point::new(-999.99, 5.0)),
+    ];
+    assert!(detect_relation(&related).is_err());
+    let independent = vec![
+        dummy_family(Point::new(1000.0, 0.0)),
+        dummy_family(Point::new(-300.0, 800.0)),
+    ];
+    assert!(detect_relation(&independent).is_ok());
+}
