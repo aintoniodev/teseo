@@ -1,6 +1,7 @@
 //! Funciones de cálculo del PDF, tipos 2 y 4.
 //!
-//! El tipo 4 se compila a un vector plano de instrucciones con saltos. La pila es fija
+//! El tipo 4 se compila a instrucciones con saltos, por segmentos de primer nivel
+//! que comparten código cuando son iguales (ver `program`). La pila es fija
 //! (256 valores) y se reutiliza por hilo, así que evaluar no reserva memoria.
 //!
 //! Decisiones de error: la división por cero, los tipos incorrectos, la pila corta o
@@ -9,6 +10,7 @@
 //! `Program::analyze`. `atan` de `0 0` devuelve 0.
 
 pub mod batch;
+mod program;
 
 pub use batch::BatchFunction;
 
@@ -82,10 +84,14 @@ pub(crate) enum Instr {
     JumpIfFalse(usize),
 }
 
-/// Programa PostScript ya compilado.
+/// Programa PostScript ya compilado, por segmentos de primer nivel (ver
+/// `program`).
 #[derive(Debug, Clone)]
 pub(crate) struct Program {
-    pub(crate) code: Vec<Instr>,
+    /// Código de cada forma distinta, con saltos relativos a su inicio.
+    forms: Vec<Vec<Instr>>,
+    /// Forma de cada segmento, en orden.
+    segments: Vec<u32>,
 }
 
 /// Representación interna de una función ya analizada.
@@ -478,41 +484,8 @@ fn eval_type4(
             }
             push(stack, &mut sp, Value::Real(v))?;
         }
-        let code = &program.code;
-        let mut pc = 0usize;
-        while pc < code.len() {
-            match code[pc] {
-                Instr::Push(v) => {
-                    push(stack, &mut sp, v)?;
-                    pc += 1;
-                }
-                Instr::Op(op) => {
-                    exec_op(op, stack, &mut sp)?;
-                    pc += 1;
-                }
-                Instr::Jump(target) => {
-                    if target > code.len() {
-                        return Err(Error::Invalid("salto fuera del programa".into()));
-                    }
-                    pc = target;
-                }
-                Instr::JumpIfFalse(target) => {
-                    if target > code.len() {
-                        return Err(Error::Invalid("salto fuera del programa".into()));
-                    }
-                    let v = pop(stack, &mut sp)?;
-                    match v {
-                        Value::Bool(b) => {
-                            if b {
-                                pc += 1;
-                            } else {
-                                pc = target;
-                            }
-                        }
-                        _ => return Err(Error::Invalid("se esperaba booleano".into())),
-                    }
-                }
-            }
+        for index in 0..program.segment_count() {
+            run_code(program.segment(index), stack, &mut sp)?;
         }
         if sp < outputs {
             return Err(Error::Invalid("faltan salidas en la pila".into()));
@@ -539,6 +512,40 @@ fn eval_type4(
         }
         Ok(())
     })
+}
+
+/// Ejecuta el código de un segmento; sus saltos son relativos a su inicio.
+fn run_code(code: &[Instr], stack: &mut [Value; STACK_CAP], sp: &mut usize) -> Result<(), Error> {
+    let mut pc = 0usize;
+    while pc < code.len() {
+        match code[pc] {
+            Instr::Push(v) => {
+                push(stack, sp, v)?;
+                pc += 1;
+            }
+            Instr::Op(op) => {
+                exec_op(op, stack, sp)?;
+                pc += 1;
+            }
+            Instr::Jump(target) => {
+                if target > code.len() {
+                    return Err(Error::Invalid("salto fuera del programa".into()));
+                }
+                pc = target;
+            }
+            Instr::JumpIfFalse(target) => {
+                if target > code.len() {
+                    return Err(Error::Invalid("salto fuera del programa".into()));
+                }
+                match pop(stack, sp)? {
+                    Value::Bool(true) => pc += 1,
+                    Value::Bool(false) => pc = target,
+                    _ => return Err(Error::Invalid("se esperaba booleano".into())),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn push(stack: &mut [Value; STACK_CAP], sp: &mut usize, v: Value) -> Result<(), Error> {
@@ -1149,197 +1156,41 @@ fn patch_jump(code: &mut [Instr], idx: usize, target: usize) -> Result<(), Error
 }
 
 impl Program {
-    /// Lee el código PostScript y lo compila a instrucciones planas.
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        let mut lex = Lexer::new(bytes);
-        let mut code: Vec<Instr> = Vec::with_capacity(bytes.len() / 3);
-        let mut frames: Vec<Frame> = Vec::new();
-        let mut pending: Option<Pending> = None;
-        let mut outer_seen = false;
-        let mut outer_closed = false;
-        let mut started = false;
-        loop {
-            let tok = lex.next()?;
-            if outer_closed && !matches!(tok, Tok::Eof) {
-                return Err(Error::Invalid("contenido tras el programa".into()));
-            }
-            match tok {
-                Tok::Eof => {
-                    if pending.is_some() {
-                        return Err(Error::Invalid("falta if o ifelse".into()));
-                    }
-                    if !frames.is_empty() {
-                        return Err(Error::Invalid("falta cerrar llave".into()));
-                    }
-                    break;
-                }
-                Tok::LBrace => match pending.take() {
-                    Some(Pending::First { jf }) => {
-                        let je = code.len();
-                        code.push(Instr::Jump(usize::MAX));
-                        let else_start = code.len();
-                        patch_jump(&mut code, jf, else_start)?;
-                        frames.push(Frame::SecondBlock { je });
-                    }
-                    Some(Pending::Second { .. }) => {
-                        return Err(Error::Invalid("se esperaba ifelse".into()));
-                    }
-                    None => {
-                        if !started && !outer_seen && frames.is_empty() {
-                            started = true;
-                            outer_seen = true;
-                            frames.push(Frame::Outer);
-                        } else {
-                            started = true;
-                            let jf = code.len();
-                            code.push(Instr::JumpIfFalse(usize::MAX));
-                            frames.push(Frame::Block { jf });
-                        }
-                    }
-                },
-                Tok::RBrace => {
-                    if pending.is_some() {
-                        return Err(Error::Invalid("se esperaba if o ifelse".into()));
-                    }
-                    let frame = frames
-                        .pop()
-                        .ok_or_else(|| Error::Invalid("llave de cierre sin apertura".into()))?;
-                    match frame {
-                        Frame::Outer => outer_closed = true,
-                        Frame::Block { jf } => pending = Some(Pending::First { jf }),
-                        Frame::SecondBlock { je } => pending = Some(Pending::Second { je }),
-                    }
-                }
-                Tok::Value(v) => {
-                    if pending.is_some() {
-                        return Err(Error::Invalid("se esperaba if o ifelse".into()));
-                    }
-                    started = true;
-                    code.push(Instr::Push(v));
-                }
-                Tok::Word(w) => {
-                    if let Some(p) = pending.take() {
-                        match (p, w) {
-                            (Pending::First { jf }, b"if") => {
-                                let target = code.len();
-                                patch_jump(&mut code, jf, target)?;
-                            }
-                            (Pending::Second { je }, b"ifelse") => {
-                                let target = code.len();
-                                patch_jump(&mut code, je, target)?;
-                            }
-                            _ => return Err(Error::Invalid("se esperaba if o ifelse".into())),
-                        }
-                        continue;
-                    }
-                    if w == b"if" || w == b"ifelse" {
-                        return Err(Error::Invalid("falta bloque antes de if/ifelse".into()));
-                    }
-                    started = true;
-                    match w {
-                        b"true" => code.push(Instr::Push(Value::Bool(true))),
-                        b"false" => code.push(Instr::Push(Value::Bool(false))),
-                        other => match lookup_op(other) {
-                            Some(op) => code.push(Instr::Op(op)),
-                            None => {
-                                return Err(Error::Unsupported(format!(
-                                    "operador PostScript {}",
-                                    String::from_utf8_lossy(other)
-                                )));
-                            }
-                        },
-                    }
-                }
-            }
-        }
-        for instr in &code {
-            if let Instr::Jump(t) | Instr::JumpIfFalse(t) = instr
-                && *t == usize::MAX
-            {
-                return Err(Error::Invalid("salto sin parchear".into()));
-            }
-        }
-        Ok(Program { code })
-    }
-
     /// Comprueba tipos y profundidad de pila que se conocen al compilar.
+    ///
+    /// Analiza segmento a segmento. El resultado de un segmento solo depende
+    /// de su código y del estado abstracto con que empieza, así que se
+    /// reutiliza para los segmentos de la misma forma que empiezan igual.
     pub(crate) fn analyze(&self, inputs: usize, outputs: usize) -> Result<usize, Error> {
         if inputs == 0 || inputs > STACK_CAP {
             return Err(Error::Invalid("número de entradas no válido".into()));
         }
-        let initial = AbsState::Known(vec![Abs::Real; inputs]);
-        let mut current = Some(initial);
-        let mut pending: Vec<(usize, AbsState)> = Vec::new();
+        let mut current = Some(AbsState::Known(vec![Abs::Real; inputs]));
         let mut max_depth = inputs;
-        let n = self.code.len();
-        let mut pc = 0usize;
-        while pc < n {
-            if !pending.is_empty()
-                && let Some(pos) = pending.iter().position(|(target, _)| *target == pc)
-            {
-                let (_, st) = pending.remove(pos);
-                current = Some(match current.take() {
-                    Some(cur) => merge_states(cur, st),
-                    None => st,
-                });
-            }
+        let mut cache: Vec<Vec<SegmentSummary>> = vec![Vec::new(); self.forms.len()];
+        for index in 0..self.segment_count() {
             let Some(state) = current.take() else {
-                pc += 1;
-                continue;
+                break;
             };
-            let depth_max = state.max_depth();
-            if depth_max > STACK_CAP {
-                return Err(Error::Invalid("pila demasiado profunda".into()));
-            }
-            max_depth = max_depth.max(depth_max);
-            let instr = self.code[pc];
-            match instr {
-                Instr::Jump(target) => {
-                    if target <= pc || target > n {
-                        return Err(Error::Invalid("salto fuera del programa".into()));
+            let seen = &mut cache[self.segment_form(index) as usize];
+            let (out, depth) = match seen.iter().find(|entry| entry.input == state) {
+                // En un bucle desenrollado el estado suele volver igual: no se copia.
+                Some(entry) if entry.output.as_ref() == Some(&state) => (Some(state), entry.depth),
+                Some(entry) => (entry.output.clone(), entry.depth),
+                None => {
+                    let (out, depth) = analyze_code(self.segment(index), state.clone())?;
+                    if seen.len() < SUMMARIES_PER_FORM {
+                        seen.push(SegmentSummary {
+                            input: state,
+                            output: out.clone(),
+                            depth,
+                        });
                     }
-                    store_pending(&mut pending, target, state)?;
+                    (out, depth)
                 }
-                Instr::JumpIfFalse(target) => {
-                    if target <= pc || target > n {
-                        return Err(Error::Invalid("salto fuera del programa".into()));
-                    }
-                    let state = step_jump_if_false(state)?;
-                    let d = state.max_depth();
-                    if d > STACK_CAP {
-                        return Err(Error::Invalid("pila demasiado profunda".into()));
-                    }
-                    max_depth = max_depth.max(d);
-                    store_pending(&mut pending, target, state.clone())?;
-                    current = Some(state);
-                }
-                Instr::Push(v) => {
-                    let state = step_push(state, v)?;
-                    let d = state.max_depth();
-                    if d > STACK_CAP {
-                        return Err(Error::Invalid("pila demasiado profunda".into()));
-                    }
-                    max_depth = max_depth.max(d);
-                    current = Some(state);
-                }
-                Instr::Op(op) => {
-                    let state = step_op(state, op)?;
-                    let d = state.max_depth();
-                    if d > STACK_CAP {
-                        return Err(Error::Invalid("pila demasiado profunda".into()));
-                    }
-                    max_depth = max_depth.max(d);
-                    current = Some(state);
-                }
-            }
-            pc += 1;
-        }
-        if let Some(pos) = pending.iter().position(|(target, _)| *target == n) {
-            let (_, st) = pending.remove(pos);
-            current = Some(match current.take() {
-                Some(cur) => merge_states(cur, st),
-                None => st,
-            });
+            };
+            max_depth = max_depth.max(depth);
+            current = out;
         }
         let final_state =
             current.ok_or_else(|| Error::Invalid("el programa no llega al final".into()))?;
@@ -1355,6 +1206,81 @@ impl Program {
         }
         Ok(max_depth)
     }
+}
+
+/// Estados de entrada distintos que se recuerdan por forma de segmento.
+const SUMMARIES_PER_FORM: usize = 4;
+
+/// Resultado del análisis de un segmento para un estado de entrada.
+#[derive(Clone)]
+struct SegmentSummary {
+    input: AbsState,
+    output: Option<AbsState>,
+    depth: usize,
+}
+
+fn checked_depth(state: &AbsState, max_depth: &mut usize) -> Result<(), Error> {
+    let d = state.max_depth();
+    if d > STACK_CAP {
+        return Err(Error::Invalid("pila demasiado profunda".into()));
+    }
+    *max_depth = (*max_depth).max(d);
+    Ok(())
+}
+
+/// Analiza el código de un segmento desde `initial`. Devuelve el estado al
+/// final (`None` si el final no se alcanza) y la profundidad máxima.
+fn analyze_code(code: &[Instr], initial: AbsState) -> Result<(Option<AbsState>, usize), Error> {
+    let mut current = Some(initial);
+    let mut pending: Vec<(usize, AbsState)> = Vec::new();
+    let mut max_depth = 0usize;
+    let n = code.len();
+    for (pc, &instr) in code.iter().enumerate() {
+        if !pending.is_empty()
+            && let Some(pos) = pending.iter().position(|(target, _)| *target == pc)
+        {
+            let (_, st) = pending.remove(pos);
+            current = Some(match current.take() {
+                Some(cur) => merge_states(cur, st),
+                None => st,
+            });
+        }
+        let Some(state) = current.take() else {
+            continue;
+        };
+        checked_depth(&state, &mut max_depth)?;
+        current = Some(match instr {
+            Instr::Jump(target) => {
+                if target <= pc || target > n {
+                    return Err(Error::Invalid("salto fuera del programa".into()));
+                }
+                store_pending(&mut pending, target, state)?;
+                continue;
+            }
+            Instr::JumpIfFalse(target) => {
+                if target <= pc || target > n {
+                    return Err(Error::Invalid("salto fuera del programa".into()));
+                }
+                let state = step_jump_if_false(state)?;
+                checked_depth(&state, &mut max_depth)?;
+                store_pending(&mut pending, target, state.clone())?;
+                state
+            }
+            Instr::Push(v) => step_push(state, v)?,
+            Instr::Op(op) => step_op(state, op)?,
+        });
+        if let Some(state) = &current {
+            checked_depth(state, &mut max_depth)?;
+        }
+    }
+    if let Some(pos) = pending.iter().position(|(target, _)| *target == n) {
+        let (_, st) = pending.remove(pos);
+        current = Some(match current.take() {
+            Some(cur) => merge_states(cur, st),
+            None => st,
+        });
+    }
+    Ok((current, max_depth))
 }
 
 // ---------------------------------------------------------------------------
@@ -1378,7 +1304,7 @@ enum AbsNum {
     Any,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum AbsState {
     Known(Vec<Abs>),
     Range { min: usize, max: usize },
