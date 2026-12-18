@@ -240,6 +240,42 @@ impl<T: Copy> ScatterVec<T> {
         }
     }
 
+    /// Escribe `values` en `start..start + values.len()` reclamando todos los
+    /// índices de una vez. Entra en pánico si alguno ya estaba escrito.
+    pub fn write_run(&self, start: usize, values: &[T]) {
+        let end = start
+            .checked_add(values.len())
+            .expect("rango fuera de la reserva");
+        assert!(end <= self.cap, "rango fuera de la reserva");
+        if values.is_empty() {
+            return;
+        }
+        let first = start / 64;
+        let last = (end - 1) / 64;
+        for (word, slot) in self.claimed.iter().enumerate().take(last + 1).skip(first) {
+            let lo = (word * 64).max(start);
+            let hi = ((word + 1) * 64).min(end);
+            let w = hi - lo;
+            let mask = if w == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << w) - 1) << (lo - word * 64)
+            };
+            let prev = slot.fetch_or(mask, std::sync::atomic::Ordering::Relaxed);
+            assert!(prev & mask == 0, "índice escrito dos veces");
+        }
+        // SAFETY: todos los índices del rango están dentro de la reserva viva,
+        // alineados para `T`, y este hilo acaba de reclamarlos: nadie más los
+        // escribe ni crea referencias a ellos.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                values.as_ptr(),
+                self.ptr.as_ptr().add(start),
+                values.len(),
+            );
+        }
+    }
+
     /// Fija la longitud y devuelve el vector. Entra en pánico si algún índice
     /// de `[0, len)` no se escribió.
     pub fn finish(self, len: usize) -> Vec<T> {
@@ -370,39 +406,31 @@ pub fn edge_hits16(
         unsafe {
             let zero = vdupq_n_f32(0.0);
             let keyv = vdupq_n_u32(key);
+            let empty_v = vdupq_n_u32(0);
+            let c0 = vdupq_n_f32(c[0]);
+            let c1 = vdupq_n_f32(c[1]);
+            let c2 = vdupq_n_f32(c[2]);
+            let c3 = vdupq_n_f32(c[3]);
+            let c4 = vdupq_n_f32(c[4]);
+            let c5 = vdupq_n_f32(c[5]);
+            let c6 = vdupq_n_f32(c[6]);
+            let c7 = vdupq_n_f32(c[7]);
+            let c8 = vdupq_n_f32(c[8]);
             let mut hits = 0u32;
             for group in 0..4 {
                 let base = group * 4;
                 let x = vld1q_f32(sample_x.as_ptr().add(base));
                 let y = vld1q_f32(sample_y.as_ptr().add(base));
-                let n0 = vaddq_f32(
-                    vaddq_f32(
-                        vmulq_f32(vdupq_n_f32(c[0]), x),
-                        vmulq_f32(vdupq_n_f32(c[1]), y),
-                    ),
-                    vdupq_n_f32(c[2]),
-                );
-                let n1 = vaddq_f32(
-                    vaddq_f32(
-                        vmulq_f32(vdupq_n_f32(c[3]), x),
-                        vmulq_f32(vdupq_n_f32(c[4]), y),
-                    ),
-                    vdupq_n_f32(c[5]),
-                );
-                let n2 = vaddq_f32(
-                    vaddq_f32(
-                        vmulq_f32(vdupq_n_f32(c[6]), x),
-                        vmulq_f32(vdupq_n_f32(c[7]), y),
-                    ),
-                    vdupq_n_f32(c[8]),
-                );
+                let n0 = vaddq_f32(vaddq_f32(vmulq_f32(c0, x), vmulq_f32(c1, y)), c2);
+                let n1 = vaddq_f32(vaddq_f32(vmulq_f32(c3, x), vmulq_f32(c4, y)), c5);
+                let n2 = vaddq_f32(vaddq_f32(vmulq_f32(c6, x), vmulq_f32(c7, y)), c8);
                 let inside = vandq_u32(
                     vandq_u32(vcgeq_f32(n0, zero), vcgeq_f32(n1, zero)),
                     vcgeq_f32(n2, zero),
                 );
                 let vptr = vis.as_mut_ptr().add(base);
                 let old = vld1q_u32(vptr);
-                let empty = vceqq_u32(old, vdupq_n_u32(0));
+                let empty = vceqq_u32(old, empty_v);
                 let hit = vandq_u32(inside, empty);
                 let new = vbslq_u32(hit, keyv, old);
                 vst1q_u32(vptr, new);

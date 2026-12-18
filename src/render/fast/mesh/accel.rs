@@ -453,8 +453,10 @@ impl MeshAccel {
             prepared: &prepared,
         };
         let t = std::time::Instant::now();
+        let simple = super::program::simple_flat(&self.program);
         let mut rgb = compose_base(
             &self.program,
+            simple,
             &base_vis,
             &source,
             width,
@@ -467,7 +469,7 @@ impl MeshAccel {
         let t0 = std::time::Instant::now();
         let refined_samples = frame.build_refined(&flags);
         times.refined_pixels = refined_samples.pixels.len();
-        let offsets = refine_offsets(scene, &self.geoms, refined_samples.pixels.len());
+        let offsets = refine_offsets(&self.geoms, &prepared, refined_samples.pixels.len());
         drop(flags);
         times.refine += t0.elapsed().as_secs_f64();
         drop(base_vis);
@@ -478,6 +480,7 @@ impl MeshAccel {
             let locked = Mutex::new(&mut rgb[..]);
             compose_refined(
                 &self.program,
+                simple,
                 &refined_vis,
                 &source,
                 &refined_samples,
@@ -582,36 +585,20 @@ struct RefinedSamples {
 
 /// Muestras por píxel según cuántas celdas de la malla más fina caben en un
 /// píxel: con píxeles que cubren mucha rejilla, la integral pide más muestras.
-fn refine_sample_count(scene: &Scene, geoms: &[GeomSpec]) -> usize {
+/// La caja de la raíz de la jerarquía ya está en dispositivo, así que no hace
+/// falta volver a recorrer los vértices.
+fn refine_sample_count(geoms: &[GeomSpec], prepared: &[PreparedGeom]) -> usize {
     let mut worst = 0.0f64;
-    for spec in geoms {
-        let Some(shade) = scene.shadings.get(spec.shading.index()) else {
-            continue;
-        };
-        let ShadingKind::LatticeMesh { vertices, .. } = &shade.kind else {
-            continue;
-        };
-        let Some(first) = vertices.first() else {
-            continue;
-        };
-        let mut min_x = f64::from(first.x);
-        let mut max_x = min_x;
-        let mut min_y = f64::from(first.y);
-        let mut max_y = min_y;
-        for vertex in vertices.iter().skip(1) {
-            min_x = min_x.min(f64::from(vertex.x));
-            max_x = max_x.max(f64::from(vertex.x));
-            min_y = min_y.min(f64::from(vertex.y));
-            max_y = max_y.max(f64::from(vertex.y));
-        }
+    for (spec, geom) in geoms.iter().zip(prepared.iter()) {
         let cells = (spec.cols as f64 - 1.0) * (spec.rows as f64 - 1.0);
         if cells <= 0.0 {
             continue;
         }
-        let area = (max_x - min_x).max(0.0) * (max_y - min_y).max(0.0);
-        let cell_side = (area / cells).sqrt();
-        let det = spec.device.determinant().abs();
-        let projected = cell_side * det.sqrt();
+        let Some((width, height)) = geom.hierarchy.root_extent() else {
+            continue;
+        };
+        let area = width * height;
+        let projected = (area / cells).sqrt();
         if projected > 1e-12 && projected.is_finite() {
             worst = worst.max(1.0 / projected);
         }
@@ -624,8 +611,12 @@ fn refine_sample_count(scene: &Scene, geoms: &[GeomSpec]) -> usize {
 }
 
 /// Patrón de muestras en el cuadrado unidad, secuencia R2 (no alineado).
-fn refine_offsets(scene: &Scene, geoms: &[GeomSpec], refined_pixels: usize) -> Vec<[f32; 2]> {
-    let mut count = refine_sample_count(scene, geoms);
+fn refine_offsets(
+    geoms: &[GeomSpec],
+    prepared: &[PreparedGeom],
+    refined_pixels: usize,
+) -> Vec<[f32; 2]> {
+    let mut count = refine_sample_count(geoms, prepared);
     if refined_pixels > 0 && refined_pixels < 8192 {
         count = count.max(64);
     }
@@ -876,79 +867,62 @@ impl GeometrySource for SceneGeoms<'_> {
         geom: usize,
         tri_key: u32,
         p_dev: Point,
-        scratch: &mut SampleScratch,
+        _scratch: &mut SampleScratch,
     ) -> Option<[f32; 3]> {
-        let cache = &mut scratch.tri_cache[geom];
-        if cache.key != tri_key {
-            let spec = &self.geoms[geom];
-            let shade = &self.scene.shadings[spec.shading.index()];
-            let ShadingKind::LatticeMesh {
-                columns, vertices, ..
-            } = &shade.kind
-            else {
-                return None;
-            };
-            let cols = *columns as usize;
-            let cells_x = cols - 1;
-            let tri = (tri_key - 1) as usize;
-            let cell = tri / 2;
-            let second = tri & 1 != 0;
-            let cy = cell / cells_x;
-            let cx = cell % cells_x;
-            let row0 = cy * cols;
-            let row1 = row0 + cols;
-            let i00 = row0 + cx;
-            let i10 = i00 + 1;
-            let i01 = row1 + cx;
-            let i11 = i01 + 1;
-            let (a, b, c) = if second {
-                (vertices[i01], vertices[i10], vertices[i11])
-            } else {
-                (vertices[i00], vertices[i01], vertices[i10])
-            };
-            let (ax, ay) = (f64::from(a.x), f64::from(a.y));
-            let (bx, by) = (f64::from(b.x), f64::from(b.y));
-            let (cx_, cy_) = (f64::from(c.x), f64::from(c.y));
-            let d = (bx - ax) * (cy_ - ay) - (by - ay) * (cx_ - ax);
-            cache.key = tri_key;
-            if d == 0.0 {
-                return None;
-            }
-            let inv = &spec.inv_device;
-            let kx = [by - cy_, cy_ - ay, ay - by];
-            let ky = [cx_ - bx, ax - cx_, bx - ax];
-            let k0 = [bx * cy_ - by * cx_, cx_ * ay - cy_ * ax, ax * by - ay * bx];
-            for ch in 0..3 {
-                let ca = f32::from(a.color[ch]) / 255.0;
-                let cb = f32::from(b.color[ch]) / 255.0;
-                let cc = f32::from(c.color[ch]) / 255.0;
-                let c0 = f64::from(ca);
-                let c1 = f64::from(cb);
-                let c2 = f64::from(cc);
-                let const_u = (k0[0] * c0 + k0[1] * c1 + k0[2] * c2) / d;
-                let px = (kx[0] * c0 + kx[1] * c1 + kx[2] * c2) / d;
-                let py = (ky[0] * c0 + ky[1] * c1 + ky[2] * c2) / d;
-                cache.coef[ch][0] = px * inv.a + py * inv.b;
-                cache.coef[ch][1] = px * inv.c + py * inv.d;
-                cache.coef[ch][2] = const_u + px * inv.e + py * inv.f;
-            }
+        let spec = &self.geoms[geom];
+        let shade = &self.scene.shadings[spec.shading.index()];
+        let ShadingKind::LatticeMesh {
+            columns, vertices, ..
+        } = &shade.kind
+        else {
+            return None;
+        };
+        let cols = *columns as usize;
+        let cells_x = cols - 1;
+        let tri = (tri_key - 1) as usize;
+        let cell = tri / 2;
+        let second = tri & 1 != 0;
+        let cy = cell / cells_x;
+        let cx = cell % cells_x;
+        let row0 = cy * cols;
+        let row1 = row0 + cols;
+        let i00 = row0 + cx;
+        let i10 = i00 + 1;
+        let i01 = row1 + cx;
+        let i11 = i01 + 1;
+        let (a, b, c) = if second {
+            (vertices[i01], vertices[i10], vertices[i11])
+        } else {
+            (vertices[i00], vertices[i01], vertices[i10])
+        };
+        let p = spec.inv_device.apply(p_dev);
+        let (px, py) = (p.x as f32, p.y as f32);
+        let (ax, ay) = (a.x, a.y);
+        let (bx, by) = (b.x, b.y);
+        let (cx_, cy_) = (c.x, c.y);
+        let d = (bx - ax) * (cy_ - ay) - (by - ay) * (cx_ - ax);
+        if d == 0.0 {
+            return None;
         }
-        let c0 = cache.coef[0];
-        let c1 = cache.coef[1];
-        let c2 = cache.coef[2];
-        let v0 = c0[0] * p_dev.x + c0[1] * p_dev.y + c0[2];
-        let v1 = c1[0] * p_dev.x + c1[1] * p_dev.y + c1[2];
-        let v2 = c2[0] * p_dev.x + c2[1] * p_dev.y + c2[2];
-        Some([
-            (v0 as f32).clamp(0.0, 1.0),
-            (v1 as f32).clamp(0.0, 1.0),
-            (v2 as f32).clamp(0.0, 1.0),
-        ])
+        let inv_d = 1.0 / d;
+        let l0 = ((bx - px) * (cy_ - py) - (by - py) * (cx_ - px)) * inv_d;
+        let l1 = ((cx_ - px) * (ay - py) - (cy_ - py) * (ax - px)) * inv_d;
+        let l2 = 1.0 - l0 - l1;
+        let mut out = [0.0f32; 3];
+        for ch in 0..3 {
+            let color = f32::from(a.color[ch]) * l0
+                + f32::from(b.color[ch]) * l1
+                + f32::from(c.color[ch]) * l2;
+            out[ch] = (color * (1.0 / 255.0)).clamp(0.0, 1.0);
+        }
+        Some(out)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_corner_row<G: GeometrySource>(
     program: &CompiledProgram,
+    simple: Option<&[CShade]>,
     vis: &[Vec<u32>],
     source: &G,
     sample_w: usize,
@@ -958,12 +932,21 @@ fn evaluate_corner_row<G: GeometrySource>(
 ) {
     for (col, slot) in out.iter_mut().enumerate().take(sample_w) {
         let p = Point::new(col as f64, row as f64);
-        *slot = super::program::evaluate(program, vis, row * sample_w + col, source, p, scratch);
+        *slot = match simple {
+            Some(flat) => {
+                super::program::evaluate_simple(flat, vis, row * sample_w + col, source, p, scratch)
+            }
+            None => {
+                super::program::evaluate(program, vis, row * sample_w + col, source, p, scratch)
+            }
+        };
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compose_base<G: GeometrySource>(
     program: &CompiledProgram,
+    simple: Option<&[CShade]>,
     vis: &[Vec<u32>],
     source: &G,
     width: usize,
@@ -980,6 +963,7 @@ fn compose_base<G: GeometrySource>(
         let mut lower = vec![[0.0f32; 3]; sample_w];
         evaluate_corner_row(
             program,
+            simple,
             vis,
             source,
             sample_w,
@@ -994,6 +978,7 @@ fn compose_base<G: GeometrySource>(
         for row in rows.clone() {
             evaluate_corner_row(
                 program,
+                simple,
                 vis,
                 source,
                 sample_w,
@@ -1065,6 +1050,7 @@ fn compose_base<G: GeometrySource>(
 
 fn compose_refined<G: GeometrySource>(
     program: &CompiledProgram,
+    simple: Option<&[CShade]>,
     vis: &[Vec<u32>],
     source: &G,
     samples: &RefinedSamples,
@@ -1086,7 +1072,12 @@ fn compose_refined<G: GeometrySource>(
             for (k, offset) in offsets.iter().enumerate() {
                 let idx = first + k;
                 let p = Point::new(col + f64::from(offset[0]), row + f64::from(offset[1]));
-                let color = super::program::evaluate(program, vis, idx, source, p, &mut scratch);
+                let color = match simple {
+                    Some(flat) => {
+                        super::program::evaluate_simple(flat, vis, idx, source, p, &mut scratch)
+                    }
+                    None => super::program::evaluate(program, vis, idx, source, p, &mut scratch),
+                };
                 for ch in 0..3 {
                     sums[ch] += f64::from(color[ch].clamp(0.0, 1.0)) * 255.0;
                 }
