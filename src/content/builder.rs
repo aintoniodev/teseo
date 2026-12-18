@@ -746,7 +746,7 @@ impl<'d> Builder<'d> {
             initial.stroke_color = ColorValue::Rgb(chosen.rgb);
         }
         self.active.push(object);
-        let decoded = self.prefetched_streams.get(&object).cloned();
+        let decoded = self.prefetched_streams.remove(&object);
         let result = (|| -> Result<Vec<Op>, Error> {
             let bytes = match decoded {
                 Some(bytes) => bytes,
@@ -941,6 +941,21 @@ fn decode_pattern_streams(
 ) -> Option<PrefetchedPatterns> {
     if items.len() < PATTERN_PREFETCH_MIN {
         return None;
+    }
+    let bytes_total: usize = items
+        .iter()
+        .map(|(_, stream)| stream.range.end.saturating_sub(stream.range.start) as usize)
+        .sum();
+    if items.len() < 256 && bytes_total < 1 << 20 {
+        let mut streams = HashMap::with_capacity(items.len());
+        let mut headers = HashMap::with_capacity(items.len());
+        for (reference, stream) in items {
+            let data = doc.stream_data_vec(stream).ok()?;
+            let header = parse_tiling_pattern_header(doc, *reference, stream.clone()).ok()?;
+            streams.insert(*reference, data);
+            headers.insert(*reference, header);
+        }
+        return Some((streams, headers));
     }
     let threads = crate::pool::thread_count()
         .min(items.len())
