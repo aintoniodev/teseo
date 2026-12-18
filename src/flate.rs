@@ -201,7 +201,7 @@ pub(crate) struct DecodeTables {
     pub(crate) dist_sub: [u32; DIST_SUB_SIZE],
     pub(crate) combined: [u64; LITLEN_PRIMARY_SIZE],
     /// Si la tabla combinada está construida y conviene usarla en este bloque.
-    use_combined: bool,
+    pub(crate) use_combined: bool,
 }
 
 impl Default for DecodeTables {
