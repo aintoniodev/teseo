@@ -129,7 +129,6 @@ impl Nest {
         };
         let threads = pool::thread_count().min(tiles.max(layout.height.div_ceil(FILL_ROWS)));
         pool::run_workers(threads, &work);
-        drop(bands);
         rgb
     }
 }
