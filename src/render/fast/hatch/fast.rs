@@ -47,6 +47,9 @@ struct Band {
 struct FastData {
     width: usize,
     transitions: Vec<Vec<Transition>>,
+    /// `x_base` de las fronteras de cada familia, contiguas para situarlas por
+    /// columnas.
+    transition_x: Vec<Vec<f64>>,
     geometry: [FamilyGeometry; MAX_FAMILIES],
     horizontal: usize,
     slanted: [usize; 2],
@@ -76,7 +79,21 @@ struct Worker {
     row_r: Vec<f32>,
     row_g: Vec<f32>,
     row_b: Vec<f32>,
+    placed: Placements,
 }
+
+/// Fronteras visibles de una fila ya situadas, por columnas.
+#[derive(Default)]
+struct Placements {
+    idx: Vec<i32>,
+    w0: Vec<f32>,
+    w1: Vec<f32>,
+    /// Píxeles que avanza `pos`, 1 o 2, más `RIGHT_ONLY` si la frontera solo
+    /// toca el píxel siguiente.
+    step: Vec<u8>,
+}
+
+const RIGHT_ONLY: u8 = 4;
 
 /// Filas de cada franja del reparto entre hilos.
 const DYNAMIC_BAND_ROWS: usize = 8;
@@ -260,9 +277,14 @@ fn build_fast_data(hatch: &Hatch) -> FastData {
             phase_sin[x] = theta.sin() as f32;
         }
     }
+    let transition_x = transitions
+        .iter()
+        .map(|family: &Vec<Transition>| family.iter().map(|transition| transition.x_base).collect())
+        .collect();
     FastData {
         width,
         transitions,
+        transition_x,
         geometry,
         horizontal,
         slanted,
@@ -333,16 +355,18 @@ fn strip_ink(family: &super::Family, strip: u32) -> f32 {
 
 impl Worker {
     fn new(width: usize) -> Self {
+        let padded = MARGIN + width + TAIL;
         Self {
-            p_a: vec![0.0; width],
-            p_b: vec![0.0; width],
-            wa_r: vec![0.0; width],
-            wa_i: vec![0.0; width],
-            wb_r: vec![0.0; width],
-            wb_i: vec![0.0; width],
+            p_a: vec![0.0; padded],
+            p_b: vec![0.0; padded],
+            wa_r: vec![0.0; padded],
+            wa_i: vec![0.0; padded],
+            wb_r: vec![0.0; padded],
+            wb_i: vec![0.0; padded],
             row_r: vec![0.0; width],
             row_g: vec![0.0; width],
             row_b: vec![0.0; width],
+            placed: Placements::default(),
         }
     }
 
@@ -381,23 +405,24 @@ impl Worker {
     }
 
     fn fill_band(&mut self, data: &FastData, band: Band) {
-        let width = data.width;
-        let relation = data.has_relation;
-        let first = data.slanted[0];
-        let second = data.slanted[1];
-        let (pl, pr) = (&mut self.p_a[..width], &mut self.p_b[..width]);
-        let (al, ai, bl, bi) = (
-            &mut self.wa_r[..width],
-            &mut self.wa_i[..width],
-            &mut self.wb_r[..width],
-            &mut self.wb_i[..width],
-        );
-        if relation {
-            fill_family::<true>(data, first, band, pl, al, ai);
-            fill_family::<true>(data, second, band, pr, bl, bi);
+        let [first, second] = data.slanted;
+        let placed = &mut self.placed;
+        let mut row_a = FamilyRow {
+            p: &mut self.p_a,
+            wr: &mut self.wa_r,
+            wi: &mut self.wa_i,
+        };
+        let mut row_b = FamilyRow {
+            p: &mut self.p_b,
+            wr: &mut self.wb_r,
+            wi: &mut self.wb_i,
+        };
+        if data.has_relation {
+            fill_family::<true>(data, first, band, &mut row_a, placed);
+            fill_family::<true>(data, second, band, &mut row_b, placed);
         } else {
-            fill_family::<false>(data, first, band, pl, al, ai);
-            fill_family::<false>(data, second, band, pr, bl, bi);
+            fill_family::<false>(data, first, band, &mut row_a, placed);
+            fill_family::<false>(data, second, band, &mut row_b, placed);
         }
     }
 
@@ -472,16 +497,32 @@ fn find_active_strip(strips: &[StripBounds], b: f64) -> Option<u32> {
     }
 }
 
+/// Píxeles de margen a la izquierda de las filas de una familia: una frontera
+/// visible puede caer hasta dos píxeles antes del primero.
+const MARGIN: usize = 2;
+/// Píxeles de relleno a la derecha: el relleno por bloques y la frontera
+/// posterior al último píxel escriben ahí sin comprobar límites.
+const TAIL: usize = FILL_BLOCK + 4;
+/// Valores escritos de una vez al rellenar entre fronteras.
+const FILL_BLOCK: usize = 8;
+
+/// Coberturas de una familia en la fila; `row` empieza `MARGIN` píxeles antes
+/// del primero.
+///
+/// Cada frontera toca uno o dos píxeles. Primero se sitúan todas, sin ramas,
+/// porque la posición de la frontera dentro del píxel es imprevisible; luego
+/// se escriben siempre dos píxeles y el relleno va por bloques fijos. El
+/// resultado es el mismo que escribir solo los píxeles de cada caso: lo que
+/// se escribe de más queda a la derecha de `pos` y una frontera o un relleno
+/// posterior lo sobrescribe.
 fn fill_family<const REL: bool>(
     data: &FastData,
     family: usize,
     band: Band,
-    p: &mut [f32],
-    wr: &mut [f32],
-    wi: &mut [f32],
+    row: &mut FamilyRow<'_>,
+    placed: &mut Placements,
 ) {
-    let width = data.width;
-    let width_i = width as i64;
+    let width = data.width as i64;
     let geometry = data.geometry[family];
     let y_mid = band.y_mid;
     let offset = geometry.offset_slope * y_mid;
@@ -491,109 +532,207 @@ fn fill_family<const REL: bool>(
     let initial = find_active_strip(strips, probe);
     let table = &data.harmonic[family];
     let last = table.len() - 1;
-    let mut current_ink = initial.map_or(0.0, |index| data.fast_ink[family][index as usize]);
-    let mut current_w = if REL {
+    let mut ink = initial.map_or(0.0, |index| data.fast_ink[family][index as usize]);
+    let mut w = if REL {
         initial.map_or([0.0, 0.0], |index| table[(index as usize).min(last)])
     } else {
         [0.0, 0.0]
     };
-    let dx = geometry.ny.abs() * band.h / geometry.u;
-    let inv_dx = if dx > 0.0 { 1.0 / dx } else { 0.0 };
-    let radius = 0.5 * (1.0 + dx);
-    let total = 1.0 + dx;
+    let edge = EdgeShape::new(geometry.ny.abs() * band.h / geometry.u);
     let transitions = &data.transitions[family];
     let start = transitions.partition_point(|transition| transition.x_base + offset <= -1.0);
+    let limit = data.width as f64 + 2.0;
+    let stop = start
+        + transitions[start..].partition_point(|transition| transition.x_base + offset < limit);
+    let visible = &transitions[start..stop];
+    edge.place_all(&data.transition_x[family][start..stop], offset, placed);
+    // Índices desplazados `MARGIN`: el píxel `x` está en `x + MARGIN`.
     let mut pos = 0usize;
-    for transition in &transitions[start..] {
-        let x = transition.x_base + offset;
-        if pos >= width {
+    for (k, transition) in visible.iter().enumerate() {
+        let idx = i64::from(placed.idx[k]);
+        if idx > width {
             break;
         }
-        let idx = (x - 0.5).floor() as i64;
-        let frac = x - (idx as f64 + 0.5);
-        let (raw_lo, raw_hi) = if frac >= radius {
-            (idx + 1, idx + 1)
-        } else if frac <= 1.0 - radius {
-            (idx, idx)
-        } else {
-            (idx, idx + 1)
+        let at = (idx + MARGIN as i64) as usize;
+        row.fill_blocks::<REL>(pos, at, ink, w);
+        let filled = pos <= at;
+        let step = placed.step[k];
+        let edge = PlacedEdge {
+            right_only: step & RIGHT_ONLY != 0,
+            w0: placed.w0[k],
+            w1: placed.w1[k],
         };
-        if raw_hi < 0 {
-            current_ink = transition.ink_right;
-            if REL {
-                current_w = transition.w_right;
-            }
-            continue;
-        }
-        if raw_lo > width_i - 1 {
-            break;
-        }
-        let lo_c = raw_lo.max(0) as usize;
-        let hi_c = raw_hi.min(width_i - 1) as usize;
-        if pos < lo_c {
-            fill_run::<REL>(p, wr, wi, pos..lo_c, current_ink, current_w);
-        }
-        if raw_lo == raw_hi {
-            let delta = if raw_lo == idx { frac } else { frac - 1.0 };
-            let wl = unit_cdf(delta, dx, inv_dx) as f32;
-            blend_edge::<REL>(p, wr, wi, lo_c, wl, transition);
-        } else {
-            let t_low = frac + 0.5 * total - 1.0;
-            let rest = dx - t_low;
-            let w0 = (1.0 - 0.5 * rest * rest * inv_dx) as f32;
-            let w1 = (0.5 * t_low * t_low * inv_dx) as f32;
-            if raw_lo >= 0 {
-                blend_edge::<REL>(p, wr, wi, raw_lo as usize, w0, transition);
-            }
-            if raw_hi < width_i {
-                blend_edge::<REL>(p, wr, wi, raw_hi as usize, w1, transition);
-            }
-        }
-        pos = hi_c + 1;
-        current_ink = transition.ink_right;
+        row.write_edge::<REL>(at, &edge, filled, transition, ink, w);
+        pos = at + usize::from(step & 3);
+        ink = transition.ink_right;
         if REL {
-            current_w = transition.w_right;
+            w = transition.w_right;
         }
     }
-    if pos < width {
-        fill_run::<REL>(p, wr, wi, pos..width, current_ink, current_w);
+    let end = data.width + MARGIN;
+    if pos < end {
+        row.fill::<REL>(pos..end, ink, w);
     }
 }
 
-/// Rellena `range` con la tinta y el armónico vigentes entre dos fronteras.
-#[inline(always)]
-fn fill_run<const REL: bool>(
-    p: &mut [f32],
-    wr: &mut [f32],
-    wi: &mut [f32],
-    range: std::ops::Range<usize>,
-    ink: f32,
-    w: [f32; 2],
-) {
-    p[range.clone()].fill(ink);
-    if REL {
-        wr[range.clone()].fill(w[0]);
-        wi[range].fill(w[1]);
+/// Forma de la huella de un píxel sobre una frontera inclinada: un trapecio
+/// de base `1 + dx`.
+#[derive(Clone, Copy)]
+struct EdgeShape {
+    dx: f64,
+    inv_dx: f64,
+    radius: f64,
+    total: f64,
+}
+
+/// Dónde cae una frontera: pesos del lado izquierdo en el píxel `idx` y en el
+/// siguiente, y cuántos píxeles avanza `pos`.
+#[derive(Clone, Copy)]
+struct PlacedEdge {
+    /// La frontera solo toca `idx + 1`: `idx` queda con el valor vigente si el
+    /// relleno lo cubrió, o con el que ya tenía.
+    right_only: bool,
+    w0: f32,
+    w1: f32,
+}
+
+impl EdgeShape {
+    fn new(dx: f64) -> Self {
+        Self {
+            dx,
+            inv_dx: if dx > 0.0 { 1.0 / dx } else { 0.0 },
+            radius: 0.5 * (1.0 + dx),
+            total: 1.0 + dx,
+        }
+    }
+
+    /// Sitúa las fronteras `xs + offset`, sin ramas y en columnas: así el
+    /// relleno de la familia cuesta una cuarta parte menos que decidiendo
+    /// caso por caso.
+    fn place_all(&self, xs: &[f64], offset: f64, out: &mut Placements) {
+        let count = xs.len();
+        out.idx.resize(count, 0);
+        out.w0.resize(count, 0.0);
+        out.w1.resize(count, 0.0);
+        out.step.resize(count, 0);
+        let (idx, w0, w1, step) = (
+            &mut out.idx[..count],
+            &mut out.w0[..count],
+            &mut out.w1[..count],
+            &mut out.step[..count],
+        );
+        for k in 0..count {
+            let x = xs[k] + offset;
+            let floor = (x - 0.5).floor();
+            let frac = x - (floor + 0.5);
+            let right = frac >= self.radius;
+            let left = !right && frac <= 1.0 - self.radius;
+            let delta = if right { frac - 1.0 } else { frac };
+            let single = unit_cdf(delta, self.dx, self.inv_dx) as f32;
+            let t_low = frac + 0.5 * self.total - 1.0;
+            let rest = self.dx - t_low;
+            let split0 = (1.0 - 0.5 * rest * rest * self.inv_dx) as f32;
+            let split1 = (0.5 * t_low * t_low * self.inv_dx) as f32;
+            w0[k] = if right {
+                1.0
+            } else if left {
+                single
+            } else {
+                split0
+            };
+            w1[k] = if right {
+                single
+            } else if left {
+                0.0
+            } else {
+                split1
+            };
+            idx[k] = floor as i32;
+            step[k] = if right {
+                RIGHT_ONLY | 2
+            } else if left {
+                1
+            } else {
+                2
+            };
+        }
     }
 }
 
-/// Mezcla en el píxel `index` los dos lados de una frontera; `wl` es el peso
-/// del lado izquierdo.
-#[inline(always)]
-fn blend_edge<const REL: bool>(
-    p: &mut [f32],
-    wr: &mut [f32],
-    wi: &mut [f32],
-    index: usize,
-    wl: f32,
-    edge: &Transition,
-) {
-    let right = 1.0 - wl;
-    p[index] = wl * edge.ink_left + right * edge.ink_right;
-    if REL {
-        wr[index] = edge.w_left[0] * wl + edge.w_right[0] * right;
-        wi[index] = edge.w_left[1] * wl + edge.w_right[1] * right;
+/// Tinta y armónico (real e imaginario) de una familia a lo largo de la fila.
+struct FamilyRow<'a> {
+    p: &'a mut [f32],
+    wr: &'a mut [f32],
+    wi: &'a mut [f32],
+}
+
+impl FamilyRow<'_> {
+    /// Rellena `range` con la tinta y el armónico vigentes entre dos fronteras.
+    #[inline(always)]
+    fn fill<const REL: bool>(&mut self, range: std::ops::Range<usize>, ink: f32, w: [f32; 2]) {
+        self.p[range.clone()].fill(ink);
+        if REL {
+            self.wr[range.clone()].fill(w[0]);
+            self.wi[range].fill(w[1]);
+        }
     }
+
+    /// Rellena desde `from` hasta pasado `to` por bloques fijos; lo que pasa
+    /// de `to` queda a la derecha de `pos` y se sobrescribe después. El primer
+    /// bloque se escribe siempre: casi todos los tramos caben en él.
+    #[inline(always)]
+    fn fill_blocks<const REL: bool>(&mut self, from: usize, to: usize, ink: f32, w: [f32; 2]) {
+        self.fill::<REL>(from..from + FILL_BLOCK, ink, w);
+        let mut at = from + FILL_BLOCK;
+        while at < to {
+            self.fill::<REL>(at..at + FILL_BLOCK, ink, w);
+            at += FILL_BLOCK;
+        }
+    }
+
+    /// Escribe los dos píxeles de una frontera. Si la frontera solo toca
+    /// `idx + 1`, `idx` vale lo vigente si el relleno lo cubrió (`filled`) y
+    /// lo ya escrito si no. Si solo toca `idx`, `idx + 1` recibe el valor de
+    /// la derecha, que algo posterior sobrescribe.
+    #[inline(always)]
+    fn write_edge<const REL: bool>(
+        &mut self,
+        at: usize,
+        placed: &PlacedEdge,
+        filled: bool,
+        edge: &Transition,
+        ink: f32,
+        w: [f32; 2],
+    ) {
+        let w1 = placed.w1;
+        let right1 = 1.0 - w1;
+        pick(
+            &mut self.p[at],
+            placed,
+            filled,
+            ink,
+            edge.ink_left,
+            edge.ink_right,
+        );
+        self.p[at + 1] = w1 * edge.ink_left + right1 * edge.ink_right;
+        if REL {
+            let (left, right) = (edge.w_left, edge.w_right);
+            pick(&mut self.wr[at], placed, filled, w[0], left[0], right[0]);
+            pick(&mut self.wi[at], placed, filled, w[1], left[1], right[1]);
+            self.wr[at + 1] = left[0] * w1 + right[0] * right1;
+            self.wi[at + 1] = left[1] * w1 + right[1] * right1;
+        }
+    }
+}
+
+/// Valor de `slot` en el píxel `idx` de una frontera: la mezcla con el peso
+/// `w0` del lado izquierdo o, si la frontera no lo toca, lo vigente o lo ya
+/// escrito.
+#[inline(always)]
+fn pick(slot: &mut f32, placed: &PlacedEdge, filled: bool, current: f32, left: f32, right: f32) {
+    let blended = placed.w0 * left + (1.0 - placed.w0) * right;
+    let kept = if filled { current } else { *slot };
+    *slot = if placed.right_only { kept } else { blended };
 }
 
 #[inline(always)]
@@ -604,10 +743,9 @@ fn unit_cdf(delta: f64, dx: f64, inv_dx: f64) -> f64 {
     let q_mid = t - 0.5 * dx;
     let rest = total - t;
     let q_high = 1.0 - 0.5 * rest * rest * inv_dx;
-    let low = f64::from((t <= dx) as u8);
-    let low_value = low * q_low + (1.0 - low) * q_mid;
-    let high = f64::from((t <= 1.0) as u8);
-    high * low_value + (1.0 - high) * q_high
+    // Selecciones en vez de multiplicar por 0 o 1: mismo valor y se vectoriza.
+    let low_value = if t <= dx { q_low } else { q_mid };
+    if t <= 1.0 { low_value } else { q_high }
 }
 
 struct RowConstants {
@@ -636,7 +774,7 @@ fn row_constants(data: &FastData, band: Band) -> RowConstants {
 
 #[inline(always)]
 fn compose_pixel<const H: usize, const REL: bool>(
-    data: &FastData,
+    colors: [[f32; 3]; MAX_FAMILIES],
     constants: &RowConstants,
     a: f32,
     b: f32,
@@ -653,7 +791,6 @@ fn compose_pixel<const H: usize, const REL: bool>(
     } else {
         (a, b, horizontal_ink)
     };
-    let colors = data.colors;
     let c0 = colors[0];
     let c1 = colors[1];
     let c2 = colors[2];
@@ -701,10 +838,17 @@ fn compose_pixel<const H: usize, const REL: bool>(
 
 fn compose_row<const REL: bool>(data: &FastData, band: Band, worker: &Worker, out: &mut [u8]) {
     let constants = row_constants(data, band);
+    // Copias locales: las escrituras de la fila no pueden tocarlas y el
+    // compilador las deja en registros.
+    let colors = data.colors;
     let width = data.width;
-    let pixels = out.as_chunks_mut::<3>().0;
-    let phase_cos = &data.phase_cos;
-    let phase_sin = &data.phase_sin;
+    let pixels = &mut out.as_chunks_mut::<3>().0[..width];
+    let phase_cos = &data.phase_cos[..width];
+    let phase_sin = &data.phase_sin[..width];
+    let row = MARGIN..MARGIN + width;
+    let (p_a, p_b) = (&worker.p_a[row.clone()], &worker.p_b[row.clone()]);
+    let (wa_r, wa_i) = (&worker.wa_r[row.clone()], &worker.wa_i[row.clone()]);
+    let (wb_r, wb_i) = (&worker.wb_r[row.clone()], &worker.wb_i[row]);
     macro_rules! run {
         ($h:literal) => {
             for x in 0..width {
@@ -712,19 +856,12 @@ fn compose_row<const REL: bool>(data: &FastData, band: Band, worker: &Worker, ou
                 let mut wb = [0.0f32; 2];
                 let mut phase = [1.0f32, 0.0f32];
                 if REL {
-                    wa = [worker.wa_r[x], worker.wa_i[x]];
-                    wb = [worker.wb_r[x], worker.wb_i[x]];
+                    wa = [wa_r[x], wa_i[x]];
+                    wb = [wb_r[x], wb_i[x]];
                     phase = [phase_cos[x], phase_sin[x]];
                 }
-                let color = compose_pixel::<$h, REL>(
-                    data,
-                    &constants,
-                    worker.p_a[x],
-                    worker.p_b[x],
-                    wa,
-                    wb,
-                    phase,
-                );
+                let color =
+                    compose_pixel::<$h, REL>(colors, &constants, p_a[x], p_b[x], wa, wb, phase);
                 pixels[x] = [quantize(color[0]), quantize(color[1]), quantize(color[2])];
             }
         };
@@ -738,9 +875,16 @@ fn compose_row<const REL: bool>(data: &FastData, band: Band, worker: &Worker, ou
 
 fn accumulate_row<const REL: bool>(data: &FastData, band: Band, worker: &mut Worker, weight: f32) {
     let constants = row_constants(data, band);
+    // Copias locales: las escrituras de la fila no pueden tocarlas y el
+    // compilador las deja en registros.
+    let colors = data.colors;
     let width = data.width;
-    let phase_cos = &data.phase_cos;
-    let phase_sin = &data.phase_sin;
+    let phase_cos = &data.phase_cos[..width];
+    let phase_sin = &data.phase_sin[..width];
+    let row = MARGIN..MARGIN + width;
+    let (p_a, p_b) = (&worker.p_a[row.clone()], &worker.p_b[row.clone()]);
+    let (wa_r, wa_i) = (&worker.wa_r[row.clone()], &worker.wa_i[row.clone()]);
+    let (wb_r, wb_i) = (&worker.wb_r[row.clone()], &worker.wb_i[row]);
     macro_rules! run {
         ($h:literal) => {
             for x in 0..width {
@@ -748,19 +892,12 @@ fn accumulate_row<const REL: bool>(data: &FastData, band: Band, worker: &mut Wor
                 let mut wb = [0.0f32; 2];
                 let mut phase = [1.0f32, 0.0f32];
                 if REL {
-                    wa = [worker.wa_r[x], worker.wa_i[x]];
-                    wb = [worker.wb_r[x], worker.wb_i[x]];
+                    wa = [wa_r[x], wa_i[x]];
+                    wb = [wb_r[x], wb_i[x]];
                     phase = [phase_cos[x], phase_sin[x]];
                 }
-                let color = compose_pixel::<$h, REL>(
-                    data,
-                    &constants,
-                    worker.p_a[x],
-                    worker.p_b[x],
-                    wa,
-                    wb,
-                    phase,
-                );
+                let color =
+                    compose_pixel::<$h, REL>(colors, &constants, p_a[x], p_b[x], wa, wb, phase);
                 worker.row_r[x] += color[0] * weight;
                 worker.row_g[x] += color[1] * weight;
                 worker.row_b[x] += color[2] * weight;

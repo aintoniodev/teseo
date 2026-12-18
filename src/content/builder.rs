@@ -8,7 +8,7 @@ use crate::content::resources::{
 };
 use crate::content::state::{
     ColorSpace, ColorValue, ColorValueKey, FontDefId, GraphicsState, PatternColor, PatternColorKey,
-    PatternDefId, StateKey, StrokeKey, blend_code, clip_key, line_cap_code, line_join_code,
+    PatternDefId, StateKey, StrokeMap, blend_code, clip_key, line_cap_code, line_join_code,
     matrix_bits, state_key, stroke_key,
 };
 use crate::document::Document;
@@ -20,6 +20,7 @@ use crate::scene::{
     Scene, ShadingId, SoftMask, State, StateId, StrokeId, StrokeStyle, Tiling, TilingId,
 };
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -158,7 +159,7 @@ pub struct Builder<'d> {
     last_tiling: Option<(Tiling, TilingId)>,
     last_state: Option<(State, StateId)>,
     clip_cache: HashMap<crate::content::state::ClipKey, ClipId>,
-    stroke_cache: HashMap<StrokeKey, StrokeId>,
+    stroke_cache: StrokeMap<StrokeId>,
     active: Vec<ObjRef>,
     forms: HashMap<ObjRef, Arc<FormDef>>,
     fonts: Vec<FontDef>,
@@ -197,7 +198,7 @@ impl<'d> Builder<'d> {
             last_tiling: None,
             last_state: None,
             clip_cache: HashMap::new(),
-            stroke_cache: HashMap::new(),
+            stroke_cache: StrokeMap::default(),
             active: Vec::new(),
             forms: HashMap::new(),
             fonts,
@@ -317,13 +318,10 @@ impl<'d> Builder<'d> {
     }
 
     pub fn intern_stroke(&mut self, style: StrokeStyle) -> StrokeId {
-        let key = stroke_key(&style);
-        if let Some(&id) = self.stroke_cache.get(&key) {
-            return id;
+        match self.stroke_cache.entry(stroke_key(&style)) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(self.scene.add_stroke(style)),
         }
-        let id = self.scene.add_stroke(style);
-        self.stroke_cache.insert(key, id);
-        id
     }
 
     pub fn get_font(&mut self, scope: ResourceScopeId, name: &[u8]) -> Result<FontDefId, Error> {
