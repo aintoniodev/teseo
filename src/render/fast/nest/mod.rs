@@ -187,12 +187,35 @@ pub(super) enum Slot {
     Stack(u32),
 }
 
-/// Datos de una casilla plana para integrar rápido por el borde.
+/// Prefijo y color de una casilla plana, con un cuarto canal de relleno.
 #[derive(Clone, Copy)]
-pub(super) struct FlatOp {
-    pub color: [f64; 3],
-    pub base: [f64; 3],
-    pub slope: [f64; 3],
+pub(super) struct FlatCell {
+    pub prefix: [f64; 4],
+    pub color: [f64; 4],
+}
+
+/// Coeficientes para integrar un mosaico plano periódico por bandas.
+pub(super) struct FlatBand {
+    pub c2: Vec<[f64; 3]>,
+    pub c1: Vec<[f64; 3]>,
+    pub c0: Vec<[f64; 3]>,
+    pub q: Vec<[f64; 3]>,
+    pub s: Vec<[f64; 3]>,
+    pub x0: f64,
+    pub y0: f64,
+    pub step_x: f64,
+    pub step_y: f64,
+    pub inv_step_x: f64,
+    pub inv_step_y: f64,
+    pub lut_scale_x: f64,
+    pub lut_scale_y: f64,
+    pub table_scale: f64,
+    pub usable: bool,
+    pub big: Vec<[f32; 3]>,
+    pub quad: Vec<[f32; 3]>,
+    pub big_stride: usize,
+    pub window_max: f64,
+    pub max_color: f64,
 }
 
 /// Celda compilada de un mosaico.
@@ -211,7 +234,9 @@ pub(super) struct Cell {
     pub stacks: Vec<Vec<StackEntry>>,
     pub flat_colors: Vec<[f64; 3]>,
     pub flat_prefix: Vec<[f64; 3]>,
-    pub flat_ops: Vec<FlatOp>,
+    pub flat_cell: Vec<FlatCell>,
+    pub flat_run: Vec<[f64; 4]>,
+    pub flat_band: std::sync::OnceLock<FlatBand>,
     pub flat_ok: bool,
     pub flat_max_scale: f64,
     pub mean_scale: f64,
@@ -363,15 +388,16 @@ impl Nest {
     fn render_full_green(&self, start: &Start) -> Image {
         let width = self.width as usize;
         let height = self.height as usize;
-        let output = std::sync::Mutex::new(vec![0u8; width * height * 3]);
         let threads = pool::thread_count();
         let chunk = height.div_ceil(threads.saturating_mul(8).max(1)).max(1);
         let linear = start.map.linear;
         let origin = start.map.origin;
         let quad_area = (linear.a * linear.d - linear.b * linear.c).abs();
+        let parts = std::sync::Mutex::new(Vec::new());
         pool::parallel_chunks(height, chunk, |_worker, rows| {
             let mut local = Vec::with_capacity((rows.end - rows.start) * width * 3);
             let mut scratch = green::Scratch::default();
+            scratch.approx = true;
             for row in rows.clone() {
                 let dy = row as f64 - origin.y;
                 let dx = -origin.x;
@@ -390,13 +416,18 @@ impl Nest {
                     py += linear.b;
                 }
             }
-            let start_byte = rows.start * width * 3;
-            output.lock().unwrap()[start_byte..start_byte + local.len()].copy_from_slice(&local);
+            parts.lock().unwrap().push((rows.start, local));
         });
+        let mut parts = parts.into_inner().unwrap();
+        parts.sort_unstable_by_key(|(start, _)| *start);
+        let mut rgb = Vec::with_capacity(width * height * 3);
+        for (_, part) in parts {
+            rgb.extend_from_slice(&part);
+        }
         Image {
             width: self.width,
             height: self.height,
-            rgb: output.into_inner().unwrap(),
+            rgb,
         }
     }
 
@@ -406,15 +437,16 @@ impl Nest {
         let width = self.width as usize;
         let height = self.height as usize;
         let start = self.start_state();
-        let block = std::sync::Mutex::new(vec![0u8; bx * by * 3]);
         let threads = pool::thread_count();
         let chunk = by.div_ceil(threads.max(1)).max(1);
         let linear = start.map.linear;
         let origin = start.map.origin;
         let quad_area = (linear.a * linear.d - linear.b * linear.c).abs();
+        let parts = std::sync::Mutex::new(Vec::new());
         pool::parallel_chunks(by, chunk, |_worker, rows| {
             let mut local = Vec::with_capacity((rows.end - rows.start) * bx * 3);
             let mut scratch = green::Scratch::default();
+            scratch.approx = true;
             for row in rows.clone() {
                 let dy = row as f64 - origin.y;
                 let dx = -origin.x;
@@ -433,15 +465,24 @@ impl Nest {
                     py += linear.b;
                 }
             }
-            let offset = rows.start * bx * 3;
-            block.lock().unwrap()[offset..offset + local.len()].copy_from_slice(&local);
+            parts.lock().unwrap().push((rows.start, local));
         });
-        let block = block.into_inner().unwrap();
-        let mut rgb = vec![0u8; width * height * 3];
-        for row in 0..height {
-            let src_row = &block[(row % by) * bx * 3..(row % by + 1) * bx * 3];
-            let dst = &mut rgb[row * width * 3..(row + 1) * width * 3];
+        let mut parts = parts.into_inner().unwrap();
+        parts.sort_unstable_by_key(|(start, _)| *start);
+        let mut block = Vec::with_capacity(bx * by * 3);
+        for (_, part) in parts {
+            block.extend_from_slice(&part);
+        }
+        let mut expanded = vec![0u8; by * width * 3];
+        for row in 0..by {
+            let src_row = &block[row * bx * 3..(row + 1) * bx * 3];
+            let dst = &mut expanded[row * width * 3..(row + 1) * width * 3];
             fill_periodic_row(dst, src_row);
+        }
+        let mut rgb = Vec::with_capacity(width * height * 3);
+        for row in 0..height {
+            let base = (row % by) * width * 3;
+            rgb.extend_from_slice(&expanded[base..base + width * 3]);
         }
         Image {
             width: self.width,

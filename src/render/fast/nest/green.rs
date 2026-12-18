@@ -9,8 +9,13 @@
 
 use super::area::Accum;
 use super::{Cell, ChildRef, Nest, Slot, StackEntry, TilingGeom};
+use crate::geom::Matrix;
 
 const AREA_EPS: f64 = 1e-14;
+
+const TABLE_RATE: usize = 256;
+const TABLE_PERIODS: f64 = 2.5;
+
 const MAX_POINTS: usize = 12;
 const MAX_BREAKS: usize = 64;
 
@@ -19,6 +24,10 @@ const MAX_BREAKS: usize = 64;
 pub(super) struct Scratch {
     tx: [f64; MAX_BREAKS],
     ty: [f64; MAX_BREAKS],
+    pa: [(f64, f64); MAX_POINTS],
+    pb: [(f64, f64); MAX_POINTS],
+    pc: [(f64, f64); MAX_POINTS],
+    pub(super) approx: bool,
 }
 
 impl Default for Scratch {
@@ -26,6 +35,10 @@ impl Default for Scratch {
         Self {
             tx: [0.0; MAX_BREAKS],
             ty: [0.0; MAX_BREAKS],
+            pa: [(0.0, 0.0); MAX_POINTS],
+            pb: [(0.0, 0.0); MAX_POINTS],
+            pc: [(0.0, 0.0); MAX_POINTS],
+            approx: false,
         }
     }
 }
@@ -50,7 +63,10 @@ impl GPoly {
 
     #[inline(always)]
     fn transform(&self, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Self {
-        let mut out = *self;
+        let mut out = GPoly {
+            pts: [(0.0, 0.0); MAX_POINTS],
+            len: self.len,
+        };
         for (slot, &(x, y)) in out.pts.iter_mut().zip(self.pts.iter()).take(self.len) {
             *slot = (a * x + c * y + e, b * x + d * y + f);
         }
@@ -59,11 +75,15 @@ impl GPoly {
 
     #[inline(always)]
     fn translate(&self, dx: f64, dy: f64) -> Self {
-        let mut out = *self;
-        if dx != 0.0 || dy != 0.0 {
-            for (slot, &(x, y)) in out.pts.iter_mut().zip(self.pts.iter()).take(self.len) {
-                *slot = (x - dx, y - dy);
-            }
+        if dx == 0.0 && dy == 0.0 {
+            return *self;
+        }
+        let mut out = GPoly {
+            pts: [(0.0, 0.0); MAX_POINTS],
+            len: self.len,
+        };
+        for (slot, &(x, y)) in out.pts.iter_mut().zip(self.pts.iter()).take(self.len) {
+            *slot = (x - dx, y - dy);
         }
         out
     }
@@ -98,50 +118,193 @@ impl GPoly {
     }
 }
 
+/// Cuadrilátero convexo pequeño en coordenadas locales de una celda.
+#[derive(Clone, Copy)]
+struct Quad {
+    pts: [(f64, f64); 4],
+}
+
+impl Quad {
+    #[inline(always)]
+    fn to_gpoly(self) -> GPoly {
+        GPoly::from_quad(self.pts)
+    }
+
+    #[inline(always)]
+    fn transform(&self, m: &Matrix) -> Self {
+        let mut pts = [(0.0, 0.0); 4];
+        for (slot, &(x, y)) in pts.iter_mut().zip(self.pts.iter()) {
+            *slot = (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f);
+        }
+        Self { pts }
+    }
+
+    #[inline(always)]
+    fn translate(&self, dx: f64, dy: f64) -> Self {
+        if dx == 0.0 && dy == 0.0 {
+            return *self;
+        }
+        let mut pts = [(0.0, 0.0); 4];
+        for (slot, &(x, y)) in pts.iter_mut().zip(self.pts.iter()) {
+            *slot = (x - dx, y - dy);
+        }
+        Self { pts }
+    }
+
+    #[inline(always)]
+    fn bbox(&self) -> (f64, f64, f64, f64) {
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &(x, y) in &self.pts {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+}
+
 #[inline(always)]
-fn clip_half(poly: &GPoly, x_axis: bool, bound: f64, greater: bool) -> GPoly {
-    let mut out = GPoly {
-        pts: [(0.0, 0.0); MAX_POINTS],
-        len: 0,
-    };
-    if poly.len == 0 {
-        return out;
+fn clip_pass(
+    points: &[(f64, f64)],
+    len: usize,
+    out: &mut [(f64, f64); MAX_POINTS],
+    x_axis: bool,
+    bound: f64,
+    greater: bool,
+) -> usize {
+    if len == 0 {
+        return 0;
     }
     let coord = |p: (f64, f64)| if x_axis { p.0 } else { p.1 };
     let inside = |p: (f64, f64)| {
         let v = coord(p);
         if greater { v >= bound } else { v <= bound }
     };
-    let mut prev = poly.pts[poly.len - 1];
+    let mut prev = points[len - 1];
     let mut prev_in = inside(prev);
-    for &cur in poly.pts.iter().take(poly.len) {
+    let mut count = 0usize;
+    for &cur in &points[..len] {
         let cur_in = inside(cur);
-        if cur_in != prev_in {
+        if cur_in != prev_in && count < MAX_POINTS {
             let a = coord(prev);
             let b = coord(cur);
             let t = (bound - a) / (b - a);
-            let point = if x_axis {
+            out[count] = if x_axis {
                 (bound, prev.1 + t * (cur.1 - prev.1))
             } else {
                 (prev.0 + t * (cur.0 - prev.0), bound)
             };
-            if out.len < MAX_POINTS {
-                out.pts[out.len] = point;
-                out.len += 1;
-            }
+            count += 1;
         }
-        if cur_in && out.len < MAX_POINTS {
-            out.pts[out.len] = cur;
-            out.len += 1;
+        if cur_in && count < MAX_POINTS {
+            out[count] = cur;
+            count += 1;
         }
         prev = cur;
         prev_in = cur_in;
     }
+    count
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn clip_rect_bufs<'a>(
+    poly: &GPoly,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    first: &'a mut [(f64, f64); MAX_POINTS],
+    second: &'a mut [(f64, f64); MAX_POINTS],
+) -> &'a [(f64, f64)] {
+    let mut len = poly.len;
+    first[..len].copy_from_slice(&poly.pts[..len]);
+    let mut src: &mut [(f64, f64); MAX_POINTS] = first;
+    let mut dst: &mut [(f64, f64); MAX_POINTS] = second;
+    if min_x < x0 {
+        len = clip_pass(&src[..len], len, dst, true, x0, true);
+        std::mem::swap(&mut src, &mut dst);
+        if len < 3 {
+            return &src[..0];
+        }
+    }
+    if max_x > x1 {
+        len = clip_pass(&src[..len], len, dst, true, x1, false);
+        std::mem::swap(&mut src, &mut dst);
+        if len < 3 {
+            return &src[..0];
+        }
+    }
+    if min_y < y0 {
+        len = clip_pass(&src[..len], len, dst, false, y0, true);
+        std::mem::swap(&mut src, &mut dst);
+        if len < 3 {
+            return &src[..0];
+        }
+    }
+    if max_y > y1 {
+        len = clip_pass(&src[..len], len, dst, false, y1, false);
+        std::mem::swap(&mut src, &mut dst);
+        if len < 3 {
+            return &src[..0];
+        }
+    }
+    &src[..len]
+}
+
+#[inline(always)]
+fn poly_from_slice(pts: &[(f64, f64)]) -> GPoly {
+    let mut out = GPoly {
+        pts: [(0.0, 0.0); MAX_POINTS],
+        len: pts.len().min(MAX_POINTS),
+    };
+    out.pts[..out.len].copy_from_slice(&pts[..out.len]);
     out
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+fn clip_rect_into(
+    poly: &GPoly,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    out: &mut [(f64, f64); MAX_POINTS],
+) -> usize {
+    let mut first = [(0.0f64, 0.0f64); MAX_POINTS];
+    let mut second = [(0.0f64, 0.0f64); MAX_POINTS];
+    let pts = clip_rect_bufs(
+        poly,
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        x0,
+        y0,
+        x1,
+        y1,
+        &mut first,
+        &mut second,
+    );
+    out[..pts.len()].copy_from_slice(pts);
+    pts.len()
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn clip_rect_bounds(
     poly: &GPoly,
     min_x: f64,
@@ -153,29 +316,41 @@ fn clip_rect_bounds(
     x1: f64,
     y1: f64,
 ) -> GPoly {
-    let mut out = *poly;
-    if min_x < x0 {
-        out = clip_half(&out, true, x0, true);
-        if out.len == 0 {
-            return out;
-        }
-    }
-    if max_x > x1 {
-        out = clip_half(&out, true, x1, false);
-        if out.len == 0 {
-            return out;
-        }
-    }
-    if min_y < y0 {
-        out = clip_half(&out, false, y0, true);
-        if out.len == 0 {
-            return out;
-        }
-    }
-    if max_y > y1 {
-        out = clip_half(&out, false, y1, false);
-    }
+    let mut out = GPoly {
+        pts: [(0.0, 0.0); MAX_POINTS],
+        len: 0,
+    };
+    let mut points = [(0.0f64, 0.0f64); MAX_POINTS];
+    let len = clip_rect_into(
+        poly,
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        x0,
+        y0,
+        x1,
+        y1,
+        &mut points,
+    );
+    out.pts[..len].copy_from_slice(&points[..len]);
+    out.len = len;
     out
+}
+
+#[inline(always)]
+fn polygon_area(pts: &[(f64, f64)]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let (x0, y0) = pts[0];
+    let mut sum = 0.0;
+    for i in 1..pts.len() - 1 {
+        let (x1, y1) = pts[i];
+        let (x2, y2) = pts[i + 1];
+        sum += (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    }
+    0.5 * sum.abs()
 }
 
 #[inline(always)]
@@ -193,15 +368,8 @@ impl Nest {
         quad_area: f64,
         scratch: &mut Scratch,
     ) -> [u8; 3] {
-        let poly = GPoly::from_quad(quad);
-        let acc = self.integrate_tiling_area(
-            start.cell,
-            &start.geom,
-            &poly,
-            quad_area,
-            start.area,
-            scratch,
-        );
+        let q = Quad { pts: quad };
+        let acc = self.fast_chain(start.cell, &start.geom, &q, quad_area, start.area, scratch);
         let scale = start.area;
         [
             super::to_byte(acc.color[0] * scale),
@@ -221,6 +389,159 @@ impl Nest {
     ) -> Accum {
         let poly_area = poly.area();
         self.integrate_tiling_area(cell_id, geom, poly, poly_area, area_scale, scratch)
+    }
+
+    /// Recorre la cadena de casillas cuando el polígono cabe entero en una
+    /// casilla de cada nivel; si no, sigue por la vía general desde ese nivel.
+    #[allow(clippy::too_many_arguments)]
+    fn fast_chain(
+        &self,
+        cell_id: u32,
+        geom: &TilingGeom,
+        quad: &Quad,
+        poly_area: f64,
+        area_scale: f64,
+        scratch: &mut Scratch,
+    ) -> Accum {
+        let mut cell_id = cell_id;
+        let mut geom = *geom;
+        let mut quad = *quad;
+        let mut poly_area = poly_area;
+        let mut area_scale = area_scale;
+        let mut factors = [0.0f64; 32];
+        let mut depth = 0usize;
+        let mut acc;
+        loop {
+            let Some(cell) = self.cells.get(cell_id as usize) else {
+                acc = Accum::default();
+                break;
+            };
+            if poly_area <= AREA_EPS {
+                acc = Accum::default();
+                break;
+            }
+            if area_scale <= cell.mean_scale {
+                let fraction = geom.coverage_fraction();
+                let covered = poly_area * fraction;
+                let mut value = Accum::solid(cell.mean, covered);
+                value.area = covered;
+                acc = value;
+                break;
+            }
+            if cell.flat_ok
+                && geom.x_step == geom.bbox.width()
+                && geom.y_step == geom.bbox.height()
+                && area_scale <= cell.flat_max_scale
+            {
+                let poly = quad.to_gpoly();
+                acc = integrate_flat_periodic(cell, &poly, poly_area, area_scale, scratch)
+                    .unwrap_or_default();
+                break;
+            }
+            if cell.slots.is_empty() {
+                acc = Accum::default();
+                break;
+            }
+            let (min_x, min_y, max_x, max_y) = quad.bbox();
+            let bbox = geom.bbox;
+            let tx = ((min_x - bbox.x0()) * geom.inv_x_step).floor() * geom.x_step;
+            let ty = ((min_y - bbox.y0()) * geom.inv_y_step).floor() * geom.y_step;
+            if !(max_x <= bbox.x1() + tx
+                && max_y <= bbox.y1() + ty
+                && min_x >= bbox.x0() + tx
+                && min_y >= bbox.y0() + ty)
+            {
+                let poly = quad.to_gpoly();
+                acc = self
+                    .integrate_tiling_area(cell_id, &geom, &poly, poly_area, area_scale, scratch);
+                break;
+            }
+            let local = quad.translate(tx, ty);
+            let lmin_x = min_x - tx;
+            let lmin_y = min_y - ty;
+            let lmax_x = max_x - tx;
+            let lmax_y = max_y - ty;
+            let nx = cell.xs.len() - 1;
+            let ny = cell.ys.len() - 1;
+            if lmin_x < cell.xs[0]
+                || lmax_x > cell.xs[nx]
+                || lmin_y < cell.ys[0]
+                || lmax_y > cell.ys[ny]
+            {
+                let poly = quad.to_gpoly();
+                acc = self
+                    .integrate_tiling_area(cell_id, &geom, &poly, poly_area, area_scale, scratch);
+                break;
+            }
+            let (Some(ix), Some(iy)) = (cell.x_index(lmin_x), cell.y_index(lmin_y)) else {
+                let poly = quad.to_gpoly();
+                acc = self
+                    .integrate_tiling_area(cell_id, &geom, &poly, poly_area, area_scale, scratch);
+                break;
+            };
+            if !(lmin_x >= cell.xs[ix]
+                && lmax_x <= cell.xs[ix + 1]
+                && lmin_y >= cell.ys[iy]
+                && lmax_y <= cell.ys[iy + 1])
+            {
+                let poly = local.to_gpoly();
+                if let Some(value) = self.integrate_in_cell(
+                    cell, &poly, poly_area, lmin_x, lmin_y, lmax_x, lmax_y, area_scale, scratch,
+                ) {
+                    acc = value;
+                    break;
+                }
+                let poly = quad.to_gpoly();
+                acc = self
+                    .integrate_tiling_area(cell_id, &geom, &poly, poly_area, area_scale, scratch);
+                break;
+            }
+            match cell.slots[iy * nx + ix] {
+                Slot::Empty => {
+                    acc = Accum::default();
+                    break;
+                }
+                Slot::Solid(color) => {
+                    acc = Accum::solid(color, poly_area);
+                    break;
+                }
+                Slot::Child(index) => {
+                    let Some(child) = cell.children.get(index as usize) else {
+                        let poly = quad.to_gpoly();
+                        acc = self.integrate_tiling_area(
+                            cell_id, &geom, &poly, poly_area, area_scale, scratch,
+                        );
+                        break;
+                    };
+                    if depth >= factors.len() {
+                        let poly = quad.to_gpoly();
+                        acc = self.integrate_tiling_area(
+                            cell_id, &geom, &poly, poly_area, area_scale, scratch,
+                        );
+                        break;
+                    }
+                    factors[depth] = child.det_abs;
+                    depth += 1;
+                    quad = local.transform(&child.inv);
+                    poly_area /= child.det_abs;
+                    area_scale *= child.det_abs;
+                    geom = child.geom;
+                    cell_id = child.cell;
+                }
+                Slot::Stack(_) => {
+                    let poly = quad.to_gpoly();
+                    acc = self.integrate_tiling_area(
+                        cell_id, &geom, &poly, poly_area, area_scale, scratch,
+                    );
+                    break;
+                }
+            }
+        }
+        while depth > 0 {
+            depth -= 1;
+            acc = acc.scaled(factors[depth]);
+        }
+        acc
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -250,7 +571,7 @@ impl Nest {
             && geom.x_step == geom.bbox.width()
             && geom.y_step == geom.bbox.height()
             && area_scale <= cell.flat_max_scale
-            && let Some(acc) = integrate_flat_periodic(cell, poly, poly_area, scratch)
+            && let Some(acc) = integrate_flat_periodic(cell, poly, poly_area, area_scale, scratch)
         {
             return acc;
         }
@@ -544,13 +865,70 @@ impl Nest {
             self.integrate_slot_green(cell, rect.slot, poly, poly_area, area_scale, scratch, out);
             return;
         }
-        let piece = clip_rect_bounds(
-            poly, min_x, min_y, max_x, max_y, rect.x0, rect.y0, rect.x1, rect.y1,
+        if let Slot::Child(index) = rect.slot
+            && let Some(child) = cell.children.get(index as usize)
+            && let Some(child_cell) = self.cells.get(child.cell as usize)
+        {
+            let child_scale = area_scale * child.det_abs;
+            if child_cell.flat_ok
+                && child_scale > child_cell.mean_scale
+                && child.geom.x_step == child.geom.bbox.width()
+                && child.geom.y_step == child.geom.bbox.height()
+                && child_scale <= child_cell.flat_max_scale
+            {
+                let approx = scratch.approx;
+                let simple = self.simple;
+                let Scratch { pa, pb, pc, .. } = scratch;
+                let pts = clip_rect_bufs(
+                    poly, min_x, min_y, max_x, max_y, rect.x0, rect.y0, rect.x1, rect.y1, pa, pb,
+                );
+                let area = if simple {
+                    0.0
+                } else {
+                    let area = polygon_area(pts);
+                    if area <= AREA_EPS {
+                        return;
+                    }
+                    area
+                };
+                let inv = &child.inv;
+                let count = pts.len();
+                for (slot, &(x, y)) in pc.iter_mut().zip(pts.iter()).take(count) {
+                    *slot = (inv.a * x + inv.c * y + inv.e, inv.b * x + inv.d * y + inv.f);
+                }
+                let mapped_area = area / child.det_abs;
+                let acc = integrate_flat_points(
+                    child_cell,
+                    &pc[..count],
+                    mapped_area,
+                    child_scale,
+                    approx,
+                )
+                .unwrap_or_default();
+                out.add(acc.scaled(child.det_abs));
+                return;
+            }
+        }
+        if let Slot::Solid(color) = rect.slot {
+            let Scratch { pa, pb, .. } = scratch;
+            let pts = clip_rect_bufs(
+                poly, min_x, min_y, max_x, max_y, rect.x0, rect.y0, rect.x1, rect.y1, pa, pb,
+            );
+            let area = polygon_area(pts);
+            if area > AREA_EPS {
+                out.add(Accum::solid(color, area));
+            }
+            return;
+        }
+        let Scratch { pa, pb, .. } = scratch;
+        let pts = clip_rect_bufs(
+            poly, min_x, min_y, max_x, max_y, rect.x0, rect.y0, rect.x1, rect.y1, pa, pb,
         );
-        let area = piece.area();
+        let area = polygon_area(pts);
         if area <= AREA_EPS {
             return;
         }
+        let piece = poly_from_slice(pts);
         self.integrate_slot_green(cell, rect.slot, &piece, area, area_scale, scratch, out);
     }
 
@@ -593,6 +971,18 @@ impl Nest {
         let mapped = poly.transform(inv.a, inv.b, inv.c, inv.d, inv.e, inv.f);
         let child_scale = area_scale * child.det_abs;
         let mapped_area = area / child.det_abs;
+        if mapped_area > AREA_EPS
+            && let Some(cell) = self.cells.get(child.cell as usize)
+            && child_scale > cell.mean_scale
+            && cell.flat_ok
+            && child.geom.x_step == child.geom.bbox.width()
+            && child.geom.y_step == child.geom.bbox.height()
+            && child_scale <= cell.flat_max_scale
+        {
+            let acc = integrate_flat_periodic(cell, &mapped, mapped_area, child_scale, scratch)
+                .unwrap_or_default();
+            return acc.scaled(child.det_abs);
+        }
         let acc = self.integrate_tiling_area(
             child.cell,
             &child.geom,
@@ -782,27 +1172,446 @@ fn collect_crossings(
     true
 }
 
+/// Coeficientes de la primitiva segunda por filas para integrar por bandas.
+fn build_band(cell: &Cell) -> super::FlatBand {
+    let nx = cell.xs.len() - 1;
+    let ny = cell.ys.len() - 1;
+    let x0 = cell.xs[0];
+    let y0 = cell.ys[0];
+    let step_x = cell.xs[nx] - x0;
+    let step_y = cell.ys[ny] - y0;
+    let mut c2 = vec![[0.0f64; 3]; nx * ny];
+    let mut c1 = vec![[0.0f64; 3]; nx * ny];
+    let mut c0 = vec![[0.0f64; 3]; nx * ny];
+    let mut q = vec![[0.0f64; 3]; ny];
+    let mut s = vec![[0.0f64; 3]; ny];
+    for iy in 0..ny {
+        let mut pre = [0.0f64; 3];
+        let mut gpre = [0.0f64; 3];
+        for ix in 0..nx {
+            let index = iy * nx + ix;
+            let color = cell.flat_colors[index];
+            let left = cell.xs[ix] - x0;
+            let width = cell.xs[ix + 1] - cell.xs[ix];
+            for ch in 0..3 {
+                c2[index][ch] = 0.5 * color[ch];
+                c1[index][ch] = pre[ch] - color[ch] * left;
+                c0[index][ch] = gpre[ch] - pre[ch] * left + 0.5 * color[ch] * left * left;
+                gpre[ch] += width * (pre[ch] + 0.5 * color[ch] * width);
+                pre[ch] += color[ch] * width;
+            }
+        }
+        q[iy] = gpre;
+        s[iy] = pre;
+    }
+    let mut usable = step_x > 0.0 && step_y > 0.0;
+    if usable {
+        for i in 0..nx {
+            if cell.xs[i + 1] - cell.xs[i] < step_x / 128.0 {
+                usable = false;
+            }
+        }
+        for i in 0..ny {
+            if cell.ys[i + 1] - cell.ys[i] < step_y / 128.0 {
+                usable = false;
+            }
+        }
+    }
+    let inv_step_x = if step_x > 0.0 { 1.0 / step_x } else { 0.0 };
+    let inv_step_y = if step_y > 0.0 { 1.0 / step_y } else { 0.0 };
+    let lut_scale_x = if step_x > 0.0 { 128.0 / step_x } else { 0.0 };
+    let stride = (TABLE_PERIODS * TABLE_RATE as f64) as usize + 2;
+    let h = if step_x > 0.0 {
+        step_x / TABLE_RATE as f64
+    } else {
+        0.0
+    };
+    let mut big = Vec::new();
+    let mut quad = Vec::new();
+    let mut max_color = 0.0f64;
+    for color in &cell.flat_colors {
+        for &value in color {
+            max_color = max_color.max(value.abs());
+        }
+    }
+    if usable && step_x > 0.0 {
+        big.reserve(ny * stride);
+        quad.reserve(ny * (stride - 1));
+        for iy in 0..ny {
+            for kk in 0..stride {
+                let x = x0 + kk as f64 * h;
+                let u = x - x0;
+                let k = (u * inv_step_x).floor();
+                let r = u - k * step_x;
+                let ix = cell.x_index(x0 + r).unwrap_or(nx - 1);
+                let index = iy * nx + ix;
+                let a = k;
+                let b = k * (r + 0.5 * step_x * (k - 1.0));
+                let mut out = [0.0f32; 3];
+                for ch in 0..3 {
+                    let value = a * q[iy][ch]
+                        + b * s[iy][ch]
+                        + c0[index][ch]
+                        + r * (c1[index][ch] + r * c2[index][ch]);
+                    out[ch] = value as f32;
+                }
+                big.push(out);
+            }
+            for kk in 0..stride - 1 {
+                let r_left = (kk as f64 * h).rem_euclid(step_x);
+                let r_mid = (r_left + 0.5 * h).min(step_x - 1e-12);
+                let ix = cell.x_index(x0 + r_mid).unwrap_or(nx - 1);
+                let left = cell.xs[ix] - x0;
+                let right = cell.xs[ix + 1] - x0;
+                let r_right = r_left + h;
+                let out = if r_right <= step_x + 1e-12 && r_left >= left && r_right <= right {
+                    let color = cell.flat_colors[iy * nx + ix];
+                    [color[0] as f32, color[1] as f32, color[2] as f32]
+                } else {
+                    [f32::NAN, f32::NAN, f32::NAN]
+                };
+                quad.push(out);
+            }
+        }
+    }
+    super::FlatBand {
+        c2,
+        c1,
+        c0,
+        q,
+        s,
+        x0,
+        y0,
+        step_x,
+        step_y,
+        inv_step_x,
+        inv_step_y,
+        lut_scale_x,
+        lut_scale_y: if step_y > 0.0 { 128.0 / step_y } else { 0.0 },
+        table_scale: inv_step_x * TABLE_RATE as f64,
+        usable,
+        big,
+        quad,
+        big_stride: stride,
+        window_max: x0 + h * (stride - 2) as f64,
+        max_color,
+    }
+}
+
+#[inline(always)]
+fn band_column(cell: &Cell, r: f64, _step_x: f64, scale: f64) -> usize {
+    let nx = cell.xs.len() - 1;
+    let x0 = cell.xs[0];
+    let bin = ((r * scale) as usize).min(super::LUT_BINS - 1);
+    let mut index = cell.x_lut[bin] as usize;
+    let up = (index + 1 < nx) & (cell.xs[index + 1] - x0 <= r);
+    index += up as usize;
+    let dn = (index > 0) & (cell.xs[index] - x0 > r);
+    index -= dn as usize;
+    index
+}
+
+#[inline(always)]
+fn band_row_fast(cell: &Cell, r: f64, scale: f64) -> usize {
+    let ny = cell.ys.len() - 1;
+    let y0 = cell.ys[0];
+    let bin = ((r * scale) as usize).min(super::LUT_BINS - 1);
+    let mut index = cell.y_lut[bin] as usize;
+    let up = (index + 1 < ny) & (cell.ys[index + 1] - y0 <= r);
+    index += up as usize;
+    let dn = (index > 0) & (cell.ys[index] - y0 > r);
+    index -= dn as usize;
+    index
+}
+
+#[inline(always)]
+fn row_g_at(
+    cell: &Cell,
+    band: &super::FlatBand,
+    iy: usize,
+    x: f64,
+    q: &[f64; 3],
+    s: &[f64; 3],
+) -> [f64; 3] {
+    let nx = cell.xs.len() - 1;
+    let u = x - band.x0;
+    let k = (u * band.inv_step_x).floor();
+    let r = u - k * band.step_x;
+    let ix = band_column(cell, r, band.step_x, band.lut_scale_x);
+    let index = iy * nx + ix;
+    let a = k;
+    let b = k * (r + 0.5 * band.step_x * (k - 1.0));
+    let p2 = band.c2[index];
+    let p1 = band.c1[index];
+    let p0 = band.c0[index];
+    let mut out = [0.0f64; 3];
+    for ch in 0..3 {
+        out[ch] = r.mul_add(
+            r.mul_add(p2[ch], p1[ch]),
+            a.mul_add(q[ch], b.mul_add(s[ch], p0[ch])),
+        );
+    }
+    out
+}
+
+#[inline(always)]
+fn row_f(cell: &Cell, band: &super::FlatBand, iy: usize, x: f64) -> [f64; 3] {
+    let nx = cell.xs.len() - 1;
+    let u = x - band.x0;
+    let k = (u * band.inv_step_x).floor();
+    let r = u - k * band.step_x;
+    let ix = band_column(cell, r, band.step_x, band.lut_scale_x);
+    let index = iy * nx + ix;
+    let p2 = band.c2[index];
+    let p1 = band.c1[index];
+    let s = band.s[iy];
+    let mut out = [0.0f64; 3];
+    for ch in 0..3 {
+        out[ch] = k.mul_add(s[ch], (2.0 * p2[ch]).mul_add(r, p1[ch]));
+    }
+    out
+}
+
+#[inline(always)]
+fn row_g_table(cell: &Cell, band: &super::FlatBand, iy: usize, x: f64) -> [f64; 3] {
+    let stride = band.big_stride;
+    let pos = (x - band.x0) * band.table_scale;
+    let max_idx = stride - 2;
+    let idx = (pos.max(0.0) as usize).min(max_idx);
+    let row = &band.big[iy * stride..(iy + 1) * stride];
+    let f = band.quad[iy * (stride - 1) + idx];
+    if f[0].is_nan() {
+        let q = band.q[iy];
+        let s = band.s[iy];
+        return row_g_at(cell, band, iy, x, &q, &s);
+    }
+    let frac = pos - idx as f64;
+    let t0 = row[idx];
+    let t1 = row[idx + 1];
+    let dxa = frac * band.step_x / TABLE_RATE as f64;
+    let corr = 0.5 * dxa * (dxa - band.step_x / TABLE_RATE as f64);
+    [
+        f64::from(t0[0]) + (f64::from(t1[0]) - f64::from(t0[0])) * frac + f64::from(f[0]) * corr,
+        f64::from(t0[1]) + (f64::from(t1[1]) - f64::from(t0[1])) * frac + f64::from(f[1]) * corr,
+        f64::from(t0[2]) + (f64::from(t1[2]) - f64::from(t0[2])) * frac + f64::from(f[2]) * corr,
+    ]
+}
+
+#[inline(always)]
+fn edge_row_band(
+    cell: &Cell,
+    band: &super::FlatBand,
+    a: (f64, f64),
+    b: (f64, f64),
+) -> Option<[f64; 3]> {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    if dy == 0.0 {
+        return Some([0.0; 3]);
+    }
+    let ys = &cell.ys;
+    let ny = ys.len() - 1;
+    let inv_dy = 1.0 / dy;
+    let inv_dx = if dx != 0.0 { 1.0 / dx } else { 0.0 };
+    let ky0 = ((a.1 - band.y0) * band.inv_step_y).floor();
+    let mut iy = cell.y_index(a.1 - ky0 * band.step_y)?;
+    let yl = ky0 * band.step_y + ys[iy];
+    let mut ty = if dy > 0.0 {
+        (yl + (ys[iy + 1] - ys[iy]) - a.1) * inv_dy
+    } else {
+        (yl - a.1) * inv_dy
+    };
+    while ty <= 0.0 {
+        advance_y(ys, &mut iy, &mut ty, dy, inv_dy, ny);
+    }
+    let mut out = [0.0f64; 3];
+    let mut t0 = 0.0f64;
+    loop {
+        let tn = if ty < 1.0 { ty } else { 1.0 };
+        if tn > t0 {
+            if dx != 0.0 {
+                let factor = dy * inv_dx;
+                let q = band.q[iy];
+                let s = band.s[iy];
+                let g1 = row_g_at(cell, band, iy, a.0 + dx * tn, &q, &s);
+                let g0 = row_g_at(cell, band, iy, a.0 + dx * t0, &q, &s);
+                for ch in 0..3 {
+                    out[ch] = factor.mul_add(g1[ch] - g0[ch], out[ch]);
+                }
+            } else {
+                let f = row_f(cell, band, iy, a.0);
+                let w = dy * (tn - t0);
+                for ch in 0..3 {
+                    out[ch] = f[ch].mul_add(w, out[ch]);
+                }
+            }
+        }
+        t0 = tn;
+        if t0 >= 1.0 {
+            break;
+        }
+        advance_y(ys, &mut iy, &mut ty, dy, inv_dy, ny);
+    }
+    Some([out[0], out[1], out[2]])
+}
+
+#[inline(always)]
+fn edge_row_band_table(
+    cell: &Cell,
+    band: &super::FlatBand,
+    a: (f64, f64),
+    b: (f64, f64),
+    start_iy: usize,
+    start_ky: f64,
+    bound: &mut f64,
+) -> Option<[f64; 3]> {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    if dy == 0.0 {
+        return Some([0.0; 3]);
+    }
+    let ys = &cell.ys;
+    let ny = ys.len() - 1;
+    let inv_dy = 1.0 / dy;
+    let inv_dx = if dx != 0.0 { 1.0 / dx } else { 0.0 };
+    let mut iy = start_iy;
+    let yl = start_ky * band.step_y + ys[iy];
+    let mut ty = if dy > 0.0 {
+        (yl + (ys[iy + 1] - ys[iy]) - a.1) * inv_dy
+    } else {
+        (yl - a.1) * inv_dy
+    };
+    while ty <= 0.0 {
+        advance_y(ys, &mut iy, &mut ty, dy, inv_dy, ny);
+    }
+    let mut out = [0.0f64; 3];
+    let mut t0 = 0.0f64;
+    if dx != 0.0 {
+        let factor = dy * inv_dx;
+        let h = band.step_x / TABLE_RATE as f64;
+        let per_band = h * h * 0.25 * band.max_color * factor.abs();
+        loop {
+            let tn = if ty < 1.0 { ty } else { 1.0 };
+            if tn > t0 {
+                let g1 = row_g_table(cell, band, iy, a.0 + dx * tn);
+                let g0 = row_g_table(cell, band, iy, a.0 + dx * t0);
+                *bound += per_band;
+                for ch in 0..3 {
+                    out[ch] = factor.mul_add(g1[ch] - g0[ch], out[ch]);
+                }
+            }
+            t0 = tn;
+            if t0 >= 1.0 {
+                break;
+            }
+            advance_y(ys, &mut iy, &mut ty, dy, inv_dy, ny);
+        }
+    } else {
+        loop {
+            let tn = if ty < 1.0 { ty } else { 1.0 };
+            if tn > t0 {
+                let f = row_f(cell, band, iy, a.0);
+                let w = dy * (tn - t0);
+                for ch in 0..3 {
+                    out[ch] = f[ch].mul_add(w, out[ch]);
+                }
+            }
+            t0 = tn;
+            if t0 >= 1.0 {
+                break;
+            }
+            advance_y(ys, &mut iy, &mut ty, dy, inv_dy, ny);
+        }
+    }
+    Some([out[0], out[1], out[2]])
+}
+
 /// Integral exacta de una celda plana periódica (paso igual a su caja) sobre
 /// un polígono que puede cruzar varios periodos.
-fn integrate_flat_periodic(
+fn integrate_flat_points(
     cell: &Cell,
-    poly: &GPoly,
+    pts: &[(f64, f64)],
     poly_area: f64,
-    _scratch: &mut Scratch,
+    area_scale: f64,
+    approx: bool,
 ) -> Option<Accum> {
-    if poly.len < 3 {
+    let n = pts.len();
+    if n < 3 {
         return Some(Accum::default());
+    }
+    let band = cell.flat_band.get_or_init(|| build_band(cell));
+    let use_band = band.usable;
+    let mut use_table = false;
+    let mut shift_x = 0.0f64;
+    let mut shift_y = 0.0f64;
+    if approx && use_band && band.max_color <= 2.0 {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        for &(x, y) in pts {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+        }
+        shift_x = ((min_x - band.x0) * band.inv_step_x).floor() * band.step_x;
+        shift_y = ((min_y - band.y0) * band.inv_step_y).floor() * band.step_y;
+        if max_x - shift_x <= band.window_max {
+            use_table = true;
+        }
+    }
+    let mut viy = [0usize; MAX_POINTS];
+    let mut vky = [0.0f64; MAX_POINTS];
+    if use_table {
+        for index in 0..n {
+            let uy = pts[index].1 - shift_y - band.y0;
+            let ky = (uy * band.inv_step_y).floor();
+            let ry = uy - ky * band.step_y;
+            viy[index] = band_row_fast(cell, ry, band.lut_scale_y);
+            vky[index] = ky;
+        }
     }
     let mut signed = 0.0;
     let mut color = [0.0f64; 3];
-    for index in 0..poly.len {
-        let a = poly.pts[index];
-        let b = poly.pts[(index + 1) % poly.len];
-        signed += a.0 * b.1 - b.0 * a.1;
-        let value = edge_flat_periodic(cell, a, b)?;
-        color[0] += value[0];
-        color[1] += value[1];
-        color[2] += value[2];
+    let mut bound = 0.0f64;
+    if use_table {
+        for index in 0..n {
+            let pa = pts[index];
+            let pb = pts[(index + 1) % n];
+            let a = (pa.0 - shift_x, pa.1 - shift_y);
+            let b = (pb.0 - shift_x, pb.1 - shift_y);
+            signed += a.0 * b.1 - b.0 * a.1;
+            let value = edge_row_band_table(cell, band, a, b, viy[index], vky[index], &mut bound)?;
+            color[0] += value[0];
+            color[1] += value[1];
+            color[2] += value[2];
+        }
+        if bound * area_scale > 0.0038 {
+            signed = 0.0;
+            color = [0.0; 3];
+            for index in 0..n {
+                let a = pts[index];
+                let b = pts[(index + 1) % n];
+                signed += a.0 * b.1 - b.0 * a.1;
+                let value = edge_flat_segment(cell, a, b)?;
+                color[0] += value[0];
+                color[1] += value[1];
+                color[2] += value[2];
+            }
+        }
+    } else {
+        for index in 0..n {
+            let a = pts[index];
+            let b = pts[(index + 1) % n];
+            signed += a.0 * b.1 - b.0 * a.1;
+            let value = if approx && use_band {
+                edge_row_band(cell, band, a, b)?
+            } else {
+                edge_flat_segment(cell, a, b)?
+            };
+            color[0] += value[0];
+            color[1] += value[1];
+            color[2] += value[2];
+        }
     }
     if signed < 0.0 {
         color[0] = -color[0];
@@ -815,65 +1624,81 @@ fn integrate_flat_periodic(
     })
 }
 
+fn integrate_flat_periodic(
+    cell: &Cell,
+    poly: &GPoly,
+    poly_area: f64,
+    area_scale: f64,
+    scratch: &mut Scratch,
+) -> Option<Accum> {
+    integrate_flat_points(
+        cell,
+        &poly.pts[..poly.len],
+        poly_area,
+        area_scale,
+        scratch.approx,
+    )
+}
+
 #[inline(always)]
-fn step_x_cell(ix: &mut usize, kx: &mut f64, nx: usize, dx: f64) {
+#[allow(clippy::too_many_arguments)]
+fn advance_x(
+    xs: &[f64],
+    ix: &mut usize,
+    kx: &mut i64,
+    tx: &mut f64,
+    x_left: &mut f64,
+    dx: f64,
+    inv_dx: f64,
+    nx: usize,
+) {
     if dx > 0.0 {
+        let old_w = xs[*ix + 1] - xs[*ix];
+        *x_left += old_w;
         if *ix + 1 == nx {
             *ix = 0;
-            *kx += 1.0;
+            *kx += 1;
         } else {
             *ix += 1;
         }
-    } else if *ix == 0 {
-        *ix = nx - 1;
-        *kx -= 1.0;
+        let new_w = xs[*ix + 1] - xs[*ix];
+        *tx += new_w * inv_dx;
     } else {
-        *ix -= 1;
+        if *ix == 0 {
+            *ix = nx - 1;
+            *kx -= 1;
+        } else {
+            *ix -= 1;
+        }
+        let new_w = xs[*ix + 1] - xs[*ix];
+        *x_left -= new_w;
+        *tx -= new_w * inv_dx;
     }
 }
 
 #[inline(always)]
-fn step_y_cell(iy: &mut usize, ky: &mut f64, ny: usize, dy: f64) {
+fn advance_y(ys: &[f64], iy: &mut usize, ty: &mut f64, dy: f64, inv_dy: f64, ny: usize) {
     if dy > 0.0 {
         if *iy + 1 == ny {
             *iy = 0;
-            *ky += 1.0;
         } else {
             *iy += 1;
         }
     } else if *iy == 0 {
         *iy = ny - 1;
-        *ky -= 1.0;
     } else {
         *iy -= 1;
     }
-}
-
-#[inline(always)]
-fn next_x_time(xs: &[f64], ix: usize, kx: f64, dx: f64, ax: f64, step_x: f64, inv: f64) -> f64 {
-    if dx > 0.0 {
-        (kx * step_x + xs[ix + 1] - ax) * inv
-    } else if dx < 0.0 {
-        (kx * step_x + xs[ix] - ax) * inv
-    } else {
-        f64::INFINITY
-    }
-}
-
-#[inline(always)]
-fn next_y_time(ys: &[f64], iy: usize, ky: f64, dy: f64, ay: f64, step_y: f64, inv: f64) -> f64 {
+    let new_w = ys[*iy + 1] - ys[*iy];
     if dy > 0.0 {
-        (ky * step_y + ys[iy + 1] - ay) * inv
-    } else if dy < 0.0 {
-        (ky * step_y + ys[iy] - ay) * inv
+        *ty += new_w * inv_dy;
     } else {
-        f64::INFINITY
+        *ty -= new_w * inv_dy;
     }
 }
 
-#[allow(clippy::too_many_lines)]
 #[inline(always)]
-fn edge_flat_periodic(cell: &Cell, a: (f64, f64), b: (f64, f64)) -> Option<[f64; 3]> {
+fn edge_flat_segment(cell: &Cell, a: (f64, f64), b: (f64, f64)) -> Option<[f64; 3]> {
     let dx = b.0 - a.0;
     let dy = b.1 - a.1;
     if dy == 0.0 {
@@ -891,49 +1716,61 @@ fn edge_flat_periodic(cell: &Cell, a: (f64, f64), b: (f64, f64)) -> Option<[f64;
     let ky0 = ((a.1 - y0) / step_y).floor();
     let mut ix = cell.x_index(a.0 - kx0 * step_x)?;
     let mut iy = cell.y_index(a.1 - ky0 * step_y)?;
-    let mut kx = kx0;
-    let mut ky = ky0;
+    let mut kx = kx0 as i64;
     let inv_dx = if dx != 0.0 { 1.0 / dx } else { 0.0 };
     let inv_dy = 1.0 / dy;
-    let mut tx = next_x_time(xs, ix, kx, dx, a.0, step_x, inv_dx);
-    let mut ty = next_y_time(ys, iy, ky, dy, a.1, step_y, inv_dy);
+    let mut x_left = kx0 * step_x + xs[ix];
+    let mut tx = if dx > 0.0 {
+        (x_left + (xs[ix + 1] - xs[ix]) - a.0) * inv_dx
+    } else if dx < 0.0 {
+        (x_left - a.0) * inv_dx
+    } else {
+        f64::INFINITY
+    };
+    let y_left = ky0 * step_y + ys[iy];
+    let mut ty = if dy > 0.0 {
+        (y_left + (ys[iy + 1] - ys[iy]) - a.1) * inv_dy
+    } else if dy < 0.0 {
+        (y_left - a.1) * inv_dy
+    } else {
+        f64::INFINITY
+    };
     while tx <= 0.0 && tx <= ty {
-        step_x_cell(&mut ix, &mut kx, nx, dx);
-        tx = next_x_time(xs, ix, kx, dx, a.0, step_x, inv_dx);
+        advance_x(xs, &mut ix, &mut kx, &mut tx, &mut x_left, dx, inv_dx, nx);
     }
     while ty <= 0.0 {
-        step_y_cell(&mut iy, &mut ky, ny, dy);
-        ty = next_y_time(ys, iy, ky, dy, a.1, step_y, inv_dy);
+        advance_y(ys, &mut iy, &mut ty, dy, inv_dy, ny);
     }
-    let mut out = [0.0f64; 3];
+    let mut out = [0.0f64; 4];
     let mut t0 = 0.0f64;
     loop {
-        let t_next = if tx < ty { tx } else { ty };
-        let t_next = if t_next < 1.0 { t_next } else { 1.0 };
-        if t_next > t0 {
-            let op = &cell.flat_ops[iy * nx + ix];
-            let mid = a.0 + dx * (0.5 * (t0 + t_next));
-            let dt = (t_next - t0) * dy;
-            out[0] += dt * (op.base[0] + kx * op.slope[0] + op.color[0] * mid);
-            out[1] += dt * (op.base[1] + kx * op.slope[1] + op.color[1] * mid);
-            out[2] += dt * (op.base[2] + kx * op.slope[2] + op.color[2] * mid);
+        let tn = if tx < ty { tx } else { ty };
+        let tn = if tn < 1.0 { tn } else { 1.0 };
+        if tn > t0 {
+            let index = iy * nx + ix;
+            let fc = cell.flat_cell[index];
+            let run = cell.flat_run[iy];
+            let w = (tn - t0) * dy;
+            let local_mid = (a.0 - x_left) + dx * (0.5 * (t0 + tn));
+            let wk = w * kx as f64;
+            let wm = w * local_mid;
+            out[0] += w * fc.prefix[0] + wk * run[0] + wm * fc.color[0];
+            out[1] += w * fc.prefix[1] + wk * run[1] + wm * fc.color[1];
+            out[2] += w * fc.prefix[2] + wk * run[2] + wm * fc.color[2];
         }
-        t0 = t_next;
+        t0 = tn;
         if t0 >= 1.0 {
             break;
         }
         if tx <= ty {
             let crossing = tx;
-            step_x_cell(&mut ix, &mut kx, nx, dx);
-            tx = next_x_time(xs, ix, kx, dx, a.0, step_x, inv_dx);
+            advance_x(xs, &mut ix, &mut kx, &mut tx, &mut x_left, dx, inv_dx, nx);
             if ty == crossing {
-                step_y_cell(&mut iy, &mut ky, ny, dy);
-                ty = next_y_time(ys, iy, ky, dy, a.1, step_y, inv_dy);
+                advance_y(ys, &mut iy, &mut ty, dy, inv_dy, ny);
             }
         } else {
-            step_y_cell(&mut iy, &mut ky, ny, dy);
-            ty = next_y_time(ys, iy, ky, dy, a.1, step_y, inv_dy);
+            advance_y(ys, &mut iy, &mut ty, dy, inv_dy, ny);
         }
     }
-    Some(out)
+    Some([out[0], out[1], out[2]])
 }
