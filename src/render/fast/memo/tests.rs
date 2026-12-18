@@ -649,11 +649,26 @@ fn radial_mask_node(scene: &mut Scene) -> NodeId {
     })
 }
 
-fn pyramid_scene(blend: Blend, with_mask: bool) -> Scene {
+/// Cadena de `depth` grupos aislados repetidos: cada nivel coloca dos copias
+/// reducidas y solapadas del inferior con `blend` (y máscara suave si se pide);
+/// el nodo base coloca dos veces una hoja con un disco degradado. Las formas se
+/// ven pequeñas en la página, que es donde la caché debe coincidir con el
+/// dibujo exacto.
+fn pyramid_scene(blend: Blend, with_mask: bool, depth: usize) -> Scene {
     let mut scene = Scene::new();
     let mask_node = with_mask.then(|| radial_mask_node(&mut scene));
     let normal = scene.add_state(State::default());
-    let shade = radial_shading(&mut scene, [0.95, 0.6, 0.2], [0.1, 0.25, 0.65]);
+    // Un disco con degradado que no llega al borde de la hoja.
+    let shade = scene.add_shading(Shading {
+        kind: ShadingKind::Radial {
+            coords: [500.0, 500.0, 0.0, 500.0, 500.0, 430.0],
+            domain: [0.0, 1.0],
+            function: type2([0.95, 0.6, 0.2], [0.1, 0.25, 0.65], 1.3),
+            extend: [true, false],
+        },
+        background: None,
+        bbox: None,
+    });
     let leaf = scene.add_node(Node {
         bbox: Some(Rect::new(0.0, 0.0, 1000.0, 1000.0)),
         group: None,
@@ -664,8 +679,8 @@ fn pyramid_scene(blend: Blend, with_mask: bool) -> Scene {
         }],
     });
     let base_placements = [
-        fixed_placement(500.0, 500.0, 1.5, 0.0),
-        fixed_placement(500.0, 500.0, 1.5, 25.0),
+        fixed_placement(430.0, 470.0, 0.55, 0.0),
+        fixed_placement(580.0, 540.0, 0.5, 25.0),
     ];
     let mut base_ops = Vec::new();
     for matrix in base_placements {
@@ -676,73 +691,93 @@ fn pyramid_scene(blend: Blend, with_mask: bool) -> Scene {
             state: normal,
         });
     }
-    let base = scene.add_node(Node {
+    let isolated = Some(Group {
+        isolated: true,
+        knockout: false,
+    });
+    let mut below = scene.add_node(Node {
         bbox: Some(Rect::new(0.0, 0.0, 1000.0, 1000.0)),
-        group: Some(Group {
-            isolated: true,
-            knockout: false,
-        }),
+        group: isolated,
         ops: base_ops,
     });
     let soft_mask = mask_node.map(|node| SoftMask {
         node,
         to_node: Matrix::identity(),
     });
-    let top_state = scene.add_state(State {
+    let level_state = scene.add_state(State {
         clip: None,
         blend,
         fill_alpha: 0.85,
         stroke_alpha: 0.85,
         soft_mask,
     });
-    let template_placements = [
-        fixed_placement(500.0, 500.0, 1.5, 12.0),
-        fixed_placement(500.0, 500.0, 1.5, -21.0),
+    let placements = [
+        scene.add_matrix(fixed_placement(400.0, 450.0, 0.55, 12.0)),
+        scene.add_matrix(fixed_placement(600.0, 560.0, 0.55, -21.0)),
     ];
-    let mut top_ops = Vec::new();
-    for matrix in template_placements {
-        let to_node = scene.add_matrix(matrix);
-        top_ops.push(Op::Child {
-            node: base,
-            to_node,
-            state: top_state,
+    for _ in 0..depth {
+        let ops = placements
+            .iter()
+            .map(|&to_node| Op::Child {
+                node: below,
+                to_node,
+                state: level_state,
+            })
+            .collect();
+        below = scene.add_node(Node {
+            bbox: Some(Rect::new(0.0, 0.0, 1000.0, 1000.0)),
+            group: isolated,
+            ops,
         });
     }
-    let top = scene.add_node(Node {
-        bbox: Some(Rect::new(0.0, 0.0, 1000.0, 1000.0)),
-        group: Some(Group {
-            isolated: true,
-            knockout: false,
-        }),
-        ops: top_ops,
-    });
-    let root_matrix = scene.add_matrix(fixed_placement(500.0, 500.0, 1.5, 0.0));
+    let root_matrix = scene.add_matrix(Matrix::identity());
     let root = scene.root.index();
     scene.nodes[root].ops.push(Op::Child {
-        node: top,
+        node: below,
         to_node: root_matrix,
         state: normal,
     });
     scene
 }
 
+/// Diferencia del color medio por canal entre dos imágenes.
+fn channel_bias(a: &Image, b: &Image) -> [f64; 3] {
+    let mut sums = [0.0f64; 3];
+    for (pa, pb) in a
+        .rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(b.rgb.as_chunks::<3>().0)
+    {
+        for ch in 0..3 {
+            sums[ch] += f64::from(pb[ch]) - f64::from(pa[ch]);
+        }
+    }
+    let n = (a.rgb.len() / 3) as f64;
+    sums.map(|s| s / n)
+}
+
 #[test]
 fn lod_cache_blend_modes_and_soft_mask_match_exact() {
-    let mut cases: Vec<(Blend, bool)> = BLENDS.iter().map(|&b| (b, false)).collect();
-    cases.extend(BLENDS.iter().map(|&b| (b, true)));
-    for (blend, with_mask) in cases {
-        let scene = pyramid_scene(blend, with_mask);
+    let mut cases: Vec<(Blend, bool, usize)> = Vec::new();
+    for depth in [2, 4] {
+        cases.extend(BLENDS.iter().map(|&b| (b, false, depth)));
+        cases.extend(BLENDS.iter().map(|&b| (b, true, depth)));
+    }
+    for (blend, with_mask, depth) in cases {
+        let scene = pyramid_scene(blend, with_mask, depth);
         let view = page_view(128);
         assert!(
             recognize(&scene, &view).is_some(),
-            "no se reconoció la pirámide {blend:?} máscara {with_mask}"
+            "no se reconoció la pirámide {blend:?} máscara {with_mask} niveles {depth}"
         );
         let exact = render::render(
             &scene,
             &view,
             &Options {
                 mode: Mode::Exact {
-                    samples: 512,
+                    samples: 256,
                     seed: 7,
                 },
             },
@@ -751,9 +786,10 @@ fn lod_cache_blend_modes_and_soft_mask_match_exact() {
         let fast =
             render::render(&scene, &view, &Options { mode: Mode::Fast }).expect("camino rápido");
         let (mean, p99) = image_diff(&exact, &fast);
+        let bias = channel_bias(&exact, &fast);
         assert!(
-            mean <= 2.1 && p99 <= 8,
-            "{blend:?} máscara {with_mask}: media {mean:.3}, p99 {p99}"
+            mean <= 2.1 && p99 <= 8 && bias.iter().all(|b| b.abs() <= 1.0),
+            "{blend:?} máscara {with_mask} niveles {depth}: media {mean:.3}, p99 {p99}, sesgo {bias:?}"
         );
     }
 }

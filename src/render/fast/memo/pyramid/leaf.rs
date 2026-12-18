@@ -1,7 +1,8 @@
 //! Hojas del árbol: formas exactas y su consulta puntual acelerada.
 
-use super::super::point_shape::FastFill;
+use super::super::point_shape::{Cells, DEFAULT_CELLS, FastFill, path_bbox};
 use super::super::types::ShadeEval;
+use super::super::types::norm;
 use super::plan::{self, MaskDef, PyState};
 use crate::geom::{Matrix, Rect};
 use crate::render::exact::geometry::StrokeShape;
@@ -21,11 +22,35 @@ struct StrokeEntry {
     shape: Arc<StrokeShape>,
 }
 
+/// Error de aplanado admitido, en píxeles del dispositivo, en formas que se ven
+/// pequeñas en la página.
+const FLATTEN_PX: f64 = 0.02;
+/// Cota del error de aplanado relativa a la diagonal de la forma. Aunque la
+/// forma se vea diminuta, un aplanado más grueso acorta los trazos finos y
+/// cambia su cobertura media, que es lo que queda tras integrar por área.
+const COARSE_FRACTION: f64 = 1e-4;
+/// Lado proyectado (en píxeles) por debajo del cual la forma se consulta pocas
+/// veces y basta una rejilla de aristas pequeña.
+const SMALL_SHAPE_PX: f64 = 64.0;
+
+/// Tolerancia de aplanado (unidades del trazado) para una forma que se ve a
+/// `scale` píxeles por unidad; nunca más fina que `fine`, la del camino exacto.
+fn coarse_tolerance(segments: &[Segment], scale: f64, fine_fraction: f64) -> f64 {
+    let diagonal = path_bbox(segments).map_or(0.0, |r| r.width().hypot(r.height()));
+    let coarse = (FLATTEN_PX / scale).min(COARSE_FRACTION * diagonal);
+    coarse.max(fine_fraction * diagonal)
+}
+
+/// Rejilla de aristas de las formas pequeñas.
+const SMALL_CELLS: Cells = Cells { min: 64, max: 256 };
+
 #[derive(Default)]
 pub(super) struct ShapeCache {
     fills: Vec<FillEntry>,
     strokes: Vec<StrokeEntry>,
-    pub(super) tolerance: Option<f64>,
+    /// Píxeles del dispositivo por unidad del nodo que se compila (cota
+    /// superior); cero si no se conoce y hay que aplanar con la precisión plena.
+    device_scale: f64,
 }
 
 pub(crate) enum LeafKindDef {
@@ -57,7 +82,33 @@ pub(crate) struct LeafModelDef {
 }
 
 impl ShapeCache {
-    pub(super) fn fill(&mut self, scene: &Scene, path: PathId) -> Option<Arc<FastFill>> {
+    /// Caché para formas que se ven a `device_scale` píxeles por unidad del nodo.
+    pub(super) fn with_device_scale(device_scale: f64) -> Self {
+        Self {
+            device_scale: if device_scale.is_finite() {
+                device_scale
+            } else {
+                0.0
+            },
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn set_device_scale(&mut self, device_scale: f64) {
+        self.device_scale = if device_scale.is_finite() {
+            device_scale
+        } else {
+            0.0
+        };
+    }
+
+    /// Forma de relleno de `path`, dibujado con `to_node` dentro del nodo.
+    pub(super) fn fill(
+        &mut self,
+        scene: &Scene,
+        path: PathId,
+        to_node: &Matrix,
+    ) -> Option<Arc<FastFill>> {
         let data = scene.paths.get(path)?;
         let segments: Vec<Segment> = data.segments().collect();
         for entry in &self.fills {
@@ -65,10 +116,7 @@ impl ShapeCache {
                 return Some(entry.fast.clone());
             }
         }
-        let fast = match self.tolerance {
-            Some(tolerance) => Arc::new(FastFill::build_with_tolerance(&segments, tolerance)),
-            None => Arc::new(FastFill::build(&segments)),
-        };
+        let fast = Arc::new(self.build_fill(&segments, to_node));
         self.fills.push(FillEntry {
             segments,
             fast: fast.clone(),
@@ -76,11 +124,28 @@ impl ShapeCache {
         Some(fast)
     }
 
+    /// Forma de relleno aplanada según su tamaño en el dispositivo, sin caché.
+    pub(super) fn build_fill(&self, segments: &[Segment], to_node: &Matrix) -> FastFill {
+        let scale = self.device_scale * norm(to_node);
+        if scale <= 0.0 {
+            return FastFill::build(segments);
+        }
+        let side = path_bbox(segments).map_or(0.0, |r| r.width().max(r.height()) * scale);
+        let cells = if side < SMALL_SHAPE_PX {
+            SMALL_CELLS
+        } else {
+            DEFAULT_CELLS
+        };
+        FastFill::build_with(segments, coarse_tolerance(segments, scale, 0.0), cells)
+    }
+
+    /// Forma del trazo de `path`, dibujado con `to_node` dentro del nodo.
     pub(super) fn stroke(
         &mut self,
         scene: &Scene,
         path: PathId,
         style: crate::scene::StrokeId,
+        to_node: &Matrix,
     ) -> Option<Arc<StrokeShape>> {
         let data = scene.paths.get(path)?;
         let style_data = scene.strokes.get(style.index())?.clone();
@@ -90,7 +155,16 @@ impl ShapeCache {
                 return Some(entry.shape.clone());
             }
         }
-        let shape = Arc::new(StrokeShape::new(segments.iter().copied(), &style_data).ok()?);
+        let scale = self.device_scale * norm(to_node);
+        let shape = if scale > 0.0 {
+            // El trazo exacto aplana con 0,04 veces la tolerancia del relleno
+            // (`2e-6` de la diagonal).
+            let tolerance = coarse_tolerance(&segments, scale, 0.04 * 2e-6);
+            StrokeShape::new_with_tolerance(segments.iter().copied(), &style_data, tolerance)
+        } else {
+            StrokeShape::new(segments.iter().copied(), &style_data)
+        };
+        let shape = Arc::new(shape.ok()?);
         self.strokes.push(StrokeEntry {
             segments,
             style: style_data,
@@ -178,7 +252,7 @@ fn compile_leaf_op(
             let matrix = *scene.matrices.get(to_node.index())?;
             let inv = matrix.invert()?;
             let color = paint_rgb(scene, paint)?;
-            let fast = cache.fill(scene, path)?;
+            let fast = cache.fill(scene, path, &matrix)?;
             let st = plan::compile_state(scene, state, false, Some(cache), masks, map)?;
             let kind = LeafKindDef::Fill {
                 fast,
@@ -203,8 +277,8 @@ fn compile_leaf_op(
             let matrix = *scene.matrices.get(to_node.index())?;
             let inv = matrix.invert()?;
             let color = paint_rgb(scene, paint)?;
+            let shape = cache.stroke(scene, path, style, &matrix)?;
             let st = plan::compile_state(scene, state, true, Some(cache), masks, map)?;
-            let shape = cache.stroke(scene, path, style)?;
             let kind = LeafKindDef::Stroke { shape, inv, color };
             let bounds = op_bounds(&kind, &st);
             Some(LeafOpDef {
@@ -239,7 +313,6 @@ pub(super) fn compile_leaf(
     cache: &mut ShapeCache,
     masks: &mut Vec<MaskDef>,
     map: &mut HashMap<usize, usize>,
-    leaf_scale: f64,
 ) -> Option<LeafModelDef> {
     let node = scene.nodes.get(node_id.index())?;
     let bbox = node.bbox?;
@@ -254,12 +327,6 @@ pub(super) fn compile_leaf(
     }
     let mut ops = Vec::with_capacity(node.ops.len());
     for op in &node.ops {
-        if let Op::Stroke { style, .. } = op {
-            let stroke = scene.strokes.get(style.index())?;
-            if stroke.width * leaf_scale < 0.01 {
-                continue;
-            }
-        }
         ops.push(compile_leaf_op(scene, op, cache, masks, map)?);
     }
     if ops.is_empty() {
@@ -278,9 +345,11 @@ pub(super) fn compile_leaf(
             None => bound,
         });
     }
-    let _ = union;
+    let content_bounds = union
+        .and_then(|bounds| bounds.intersect(&bbox))
+        .unwrap_or(bbox);
     Some(LeafModelDef {
-        content_bounds: bbox,
+        content_bounds,
         ops,
     })
 }

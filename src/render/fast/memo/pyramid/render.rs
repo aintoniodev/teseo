@@ -441,7 +441,7 @@ pub(super) fn eval_clips(
     true
 }
 
-pub(super) fn eval_leaf_ops(
+fn eval_leaf_ops(
     leaf: &LeafModelDef,
     run: RunState,
     out: &mut Sample,
@@ -505,29 +505,28 @@ pub(super) fn eval_leaf_ops(
     }
 }
 
-pub(super) fn eval_leaf_point(
+/// Evalúa el nodo base (las hojas colocadas) en un punto de su espacio.
+pub(super) fn eval_base_point(
     scene: &Scene,
     plan: &Plan,
-    leaf: &LeafModelDef,
     p: Point,
     worker: &mut Worker,
     ranges: &mut Vec<std::ops::Range<usize>>,
     out: &mut Sample,
 ) {
-    let batches: [Option<BatchFunction>; 0] = [];
     let ctx = EvalCtx {
         scene,
         plan,
         width: 0,
         prune: false,
-        batches: &batches,
+        batches: &[],
     };
     let run = RunState {
         origin: p,
         dir: Point::new(1.0, 0.0),
         t: 0.0,
     };
-    eval_leaf_ops(leaf, run, out, &ctx, worker, ranges);
+    eval_bottom(plan, run, out, &ctx, worker, ranges);
 }
 
 fn eval_bottom(
@@ -1350,8 +1349,8 @@ pub(crate) fn render_timed(
     _after: &[Op],
     plan: &Plan,
 ) -> Result<(Image, Timings), Error> {
-    if std::env::var_os("TESEO_PYRAMID_EXACT").is_none() {
-        return super::lod::render_timed(scene, view, _before, _after, plan);
+    if let Some(result) = super::lod::render_timed(scene, view, plan) {
+        return result;
     }
     let mut timings = Timings::default();
     let (samples, seed) = sample_settings();

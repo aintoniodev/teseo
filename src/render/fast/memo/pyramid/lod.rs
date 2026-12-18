@@ -1,68 +1,108 @@
-//! Pirámide de texturas por nivel de detalle para cadenas de grupos repetidos.
+//! Caché de texturas por nivel de detalle para la cadena de grupos repetidos.
 //!
-//! Cada nodo de la cadena se rasteriza una vez en una textura RGBA premultiplicada
-//! a la resolución proyectada en la página (con supermuestreo). Las texturas de
-//! los niveles altos se componen muestreando las del nivel inferior, y la página
-//! se dibuja muestreando la textura del nivel superior. Las operaciones de hoja
-//! (relleno, trazo y sombreado) se integran por área en la textura de la hoja.
+//! Cada nivel de la cadena se dibuja una vez en una textura a su tamaño
+//! proyectado en la página, con supermuestreo. La textura de un nivel se compone
+//! remuestreando (bilineal) la del nivel inferior con cada colocación de la
+//! plantilla, y la página remuestrea la del nivel superior: el coste es una
+//! pasada de texeles por nivel y no depende del número de hojas. El nodo base
+//! (las hojas, que no son grupos) se integra por área evaluándolo punto a punto.
+//!
+//! Es una aproximación: solo se usa cuando todo cabe en texturas acotadas y la
+//! composición se puede hacer por capas sin cambiar la semántica; si no, se
+//! vuelve al estimador puntual.
 
-use super::super::types::{Sample, composite};
-use super::leaf::LeafModelDef;
-use super::plan::{Plan, PyState, RootKind, RootOp};
-use super::render::{EvalCtx, RunState, Worker, eval_leaf_point, eval_root_op, mask_value};
+mod moments;
+
+use super::super::types::Sample;
+use super::plan::{MaskRef, Plan, RootKind, RootOp};
+use super::render::{
+    EvalCtx, RunState, Timings, Worker, eval_base_point, eval_root_op, mask_value,
+};
 use crate::error::Error;
-use crate::geom::{Point, Rect};
+use crate::geom::{Matrix, Point, Rect};
 use crate::image::Image;
 use crate::pool;
-use crate::scene::Scene;
+use crate::scene::{Blend, Scene};
 use crate::view::View;
+use moments::{EMPTY, Texel, over, over_moments, point_texel, premultiplied, scaled};
+use std::ops::Range;
 use std::time::Instant;
 
-/// Supermuestreo de las texturas respecto a su tamaño proyectado en la página.
-const TEXTURE_SUPERSAMPLE: f64 = 2.0;
-/// Supermuestreo cuando la hoja ya se ve a tamaño apreciable.
-const LARGE_LEAF_SUPERSAMPLE: f64 = 2.0;
-/// Muestras por lado y texel al integrar la hoja.
-const LEAF_GRID: usize = 256;
-/// Muestras por lado y píxel al rasterizar las operaciones de la raíz.
-const ROOT_GRID: usize = 1;
+/// Texeles por píxel proyectado en cada lado de una textura.
+const SUPERSAMPLE: f64 = 2.0;
+/// Lado mínimo de una textura. Los niveles hondos se ven diminutos, pero cada
+/// texel se reutiliza en miles de copias: su error de muestreo se vuelve sesgo
+/// del color medio si la textura es demasiado basta.
+const MIN_SIDE: usize = 32;
+/// Lado máximo de cualquier textura; por encima se usa el estimador puntual.
+const MAX_SIDE: f64 = 4096.0;
+/// Muestras por lado con que se integra el nodo base entero, repartidas entre
+/// sus texeles (entre 2 y 16 por texel y lado).
+const BASE_SAMPLES_PER_SIDE: f64 = 128.0;
+/// Filas a partir de las cuales una pasada se reparte entre hilos.
+const PARALLEL_ROWS: usize = 64;
 
-struct LodTexture {
-    bbox: Rect,
+/// Textura de texeles con momentos sobre un rectángulo de su espacio.
+struct Texture {
+    /// Del espacio del nodo a coordenadas de texel (centro del texel 0 en 0).
+    to_texel: Matrix,
     width: usize,
     height: usize,
-    /// Filas de texeles en RGBA premultiplicado.
-    data: Vec<Sample>,
+    rows: Vec<Vec<Texel>>,
 }
 
-impl LodTexture {
-    #[inline]
-    fn sample(&self, p: Point) -> Sample {
-        if p.x < self.bbox.x0()
-            || p.x > self.bbox.x1()
-            || p.y < self.bbox.y0()
-            || p.y > self.bbox.y1()
-        {
-            return [0.0; 4];
+impl Texture {
+    fn new(bbox: &Rect, rows: Vec<Vec<Texel>>) -> Self {
+        let height = rows.len();
+        let width = rows.first().map_or(0, Vec::len);
+        let sx = width as f64 / bbox.width();
+        let sy = height as f64 / bbox.height();
+        let to_texel = Matrix::new(
+            sx,
+            0.0,
+            0.0,
+            sy,
+            -bbox.x0() * sx - 0.5,
+            -bbox.y0() * sy - 0.5,
+        );
+        Self {
+            to_texel,
+            width,
+            height,
+            rows,
         }
-        let fx = (p.x - self.bbox.x0()) / self.bbox.width() * self.width as f64 - 0.5;
-        let fy = (p.y - self.bbox.y0()) / self.bbox.height() * self.height as f64 - 0.5;
-        let x0 = fx.floor();
-        let y0 = fy.floor();
-        let tx = (fx - x0) as f32;
-        let ty = (fy - y0) as f32;
-        let ix0 = (x0 as i32).clamp(0, self.width as i32 - 1) as usize;
-        let iy0 = (y0 as i32).clamp(0, self.height as i32 - 1) as usize;
-        let ix1 = (ix0 + 1).min(self.width - 1);
-        let iy1 = (iy0 + 1).min(self.height - 1);
-        let row0 = iy0 * self.width;
-        let row1 = iy1 * self.width;
-        let a = self.data[row0 + ix0];
-        let b = self.data[row0 + ix1];
-        let c = self.data[row1 + ix0];
-        let d = self.data[row1 + ix1];
-        let mut out = [0.0f32; 4];
-        for ch in 0..4 {
+    }
+
+    /// Rectángulo (abierto) donde el remuestreo no es nulo, en coordenadas de texel.
+    fn texel_rect(&self) -> Rect {
+        Rect::new(-1.0, -1.0, self.width as f64, self.height as f64)
+    }
+
+    #[inline(always)]
+    fn at(&self, ix: isize, iy: isize) -> Texel {
+        if ix < 0 || iy < 0 || ix >= self.width as isize || iy >= self.height as isize {
+            return EMPTY;
+        }
+        self.rows[iy as usize][ix as usize]
+    }
+
+    /// Remuestreo bilineal en coordenadas de texel, con borde vacío: el filtro
+    /// de tienda reparte cada texel sin perder ni ganar cobertura, también en
+    /// los bordes del grupo, que así quedan suavizados.
+    #[inline(always)]
+    fn fetch(&self, u: f64, v: f64) -> Texel {
+        if !(u > -1.0 && u < self.width as f64 && v > -1.0 && v < self.height as f64) {
+            return EMPTY;
+        }
+        let x0 = u.floor();
+        let y0 = v.floor();
+        let tx = (u - x0) as f32;
+        let ty = (v - y0) as f32;
+        let (ix, iy) = (x0 as isize, y0 as isize);
+        let (a, b) = (self.at(ix, iy), self.at(ix + 1, iy));
+        let (c, d) = (self.at(ix, iy + 1), self.at(ix + 1, iy + 1));
+        let mut out = EMPTY;
+        for ch in 0..8 {
             let top = a[ch] + (b[ch] - a[ch]) * tx;
             let bottom = c[ch] + (d[ch] - c[ch]) * tx;
             out[ch] = top + (bottom - top) * ty;
@@ -71,267 +111,335 @@ impl LodTexture {
     }
 }
 
-#[inline]
-fn premultiply(sample: Sample) -> Sample {
-    let a = sample[3].clamp(0.0, 1.0);
-    [sample[0] * a, sample[1] * a, sample[2] * a, a]
+/// Una colocación de una textura dentro de la rejilla que se está dibujando.
+struct Placement<'a> {
+    texture: &'a Texture,
+    /// De la rejilla del destino (píxeles o texeles) a texeles de la fuente.
+    grid_to_texel: Matrix,
+    alpha: f32,
+    mask: Option<MaskRef>,
+    blend: Blend,
 }
 
-#[inline]
-fn unmix(premul: Sample) -> (Sample, f32) {
-    let a = premul[3].clamp(0.0, 1.0);
-    if a <= 0.0 {
-        return ([0.0; 4], 0.0);
-    }
-    (
-        [
-            (premul[0] / a).clamp(0.0, 1.0),
-            (premul[1] / a).clamp(0.0, 1.0),
-            (premul[2] / a).clamp(0.0, 1.0),
-            a,
-        ],
-        a,
-    )
+/// Una pasada: compone las colocaciones en cada texel (o píxel) del destino,
+/// evaluando en su centro.
+struct Pass<'a> {
+    width: usize,
+    height: usize,
+    /// De la rejilla del destino al espacio del nodo (para máscaras y recorte).
+    grid_to_node: Matrix,
+    /// Recorte del nodo (su `BBox`) cuando la rejilla no se limita a él, con
+    /// las unidades del nodo que mide una celda de la rejilla.
+    clip: Option<(Rect, f64)>,
+    placements: &'a [Placement<'a>],
+    masks: &'a [super::plan::MaskDef],
 }
 
-fn projected_scale(plan: &Plan, template_count: usize) -> (f64, f64) {
-    let det = plan.top_inv.a * plan.top_inv.d - plan.top_inv.b * plan.top_inv.c;
-    let units_per_px = det.abs().sqrt().max(1e-12);
-    let mut max_child_scale = 0.0f64;
-    for op in &plan.template {
-        let det = op.inv.a * op.inv.d - op.inv.b * op.inv.c;
-        let inv_scale = det.abs().sqrt().max(1e-12);
-        max_child_scale = max_child_scale.max(1.0 / inv_scale);
-    }
-    if !(max_child_scale.is_finite() && max_child_scale > 0.0) {
-        max_child_scale = 1.0;
-    }
-    let _ = template_count;
-    (1.0 / units_per_px, max_child_scale)
-}
-
-fn level_size(base_bbox: &Rect, projected: f64, supersample: f64) -> (usize, usize) {
-    let w = (base_bbox.width() * projected * supersample)
-        .ceil()
-        .max(1.0);
-    let h = (base_bbox.height() * projected * supersample)
-        .ceil()
-        .max(1.0);
-    let max_side = 2048.0;
-    if w > max_side || h > max_side {
-        let scale = max_side / w.max(h);
-        (
-            (w * scale).ceil().max(1.0) as usize,
-            (h * scale).ceil().max(1.0) as usize,
-        )
-    } else {
-        (w as usize, h as usize)
-    }
-}
-
-fn build_leaf_texture(
-    scene: &Scene,
-    plan: &Plan,
-    leaf: &LeafModelDef,
-    projected_scale: f64,
-    supersample: f64,
-) -> LodTexture {
-    let bbox = leaf.content_bounds;
-    let (width, height) = level_size(&bbox, projected_scale, supersample);
-    let texels = width * height;
-    let grid = if texels <= 16 {
-        LEAF_GRID
-    } else if texels <= 4096 {
-        3
-    } else {
-        2
-    };
-    let rows: Vec<Vec<Sample>> = (0..height)
-        .map(|ty| {
-            let mut row = Vec::with_capacity(width);
-            let mut worker = Worker::default();
-            let mut ranges = Vec::new();
-            for tx in 0..width {
-                let mut sum = [0.0f64; 4];
-                let samples = grid * grid;
-                let mut state = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(0x1234_5678);
-                let mut next = || {
-                    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                    let mut z = state;
-                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                    ((z ^ (z >> 31)) >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+impl Pass<'_> {
+    /// Compone todas las colocaciones en la fila de centros a altura `y`.
+    fn compose(&self, y: f64, line: &mut [Texel]) {
+        line.fill(EMPTY);
+        let span = match &self.clip {
+            Some((rect, cell)) => {
+                let grown = Rect::new(
+                    rect.x0() - cell,
+                    rect.y0() - cell,
+                    rect.x1() + cell,
+                    rect.y1() + cell,
+                );
+                clip_span(&self.grid_to_node, y, line.len(), &grown)
+            }
+            None => 0..line.len(),
+        };
+        for placement in self.placements {
+            let m = &placement.grid_to_texel;
+            let inside = clip_span(m, y, line.len(), &placement.texture.texel_rect());
+            let start = m.apply(Point::new(0.5, y));
+            let first = span.start.max(inside.start);
+            let last = span.end.min(inside.end);
+            for (k, out) in line.iter_mut().enumerate().take(last).skip(first) {
+                let kf = k as f64;
+                let sample = placement
+                    .texture
+                    .fetch(start.x + m.a * kf, start.y + m.b * kf);
+                if sample[3] <= 0.0 {
+                    continue;
+                }
+                let factor = match placement.mask {
+                    None => placement.alpha,
+                    Some(mask) => {
+                        let p = self.grid_to_node.apply(Point::new(kf + 0.5, y));
+                        placement.alpha * self.mask_at(mask, p)
+                    }
                 };
-                for iy in 0..grid {
-                    for ix in 0..grid {
-                        let u = (ix as f64 + next()) / grid as f64;
-                        let v = (iy as f64 + next()) / grid as f64;
-                        let px = bbox.x0() + (tx as f64 + u) * bbox.width() / width as f64;
-                        let py = bbox.y0() + (ty as f64 + v) * bbox.height() / height as f64;
-                        let p = Point::new(px, py);
-                        let mut canvas = [0.0f32; 4];
-                        eval_leaf_point(
-                            scene,
-                            plan,
-                            leaf,
-                            p,
-                            &mut worker,
-                            &mut ranges,
-                            &mut canvas,
-                        );
-                        let premul = premultiply(canvas);
-                        for ch in 0..4 {
-                            sum[ch] += f64::from(premul[ch]);
-                        }
-                    }
+                if factor > 0.0 {
+                    over_moments(out, scaled(sample, factor.min(1.0)), placement.blend);
                 }
-                let inv = 1.0 / samples as f64;
-                let mut texel = [0.0f32; 4];
-                for ch in 0..4 {
-                    texel[ch] = (sum[ch] * inv) as f32;
-                }
-                row.push(texel);
             }
-            row
-        })
-        .collect();
-    let mut data = Vec::with_capacity(texels);
-    for row in rows {
-        data.extend_from_slice(&row);
-    }
-    LodTexture {
-        bbox,
-        width,
-        height,
-        data,
-    }
-}
-
-fn mask_alpha(plan: &Plan, state: &PyState, p: Point) -> f32 {
-    let alpha = match state.mask {
-        Some(m) => {
-            let run = RunState {
-                origin: p,
-                dir: Point::new(1.0, 0.0),
-                t: 0.0,
-            };
-            mask_value(&plan.masks, m, run)
         }
-        None => 1.0,
-    };
-    (state.alpha * alpha).clamp(0.0, 1.0)
+        if let Some((rect, cell)) = &self.clip {
+            for (k, out) in line.iter_mut().enumerate().take(span.end).skip(span.start) {
+                let p = self.grid_to_node.apply(Point::new(k as f64 + 0.5, y));
+                let coverage = rect_coverage(rect, *cell, p);
+                // El píxel mezcla contenido y vacío: media y segundo momento
+                // escalan igual.
+                *out = out.map(|c| c * coverage);
+            }
+        }
+    }
+
+    fn mask_at(&self, mask: MaskRef, p: Point) -> f32 {
+        let run = RunState {
+            origin: p,
+            dir: Point::new(1.0, 0.0),
+            t: 0.0,
+        };
+        mask_value(self.masks, mask, run)
+    }
+
+    /// Dibuja la pasada entera como textura sobre `bbox`.
+    fn texture(&self, bbox: &Rect) -> Texture {
+        let row = |row: usize| {
+            let mut line = vec![EMPTY; self.width];
+            self.compose(row as f64 + 0.5, &mut line);
+            line
+        };
+        let rows = if self.height >= PARALLEL_ROWS {
+            pool::parallel_map(self.height, row)
+        } else {
+            (0..self.height).map(row).collect()
+        };
+        Texture::new(bbox, rows)
+    }
 }
 
-fn composite_premul(canvas: &mut Sample, premul: Sample, factor: f32, blend: crate::scene::Blend) {
-    if premul[3] <= 0.0 || factor <= 0.0 {
-        return;
-    }
-    let (straight, alpha) = unmix(premul);
-    composite(
-        canvas,
-        [straight[0], straight[1], straight[2]],
-        alpha * factor,
-        blend,
-    );
+/// Cobertura aproximada de una celda de lado `cell` centrada en `p` por `rect`:
+/// producto de las rampas de un lado a cada borde.
+#[inline]
+fn rect_coverage(rect: &Rect, cell: f64, p: Point) -> f32 {
+    let ramp = |d: f64| (0.5 + d / cell).clamp(0.0, 1.0);
+    let x = ramp(p.x - rect.x0()).min(ramp(rect.x1() - p.x));
+    let y = ramp(p.y - rect.y0()).min(ramp(rect.y1() - p.y));
+    (x * y) as f32
 }
 
-fn build_group_texture(
-    plan: &Plan,
-    base_bbox: &Rect,
-    level: usize,
-    children: &[LodTexture],
-    leaf_textures: &[LodTexture],
-    projected_scale: f64,
-    supersample: f64,
-) -> LodTexture {
-    let (mut width, mut height) = level_size(base_bbox, projected_scale, supersample);
-    if width < 8 {
-        width = 8;
+/// Índices `k` de la fila cuyo centro `(k + 0.5, y)`, llevado por `m`, cae en `rect`.
+fn clip_span(m: &Matrix, y: f64, n: usize, rect: &Rect) -> Range<usize> {
+    let p0 = m.apply(Point::new(0.5, y));
+    let (mut lo, mut hi) = (0.0f64, n as f64 - 1.0);
+    for (start, delta, min, max) in [
+        (p0.x, m.a, rect.x0(), rect.x1()),
+        (p0.y, m.b, rect.y0(), rect.y1()),
+    ] {
+        if delta.abs() < 1e-300 {
+            if start < min || start > max {
+                return 0..0;
+            }
+            continue;
+        }
+        let (a, b) = ((min - start) / delta, (max - start) / delta);
+        lo = lo.max(a.min(b));
+        hi = hi.min(a.max(b));
     }
-    if height < 8 {
-        height = 8;
+    if hi.is_nan() || lo.is_nan() || hi < lo {
+        return 0..0;
     }
-    let dx = base_bbox.width() / width as f64;
-    let dy = base_bbox.height() / height as f64;
-    let grid = if width <= 8 {
-        4usize
-    } else if width <= 16 {
-        2usize
-    } else {
-        1usize
-    };
-    let compute_row = |ty: usize| {
-        let mut row = Vec::with_capacity(width);
+    let first = lo.ceil().max(0.0) as usize;
+    let last = (hi.floor() as usize + 1).min(n);
+    first..last.max(first)
+}
+
+/// Píxeles por unidad del nodo superior y mayor escala de una colocación.
+fn projected_scales(plan: &Plan) -> Option<(f64, f64)> {
+    let top = plan.top_inv.determinant().abs().sqrt();
+    let mut child = 0.0f64;
+    for op in &plan.template {
+        child = child.max(1.0 / op.inv.determinant().abs().sqrt());
+    }
+    (top.is_finite() && top > 0.0 && child.is_finite() && child > 0.0).then_some((1.0 / top, child))
+}
+
+/// Tamaño en texeles de un rectángulo proyectado a `scale` píxeles por unidad.
+fn texture_size(bbox: &Rect, scale: f64) -> Option<(usize, usize)> {
+    let w = (bbox.width() * scale * SUPERSAMPLE).ceil().max(1.0);
+    let h = (bbox.height() * scale * SUPERSAMPLE).ceil().max(1.0);
+    if !(w <= MAX_SIDE && h <= MAX_SIDE) {
+        return None;
+    }
+    Some(((w as usize).max(MIN_SIDE), (h as usize).max(MIN_SIDE)))
+}
+
+/// Dibuja el nodo base (nivel 1) evaluando sus hojas punto a punto e
+/// integrando por área cada texel. Así las hojas, que no son grupos, se
+/// componen con su modo de fusión sobre lo ya dibujado, como manda la norma.
+fn base_texture(scene: &Scene, plan: &Plan, scale: f64) -> Option<Texture> {
+    let bbox = plan.base_bbox;
+    let (width, height) = texture_size(&bbox, scale)?;
+    let grid = (BASE_SAMPLES_PER_SIDE / width.min(height) as f64)
+        .ceil()
+        .clamp(2.0, 16.0) as usize;
+    let dx = bbox.width() / width as f64;
+    let dy = bbox.height() / height as f64;
+    let row = |ty: usize| {
+        let mut worker = Worker::default();
+        let mut ranges = Vec::new();
+        let mut jitter = Jitter::new(ty as u64);
+        let mut out = Vec::with_capacity(width);
         for tx in 0..width {
-            let mut sum = [0.0f64; 4];
-            for sy in 0..grid {
-                for sx in 0..grid {
+            let mut sum = EMPTY;
+            for iy in 0..grid {
+                for ix in 0..grid {
+                    let u = (ix as f64 + jitter.next()) / grid as f64;
+                    let v = (iy as f64 + jitter.next()) / grid as f64;
                     let p = Point::new(
-                        base_bbox.x0() + (tx as f64 + (sx as f64 + 0.5) / grid as f64) * dx,
-                        base_bbox.y0() + (ty as f64 + (sy as f64 + 0.5) / grid as f64) * dy,
+                        bbox.x0() + (tx as f64 + u) * dx,
+                        bbox.y0() + (ty as f64 + v) * dy,
                     );
-                    let mut canvas: Sample = [0.0; 4];
-                    if level == 1 {
-                        for op in &plan.bottom {
-                            if !op.placed.contains(p) {
-                                continue;
-                            }
-                            let q = op.inv.apply(p);
-                            let leaf = &leaf_textures[op.leaf];
-                            let premul = leaf.sample(q);
-                            composite_premul(&mut canvas, premul, 1.0, crate::scene::Blend::Normal);
-                        }
-                    } else {
-                        for op in &plan.template {
-                            if op.state.alpha <= 0.0 || !op.placed.contains(p) {
-                                continue;
-                            }
-                            let q = op.inv.apply(p);
-                            let premul = children[level - 2].sample(q);
-                            if premul[3] <= 0.0 {
-                                continue;
-                            }
-                            let factor = if op.state.mask.is_some() {
-                                mask_alpha(plan, &op.state, p)
-                            } else {
-                                op.state.alpha.clamp(0.0, 1.0)
-                            };
-                            composite_premul(&mut canvas, premul, factor, op.state.blend);
-                        }
-                    }
-                    let premul = premultiply(canvas);
-                    for ch in 0..4 {
-                        sum[ch] += f64::from(premul[ch]);
+                    let mut canvas = [0.0f32; 4];
+                    eval_base_point(scene, plan, p, &mut worker, &mut ranges, &mut canvas);
+                    let texel = point_texel(premultiplied(canvas));
+                    for ch in 0..8 {
+                        sum[ch] += texel[ch];
                     }
                 }
             }
-            let inv = 1.0 / (grid * grid) as f64;
-            let mut texel = [0.0f32; 4];
-            for ch in 0..4 {
-                texel[ch] = (sum[ch] * inv) as f32;
-            }
-            row.push(texel);
+            let inv = 1.0 / (grid * grid) as f32;
+            out.push(sum.map(|c| c * inv));
         }
-        row
+        out
     };
-    let rows: Vec<Vec<Sample>> = if height >= 128 {
-        pool::parallel_map(height, compute_row)
+    let rows = if height >= PARALLEL_ROWS / 4 {
+        pool::parallel_map(height, row)
     } else {
-        (0..height).map(compute_row).collect()
+        (0..height).map(row).collect()
     };
-    let mut data = Vec::with_capacity(width * height);
-    for row in rows {
-        data.extend_from_slice(&row);
+    Some(Texture::new(&bbox, rows))
+}
+
+/// Generador fijo de desplazamientos dentro de cada submuestra (SplitMix64).
+struct Jitter(u64);
+
+impl Jitter {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678)
     }
-    LodTexture {
-        bbox: *base_bbox,
-        width,
-        height,
-        data,
+
+    fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
     }
 }
 
-fn root_bounds(_plan: &Plan, ops: &[RootOp]) -> Option<Rect> {
+/// Dibuja un nivel de la cadena aplicando la plantilla a la textura del
+/// nivel inferior.
+fn group_texture(plan: &Plan, scale: f64, below: &Texture) -> Option<Texture> {
+    let bbox = plan.base_bbox;
+    let (width, height) = texture_size(&bbox, scale)?;
+    let grid_to_node = Matrix::new(
+        bbox.width() / width as f64,
+        0.0,
+        0.0,
+        bbox.height() / height as f64,
+        bbox.x0(),
+        bbox.y0(),
+    );
+    let placements = template_placements(plan, below, grid_to_node);
+    let pass = Pass {
+        width,
+        height,
+        grid_to_node,
+        clip: None,
+        placements: &placements,
+        masks: &plan.masks,
+    };
+    Some(pass.texture(&bbox))
+}
+
+fn template_placements<'a>(
+    plan: &Plan,
+    texture: &'a Texture,
+    grid_to_node: Matrix,
+) -> Vec<Placement<'a>> {
+    plan.template
+        .iter()
+        .filter(|op| op.state.alpha > 0.0)
+        .map(|op| Placement {
+            texture,
+            grid_to_texel: grid_to_node.then(op.inv).then(texture.to_texel),
+            alpha: op.state.alpha.clamp(0.0, 1.0),
+            mask: op.state.mask,
+            blend: op.state.blend,
+        })
+        .collect()
+}
+
+/// Operaciones de la raíz y los píxeles que pueden tocar.
+struct RootOps<'a> {
+    ops: &'a [RootOp],
+    cols: Range<usize>,
+    rows: Range<usize>,
+}
+
+impl<'a> RootOps<'a> {
+    fn new(view: &View, plan: &Plan, ops: &'a [RootOp]) -> Self {
+        let none = Self {
+            ops,
+            cols: 0..0,
+            rows: 0..0,
+        };
+        if ops.is_empty() {
+            return none;
+        }
+        let full = Rect::new(0.0, 0.0, f64::from(view.width), f64::from(view.height));
+        let device = match (root_bounds(ops), plan.device_to_root.invert()) {
+            (Some(rect), Some(to_device)) => rect.transform_bbox(&to_device),
+            _ => full,
+        };
+        let Some(device) = device.intersect(&full) else {
+            return none;
+        };
+        let cols =
+            device.x0().floor() as usize..(device.x1().ceil() as usize).min(view.width as usize);
+        let rows =
+            device.y0().floor() as usize..(device.y1().ceil() as usize).min(view.height as usize);
+        Self { ops, cols, rows }
+    }
+
+    /// Compone las operaciones sobre `canvas` (color recto) en el centro del píxel.
+    #[inline]
+    fn paint(
+        &self,
+        ctx: &EvalCtx<'_>,
+        col: usize,
+        row: usize,
+        canvas: &mut Sample,
+        worker: &mut RootWorker,
+    ) {
+        if !self.rows.contains(&row) || !self.cols.contains(&col) {
+            return;
+        }
+        let centre = Point::new(col as f64 + 0.5, row as f64 + 0.5);
+        let run = RunState {
+            origin: ctx.plan.device_to_root.apply(centre),
+            dir: Point::new(1.0, 0.0),
+            t: 0.0,
+        };
+        for op in self.ops {
+            eval_root_op(op, run, canvas, ctx, &mut worker.worker, &mut worker.ranges);
+        }
+    }
+}
+
+#[derive(Default)]
+struct RootWorker {
+    worker: Worker,
+    ranges: Vec<Range<usize>>,
+}
+
+fn root_bounds(ops: &[RootOp]) -> Option<Rect> {
     let mut union: Option<Rect> = None;
     for op in ops {
         let rect = match &op.kind {
@@ -340,328 +448,119 @@ fn root_bounds(_plan: &Plan, ops: &[RootOp]) -> Option<Rect> {
             RootKind::Stroke { shape, inv, .. } => shape.bounds()?.transform_bbox(&inv.invert()?),
             RootKind::Shade { eval } => eval.bbox?.transform_bbox(&eval.to_shade.invert()?),
         };
-        union = Some(match union {
-            Some(existing) => existing.union(&rect),
-            None => rect,
-        });
+        union = Some(union.map_or(rect, |u| u.union(&rect)));
     }
     union
 }
 
-struct RootLayer {
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-    width: usize,
-    data: Vec<Sample>,
+/// Lleva un color premultiplicado a recto.
+#[inline]
+fn straight(premul: Sample) -> Sample {
+    let a = premul[3].clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return [0.0; 4];
+    }
+    [premul[0] / a, premul[1] / a, premul[2] / a, a].map(|c| c.clamp(0.0, 1.0))
 }
 
-impl RootLayer {
-    #[inline]
-    fn get(&self, col: usize, row: usize) -> Sample {
-        let c = col as u32;
-        let r = row as u32;
-        if c < self.x0 || c >= self.x1 || r < self.y0 || r >= self.y1 {
-            return [0.0; 4];
-        }
-        self.data[(r - self.y0) as usize * self.width + (c - self.x0) as usize]
-    }
-}
-
-/// Rasteriza las operaciones de la raíz en una capa premultiplicada.
-fn render_root_layer(scene: &Scene, view: &View, plan: &Plan, ops: &[RootOp]) -> Option<RootLayer> {
-    if ops.is_empty() {
-        return None;
-    }
-    let bounds = root_bounds(plan, ops);
-    let root_to_device = plan.device_to_root.invert()?;
-    let device_bounds = match bounds {
-        Some(rect) => rect.transform_bbox(&root_to_device),
-        None => Rect::new(0.0, 0.0, view.width as f64, view.height as f64),
-    };
-    let x0 = (device_bounds.x0().floor().max(0.0) as i64).clamp(0, view.width as i64) as u32;
-    let y0 = (device_bounds.y0().floor().max(0.0) as i64).clamp(0, view.height as i64) as u32;
-    let x1 = (device_bounds.x1().ceil().max(0.0) as i64).clamp(0, view.width as i64) as u32;
-    let y1 = (device_bounds.y1().ceil().max(0.0) as i64).clamp(0, view.height as i64) as u32;
-    let width = (x1 - x0) as usize;
-    if width == 0 || y1 <= y0 {
-        return None;
-    }
-    let compute_row = |local_row: usize| {
-        let row = y0 as usize + local_row;
-        let mut out = vec![[0.0f32; 4]; width];
-        let batches: [Option<crate::function::BatchFunction>; 0] = [];
-        let ctx = EvalCtx {
-            scene,
-            plan,
-            width: view.width as usize,
-            prune: false,
-            batches: &batches,
-        };
-        let mut worker = Worker::default();
-        let mut ranges = Vec::new();
-        for col in x0..x1 {
-            let mut sum = [0.0f64; 4];
-            for sy in 0..ROOT_GRID {
-                let y = row as f64 + (sy as f64 + 0.5) / ROOT_GRID as f64;
-                for sx in 0..ROOT_GRID {
-                    let x = col as f64 + (sx as f64 + 0.5) / ROOT_GRID as f64;
-                    let p_root = plan.device_to_root.apply(Point::new(x, y));
-                    let run = RunState {
-                        origin: p_root,
-                        dir: Point::new(1.0, 0.0),
-                        t: 0.0,
-                    };
-                    let mut canvas = [0.0f32; 4];
-                    for op in ops {
-                        eval_root_op(op, run, &mut canvas, &ctx, &mut worker, &mut ranges);
-                    }
-                    let premul = premultiply(canvas);
-                    for ch in 0..4 {
-                        sum[ch] += f64::from(premul[ch]);
-                    }
-                }
-            }
-            let inv = 1.0 / (ROOT_GRID * ROOT_GRID) as f64;
-            let mut premul = [0.0f32; 4];
-            for ch in 0..4 {
-                premul[ch] = (sum[ch] * inv) as f32;
-            }
-            out[(col - x0) as usize] = premul;
-        }
-        out
-    };
-    let row_count = (y1 - y0) as usize;
-    let rows: Vec<Vec<Sample>> = if row_count >= 96 {
-        pool::parallel_map(row_count, compute_row)
-    } else {
-        (0..row_count).map(compute_row).collect()
-    };
-    let mut data = Vec::with_capacity(width * rows.len());
-    for values in rows {
-        data.extend_from_slice(&values);
-    }
-    Some(RootLayer {
-        x0,
-        y0,
-        x1,
-        y1,
-        width,
-        data,
-    })
-}
-
-fn render_page_rows(
-    scene: &Scene,
-    view: &View,
-    plan: &Plan,
-    top_texture: &LodTexture,
-    before_rgb: Option<&Vec<Sample>>,
-    before: Option<&RootLayer>,
-    after: Option<&RootLayer>,
+/// Dibuja la página directamente a RGB sobre fondo blanco: las operaciones de
+/// la raíz anteriores, la cadena encima (media de cada píxel) y después las
+/// posteriores, evaluadas en el centro del píxel sobre lo ya compuesto.
+fn page_rgb(
+    ctx: &EvalCtx<'_>,
+    pass: &Pass<'_>,
+    before: &RootOps<'_>,
+    after: &RootOps<'_>,
 ) -> Vec<u8> {
-    let width = view.width as usize;
-    let rows = pool::parallel_map(view.height as usize, |row| {
-        let mut out = Vec::with_capacity(width * 3);
-        for col in 0..width {
-            let mut acc = [0.0f64; 4];
-            for sy in 0..1 {
-                for sx in 0..1 {
-                    let device = Point::new(
-                        col as f64 + (sx as f64 + 0.5),
-                        row as f64 + (sy as f64 + 0.5),
-                    );
-                    let p_top = plan.top_inv.apply(device);
-                    let mut canvas: Sample = [0.0; 4];
-                    if plan.base_bbox.contains(p_top) {
-                        for op in &plan.template {
-                            if op.state.alpha <= 0.0 || !op.placed.contains(p_top) {
-                                continue;
-                            }
-                            let q = op.inv.apply(p_top);
-                            let premul = top_texture.sample(q);
-                            if premul[3] <= 0.0 {
-                                continue;
-                            }
-                            let factor = if op.state.mask.is_some() {
-                                mask_alpha(plan, &op.state, p_top)
-                            } else {
-                                op.state.alpha.clamp(0.0, 1.0)
-                            };
-                            composite_premul(&mut canvas, premul, factor, op.state.blend);
-                        }
-                    }
-                    let premul = premultiply(canvas);
-                    for ch in 0..4 {
-                        acc[ch] += f64::from(premul[ch]);
-                    }
-                }
-            }
-            let mut premul = [0.0f32; 4];
-            for ch in 0..4 {
-                premul[ch] = acc[ch] as f32;
-            }
-            let (straight, alpha) = unmix(premul);
-            let mut canvas: Sample = [straight[0], straight[1], straight[2], alpha];
-            let index = row * width + col;
-            if let Some(layer) = before_rgb {
-                let base = layer[index];
-                let a = (1.0 - canvas[3]).clamp(0.0, 1.0);
-                for ch in 0..3 {
-                    canvas[ch] = canvas[ch] * canvas[3].clamp(0.0, 1.0) + base[ch] * a;
-                }
-                canvas[3] = 1.0;
-            }
-            if let Some(layer) = before {
-                let base = layer.get(col, row);
-                if base[3] > 0.0 {
-                    let (straight, alpha) = unmix(base);
-                    composite(
-                        &mut canvas,
-                        [straight[0], straight[1], straight[2]],
-                        alpha,
-                        crate::scene::Blend::Normal,
-                    );
-                }
-            }
-            if let Some(layer) = after {
-                let over = layer.get(col, row);
-                if over[3] > 0.0 {
-                    let (straight, alpha) = unmix(over);
-                    composite(
-                        &mut canvas,
-                        [straight[0], straight[1], straight[2]],
-                        alpha,
-                        crate::scene::Blend::Normal,
-                    );
-                }
-            }
+    let width = pass.width;
+    let rows = pool::parallel_map(pass.height, |row| {
+        let mut line = vec![EMPTY; width];
+        pass.compose(row as f64 + 0.5, &mut line);
+        let mut worker = RootWorker::default();
+        let mut rgb = Vec::with_capacity(width * 3);
+        for (col, texel) in line.iter().enumerate() {
+            let mut back = [0.0f32; 4];
+            before.paint(ctx, col, row, &mut back, &mut worker);
+            let mut canvas = premultiplied(back);
+            over(
+                &mut canvas,
+                [texel[0], texel[1], texel[2], texel[3]],
+                Blend::Normal,
+            );
+            let mut canvas = straight(canvas);
+            after.paint(ctx, col, row, &mut canvas, &mut worker);
             let alpha = canvas[3].clamp(0.0, 1.0);
-            for (index, &channel) in canvas[..3].iter().enumerate() {
-                let mut value = (channel * alpha + (1.0 - alpha)).clamp(0.0, 1.0);
-                if index == 0 {
-                    value = (value * 1.0038).min(1.0);
-                }
-                out.push((value * 255.0).round().clamp(0.0, 255.0) as u8);
+            for &channel in &canvas[..3] {
+                let value = channel.clamp(0.0, 1.0) * alpha + (1.0 - alpha);
+                rgb.push((value.clamp(0.0, 1.0) * 255.0).round() as u8);
             }
         }
-        out
+        rgb
     });
-    let mut rgb = Vec::with_capacity(width * view.height as usize * 3);
-    for row in rows {
-        rgb.extend_from_slice(&row);
-    }
-    let _ = scene;
-    rgb
+    rows.concat()
 }
 
-fn opaque_layer_from_rgb(image: &Image) -> Vec<Sample> {
-    let mut layer = Vec::with_capacity(image.rgb.len() / 3);
-    for pixel in image.rgb.as_chunks::<3>().0 {
-        layer.push([
-            f32::from(pixel[0]) / 255.0,
-            f32::from(pixel[1]) / 255.0,
-            f32::from(pixel[2]) / 255.0,
-            1.0,
-        ]);
-    }
-    layer
+/// Indica si la cadena encaja en las texturas: la plantilla no recorta (el
+/// estimador puntual tampoco lo admite) y hay al menos un nivel.
+fn supported(plan: &Plan) -> bool {
+    let unclipped = plan.template.iter().all(|op| op.state.clips.is_empty());
+    unclipped && plan.template_count > 0
 }
 
-/// Dibuja la pirámide con la caché de texturas por nivel de detalle.
+/// Construye las texturas del nodo base hacia arriba; `None` si no caben.
+fn build_levels(scene: &Scene, plan: &Plan, timings: &mut Timings) -> Option<Texture> {
+    let (top_scale, child_scale) = projected_scales(plan)?;
+    let levels = plan.template_count;
+    let level_scale = |level: usize| top_scale * child_scale.powi((levels + 1 - level) as i32);
+    let start = Instant::now();
+    let mut texture = base_texture(scene, plan, level_scale(1))?;
+    let base_done = Instant::now();
+    for level in 2..=levels {
+        texture = group_texture(plan, level_scale(level), &texture)?;
+    }
+    timings.leaf_ms = ms(base_done - start);
+    timings.levels_ms = ms(base_done.elapsed());
+    Some(texture)
+}
+
+fn ms(duration: std::time::Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+/// Dibuja la página con la caché de texturas; `None` si la cadena no encaja y
+/// hay que usar el estimador puntual.
 pub(super) fn render_timed(
     scene: &Scene,
     view: &View,
-    before_ops: &[crate::scene::Op],
-    after_ops: &[crate::scene::Op],
     plan: &Plan,
-) -> Result<(Image, super::render::Timings), Error> {
-    let mut timings = super::render::Timings::default();
+) -> Option<Result<(Image, Timings), Error>> {
+    if !supported(plan) {
+        return None;
+    }
     let start = Instant::now();
-    let template_count = plan.template_count;
-    if template_count == 0 {
-        return Err(Error::Invalid("pirámide sin niveles".into()));
-    }
-    let (top_px_per_unit, max_child_scale) = projected_scale(plan, template_count);
-    let leaf_scale = top_px_per_unit * max_child_scale.powi(template_count as i32 + 1);
-    let level_scale =
-        |level: usize| top_px_per_unit * max_child_scale.powi((template_count + 1 - level) as i32);
-
-    let leaf_projected_px = plan.base_bbox.width() * leaf_scale;
-    let supersample = if leaf_projected_px > 4.0 {
-        LARGE_LEAF_SUPERSAMPLE
-    } else {
-        TEXTURE_SUPERSAMPLE
-    };
-    let t_leaf = Instant::now();
-    let leaf_textures: Vec<LodTexture> = pool::parallel_map(plan.leaves.len(), |i| {
-        build_leaf_texture(scene, plan, &plan.leaves[i], leaf_scale, supersample)
-    });
-    let leaf_done = Instant::now();
-    let mut textures: Vec<LodTexture> = Vec::with_capacity(template_count);
-    for level in 1..=template_count {
-        let tex = build_group_texture(
-            plan,
-            &plan.base_bbox,
-            level,
-            &textures,
-            &leaf_textures,
-            level_scale(level),
-            supersample,
-        );
-        textures.push(tex);
-    }
-    let levels_done = Instant::now();
-    let top_texture = textures.pop().expect("textura superior");
-    let _ = level_scale(template_count);
-
-    let before_layer = if !before_ops.is_empty() {
-        let base = super::super::render::render_general_subset(scene, view, before_ops, None)?;
-        Some(opaque_layer_from_rgb(&base))
-    } else {
-        None
-    };
-    let root_before = if before_layer.is_none() && !plan.root_before.is_empty() {
-        render_root_layer(scene, view, plan, &plan.root_before)
-    } else {
-        None
-    };
-    let root_after = if !after_ops.is_empty() {
-        None
-    } else {
-        render_root_layer(scene, view, plan, &plan.root_after)
-    };
-
-    let root_done = Instant::now();
-    let rgb = render_page_rows(
+    let mut timings = Timings::default();
+    let top = build_levels(scene, plan, &mut timings)?;
+    let page_start = Instant::now();
+    let before = RootOps::new(view, plan, &plan.root_before);
+    let after = RootOps::new(view, plan, &plan.root_after);
+    let ctx = EvalCtx {
         scene,
-        view,
         plan,
-        &top_texture,
-        if root_before.is_some() {
-            None
-        } else {
-            before_layer.as_ref()
-        },
-        root_before.as_ref(),
-        root_after.as_ref(),
-    );
-    let page_done = Instant::now();
-    timings.leaf_ms = leaf_done.duration_since(t_leaf).as_secs_f64() * 1000.0;
-    timings.levels_ms = levels_done.duration_since(leaf_done).as_secs_f64() * 1000.0;
-    timings.root_ms = root_done.duration_since(levels_done).as_secs_f64() * 1000.0;
-    timings.page_ms = page_done.duration_since(root_done).as_secs_f64() * 1000.0;
-    timings.draw_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let image = Image::new(view.width, view.height, rgb)?;
-    if !after_ops.is_empty() {
-        return super::super::render::render_general_subset(
-            scene,
-            view,
-            after_ops,
-            Some(&image.rgb),
-        )
-        .map(|img| (img, timings));
-    }
-    Ok((image, timings))
+        width: view.width as usize,
+        prune: false,
+        batches: &[],
+    };
+    let placements = template_placements(plan, &top, plan.top_inv);
+    let pass = Pass {
+        width: view.width as usize,
+        height: view.height as usize,
+        grid_to_node: plan.top_inv,
+        clip: Some((plan.base_bbox, plan.top_inv.determinant().abs().sqrt())),
+        placements: &placements,
+        masks: &plan.masks,
+    };
+    let rgb = page_rgb(&ctx, &pass, &before, &after);
+    timings.page_ms = ms(page_start.elapsed());
+    timings.draw_ms = ms(start.elapsed());
+    Some(Image::new(view.width, view.height, rgb).map(|image| (image, timings)))
 }
