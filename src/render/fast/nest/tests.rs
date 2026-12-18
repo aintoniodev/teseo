@@ -1,4 +1,4 @@
-use super::*;
+use super::{area, green, *};
 use crate::render::{Mode, Options, render as render_scene};
 use crate::scene::{
     Blend, Clip, FillRule, Group, LineCap, LineJoin, MatrixId, Node, NodeId, Op, Paint,
@@ -607,6 +607,73 @@ fn integer_period_matches_general_render() {
     with.period = None;
     let general = with.render();
     assert_eq!(periodic.rgb, general.rgb);
+}
+
+#[test]
+fn non_integer_period_is_not_copied() {
+    let mut built = random_scene(7, 3);
+    built.scene.tilings[built.root_tiling.index()].to_node = Matrix::identity();
+    let with = recognize(&built.scene, &built.view).expect("reconoce");
+    assert!(with.period.is_some());
+    built.scene.tilings[built.root_tiling.index()].x_step = 48.0001;
+    let loose = recognize(&built.scene, &built.view).expect("reconoce");
+    assert!(loose.period.is_none());
+    built.scene.tilings[built.root_tiling.index()].x_step = 48.0;
+    built.scene.tilings[built.root_tiling.index()].to_node =
+        Matrix::new(1.0, 1e-4, 0.0, 1.0, 0.0, 0.0);
+    let rotated = recognize(&built.scene, &built.view).expect("reconoce");
+    assert!(rotated.period.is_none());
+}
+
+#[test]
+fn line_integral_matches_polygon_clipping() {
+    let (scene, _, _, _) = base_scene();
+    let view = view48();
+    let nest = recognize(&scene, &view).expect("reconoce");
+    let start = nest.start_state();
+    let mut scratch = green::Scratch::default();
+    let mut rng = Rng::new(424242);
+    let geom = start.geom;
+    for _ in 0..400 {
+        let cx = rng.range(-8.0, bbox_max() + 8.0);
+        let cy = rng.range(-8.0, bbox_max() + 8.0);
+        let side = rng.range(0.5, 4.0);
+        let angle = rng.range(0.0, std::f64::consts::TAU);
+        let shear = rng.range(-0.8, 0.8);
+        let (sin, cos) = angle.sin_cos();
+        let a = side * cos;
+        let b = side * sin;
+        let c = side * (-sin + shear * cos);
+        let d = side * (cos + shear * sin);
+        let corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
+        let mut quad = [(0.0, 0.0); 4];
+        for (slot, (x, y)) in quad.iter_mut().zip(corners) {
+            *slot = (cx + a * x + c * y, cy + b * x + d * y);
+        }
+        let gpoly = green::GPoly::from_quad(quad);
+        let mut mpoly = area::Poly {
+            pts: [(0.0, 0.0); 16],
+            len: 4,
+        };
+        mpoly.pts[..4].copy_from_slice(&quad);
+        let expected = nest
+            .integrate_tiling(start.cell, &geom, &mpoly, start.area)
+            .color;
+        let actual = nest
+            .integrate_tiling_green(start.cell, &geom, &gpoly, start.area, &mut scratch)
+            .color;
+        for channel in 0..3 {
+            let diff = (expected[channel] - actual[channel]).abs();
+            assert!(
+                diff <= 1e-9,
+                "canal {channel}: {diff:e} con cuadro {quad:?}"
+            );
+        }
+    }
+}
+
+fn bbox_max() -> f64 {
+    48.0
 }
 
 #[test]
