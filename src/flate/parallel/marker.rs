@@ -7,10 +7,10 @@
 //! bloque lo permite.
 
 use super::super::{
-    BitReader, DIST_EXTRA_SHIFT, DIST_PRIMARY_BITS, DIST_PRIMARY_SIZE, DIST_SUB_BITS,
-    DIST_SUB_SIZE, DecodeTables, ENTRY_SHIFT, EOB, INVALID, LENGTH, LENGTH_EXTRA_SHIFT,
-    LITERAL_ENTRY, LITLEN_PRIMARY_BITS, LITLEN_PRIMARY_SIZE, LITLEN_SUB_BITS, LITLEN_SUB_SIZE,
-    SUBTABLE, refill,
+    BitReader, COMBINED_SIZE, DIST_EXTRA_SHIFT, DIST_PRIMARY_BITS, DIST_PRIMARY_SIZE,
+    DIST_SUB_BITS, DIST_SUB_SIZE, DecodeTables, ENTRY_SHIFT, EOB, INVALID, LENGTH,
+    LENGTH_EXTRA_SHIFT, LITERAL_ENTRY, LITLEN_PRIMARY_BITS, LITLEN_PRIMARY_SIZE, LITLEN_SUB_BITS,
+    LITLEN_SUB_SIZE, PAIR_ENTRY, SUBTABLE, adler32_update, refill,
 };
 use super::invalid;
 use crate::error::Error;
@@ -293,10 +293,31 @@ fn copy_markers_u16(values: &mut [u16], start: usize, dist: usize, length: usize
     }
 }
 
+/// Copia corta que se solapa con su origen (`dist < length <= 16`). Cada
+/// bloque lee valores escritos al menos `dist` posiciones antes, así que
+/// bloques de 8 o de 4 valores valen si la distancia llega a ese tamaño; el
+/// último bloque puede escribir de más dentro de la holgura.
 #[inline(never)]
 fn copy_overlap_u16(values: &mut [u16], start: usize, dist: usize, length: usize) {
-    for i in 0..length {
-        values[start + i] = values[start + i - dist];
+    if dist >= 8 {
+        copy_blocks_u16::<8>(values, start, dist, length);
+    } else if dist >= 4 {
+        copy_blocks_u16::<4>(values, start, dist, length);
+    } else {
+        for i in 0..length {
+            values[start + i] = values[start + i - dist];
+        }
+    }
+}
+
+#[inline(always)]
+fn copy_blocks_u16<const N: usize>(values: &mut [u16], start: usize, dist: usize, length: usize) {
+    let mut done = 0;
+    while done < length {
+        let src = start + done - dist;
+        let block: [u16; N] = values[src..src + N].try_into().unwrap();
+        values[start + done..start + done + N].copy_from_slice(&block);
+        done += N;
     }
 }
 
@@ -334,7 +355,7 @@ fn decode_marker_combined(
     bitbuf: u64,
     bitcount: u32,
 ) -> Result<(usize, u64, u32, bool), Error> {
-    const MASK: u64 = LITLEN_PRIMARY_SIZE as u64 - 1;
+    const MASK: u64 = COMBINED_SIZE as u64 - 1;
     let mut state = MarkerState {
         in_pos: pos,
         bitbuf,
@@ -413,7 +434,7 @@ fn marker_batch(
     state: &mut MarkerState,
     mut entry: u64,
 ) -> BatchEnd {
-    const MASK: u64 = LITLEN_PRIMARY_SIZE as u64 - 1;
+    const MASK: u64 = COMBINED_SIZE as u64 - 1;
     let table = &tables.combined;
     let limit = values.len().saturating_sub(300);
     let mut in_pos = state.in_pos;
@@ -435,8 +456,10 @@ fn marker_batch(
             let nb = (entry & 0x3F) as u32;
             bitbuf >>= nb;
             bitcount -= nb;
+            // Siempre dos valores: el segundo solo cuenta si hay pareja.
             values[len] = ((entry >> 10) & 0xFF) as u16;
-            len += 1;
+            values[len + 1] = ((entry >> 18) & 0xFF) as u16;
+            len += 1 + ((entry & PAIR_ENTRY) >> 26) as usize;
             entry = table[(bitbuf & MASK) as usize];
             continue;
         }
@@ -776,44 +799,81 @@ impl ResolveLut {
     pub(super) fn resolve(&self, values: &[u16], dest: &mut [u8]) {
         debug_assert_eq!(values.len(), dest.len());
         let lut = &self.lut;
-        let (vchunks, vrem) = values.as_chunks::<8>();
-        let (dchunks, drem) = dest.as_chunks_mut::<8>();
-        // Ocho valores se leen como dos u64 y los ocho bytes se juntan en uno
-        // antes de escribir: menos cargas y escrituras que byte a byte.
+        let (vchunks, vrem) = values.as_chunks::<RESOLVE_BLOCK>();
+        let (dchunks, drem) = dest.as_chunks_mut::<RESOLVE_BLOCK>();
+        // Los 32 valores se leen como ocho u64. Sin marcas se estrechan con
+        // desplazamientos; con alguna, el bloque entero pasa por la tabla sin
+        // una rama por valor: con un 30 % de marcas repartidas, la rama por
+        // grupo pequeño fallaba mucho.
         for (v, d) in vchunks.iter().zip(dchunks.iter_mut()) {
-            let lo = u64::from(v[0])
-                | u64::from(v[1]) << 16
-                | u64::from(v[2]) << 32
-                | u64::from(v[3]) << 48;
-            let hi = u64::from(v[4])
-                | u64::from(v[5]) << 16
-                | u64::from(v[6]) << 32
-                | u64::from(v[7]) << 48;
-            if (lo | hi) & 0xFF00_FF00_FF00_FF00 == 0 {
-                let mut out = 0u64;
-                for k in 0..4 {
-                    out |= ((lo >> (16 * k)) & 0xFF) << (8 * k);
-                    out |= ((hi >> (16 * k)) & 0xFF) << (8 * k + 32);
+            let words: [u64; 8] = std::array::from_fn(|j| {
+                u64::from(v[4 * j])
+                    | u64::from(v[4 * j + 1]) << 16
+                    | u64::from(v[4 * j + 2]) << 32
+                    | u64::from(v[4 * j + 3]) << 48
+            });
+            let any = words.iter().fold(0, |acc, &w| acc | w);
+            let (pairs, _) = words.as_chunks::<2>();
+            let (outs, _) = d.as_chunks_mut::<8>();
+            if any & 0xFF00_FF00_FF00_FF00 == 0 {
+                for (out, pair) in outs.iter_mut().zip(pairs) {
+                    *out = (narrow4(pair[0]) | narrow4(pair[1]) << 32).to_le_bytes();
                 }
-                *d = out.to_le_bytes();
                 continue;
             }
-            let mut out = 0u64;
-            for k in 0..4 {
-                out |= u64::from(lut[((lo >> (16 * k)) & 0xFFFF) as usize]) << (8 * k);
-                out |= u64::from(lut[((hi >> (16 * k)) & 0xFFFF) as usize]) << (8 * k + 32);
+            for (out, pair) in outs.iter_mut().zip(pairs) {
+                let mut packed = 0u64;
+                for k in 0..4 {
+                    let lo = (pair[0] >> (16 * k)) & 0xFFFF;
+                    let hi = (pair[1] >> (16 * k)) & 0xFFFF;
+                    packed |= u64::from(lut[lo as usize]) << (8 * k);
+                    packed |= u64::from(lut[hi as usize]) << (8 * k + 32);
+                }
+                *out = packed.to_le_bytes();
             }
-            *d = out.to_le_bytes();
         }
-        for (v, d) in vrem.iter().zip(drem.iter_mut()) {
-            *d = lut[*v as usize];
+        for (d, &v) in drem.iter_mut().zip(vrem) {
+            *d = lut[v as usize];
         }
     }
 }
 
+/// Junta en 32 bits los bytes bajos de los cuatro `u16` de `word`, que ya
+/// tienen el byte alto a cero.
 #[inline(always)]
-pub(super) fn resolve_values_lut(values: &[u16], lut: &ResolveLut, dest: &mut [u8]) {
-    lut.resolve(values, dest);
+fn narrow4(word: u64) -> u64 {
+    let word = (word | (word >> 8)) & 0x0000_FFFF_0000_FFFF;
+    (word | (word >> 16)) & 0xFFFF_FFFF
+}
+
+/// Valores por bloque al sustituir marcas.
+const RESOLVE_BLOCK: usize = 32;
+/// Tramo que se sustituye y se pasa por Adler-32 seguido, para que la suma
+/// lea los bytes aún en la caché L1.
+const RESOLVE_SPAN: usize = 16 << 10;
+
+/// Sustituye las marcas de `values` en `dest` y acumula Adler-32 por tramos
+/// mientras los bytes siguen en caché. Sin tabla, usa la ventana incompleta
+/// con comprobaciones.
+pub(super) fn resolve_adler(
+    values: &[u16],
+    lut: Option<&ResolveLut>,
+    window: &[u8],
+    dest: &mut [u8],
+    mut adler: u32,
+) -> Result<u32, Error> {
+    debug_assert_eq!(values.len(), dest.len());
+    for (v, d) in values
+        .chunks(RESOLVE_SPAN)
+        .zip(dest.chunks_mut(RESOLVE_SPAN))
+    {
+        match lut {
+            Some(lut) => lut.resolve(v, d),
+            None => resolve_values_into(v, window, d)?,
+        }
+        adler = adler32_update(adler, d);
+    }
+    Ok(adler)
 }
 
 #[inline(always)]
