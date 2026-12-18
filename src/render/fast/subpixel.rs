@@ -8,7 +8,7 @@
 use super::flatten::{Line, Region};
 use super::glyphs::{GlyphBBoxes, GlyphCache, GlyphKey, TINY_GLYPH_MAX};
 use super::plan::Plan;
-use super::rect_stroke::{Corner, RectF, RectStroke, ring_coverage, ring_subcov16};
+use super::rect_stroke::{Corner, RectF, RectStroke, ring_axis, ring_cells, ring_coverage};
 use super::tiny::{SmallGrid, SubGrid, invertible, polygon_small_grid, polygon_subgrid};
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
@@ -507,6 +507,8 @@ struct Worker {
     batch_cov: Vec<f32>,
     batch_color: Option<[f32; 3]>,
     batch_touched: Vec<usize>,
+    /// Solapes por columna del rectángulo que se está trazando.
+    ring_columns: Vec<([f64; 4], [f64; 4])>,
 }
 
 impl Worker {
@@ -826,133 +828,95 @@ fn draw_coverage(
 
 fn draw_rect_stroke(worker: &mut Worker, fast: &RectStroke, band: usize, color: [f32; 3]) {
     worker.ensure_batch_color(color);
-    let r = fast.half_width;
-    let r4 = r * 4.0;
-    let cut = fast.corner != Corner::Miter && r >= 0.08;
     let region = worker.band.band_region;
-    let rx0 = region.x0 as f64;
-    let rx1 = region.x1 as f64;
-    let ry0 = region.y0 as f64;
-    let ry1 = region.y1 as f64;
+    // Los solapes por columna no dependen de la fila: se calculan una vez
+    // por rectángulo y se reutilizan en todas sus filas.
+    let mut columns = std::mem::take(&mut worker.ring_columns);
     for rect in &fast.bands[band] {
+        let Some(span) = RingSpan::new(rect, fast.half_width, &region) else {
+            continue;
+        };
+        columns.clear();
+        columns.extend(
+            (span.px0..=span.px1).map(|px| ring_axis(rect.x0, rect.x1, fast.half_width, px)),
+        );
+        for py in span.py0..=span.py1 {
+            draw_ring_row(worker, fast, rect, &span, &columns, py);
+        }
+    }
+    worker.ring_columns = columns;
+}
+
+/// Píxeles que toca el anillo de un rectángulo dentro de la banda.
+struct RingSpan {
+    px0: i32,
+    px1: i32,
+    py0: i32,
+    py1: i32,
+}
+
+impl RingSpan {
+    fn new(rect: &RectF, r: f64, region: &Region) -> Option<Self> {
         let ox0 = f64::from(rect.x0) - r;
         let ox1 = f64::from(rect.x1) + r;
         let oy0 = f64::from(rect.y0) - r;
         let oy1 = f64::from(rect.y1) + r;
-        if oy1 <= ry0 || oy0 >= ry1 || ox1 <= rx0 || ox0 >= rx1 {
-            continue;
+        if oy1 <= region.y0 as f64
+            || oy0 >= region.y1 as f64
+            || ox1 <= region.x0 as f64
+            || ox0 >= region.x1 as f64
+        {
+            return None;
         }
-        let srect = RectF {
-            x0: (f64::from(rect.x0) * 4.0) as f32,
-            y0: (f64::from(rect.y0) * 4.0) as f32,
-            x1: (f64::from(rect.x1) * 4.0) as f32,
-            y1: (f64::from(rect.y1) * 4.0) as f32,
-        };
         let py0 = (oy0.floor() as i64).max(region.y0 as i64) as i32;
         let py1 = ((oy1.ceil() as i64) - 1).min(region.y1 as i64 - 1) as i32;
-        if py0 > py1 {
-            continue;
-        }
         let px0 = (ox0.floor() as i64).max(region.x0 as i64) as i32;
         let px1 = ((ox1.ceil() as i64) - 1).min(region.x1 as i64 - 1) as i32;
-        if px0 > px1 {
+        (py0 <= py1 && px0 <= px1).then_some(Self { px0, px1, py0, py1 })
+    }
+}
+
+/// Una fila de píxeles del anillo: salta el hueco y recorta las esquinas.
+fn draw_ring_row(
+    worker: &mut Worker,
+    fast: &RectStroke,
+    rect: &RectF,
+    span: &RingSpan,
+    columns: &[([f64; 4], [f64; 4])],
+    py: i32,
+) {
+    let r = fast.half_width;
+    let cut = fast.corner != Corner::Miter && r >= 0.08;
+    let row = ring_axis(rect.y0, rect.y1, r, py);
+    let (ix0, ix1) = (f64::from(rect.x0) + r, f64::from(rect.x1) - r);
+    let (iy0, iy1) = (f64::from(rect.y0) + r, f64::from(rect.y1) - r);
+    let has_hole = ix1 > ix0 && iy1 > iy0;
+    let (cx0, cx1) = (f64::from(rect.x0), f64::from(rect.x1));
+    let (cy0, cy1) = (f64::from(rect.y0), f64::from(rect.y1));
+    let pyf = py as f64;
+    let hole_row = has_hole && pyf >= iy0 && pyf + 1.0 <= iy1;
+    let near_y = cut && ((pyf < cy0 && pyf + 1.0 > cy0 - r) || (pyf < cy1 + r && pyf + 1.0 > cy1));
+    for (px, column) in (span.px0..=span.px1).zip(columns) {
+        let pxf = px as f64;
+        if hole_row && pxf >= ix0 && pxf + 1.0 <= ix1 {
             continue;
         }
-        let ix0 = f64::from(rect.x0) + r;
-        let ix1 = f64::from(rect.x1) - r;
-        let iy0 = f64::from(rect.y0) + r;
-        let iy1 = f64::from(rect.y1) - r;
-        let has_hole = ix1 > ix0 && iy1 > iy0;
-        let cx0 = f64::from(rect.x0);
-        let cx1 = f64::from(rect.x1);
-        let cy0 = f64::from(rect.y0);
-        let cy1 = f64::from(rect.y1);
-        for py in py0..=py1 {
-            let pyf = py as f64;
-            if has_hole && pyf >= iy0 && pyf + 1.0 <= iy1 {
-                for px in px0..=px1 {
-                    let pxf = px as f64;
-                    if pxf >= ix0 && pxf + 1.0 <= ix1 {
-                        continue;
-                    }
-                    add_ring_pixel(worker, rect, &srect, r, r4, fast.corner, cut, px, py, color);
-                }
-                continue;
+        let near_x = (pxf < cx0 && pxf + 1.0 > cx0 - r) || (pxf < cx1 + r && pxf + 1.0 > cx1);
+        let sub = if !hole_row && near_y && near_x {
+            let srect = RectF {
+                x0: (f64::from(rect.x0) * 4.0) as f32,
+                y0: (f64::from(rect.y0) * 4.0) as f32,
+                x1: (f64::from(rect.x1) * 4.0) as f32,
+                y1: (f64::from(rect.y1) * 4.0) as f32,
+            };
+            pixel_subcov16(&srect, r * 4.0, fast.corner, px, py, true)
+        } else {
+            ring_cells(column, &row)
+        };
+        for (index, &cov) in sub.iter().enumerate() {
+            if cov > 0.0 {
+                worker.add_batch_ready(px, py, index, cov);
             }
-            let near_y0 = cut && pyf < cy0 && pyf + 1.0 > cy0 - r;
-            let near_y1 = cut && pyf < cy1 + r && pyf + 1.0 > cy1;
-            for px in px0..=px1 {
-                let pxf = px as f64;
-                if has_hole && pxf >= ix0 && pxf + 1.0 <= ix1 && pyf >= iy0 && pyf + 1.0 <= iy1 {
-                    continue;
-                }
-                let near_x0 = pxf < cx0 && pxf + 1.0 > cx0 - r;
-                let near_x1 = pxf < cx1 + r && pxf + 1.0 > cx1;
-                let near_corner =
-                    (near_y0 && (near_x0 || near_x1)) || (near_y1 && (near_x0 || near_x1));
-                add_ring_pixel_corner(
-                    worker,
-                    rect,
-                    &srect,
-                    r,
-                    r4,
-                    fast.corner,
-                    near_corner,
-                    px,
-                    py,
-                    color,
-                );
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn add_ring_pixel(
-    worker: &mut Worker,
-    rect: &RectF,
-    _srect: &RectF,
-    r: f64,
-    _r4: f64,
-    _corner: Corner,
-    _cut: bool,
-    px: i32,
-    py: i32,
-    color: [f32; 3],
-) {
-    let _ = color;
-    let sub = ring_subcov16(rect, r, px, py);
-    for (index, &cov) in sub.iter().enumerate() {
-        if cov > 0.0 {
-            worker.add_batch_ready(px, py, index, cov);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn add_ring_pixel_corner(
-    worker: &mut Worker,
-    rect: &RectF,
-    srect: &RectF,
-    r: f64,
-    r4: f64,
-    corner: Corner,
-    near_corner: bool,
-    px: i32,
-    py: i32,
-    color: [f32; 3],
-) {
-    let sub = if near_corner {
-        pixel_subcov16(srect, r4, corner, px, py, true)
-    } else {
-        ring_subcov16(rect, r, px, py)
-    };
-    let _ = color;
-    for (index, &cov) in sub.iter().enumerate() {
-        if cov > 0.0 {
-            worker.add_batch_ready(px, py, index, cov);
         }
     }
 }
@@ -1206,22 +1170,34 @@ pub(super) struct StreamBands {
     /// Bandas de este hilo; cada una se reserva la primera vez que se pinta.
     bands: Vec<Option<BandBuffer>>,
     first: usize,
+    /// Distancia entre bandas seguidas de este hilo: repartirlas a saltos
+    /// reparte entre hilos el trabajo de un bloque que cae en pocas bandas.
+    stride: usize,
     width: usize,
     height: usize,
     band_height: usize,
 }
 
 impl StreamBands {
-    pub(super) fn new(view: &View, first: usize, end: usize, band_height: usize) -> Self {
+    /// Bandas `first`, `first + stride`, ... hasta `end` sin incluirla.
+    pub(super) fn new(
+        view: &View,
+        first: usize,
+        end: usize,
+        stride: usize,
+        band_height: usize,
+    ) -> Self {
         let width = view.width as usize;
         let scratch = Worker {
             batch_cov: vec![0.0; width * band_height * SUB],
             ..Worker::default()
         };
+        let stride = stride.max(1);
         Self {
             scratch,
-            bands: (first..end).map(|_| None).collect(),
+            bands: (first..end).step_by(stride).map(|_| None).collect(),
             first,
+            stride,
             width,
             height: view.height as usize,
             band_height,
@@ -1252,7 +1228,7 @@ impl StreamBands {
         path_override: Option<(crate::scene::PathId, &crate::scene::PathData)>,
     ) -> Result<(), Error> {
         for slot in 0..self.bands.len() {
-            let band = self.first + slot;
+            let band = self.first + slot * self.stride;
             let start = offsets[band] as usize;
             let end = offsets[band + 1] as usize;
             if start == end {
@@ -1353,7 +1329,7 @@ impl StreamBands {
     pub(super) fn finish(mut self) -> Vec<(usize, Vec<u8>)> {
         let mut out = Vec::with_capacity(self.bands.len());
         for slot in 0..self.bands.len() {
-            let band = self.first + slot;
+            let band = self.first + slot * self.stride;
             let buffer = match self.bands[slot].take() {
                 Some(buffer) => buffer,
                 None => self.blank_band(band),

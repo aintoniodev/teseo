@@ -311,13 +311,6 @@ struct Splits {
 }
 
 fn split_threads(threads: usize) -> Splits {
-    if let Ok(v) = std::env::var("EXP_SPLIT") {
-        let mut it = v.split(',').map(|x| x.parse::<usize>().unwrap());
-        return Splits {
-            interpreters: it.next().unwrap(),
-            band_workers: it.next().unwrap(),
-        };
-    }
     if threads <= 3 {
         return Splits {
             interpreters: 1,
@@ -343,7 +336,8 @@ fn run_band_worker(
     band_height: usize,
     glyph_bbox: &GlyphBBoxes,
 ) -> Option<BandResults> {
-    let mut bands = StreamBands::new(view, first, end, band_height);
+    let stride = inboxes.len();
+    let mut bands = StreamBands::new(view, first, end, stride, band_height);
     let inbox = &inboxes[worker_id];
     loop {
         let chunk = {
@@ -564,6 +558,7 @@ pub(super) fn render_streaming(
     let threads = crate::pool::thread_count();
     let mut image = None;
     for reader in [Reader::Direct, Reader::General] {
+        // TESEO_NO_DIRECT fuerza el lector general, para comparar ambos caminos.
         if reader == Reader::Direct && std::env::var_os("TESEO_NO_DIRECT").is_some() {
             continue;
         }
@@ -693,7 +688,7 @@ fn render_serial(
     reader: Reader,
 ) -> Option<Option<Image>> {
     let pool = crate::content::parallel::render::new_scene_pool();
-    let mut bands = StreamBands::new(view, 0, layout.count, layout.height);
+    let mut bands = StreamBands::new(view, 0, layout.count, 1, layout.height);
     let mut progress = Progress::default();
     let mut spill = PathSpill::default();
     let completed = read_serial(reader, doc, page, raws, &pool, |chunk, open| {
@@ -735,9 +730,9 @@ fn render_parallel(
 ) -> Option<Option<Image>> {
     let splits = split_threads(threads);
     let workers = splits.band_workers.min(layout.count).max(1);
-    let ranges = (0..workers)
-        .map(|i| (layout.count * i / workers, layout.count * (i + 1) / workers))
-        .collect::<Vec<_>>();
+    // Cada hilo toma una banda de cada `workers`: el contenido suele ir por
+    // zonas y así cada bloque reparte su dibujo entre varios hilos.
+    let ranges = (0..workers).map(|i| (i, layout.count)).collect::<Vec<_>>();
     let inboxes: Vec<Arc<Inbox>> = (0..workers).map(|_| Arc::new(Inbox::new())).collect();
     let pool = crate::content::parallel::render::new_scene_pool();
     thread::scope(|scope| {
@@ -777,9 +772,8 @@ fn render_parallel(
                 else {
                     return false;
                 };
-                progress.add(prepared.ops.len())
-                    && spill.absorb(open, view)
-                    && push_all(&inboxes, &Arc::new(prepared))
+                let ok = progress.add(prepared.ops.len()) && spill.absorb(open, view);
+                ok && push_all(&inboxes, &Arc::new(prepared))
             },
         );
         let completed = read == Some(true);
