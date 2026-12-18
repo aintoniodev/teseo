@@ -6,7 +6,12 @@ mod interp;
 mod lexer;
 mod operands;
 mod parallel;
-pub use parallel::{ParallelOptions, ParallelStats};
+pub use parallel::{ParallelOptions, ParallelStats, StreamPhases};
+
+/// Tiempos de la ultima construccion en flujo (solo con mas de un hilo).
+pub fn last_stream_phases() -> Option<StreamPhases> {
+    parallel::last_stream_phases()
+}
 mod resources;
 mod state;
 mod text;

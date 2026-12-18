@@ -1171,6 +1171,8 @@ fn phase_two(
     Ok(session)
 }
 
+pub use stream::{StreamPhases, last_phases as last_stream_phases};
+
 pub(crate) fn build_scene_streaming(
     doc: &Document,
     page: &PageInfo,

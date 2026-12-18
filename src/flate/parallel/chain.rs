@@ -22,7 +22,8 @@ use super::marker::{
 use super::search::find_candidate;
 use super::{
     Config, EXPANSION_ESTIMATE, IN_FLIGHT_BUDGET, MAX_INITIAL_CHUNK_OUTPUT, Pools,
-    SERIAL_THRESHOLD, U8_POOL_BUDGET, U16_POOL_BUDGET, decode_reserve, default_config, invalid,
+    SERIAL_THRESHOLD, U8_POOL_BUDGET, U16_POOL_BUDGET, config_for_threads, decode_reserve,
+    default_config, invalid,
 };
 use crate::error::Error;
 
@@ -1763,6 +1764,30 @@ pub fn inflate_chunks(input: &[u8], f: impl Fn(u64, &[u8]) + Sync) -> Result<u64
         return Ok(out.len() as u64);
     }
     let cfg = default_config(payload.len());
+    let (total, _) = inflate_chunks_with_config_stats(input, cfg, &f)?;
+    Ok(total)
+}
+
+/// Como `inflate_chunks`, pero con un número de hilos distinto del global.
+/// Sirve para repartir la máquina entre el inflado y quien consume sus trozos.
+pub fn inflate_chunks_with_threads(
+    input: &[u8],
+    threads: usize,
+    f: impl Fn(u64, &[u8]) + Sync,
+) -> Result<u64, Error> {
+    let threads = threads.max(1);
+    let payload = parse_zlib_header(input)?;
+    if payload.len() < SERIAL_THRESHOLD {
+        let out = crate::flate::inflate(input, None)?;
+        if !out.is_empty() {
+            f(0, &out);
+        }
+        return Ok(out.len() as u64);
+    }
+    if threads == 1 {
+        return inflate_chunks_serial(input, &f).map(|(total, _)| total);
+    }
+    let cfg = config_for_threads(payload.len(), threads);
     let (total, _) = inflate_chunks_with_config_stats(input, cfg, &f)?;
     Ok(total)
 }

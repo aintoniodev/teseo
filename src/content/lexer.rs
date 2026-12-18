@@ -114,7 +114,7 @@ impl<'a> Lexer<'a, false> {
     }
 }
 
-impl<'a> Lexer<'a, true> {
+impl<'a, const B: bool> Lexer<'a, B> {
     /// Léxico acotado al rango global `[start, end)`.
     pub fn new_range(chunks: &'a [Vec<u8>], start: u64, end: u64) -> Self {
         assert!(start <= end, "rango léxico invertido");
@@ -241,6 +241,9 @@ impl<'a, const B: bool> Lexer<'a, B> {
 
     /// Devuelve la siguiente pieza léxica, o `None` al agotar todos los flujos.
     pub fn next(&mut self) -> Result<Option<Token<'a>>, Error> {
+        if !B && self.chunks.len() == 1 {
+            return self.next_single();
+        }
         self.skip_white_and_comments();
         if B && (self.boundary_bad || self.offset() >= self.limit) {
             return Ok(None);
@@ -454,6 +457,192 @@ impl<'a, const B: bool> Lexer<'a, B> {
                 }
             }
         };
+        Ok(Some(Token { kind, offset }))
+    }
+
+    /// Camino rápido para un único flujo contiguo, sin límites artificiales.
+    fn next_single(&mut self) -> Result<Option<Token<'a>>, Error> {
+        let data: &'a [u8] = self.chunks.first().map(Vec::as_slice).unwrap_or(&[]);
+        let len = data.len();
+        let mut pos = self.pos;
+        loop {
+            while pos < len && is_white(data[pos]) {
+                pos += 1;
+            }
+            if pos < len && data[pos] == b'%' {
+                pos += 1;
+                while pos < len && data[pos] != b'\r' && data[pos] != b'\n' {
+                    pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if pos >= len {
+            self.pos = pos;
+            return Ok(None);
+        }
+        let start = pos;
+        let offset = self.offset_base + start as u64;
+        let b = data[start];
+        let kind = match b {
+            b'(' => {
+                pos = start + 1;
+                let inside = pos;
+                let mut depth = 1usize;
+                while pos < len {
+                    let c = data[pos];
+                    pos += 1;
+                    match c {
+                        b'\\' => {
+                            if pos < len {
+                                pos += 1;
+                            }
+                        }
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let end = pos - 1;
+                                self.pos = pos;
+                                return Ok(Some(Token {
+                                    kind: TokenKind::Literal(&data[inside..end]),
+                                    offset,
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(syntax(offset, "cadena literal sin cerrar"));
+            }
+            b'<' => {
+                if data.get(start + 1) == Some(&b'<') {
+                    pos = start + 2;
+                    TokenKind::DictStart
+                } else {
+                    pos = start + 1;
+                    let inside = pos;
+                    while pos < len {
+                        let c = data[pos];
+                        if c == b'>' {
+                            let end = pos;
+                            pos += 1;
+                            let raw = &data[inside..end];
+                            for &h in raw {
+                                if !is_white(h) && hex_val(h).is_none() {
+                                    return Err(syntax(offset, "dígito hexadecimal no válido"));
+                                }
+                            }
+                            self.pos = pos;
+                            return Ok(Some(Token {
+                                kind: TokenKind::Hex(raw),
+                                offset,
+                            }));
+                        }
+                        pos += 1;
+                    }
+                    return Err(syntax(offset, "cadena hexadecimal sin cerrar"));
+                }
+            }
+            b'>' => {
+                if data.get(start + 1) == Some(&b'>') {
+                    pos = start + 2;
+                    TokenKind::DictEnd
+                } else {
+                    return Err(syntax(offset, "signo > inesperado"));
+                }
+            }
+            b'[' => {
+                pos = start + 1;
+                TokenKind::ArrayStart
+            }
+            b']' => {
+                pos = start + 1;
+                TokenKind::ArrayEnd
+            }
+            b')' => return Err(syntax(offset, "paréntesis de cierre inesperado")),
+            b'/' => {
+                pos = start + 1;
+                let name_start = pos;
+                while pos < len && !BREAK[data[pos] as usize] {
+                    pos += 1;
+                }
+                TokenKind::Name(&data[name_start..pos])
+            }
+            b'{' | b'}' => {
+                pos = start + 1;
+                TokenKind::Keyword(&data[start..pos])
+            }
+            _ => {
+                let first = data[start];
+                if first.is_ascii_digit() || matches!(first, b'+' | b'-' | b'.') {
+                    let mut i = start;
+                    let mut negative = false;
+                    let mut saw_digit = false;
+                    let mut after_dot = false;
+                    let mut mantissa: u64 = 0;
+                    let mut total_digits: u32 = 0;
+                    let mut frac_digits: u32 = 0;
+                    let mut numeric = true;
+                    if matches!(first, b'+' | b'-') {
+                        negative = first == b'-';
+                        i += 1;
+                    }
+                    while i < len {
+                        let c = data[i];
+                        if c.wrapping_sub(b'0') <= 9 {
+                            saw_digit = true;
+                            total_digits = total_digits.saturating_add(1);
+                            if total_digits <= 15 {
+                                mantissa = mantissa * 10 + u64::from(c - b'0');
+                            }
+                            if after_dot {
+                                frac_digits = frac_digits.saturating_add(1);
+                            }
+                        } else if c == b'.' && !after_dot {
+                            after_dot = true;
+                        } else if BREAK[c as usize] {
+                            break;
+                        } else {
+                            numeric = false;
+                            i += 1;
+                            while i < len && !BREAK[data[i] as usize] {
+                                i += 1;
+                            }
+                            break;
+                        }
+                        i += 1;
+                    }
+                    pos = i;
+                    let word = &data[start..i];
+                    if numeric && saw_digit {
+                        if total_digits <= 15 && frac_digits <= 15 {
+                            let value = if frac_digits == 0 {
+                                mantissa as f64
+                            } else {
+                                mantissa as f64 / POW10[frac_digits as usize]
+                            };
+                            TokenKind::Number(if negative { -value } else { value })
+                        } else if let Some(v) = parse_number_word(word, offset)? {
+                            TokenKind::Number(v)
+                        } else {
+                            TokenKind::Keyword(word)
+                        }
+                    } else {
+                        TokenKind::Keyword(word)
+                    }
+                } else {
+                    let mut i = start;
+                    while i < len && !BREAK[data[i] as usize] {
+                        i += 1;
+                    }
+                    pos = i;
+                    TokenKind::Keyword(&data[start..i])
+                }
+            }
+        };
+        self.pos = pos;
         Ok(Some(Token { kind, offset }))
     }
 }

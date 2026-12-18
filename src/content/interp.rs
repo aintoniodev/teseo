@@ -442,6 +442,25 @@ impl<'d> Builder<'d> {
         depth: usize,
         init: ExecStart,
     ) -> Result<ExecOutcome, Error> {
+        let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+        if start == 0 && end == total {
+            // El rango cubre los flujos enteros: ninguna pieza puede quedar
+            // cortada por un límite artificial y sobra la comprobación.
+            self.execute_range_inner::<SPEC, false>(chunks, start, end, scope, depth, init)
+        } else {
+            self.execute_range_inner::<SPEC, true>(chunks, start, end, scope, depth, init)
+        }
+    }
+
+    fn execute_range_inner<const SPEC: bool, const CHECK: bool>(
+        &mut self,
+        chunks: &[Vec<u8>],
+        start: u64,
+        end: u64,
+        scope: ResourceScopeId,
+        depth: usize,
+        init: ExecStart,
+    ) -> Result<ExecOutcome, Error> {
         let ExecStart {
             state,
             saved,
@@ -463,7 +482,7 @@ impl<'d> Builder<'d> {
             run_glyphs: Vec::new(),
             last_font: None,
         };
-        let mut lex = Lexer::<true>::new_range(chunks, start, end);
+        let mut lex = Lexer::<CHECK>::new_range(chunks, start, end);
         let finish = |exec: Exec<'_>, boundary_bad: bool| -> ExecOutcome {
             let Exec {
                 ops,

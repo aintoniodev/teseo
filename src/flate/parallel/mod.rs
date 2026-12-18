@@ -27,7 +27,7 @@ mod search;
 #[cfg(test)]
 mod tests;
 
-pub use chain::{inflate_chunks, inflate_parallel};
+pub use chain::{inflate_chunks, inflate_chunks_with_threads, inflate_parallel};
 
 /// Flujos menores que esto van por el camino en serie.
 pub(super) const SERIAL_THRESHOLD: usize = 1 << 10;
@@ -84,6 +84,21 @@ pub(super) fn global_pools() -> &'static Pools {
     POOLS.get_or_init(Pools::default)
 }
 
+/// Suelta los búferes reutilizables que guardan las arenas de los hilos.
+pub fn release_pools() {
+    let pools = global_pools();
+    pools
+        .u16_pool
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    pools
+        .u8_pool
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Config {
     pub(super) chunk_bytes: usize,
@@ -107,7 +122,11 @@ pub(super) fn default_max_output(threads: usize) -> usize {
 }
 
 pub(super) fn default_config(payload_len: usize) -> Config {
-    let threads = crate::pool::thread_count();
+    config_for_threads(payload_len, crate::pool::thread_count())
+}
+
+pub(super) fn config_for_threads(payload_len: usize, threads: usize) -> Config {
+    let threads = threads.max(1);
     // Los flujos enormes usan el presupuesto de memoria más estrecho (128 MB):
     // trozos de 1 MiB de salida dejan reserva para que todos los hilos decodifiquen
     // a la vez. En flujos menores el tope es 192 MB y compensa trozos mayores,

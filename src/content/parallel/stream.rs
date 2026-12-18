@@ -15,9 +15,37 @@ use crate::document::Document;
 use crate::error::Error;
 use crate::pages::PageInfo;
 use crate::scene::Scene;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Tiempos y volumenes de la ultima construccion en flujo.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct StreamPhases {
+    pub inflate: Duration,
+    pub copy: Duration,
+    pub cut: Duration,
+    pub interpret: Duration,
+    pub merge: Duration,
+    pub blocks: u64,
+    pub bytes: u64,
+}
+
+static LAST_PHASES: Mutex<Option<StreamPhases>> = Mutex::new(None);
+
+pub fn last_phases() -> Option<StreamPhases> {
+    *LAST_PHASES.lock().unwrap()
+}
+
+pub(crate) static C_COPY: AtomicU64 = AtomicU64::new(0);
+pub(crate) static C_CUT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static C_INFLATE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static C_INTERP: AtomicU64 = AtomicU64::new(0);
+pub(crate) static C_MERGE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static C_BLOCKS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static C_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Tamaño de bloque objetivo del contenido inflado.
 const TARGET_BLOCK: usize = 2 << 20;
@@ -243,88 +271,161 @@ fn find_cut(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-struct Chunker<'a> {
-    pipeline: &'a Pipeline,
-    current: Vec<u8>,
+/// Trozos ya inflados que esperan turno para recomponer el orden.
+struct Reorder {
+    state: Mutex<ReorderState>,
+    cond: Condvar,
 }
 
-impl<'a> Chunker<'a> {
-    fn new(pipeline: &'a Pipeline) -> Self {
+#[derive(Default)]
+struct ReorderState {
+    pending: BTreeMap<u64, Vec<u8>>,
+    next: u64,
+    bytes: usize,
+    done: bool,
+    cancelled: bool,
+}
+
+impl Reorder {
+    fn new() -> Self {
         Self {
-            pipeline,
-            current: Vec::with_capacity(TARGET_BLOCK + (1 << 20)),
+            state: Mutex::new(ReorderState::default()),
+            cond: Condvar::new(),
         }
     }
 
-    fn feed(&mut self, piece: &[u8]) {
-        if self.pipeline.aborted() {
+    fn push(&self, offset: u64, bytes: &[u8]) {
+        if bytes.is_empty() {
             return;
         }
-        self.current.extend_from_slice(piece);
+        let mut st = self.state.lock().unwrap();
+        if st.cancelled {
+            return;
+        }
+        st.bytes += bytes.len();
+        let t = Instant::now();
+        st.pending.insert(offset, bytes.to_vec());
+        C_COPY.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.cond.notify_all();
+    }
+
+    fn take(&self) -> Option<Vec<u8>> {
+        let mut st = self.state.lock().unwrap();
         loop {
-            if self.current.len() < TARGET_BLOCK {
-                break;
+            if st.cancelled {
+                return None;
             }
-            if let Some(cut) = find_cut(&self.current, TARGET_BLOCK)
-                && cut > 0
-                && cut <= self.current.len()
-            {
-                let suffix = self.current.split_off(cut);
-                let block = std::mem::replace(&mut self.current, suffix);
-                self.pipeline.push_block(block);
-                continue;
+            let next = st.next;
+            if let Some(chunk) = st.pending.remove(&next) {
+                st.next += chunk.len() as u64;
+                st.bytes -= chunk.len();
+                self.cond.notify_all();
+                return Some(chunk);
             }
-            if self.current.len() >= MAX_BLOCK {
-                self.pipeline.fail();
+            if st.done {
+                return None;
             }
-            break;
+            st = self.cond.wait(st).unwrap();
         }
     }
 
-    fn finish(&mut self) {
-        if !self.current.is_empty() {
-            let block = std::mem::take(&mut self.current);
-            self.pipeline.push_block(block);
-        }
-        self.pipeline.finish();
+    fn finish(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.done = true;
+        self.cond.notify_all();
+    }
+
+    fn cancel(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.cancelled = true;
+        st.pending.clear();
+        self.cond.notify_all();
     }
 }
 
-fn produce_blocks(raws: &[&[u8]], pipeline: &Pipeline) {
-    let mut chunker = Chunker::new(pipeline);
-    let mut buf = vec![0u8; 256 << 10];
-    let mut ok = true;
-    for raw in raws {
-        let mut decoder = match crate::flate::Decoder::new(raw) {
-            Ok(decoder) => decoder,
-            Err(_) => {
-                ok = false;
-                break;
-            }
-        };
-        loop {
-            if pipeline.aborted() {
-                ok = false;
-                break;
-            }
-            match decoder.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => chunker.feed(&buf[..n]),
+/// Infla en paralelo y entrega bloques seguros en orden a la tubería.
+fn produce_blocks_parallel(raws: &[&[u8]], pipeline: &Pipeline) -> bool {
+    let reorder = Reorder::new();
+    std::thread::scope(|scope| {
+        let assembler = scope.spawn(|| assemble_blocks(&reorder, pipeline));
+        let mut base = 0u64;
+        let mut ok = true;
+        let threads = crate::pool::thread_count().max(1);
+        // Deja dos nucleos para el interprete; el inflado no debe acumular
+        // demasiados bloques por delante.
+        let inflate_threads = (threads * 4).div_ceil(5).max(2);
+        for raw in raws {
+            let start = base;
+            let ti = Instant::now();
+            let result =
+                crate::flate::inflate_chunks_with_threads(raw, inflate_threads, |offset, bytes| {
+                    reorder.push(start + offset, bytes);
+                });
+            C_INFLATE.fetch_add(ti.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            match result {
+                Ok(total) => base += total,
                 Err(_) => {
                     ok = false;
                     break;
                 }
             }
         }
-        if !ok {
+        crate::flate::release_pools();
+        if ok {
+            reorder.finish();
+        } else {
+            reorder.cancel();
+            pipeline.fail();
+        }
+        let assembled = assembler.join().unwrap_or(false);
+        ok && assembled
+    })
+}
+
+fn assemble_blocks(reorder: &Reorder, pipeline: &Pipeline) -> bool {
+    let mut current: Vec<u8> = Vec::with_capacity(TARGET_BLOCK + (1 << 20));
+    while let Some(piece) = reorder.take() {
+        if current.is_empty() {
+            current = piece;
+        } else {
+            current.extend_from_slice(&piece);
+        }
+        let tcut = Instant::now();
+        loop {
+            if current.len() < TARGET_BLOCK {
+                break;
+            }
+            if let Some(cut) = find_cut(&current, TARGET_BLOCK)
+                && cut > 0
+                && cut <= current.len()
+            {
+                let suffix = current.split_off(cut);
+                let block = std::mem::replace(&mut current, suffix);
+                pipeline.push_block(block);
+                if pipeline.aborted() {
+                    reorder.cancel();
+                    return false;
+                }
+                continue;
+            }
+            if current.len() >= MAX_BLOCK {
+                reorder.cancel();
+                pipeline.fail();
+                return false;
+            }
             break;
         }
+        C_CUT.fetch_add(tcut.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
-    if !ok || pipeline.aborted() {
-        pipeline.fail();
-        return;
+    if pipeline.aborted() {
+        reorder.cancel();
+        return false;
     }
-    chunker.finish();
+    if !current.is_empty() {
+        pipeline.push_block(current);
+    }
+    pipeline.finish();
+    true
 }
 
 /// Infla los flujos de un contenido pequeño en paralelo; `None` si no toca
@@ -406,6 +507,7 @@ pub(crate) fn build_scene_streaming(
     page: &PageInfo,
     raws: &[&[u8]],
 ) -> Result<Option<Scene>, Error> {
+    *LAST_PHASES.lock().unwrap() = None;
     let threads = crate::pool::thread_count();
     if threads <= 1 {
         return Ok(None);
@@ -436,19 +538,34 @@ pub(crate) fn build_scene_streaming(
     let mut merger = IncrementalMerge::new();
     let preloaded_ref = preloaded.as_deref();
     let pipeline_ref = &pipeline;
+    for (a, _) in [
+        (&C_COPY, 0),
+        (&C_CUT, 0),
+        (&C_INFLATE, 0),
+        (&C_INTERP, 0),
+        (&C_MERGE, 0),
+        (&C_BLOCKS, 0),
+        (&C_BYTES, 0),
+    ] {
+        a.store(0, Ordering::Relaxed);
+    }
     let completed = std::thread::scope(|scope| {
         scope.spawn(move || {
             if let Some(data) = preloaded_ref {
                 produce_blocks_slice(data, pipeline_ref);
             } else {
-                produce_blocks(raws, pipeline_ref);
+                produce_blocks_parallel(raws, pipeline_ref);
             }
         });
         for _ in 0..threads.clamp(1, MAX_AHEAD) {
             scope.spawn(|| {
                 while let Some((index, block)) = pipeline.pop_block() {
+                    let t = Instant::now();
+                    C_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                    C_BYTES.fetch_add(block.len() as u64, Ordering::Relaxed);
                     let scene = recycled.lock().unwrap().pop().unwrap_or_default();
                     let result = run_stream_block(doc, page, block, &predicted, scene);
+                    C_INTERP.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     pipeline.put_result(index, result);
                 }
             });
@@ -467,6 +584,15 @@ pub(crate) fn build_scene_streaming(
     }
     scene.nodes[0].group = page.group;
     scene.validate()?;
+    *LAST_PHASES.lock().unwrap() = Some(StreamPhases {
+        inflate: Duration::from_nanos(C_INFLATE.load(Ordering::Relaxed)),
+        copy: Duration::from_nanos(C_COPY.load(Ordering::Relaxed)),
+        cut: Duration::from_nanos(C_CUT.load(Ordering::Relaxed)),
+        interpret: Duration::from_nanos(C_INTERP.load(Ordering::Relaxed)),
+        merge: Duration::from_nanos(C_MERGE.load(Ordering::Relaxed)),
+        blocks: C_BLOCKS.load(Ordering::Relaxed),
+        bytes: C_BYTES.load(Ordering::Relaxed),
+    });
     Ok(Some(scene))
 }
 
@@ -498,6 +624,7 @@ fn consume_results(
     loop {
         match take_next(pipeline, expected) {
             Wait::Result(SpecTry::Ready(chunk)) => {
+                let t = Instant::now();
                 let Some((scene, ops, path_override, bases)) =
                     session.accept_spec(*chunk, predicted)
                 else {
@@ -511,6 +638,7 @@ fn consume_results(
                     bases,
                 });
                 recycled.lock().unwrap().push(empty);
+                C_MERGE.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 session.stats.accepted_first += 1;
                 expected += 1;
                 pipeline.mark_consumed(expected);
