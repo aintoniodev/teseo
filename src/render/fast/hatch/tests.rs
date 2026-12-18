@@ -1131,3 +1131,25 @@ fn two_families_with_related_phases_fall_back_to_general_path() {
     ];
     assert!(detect_relation(&independent).is_ok());
 }
+
+/// Dibujar mientras se reconoce, con los hilos ya arrancados, da lo mismo
+/// byte a byte que reconocer y dibujar con un hilo, por el camino rápido y por
+/// los demás.
+#[test]
+fn render_while_recognizing_matches_one_thread() {
+    let view = identity_view(40, 40);
+    let mut rng = Random(0x0b_5e_55_ed);
+    let cases: [(&[f64], f64); 3] = [
+        (&[0.0006, 0.0004], 0.0),
+        (&[0.0009, 0.0001], 0.5),
+        (&[0.0002, 0.0002, 0.0003, 0.0003], 0.61),
+    ];
+    for (index, (dash, phase)) in cases.into_iter().enumerate() {
+        let scene = three_family_fixture(&mut rng, 2.5, 2.5, dash, phase, LineCap::Butt);
+        let hatch = recognize(&scene, &view).expect("trama reconocida");
+        let expected = render_one_thread(&hatch);
+        let image = super::recognize_and_render(&scene, &view).expect("trama dibujada");
+        assert_eq!(image.rgb, expected.rgb, "caso {index}");
+    }
+    assert!(super::recognize_and_render(&Scene::new(), &view).is_none());
+}
