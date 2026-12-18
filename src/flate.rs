@@ -15,6 +15,9 @@ pub use parallel::{inflate_chunks, inflate_parallel};
 const HISTORY_SIZE: usize = 1 << 15;
 /// Tamaño total del búfer de trabajo: 32 KiB de historia y 96 KiB de salida.
 const BUF_SIZE: usize = 1 << 17;
+/// Primer trozo de `inflate` sin pista de tamaño; deja sitio a la holgura.
+const MIN_FIRST_CHUNK: usize = 4096;
+const _: () = assert!(HUFFMAN_SLACK < MIN_FIRST_CHUNK);
 /// Primera reserva de `inflate` cuando el `size_hint` es enorme.
 const MAX_INITIAL_RESERVE: usize = 8 << 20;
 /// Longitud máxima de una coincidencia.
@@ -1234,15 +1237,63 @@ struct ChunkResult {
 
 struct InflateCore<'a> {
     bits: BitReader<'a>,
-    tables: Box<DecodeTables>,
+    tables: SpareTables,
     state: BlockState,
+}
+
+/// Tablas prestadas del hilo; al soltarlas vuelven a él.
+struct SpareTables(Option<Box<DecodeTables>>);
+
+impl SpareTables {
+    fn take() -> Self {
+        let tables = SPARE_TABLES
+            .try_with(std::cell::Cell::take)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Self(Some(tables))
+    }
+}
+
+impl std::ops::Deref for SpareTables {
+    type Target = DecodeTables;
+    fn deref(&self) -> &DecodeTables {
+        self.0.as_deref().expect("tablas presentes hasta soltarlas")
+    }
+}
+
+impl std::ops::DerefMut for SpareTables {
+    fn deref_mut(&mut self) -> &mut DecodeTables {
+        self.0
+            .as_deref_mut()
+            .expect("tablas presentes hasta soltarlas")
+    }
+}
+
+impl Drop for SpareTables {
+    fn drop(&mut self) {
+        let tables = self.0.take();
+        // Al cerrar el hilo ya no hay dónde guardarlas y se liberan sin más.
+        SPARE_TABLES
+            .try_with(|spare| spare.set(tables))
+            .unwrap_or(());
+    }
+}
+
+thread_local! {
+    /// Tablas del último flujo terminado en este hilo. Cada bloque Huffman
+    /// reconstruye las suyas antes de leerlas, así que se pueden reutilizar;
+    /// rellenar 74 KiB por flujo pesaba más que descomprimir los flujos
+    /// pequeños de un patrón.
+    static SPARE_TABLES: std::cell::Cell<Option<Box<DecodeTables>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl<'a> InflateCore<'a> {
     fn new(input: &'a [u8]) -> Self {
         Self {
             bits: BitReader::new(input),
-            tables: Box::new(DecodeTables::default()),
+            tables: SpareTables::take(),
             state: BlockState::Header,
         }
     }
@@ -1382,14 +1433,22 @@ pub fn inflate(input: &[u8], size_hint: Option<usize>) -> Result<Vec<u8>, Error>
         .map_err(|_| invalid("flate: sin memoria"))?;
     let mut core = InflateCore::new(payload);
     let mut adler = 1u32;
+    // Sin pista, el primer trozo se ajusta a la entrada y crece al doble hasta
+    // `BUF_SIZE`: poner a cero 128 KiB por cada flujo de 200 bytes costaba más
+    // que descomprimirlo.
+    let mut step = payload
+        .len()
+        .saturating_mul(4)
+        .clamp(MIN_FIRST_CHUNK, BUF_SIZE);
     loop {
         let start = output.len();
         let desired = match exact {
             Some(target) if target > start.saturating_add(HUFFMAN_SLACK) => target,
             _ => start
-                .checked_add(BUF_SIZE)
+                .checked_add(step)
                 .ok_or_else(|| invalid("flate: sin memoria"))?,
         };
+        step = (step * 2).min(BUF_SIZE);
         reserve_output(&mut output, desired)?;
         output.resize(desired, 0);
         let chunk = core.decode_chunk(&mut output, start)?;

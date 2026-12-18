@@ -509,6 +509,13 @@ fn run_band(
     st: &mut BandState,
     base: Option<&[f32]>,
 ) -> Result<Vec<u8>, Error> {
+    let band_h = (view.height as usize)
+        .saturating_sub(band_index * plan.band_height)
+        .min(plan.band_height);
+    if base.is_none() && plan.bands[band_index].is_empty() {
+        // Una franja sin pasos ni fondo queda transparente sobre blanco.
+        return Ok(vec![255u8; view.width as usize * band_h * 3]);
+    }
     st.clip_cache.clear();
     st.mask_cache.clear();
     st.batch.reset();
@@ -534,9 +541,6 @@ fn run_band(
         st.free.push(layer);
     }
     let band_top = (band_index * plan.band_height) as i32;
-    let band_h = (view.height as usize)
-        .saturating_sub(band_index * plan.band_height)
-        .min(plan.band_height);
     let band_region = Region {
         x0: 0,
         y0: band_top,
@@ -616,11 +620,18 @@ pub(super) fn render_bands(
         .collect();
     type BandResult = Mutex<Option<Result<Vec<u8>, Error>>>;
     let results: Vec<BandResult> = (0..band_count).map(|_| Mutex::new(None)).collect();
-    pool::parallel_chunks(band_count, 1, |worker, range| {
-        let band = range.start;
-        let mut st = slots[worker].lock().unwrap();
-        let res = run_band(scene, plan, view, band, &mut st, base);
-        *results[band].lock().unwrap() = Some(res);
+    // Sin pasos en ninguna franja no merece la pena arrancar hilos.
+    let chunk = if base.is_none() && plan.bands.iter().all(|steps| steps.is_empty()) {
+        band_count
+    } else {
+        1
+    };
+    pool::parallel_chunks(band_count, chunk, |worker, range| {
+        for band in range {
+            let mut st = slots[worker].lock().unwrap();
+            let res = run_band(scene, plan, view, band, &mut st, base);
+            *results[band].lock().unwrap() = Some(res);
+        }
     });
     let mut rgb = Vec::with_capacity((view.width as usize) * (view.height as usize) * 3);
     for slot in &results {

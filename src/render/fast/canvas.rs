@@ -185,19 +185,27 @@ pub(super) fn band_to_rgb(
     out: &mut Vec<u8>,
 ) {
     out.clear();
-    out.reserve(width * band_h * 3);
+    out.resize(width * band_h * 3, 0);
+    if width == 0 {
+        return;
+    }
     let lw = layer.width() as usize;
-    for row in 0..band_h {
+    for (row, dst) in out.chunks_exact_mut(width * 3).enumerate() {
         let abs_y = band_top + row as i32;
         let base_row = ((abs_y - layer.rect.y0) as usize * lw) + ((0 - layer.rect.x0) as usize);
-        for col in 0..width {
-            let idx = base_row + col;
-            let base = idx * 4;
-            let a = layer.rgba[base + 3].clamp(0.0, 1.0);
+        let src = &layer.rgba[base_row * 4..(base_row + width) * 4];
+        // Sin `push` por byte el bucle se vectoriza; la cuenta es la misma.
+        for (pixel, rgba) in dst
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0)
+        {
+            let a = rgba[3].clamp(0.0, 1.0);
             let white = 1.0 - a;
             for ch in 0..3 {
-                let value = (layer.rgba[base + ch] + white).clamp(0.0, 1.0);
-                out.push((value * 255.0).round() as u8);
+                let value = (rgba[ch] + white).clamp(0.0, 1.0);
+                pixel[ch] = (value * 255.0).round() as u8;
             }
         }
     }

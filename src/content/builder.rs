@@ -570,9 +570,11 @@ impl<'d> Builder<'d> {
                 String::from_utf8_lossy(name)
             ))
         })?;
+        // El mismo patrón puede aparecer en los recursos de varios padres: la
+        // cabecera se copia para no volver a leer el objeto en cada uno.
         let cached = raw
             .as_ref()
-            .and_then(|reference| self.prefetched_headers.remove(&reference));
+            .and_then(|reference| self.prefetched_headers.get(&reference).cloned());
         let parsed = match cached {
             Some(header) => ParsedPattern::Tiling(header),
             None => parse_pattern_header(self.doc, raw)?,
@@ -961,6 +963,9 @@ impl<'d> Builder<'d> {
 
 const PATTERN_PREFETCH_MIN: usize = 8;
 const PATTERN_PREFETCH_WORKERS: usize = 4;
+/// Desde cuántos patrones se descomprimen en paralelo. Con las tablas de
+/// Flate reutilizadas, unas decenas de flujos pequeños ya pagan los hilos.
+const PATTERN_PREFETCH_PARALLEL_MIN: usize = 32;
 
 fn push_pattern_refs(doc: &Document, resources: &Dict, out: &mut Vec<ObjRef>) -> Option<()> {
     let Some(raw) = resources.get(b"Pattern") else {
@@ -1033,7 +1038,7 @@ fn decode_pattern_streams(
         .iter()
         .map(|(_, stream)| stream.range.end.saturating_sub(stream.range.start) as usize)
         .sum();
-    if items.len() < 256 && bytes_total < 1 << 20 {
+    if items.len() < PATTERN_PREFETCH_PARALLEL_MIN && bytes_total < 1 << 20 {
         let mut streams = HashMap::with_capacity(items.len());
         let mut headers = HashMap::with_capacity(items.len());
         for (reference, stream) in items {
