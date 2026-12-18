@@ -21,15 +21,14 @@ pub fn outline_table() -> &'static [bool; 256] {
     })
 }
 
-/// Avance sin `/Widths` del código WinAnsi en milésimas de em.
-pub fn code_advance(code: u8) -> f64 {
-    let table = ADVANCES.get_or_init(|| {
+/// Avances sin `/Widths` de todos los códigos WinAnsi, ya inicializados.
+pub fn advance_table() -> &'static [f64; 256] {
+    ADVANCES.get_or_init(|| {
         let mut table = [0.0; 256];
         for (c, slot) in table.iter_mut().enumerate() {
             let glyph = font::glyph_for_code(c as u8);
             *slot = font::advance(glyph);
         }
         table
-    });
-    table[code as usize]
+    })
 }

@@ -77,6 +77,18 @@ pub fn render_timed(
         ));
     }
     let start = Instant::now();
+    if let Some(simple) = subpixel::try_prepare(scene, view)? {
+        let prepare = start.elapsed();
+        let start = Instant::now();
+        let image = subpixel::render_simple(scene, &simple, view)?;
+        return Ok((
+            image,
+            PhaseTimes {
+                prepare,
+                draw: start.elapsed(),
+            },
+        ));
+    }
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
     let prepare = start.elapsed();
     let start = Instant::now();
@@ -127,6 +139,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     }
     if let Some(image) = mesh::try_render(scene, view)? {
         return Ok(image);
+    }
+    if let Some(simple) = subpixel::try_prepare(scene, view)? {
+        return subpixel::render_simple(scene, &simple, view);
     }
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
     if subpixel::eligible(scene, &plan) {
