@@ -13,6 +13,7 @@ use super::plan;
 use super::rect_stroke::RectStroke;
 use super::subpixel::{MIN_OPS, SIMPLE_BAND_HEIGHT, StreamBands};
 use super::tiny::invertible;
+use crate::content::parallel::render::{Phase, ScenePool, add_phase, reset_phases};
 use crate::document::Document;
 use crate::error::Error;
 use crate::image::Image;
@@ -22,13 +23,21 @@ use crate::view::View;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Instant;
 
 const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
-const QUEUE_PER_WORKER: usize = 2;
+/// Bloques preparados que puede tener en cola cada hilo de bandas.
+const QUEUE_PER_WORKER: usize = 16;
+/// Puntos como mucho de un relleno dibujado en flujo.
+const MAX_FILL_POINTS: usize = 1 << 14;
+/// Bloques tras los que se exige un mínimo de operaciones: con pocas, el
+/// dibujo por bandas no compensa y conviene volver pronto al camino general.
+const EARLY_BLOCKS: usize = 4;
+const EARLY_MIN_OPS: usize = 1000;
 
 struct PreparedChunk {
     scene: Option<Scene>,
-    pool: crate::content::parallel::render::ScenePool,
+    pool: ScenePool,
     ops: Vec<Op>,
     boxes: Vec<Region>,
     strokes: Vec<Option<Arc<RectStroke>>>,
@@ -150,10 +159,7 @@ fn route_bands(
         offsets.push(total_u32);
     }
     let mut band_ops = vec![0u32; total];
-    let mut cursor: Vec<usize> = offsets[..band_count]
-        .iter()
-        .map(|&v| v as usize)
-        .collect();
+    let mut cursor: Vec<usize> = offsets[..band_count].iter().map(|&v| v as usize).collect();
     for (i, b) in boxes.iter().enumerate() {
         if b.is_empty() {
             continue;
@@ -163,15 +169,16 @@ fn route_bands(
         if b0 > b1 || b0 >= band_count {
             continue;
         }
-        for band in b0..=b1 {
-            let slot = cursor[band];
-            cursor[band] += 1;
-            band_ops[slot] = u32::try_from(i).ok()?;
+        let index = u32::try_from(i).ok()?;
+        for slot in &mut cursor[b0..=b1] {
+            band_ops[*slot] = index;
+            *slot += 1;
         }
     }
     Some((offsets, band_ops))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_chunk(
     scene: Scene,
     ops: Vec<Op>,
@@ -180,7 +187,7 @@ fn prepare_chunk(
     view: &View,
     band_count: usize,
     band_height: usize,
-    pool: &crate::content::parallel::render::ScenePool,
+    pool: &ScenePool,
 ) -> Option<PreparedChunk> {
     if !scene_is_simple(&scene) {
         return None;
@@ -194,14 +201,13 @@ fn prepare_chunk(
                 if !invertible(&scene.matrices[to_node.index()]) {
                     return None;
                 }
-                let has_path = match ov {
-                    Some((pid, data)) if pid == path => data.segments().next().is_some(),
-                    _ => scene
-                        .paths
-                        .get(path)
-                        .is_some_and(|p| p.segments().next().is_some()),
+                let data = match ov {
+                    Some((pid, data)) if pid == path => data.path_ref(),
+                    _ => scene.paths.get(path)?,
                 };
-                if !has_path {
+                // Cada banda recorre el trazado entero: un relleno enorme
+                // cuesta mucho más aquí que en el camino general.
+                if data.segments().next().is_none() || data.point_count() > MAX_FILL_POINTS {
                     return None;
                 }
                 strokes.push(None);
@@ -278,7 +284,7 @@ fn run_band_worker(
     view: &View,
     band_height: usize,
     glyph_bbox: &GlyphBBoxes,
-) -> Option<Vec<(usize, Vec<u8>)>> {
+) -> Option<BandResults> {
     let mut bands = StreamBands::new(view, first, end, band_height);
     let inbox = &inboxes[worker_id];
     loop {
@@ -293,11 +299,9 @@ fn run_band_worker(
                     break chunk;
                 }
                 if st.done {
-                    #[cfg(feature = "bench_phases")]
-                    let t_finish = std::time::Instant::now();
+                    let start = Instant::now();
                     let out = bands.finish();
-                    #[cfg(feature = "bench_phases")]
-                    crate::content::parallel::render::add_phase("finish", t_finish.elapsed());
+                    add_phase(Phase::Finish, start);
                     return Some(out);
                 }
                 st = inbox.cond.wait(st).unwrap();
@@ -307,8 +311,7 @@ fn run_band_worker(
             abort_all(inboxes);
             return None;
         };
-        #[cfg(feature = "bench_phases")]
-        let t_draw = std::time::Instant::now();
+        let start = Instant::now();
         let ok = bands
             .draw_chunk(
                 scene,
@@ -319,14 +322,10 @@ fn run_band_worker(
                 view,
                 &chunk.band_offsets,
                 &chunk.band_ops,
-                chunk
-                    .path_override
-                    .as_ref()
-                    .map(|(pid, data)| (*pid, data)),
+                chunk.path_override.as_ref().map(|(pid, data)| (*pid, data)),
             )
             .is_ok();
-        #[cfg(feature = "bench_phases")]
-        crate::content::parallel::render::add_phase("draw", t_draw.elapsed());
+        add_phase(Phase::Draw, start);
         if !ok {
             abort_all(inboxes);
             return None;
@@ -338,7 +337,7 @@ fn assemble_bands(
     view: &View,
     band_count: usize,
     band_height: usize,
-    results: Vec<Vec<(usize, Vec<u8>)>>,
+    results: Vec<BandResults>,
 ) -> Option<Image> {
     let mut bands: Vec<Option<Vec<u8>>> = (0..band_count).map(|_| None).collect();
     for worker in results {
@@ -369,6 +368,34 @@ fn assemble_bands(
     Image::new(view.width, view.height, rgb).ok()
 }
 
+/// Bandas ya convertidas a bytes de un hilo, con su índice.
+type BandResults = Vec<(usize, Vec<u8>)>;
+
+/// Espera a todos los hilos de bandas y junta sus resultados si todo fue bien.
+fn join_band_workers(
+    handles: Vec<thread::ScopedJoinHandle<'_, Option<BandResults>>>,
+    mut ok: bool,
+) -> Option<Vec<BandResults>> {
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        match handle.join() {
+            Ok(Some(bands)) if ok => results.push(bands),
+            _ => ok = false,
+        }
+    }
+    ok.then_some(results)
+}
+
+/// La página y la vista admiten el dibujo en flujo por bandas.
+fn fits_streaming(page: &PageInfo, view: &View) -> bool {
+    page.group.is_none()
+        && view.width > 0
+        && view.height > 0
+        && view.page_to_pixel.invert().is_some()
+        && view.width <= u32::from(u16::MAX)
+        && view.height <= u32::from(u16::MAX)
+}
+
 /// Intenta dibujar la página en flujo. Devuelve `None` si el contenido o la
 /// escena no encajan y conviene seguir por el camino general.
 pub(super) fn render_streaming(
@@ -377,19 +404,10 @@ pub(super) fn render_streaming(
     raws: &[&[u8]],
     view: &View,
 ) -> Result<Option<Image>, Error> {
-    #[cfg(feature = "bench_phases")]
-    let t_total = std::time::Instant::now();
-    #[cfg(feature = "bench_phases")]
-    crate::content::parallel::render::reset_phases();
+    let start = Instant::now();
+    reset_phases();
     let threads = crate::pool::thread_count();
-    if threads < 2
-        || page.group.is_some()
-        || view.width == 0
-        || view.height == 0
-        || view.page_to_pixel.invert().is_none()
-        || view.width > u16::MAX as u32
-        || view.height > u16::MAX as u32
-    {
+    if threads < 2 || !fits_streaming(page, view) {
         return Ok(None);
     }
     let Ok(glyph_bbox) = GlyphBBoxes::all_winansi(true) else {
@@ -422,6 +440,7 @@ pub(super) fn render_streaming(
             handles.push(handle);
         }
         let mut total_ops = 0usize;
+        let mut blocks = 0usize;
         let completed = crate::content::parallel::stream_accepted(
             doc,
             page,
@@ -429,8 +448,7 @@ pub(super) fn render_streaming(
             splits.interpreters,
             pool_ref,
             |chunk| {
-                #[cfg(feature = "bench_phases")]
-                let t_prepare = std::time::Instant::now();
+                let start = Instant::now();
                 let Some(prepared) = prepare_chunk(
                     chunk.scene,
                     chunk.ops,
@@ -443,9 +461,12 @@ pub(super) fn render_streaming(
                 ) else {
                     return false;
                 };
-                #[cfg(feature = "bench_phases")]
-                crate::content::parallel::render::add_phase("prepare", t_prepare.elapsed());
+                add_phase(Phase::Prepare, start);
                 total_ops += prepared.ops.len();
+                blocks += 1;
+                if blocks >= EARLY_BLOCKS && total_ops < EARLY_MIN_OPS {
+                    return false;
+                }
                 let chunk = Arc::new(prepared);
                 push_all(&inboxes, &chunk)
             },
@@ -455,27 +476,9 @@ pub(super) fn render_streaming(
         } else {
             abort_all(&inboxes);
         }
-        let mut workers_ok = completed && total_ops >= MIN_OPS;
-        let mut results = Vec::with_capacity(workers);
-        for handle in handles {
-            match handle.join() {
-                Ok(Some(bands)) if workers_ok => results.push(bands),
-                _ => workers_ok = false,
-            }
-        }
-        if !workers_ok {
-            return None;
-        }
+        let results = join_band_workers(handles, completed && total_ops >= MIN_OPS)?;
         assemble_bands(view, band_count, band_height, results)
     });
-    #[cfg(feature = "bench_phases")]
-    {
-        crate::content::parallel::render::add_phase("total", t_total.elapsed());
-        if std::env::var_os("TESEO_PHASES").is_some()
-            && let Some(p) = crate::content::last_stream_phases()
-        {
-            eprintln!("fases total={:?} inflate={:?} interpret={:?} prepare={:?} draw={:?} finish={:?} blocks={}", p.total, p.inflate, p.interpret, p.prepare, p.draw, p.finish, p.blocks);
-        }
-    }
+    add_phase(Phase::Total, start);
     Ok(image)
 }

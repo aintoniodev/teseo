@@ -327,6 +327,10 @@ pub(super) struct BandBuffer {
     band_top: i32,
     band_h: usize,
     band_region: Region,
+    /// Lote de un mismo color aún sin componer cuando la banda se guarda
+    /// entre bloques del camino en flujo: celda y cobertura acumulada.
+    pending: Vec<(u32, f32)>,
+    pending_color: Option<[f32; 3]>,
 }
 
 impl BandBuffer {
@@ -505,6 +509,29 @@ impl Worker {
             self.batch_touched.push(cell);
         }
         self.batch_cov[cell] += alpha.clamp(0.0, 1.0);
+    }
+
+    /// Guarda en la banda el lote pendiente, sin componerlo, para retomarlo
+    /// en el bloque siguiente igual que si no hubiera corte entre bloques.
+    fn suspend_batch(&mut self) {
+        self.band.pending_color = self.batch_color.take();
+        let mut pending = Vec::with_capacity(self.batch_touched.len());
+        for &cell in &self.batch_touched {
+            // Las celdas de una banda caben de sobra en `u32`.
+            pending.push((cell as u32, self.batch_cov[cell]));
+            self.batch_cov[cell] = 0.0;
+        }
+        self.band.pending = pending;
+        self.batch_touched.clear();
+    }
+
+    /// Recupera el lote que dejó `suspend_batch` en la banda activa.
+    fn resume_batch(&mut self) {
+        self.batch_color = self.band.pending_color.take();
+        for (cell, cov) in std::mem::take(&mut self.band.pending) {
+            self.batch_cov[cell as usize] = cov;
+            self.batch_touched.push(cell as usize);
+        }
     }
 
     fn flush_batch(&mut self) {
@@ -1156,31 +1183,36 @@ fn draw_one_glyph(
 /// cada bloque, así que el búfer de lote se comparte entre bandas.
 pub(super) struct StreamBands {
     scratch: Worker,
-    bands: Vec<BandBuffer>,
+    /// Bandas de este hilo; cada una se reserva la primera vez que se pinta.
+    bands: Vec<Option<BandBuffer>>,
     first: usize,
     width: usize,
+    height: usize,
+    band_height: usize,
 }
 
 impl StreamBands {
     pub(super) fn new(view: &View, first: usize, end: usize, band_height: usize) -> Self {
         let width = view.width as usize;
-        let bands = (first..end)
-            .map(|band| {
-                let top = (band * band_height) as i32;
-                let h = (view.height as usize)
-                    .saturating_sub(band * band_height)
-                    .min(band_height);
-                BandBuffer::new(width, top, h)
-            })
-            .collect();
-        let mut scratch = Worker::default();
-        scratch.batch_cov = vec![0.0; width * band_height * SUB];
+        let scratch = Worker {
+            batch_cov: vec![0.0; width * band_height * SUB],
+            ..Worker::default()
+        };
         Self {
             scratch,
-            bands,
+            bands: (first..end).map(|_| None).collect(),
             first,
             width,
+            height: view.height as usize,
+            band_height,
         }
+    }
+
+    /// Banda blanca nueva para el índice global `band`.
+    fn blank_band(&self, band: usize) -> BandBuffer {
+        let top = band * self.band_height;
+        let rows = self.height.saturating_sub(top).min(self.band_height);
+        BandBuffer::new(self.width, top as i32, rows)
     }
 
     /// Aplica las operaciones de un bloque a las bandas de este hilo. El
@@ -1206,7 +1238,14 @@ impl StreamBands {
             if start == end {
                 continue;
             }
-            std::mem::swap(&mut self.scratch.band, &mut self.bands[slot]);
+            if self.bands[slot].is_none() {
+                self.bands[slot] = Some(self.blank_band(band));
+            }
+            let Some(buffer) = self.bands[slot].as_mut() else {
+                continue;
+            };
+            std::mem::swap(&mut self.scratch.band, buffer);
+            self.scratch.resume_batch();
             let result = self.draw_band_ops(
                 scene,
                 ops,
@@ -1218,8 +1257,10 @@ impl StreamBands {
                 &band_ops[start..end],
                 path_override,
             );
-            self.scratch.flush_batch();
-            std::mem::swap(&mut self.scratch.band, &mut self.bands[slot]);
+            self.scratch.suspend_batch();
+            if let Some(buffer) = self.bands[slot].as_mut() {
+                std::mem::swap(&mut self.scratch.band, buffer);
+            }
             result?;
         }
         Ok(())
@@ -1242,7 +1283,10 @@ impl StreamBands {
         for &raw_index in indices {
             let op_index = raw_index as usize;
             let hint = boxes[op_index];
-            match *ops.get(op_index).ok_or(Error::Invalid("índice fuera de rango".into()))? {
+            match *ops
+                .get(op_index)
+                .ok_or(Error::Invalid("índice fuera de rango".into()))?
+            {
                 Op::Fill {
                     path,
                     to_node,
@@ -1277,14 +1321,7 @@ impl StreamBands {
                     draw_rect_stroke(worker, fast, band, color);
                 }
                 Op::Glyphs { run, .. } => {
-                    draw_glyphs(
-                        worker,
-                        scene,
-                        glyph_bbox,
-                        view.page_to_pixel,
-                        run,
-                        hint,
-                    )?;
+                    draw_glyphs(worker, scene, glyph_bbox, view.page_to_pixel, run, hint)?;
                 }
                 _ => return Err(Error::Invalid("operación inesperada en subpíxeles".into())),
             }
@@ -1294,8 +1331,17 @@ impl StreamBands {
 
     pub(super) fn finish(mut self) -> Vec<(usize, Vec<u8>)> {
         let mut out = Vec::with_capacity(self.bands.len());
-        for (slot, band) in self.bands.drain(..).enumerate() {
-            let bytes = band.finish(self.width);
+        for slot in 0..self.bands.len() {
+            let band = self.first + slot;
+            let mut buffer = match self.bands[slot].take() {
+                Some(buffer) => buffer,
+                None => self.blank_band(band),
+            };
+            std::mem::swap(&mut self.scratch.band, &mut buffer);
+            self.scratch.resume_batch();
+            self.scratch.flush_batch();
+            let bytes = self.scratch.band.finish(self.width);
+            std::mem::swap(&mut self.scratch.band, &mut buffer);
             out.push((self.first + slot, bytes));
         }
         out

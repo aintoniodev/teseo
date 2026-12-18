@@ -19,20 +19,32 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::{Condvar, Mutex};
 
-/// Tamaño de bloque objetivo del contenido inflado.
-const TARGET_BLOCK: usize = 256 << 10;
 /// Tamaño de bloque del contenido ya inflado en paralelo.
 const SLICE_BLOCK: usize = 1 << 20;
-/// Tope de bytes de bloques esperando intérprete.
-const MAX_QUEUE_BYTES: usize = 2 << 20;
-/// Máximo de bloques por delante del que consume resultados.
-const MAX_AHEAD: usize = 4;
 /// Tope duro de un bloque si no aparece un corte seguro.
 const MAX_BLOCK: usize = 64 << 20;
 /// Tamaño del prefijo para predecir el estado inicial.
 const PREDICT_PREFIX: usize = 64 << 10;
 /// Tope de contenido comprimido para inflarlo entero en paralelo.
 const INFLATED_PARALLEL_LIMIT: usize = 16 << 20;
+
+/// Tamaños de la tubería de bloques.
+#[derive(Clone, Copy)]
+pub(super) struct PipelineLimits {
+    /// Tamaño de bloque objetivo del contenido inflado.
+    pub(super) target_block: usize,
+    /// Tope de bytes de bloques esperando intérprete.
+    pub(super) max_queue_bytes: usize,
+    /// Máximo de bloques por delante del que consume resultados.
+    pub(super) max_ahead: usize,
+}
+
+/// Límites para construir la escena entera: bloques grandes y mucha cola.
+const SCENE_LIMITS: PipelineLimits = PipelineLimits {
+    target_block: 2 << 20,
+    max_queue_bytes: 8 << 20,
+    max_ahead: 12,
+};
 
 #[derive(Default)]
 struct QueueState {
@@ -49,19 +61,22 @@ struct QueueState {
 pub(super) struct Pipeline {
     state: Mutex<QueueState>,
     cond: Condvar,
+    limits: PipelineLimits,
 }
 
 impl Pipeline {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(limits: PipelineLimits) -> Self {
         Self {
             state: Mutex::new(QueueState::default()),
             cond: Condvar::new(),
+            limits,
         }
     }
 
     fn push_block(&self, block: Vec<u8>) {
         let mut st = self.state.lock().unwrap();
-        while !st.aborted && st.queued_bytes >= MAX_QUEUE_BYTES && !st.queue.is_empty() {
+        while !st.aborted && st.queued_bytes >= self.limits.max_queue_bytes && !st.queue.is_empty()
+        {
             st = self.cond.wait(st).unwrap();
         }
         if st.aborted {
@@ -97,7 +112,7 @@ impl Pipeline {
                 return None;
             }
             if let Some((index, _)) = st.queue.front()
-                && *index >= st.consumed + MAX_AHEAD
+                && *index >= st.consumed + self.limits.max_ahead
             {
                 st = self.cond.wait(st).unwrap();
                 continue;
@@ -252,7 +267,7 @@ impl<'a> Chunker<'a> {
     fn new(pipeline: &'a Pipeline) -> Self {
         Self {
             pipeline,
-            current: Vec::with_capacity(TARGET_BLOCK + (1 << 20)),
+            current: Vec::with_capacity(pipeline.limits.target_block + (1 << 20)),
         }
     }
 
@@ -261,11 +276,12 @@ impl<'a> Chunker<'a> {
             return;
         }
         self.current.extend_from_slice(piece);
+        let target = self.pipeline.limits.target_block;
         loop {
-            if self.current.len() < TARGET_BLOCK {
+            if self.current.len() < target {
                 break;
             }
-            if let Some(cut) = find_cut(&self.current, TARGET_BLOCK)
+            if let Some(cut) = find_cut(&self.current, target)
                 && cut > 0
                 && cut <= self.current.len()
             {
@@ -307,11 +323,9 @@ pub(super) fn produce_blocks(raws: &[&[u8]], pipeline: &Pipeline) {
                 ok = false;
                 break;
             }
-            #[cfg(feature = "bench_phases")]
-            let t_read = std::time::Instant::now();
+            let start = std::time::Instant::now();
             let step = decoder.read(&mut buf);
-            #[cfg(feature = "bench_phases")]
-            crate::content::parallel::render::add_phase("inflate", t_read.elapsed());
+            super::render::add_phase(super::render::Phase::Inflate, start);
             match step {
                 Ok(0) => break,
                 Ok(n) => chunker.feed(&buf[..n]),
@@ -424,7 +438,7 @@ pub(crate) fn build_scene_streaming(
     chunks.clear();
     let preloaded = inflate_raws(raws);
 
-    let pipeline = Pipeline::new();
+    let pipeline = Pipeline::new(SCENE_LIMITS);
     let mut session = Session {
         fonts: Vec::new(),
         patterns: Vec::new(),
@@ -449,7 +463,7 @@ pub(crate) fn build_scene_streaming(
                 produce_blocks(raws, pipeline_ref);
             }
         });
-        for _ in 0..threads.clamp(1, MAX_AHEAD) {
+        for _ in 0..threads.clamp(1, SCENE_LIMITS.max_ahead) {
             scope.spawn(|| {
                 while let Some((index, block)) = pipeline.pop_block() {
                     let scene = recycled.lock().unwrap().pop().unwrap_or_default();

@@ -17,9 +17,6 @@ path = "src/bin/teseo.rs"
 name = "teseo-verify"
 path = "src/bin/teseo-verify.rs"
 
-[features]
-bench_phases = []
-
 [dependencies]
 
 [lints.rust]

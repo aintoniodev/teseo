@@ -206,6 +206,11 @@ pub struct PathRef<'a> {
 }
 
 impl<'a> PathRef<'a> {
+    /// Número de puntos del trazado.
+    pub fn point_count(&self) -> usize {
+        self.points.len()
+    }
+
     pub fn segments(&self) -> Segments<'a> {
         Segments {
             verbs: self.verbs,

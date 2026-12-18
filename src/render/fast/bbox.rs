@@ -77,6 +77,7 @@ fn lookup_path<'a>(
     scene.paths.get(path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn op_box(
     glyph_bbox: &GlyphBBoxes,
     scene: &Scene,

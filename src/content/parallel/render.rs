@@ -2,8 +2,8 @@
 //! paralelo y entrega los bloques aceptados en orden a quien los dibuje.
 
 use super::stream::{
-    Pipeline, Wait, decode_prefix, inflate_raws, produce_blocks, produce_blocks_slice,
-    run_stream_block, take_next,
+    Pipeline, PipelineLimits, Wait, decode_prefix, inflate_raws, produce_blocks,
+    produce_blocks_slice, run_stream_block, take_next,
 };
 use super::{ChunkKind, OutputChunk, ParallelStats, Session, SpecTry, TableCounts};
 use crate::content::interp::PathState;
@@ -14,13 +14,10 @@ use crate::scene::Scene;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-#[cfg(feature = "bench_phases")]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-#[cfg(feature = "bench_phases")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// Tiempos del último recorrido en flujo; solo se llenan con `bench_phases`.
+/// Tiempos de CPU sumados entre hilos del último recorrido en flujo.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct StreamPhases {
     pub total: Duration,
@@ -32,75 +29,66 @@ pub struct StreamPhases {
     pub blocks: u64,
 }
 
-#[cfg(feature = "bench_phases")]
-static P_INFLATE: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "bench_phases")]
-static P_INTERP: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "bench_phases")]
-static P_PREPARE: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "bench_phases")]
-static P_DRAW: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "bench_phases")]
-static P_FINISH: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "bench_phases")]
-static P_BLOCKS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "bench_phases")]
-static P_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Fase del camino en flujo a la que se suma un tiempo.
+#[derive(Clone, Copy)]
+pub(crate) enum Phase {
+    Total,
+    Inflate,
+    Interpret,
+    Prepare,
+    Draw,
+    Finish,
+}
 
-#[cfg(feature = "bench_phases")]
+const PHASE_COUNT: usize = 6;
+static PHASE_NANOS: [AtomicU64; PHASE_COUNT] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static BLOCKS: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn reset_phases() {
-    for a in [
-        &P_INFLATE,
-        &P_INTERP,
-        &P_PREPARE,
-        &P_DRAW,
-        &P_FINISH,
-        &P_BLOCKS,
-        &P_TOTAL,
-    ] {
-        a.store(0, Ordering::Relaxed);
+    for slot in &PHASE_NANOS {
+        slot.store(0, Ordering::Relaxed);
+    }
+    BLOCKS.store(0, Ordering::Relaxed);
+}
+
+/// Suma a `phase` el tiempo pasado desde `start`. Se llama una vez por
+/// bloque y fase, así que su coste no se nota.
+pub(crate) fn add_phase(phase: Phase, start: Instant) {
+    let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    PHASE_NANOS[phase as usize].fetch_add(nanos, Ordering::Relaxed);
+}
+
+/// Tiempos del último recorrido en flujo. Si se dibujan varias páginas a la
+/// vez, se mezclan: solo sirve para medir una página cada vez.
+pub fn last_stream_phases() -> StreamPhases {
+    let get =
+        |phase: Phase| Duration::from_nanos(PHASE_NANOS[phase as usize].load(Ordering::Relaxed));
+    StreamPhases {
+        total: get(Phase::Total),
+        inflate: get(Phase::Inflate),
+        interpret: get(Phase::Interpret),
+        prepare: get(Phase::Prepare),
+        draw: get(Phase::Draw),
+        finish: get(Phase::Finish),
+        blocks: BLOCKS.load(Ordering::Relaxed),
     }
 }
 
-#[cfg(feature = "bench_phases")]
-pub(crate) fn add_phase(phase: &str, elapsed: Duration) {
-    let target = match phase {
-        "inflate" => &P_INFLATE,
-        "interpret" => &P_INTERP,
-        "prepare" => &P_PREPARE,
-        "draw" => &P_DRAW,
-        "finish" => &P_FINISH,
-        "total" => &P_TOTAL,
-        _ => return,
-    };
-    target.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
-}
-
-#[cfg(feature = "bench_phases")]
-pub(crate) fn count_block() {
-    P_BLOCKS.fetch_add(1, Ordering::Relaxed);
-}
-
-/// Tiempos del último recorrido en flujo.
-pub fn last_stream_phases() -> Option<StreamPhases> {
-    #[cfg(feature = "bench_phases")]
-    {
-        let ns = |a: &AtomicU64| Duration::from_nanos(a.load(Ordering::Relaxed));
-        Some(StreamPhases {
-            total: ns(&P_TOTAL),
-            inflate: ns(&P_INFLATE),
-            interpret: ns(&P_INTERP),
-            prepare: ns(&P_PREPARE),
-            draw: ns(&P_DRAW),
-            finish: ns(&P_FINISH),
-            blocks: P_BLOCKS.load(Ordering::Relaxed),
-        })
-    }
-    #[cfg(not(feature = "bench_phases"))]
-    {
-        None
-    }
-}
+/// Límites para dibujar en flujo: bloques medianos y cola acotada, para que
+/// la memoria viva no dependa del tamaño del contenido. Con menos cola, un
+/// hilo retrasado por otros procesos frena toda la tubería.
+const STREAM_LIMITS: PipelineLimits = PipelineLimits {
+    target_block: 512 << 10,
+    max_queue_bytes: 8 << 20,
+    max_ahead: 16,
+};
 
 /// Escenas vacías reutilizables entre bloques. Se conservan las capacidades
 /// de las tablas grandes para no llenar el asignador de basura.
@@ -148,18 +136,18 @@ pub(crate) fn return_scene(pool: &ScenePool, mut scene: Scene) {
     }
 }
 
+/// Predice el estado inicial de los bloques con el prefijo del contenido y,
+/// si el contenido es pequeño, lo infla entero de antemano.
 fn stream_predict(
     doc: &Document,
     page: &PageInfo,
     raws: &[&[u8]],
-) -> Option<(Vec<u8>, Vec<u8>, super::Predicted, Option<Vec<u8>>)> {
+) -> Option<(super::Predicted, Option<Vec<u8>>)> {
     let prefix = decode_prefix(raws)?;
-    let mut chunks = vec![prefix, vec![b' ']];
+    let chunks = vec![prefix, vec![b' ']];
     let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
     let predicted = super::predict_state(doc, page, &chunks, total);
-    chunks.clear();
-    let preloaded = inflate_raws(raws);
-    Some((Vec::new(), Vec::new(), predicted, preloaded))
+    Some((predicted, inflate_raws(raws)))
 }
 
 fn new_session() -> Session {
@@ -187,10 +175,10 @@ pub(crate) fn stream_accepted(
     pool: &ScenePool,
     mut on_chunk: impl FnMut(OutputChunk) -> bool,
 ) -> bool {
-    let Some((_, _, predicted, preloaded)) = stream_predict(doc, page, raws) else {
+    let Some((predicted, preloaded)) = stream_predict(doc, page, raws) else {
         return false;
     };
-    let pipeline = Pipeline::new();
+    let pipeline = Pipeline::new(STREAM_LIMITS);
     let pipeline_ref = &pipeline;
     thread::scope(|scope| {
         let preloaded_ref = preloaded.as_deref();
@@ -206,15 +194,11 @@ pub(crate) fn stream_accepted(
             let pool = pool.clone();
             scope.spawn(move || {
                 while let Some((index, block)) = pipeline.pop_block() {
-                    let scene = pool.lock().unwrap().pop().unwrap_or_else(Scene::new);
-                    #[cfg(feature = "bench_phases")]
-                    let t = Instant::now();
+                    let scene = pool.lock().unwrap().pop().unwrap_or_default();
+                    let start = Instant::now();
                     let result = run_stream_block(doc, page, block, &predicted, scene);
-                    #[cfg(feature = "bench_phases")]
-                    {
-                        add_phase("interpret", t.elapsed());
-                        count_block();
-                    }
+                    add_phase(Phase::Interpret, start);
+                    BLOCKS.fetch_add(1, Ordering::Relaxed);
                     pipeline.put_result(index, result);
                 }
             });
