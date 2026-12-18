@@ -761,7 +761,7 @@ fn channel_bias(a: &Image, b: &Image) -> [f64; 3] {
 #[test]
 fn lod_cache_blend_modes_and_soft_mask_match_exact() {
     let mut cases: Vec<(Blend, bool, usize)> = Vec::new();
-    for depth in [2, 4] {
+    for depth in [1, 2, 4] {
         cases.extend(BLENDS.iter().map(|&b| (b, false, depth)));
         cases.extend(BLENDS.iter().map(|&b| (b, true, depth)));
     }

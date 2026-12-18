@@ -3,8 +3,10 @@
 //! Cada nivel de la cadena se dibuja una vez en una textura a su tamaño
 //! proyectado en la página, con supermuestreo. La textura de un nivel se compone
 //! remuestreando (bilineal) la del nivel inferior con cada colocación de la
-//! plantilla, y la página remuestrea la del nivel superior: el coste es una
-//! pasada de texeles por nivel y no depende del número de hojas. El nodo base
+//! plantilla: el coste es una pasada de texeles por nivel y no depende del
+//! número de hojas. El nivel más alto, que se ve a tamaño de página, no tiene
+//! textura: la página compone en cada píxel sus colocaciones de la textura del
+//! nivel inferior, que cuesta menos que dibujarla y remuestrearla. El nodo base
 //! (las hojas, que no son grupos) se integra por área evaluándolo punto a punto.
 //!
 //! Es una aproximación: solo se usa cuando todo cabe en texturas acotadas y la
@@ -15,17 +17,17 @@ mod moments;
 
 use super::super::types::Sample;
 use super::plan::{MaskRef, Plan, RootKind, RootOp};
-use super::render::{
-    EvalCtx, RunState, Timings, Worker, eval_base_point, eval_root_op, mask_value,
-};
+use super::render::{EvalCtx, RunState, Timings, Worker, eval_base_point, eval_root_op};
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::image::Image;
 use crate::pool;
 use crate::scene::{Blend, Scene};
+use crate::sys::F4;
 use crate::view::View;
 use moments::{EMPTY, Texel, over, over_moments, point_texel, premultiplied, scaled};
 use std::ops::Range;
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// Texeles por píxel proyectado en cada lado de una textura.
@@ -39,22 +41,48 @@ const MAX_SIDE: f64 = 4096.0;
 /// Muestras por lado con que se integra el nodo base entero, repartidas entre
 /// sus texeles (entre 2 y 16 por texel y lado).
 const BASE_SAMPLES_PER_SIDE: f64 = 128.0;
+/// Filas de la página que dibuja cada tarea, con las mismas filas de trabajo.
+const PAGE_BLOCK_ROWS: usize = 8;
+/// Filas de textura que dibuja cada tarea.
+const TEXTURE_BLOCK_ROWS: usize = 4;
+/// Pila de los hilos de las pasadas: las operaciones de la raíz pueden
+/// evaluar glifos y trazos con la geometría exacta.
+const WORKER_STACK: usize = 16 * 1024 * 1024;
 /// Filas a partir de las cuales una pasada se reparte entre hilos.
 const PARALLEL_ROWS: usize = 64;
 
 /// Textura de texeles con momentos sobre un rectángulo de su espacio.
+///
+/// Se guarda en un solo bloque con un marco de un texel vacío alrededor, para
+/// que el remuestreo bilineal lea sus cuatro vecinos sin comprobar bordes.
 struct Texture {
     /// Del espacio del nodo a coordenadas de texel (centro del texel 0 en 0).
     to_texel: Matrix,
     width: usize,
     height: usize,
-    rows: Vec<Vec<Texel>>,
+    /// Filas de `width + 2` texeles, con el marco incluido.
+    texels: Vec<Texel>,
 }
 
 impl Texture {
-    fn new(bbox: &Rect, rows: Vec<Vec<Texel>>) -> Self {
-        let height = rows.len();
-        let width = rows.first().map_or(0, Vec::len);
+    /// Dibuja la textura de `width × height` texeles sobre `bbox` fila a
+    /// fila con `fill(fila, texeles)`, repartiendo bloques de filas entre
+    /// hilos si `parallel`; `fill` recibe la fila ya vacía.
+    fn build(
+        bbox: &Rect,
+        (width, height): (usize, usize),
+        parallel: bool,
+        fill: impl Fn(usize, &mut [Texel]) + Sync,
+    ) -> Self {
+        let stride = width + 2;
+        let mut texels = vec![EMPTY; stride * (height + 2)];
+        let block = stride * TEXTURE_BLOCK_ROWS;
+        let inner = &mut texels[stride..stride * (height + 1)];
+        for_each_block(inner, block, parallel, |index, rows| {
+            for (k, row) in rows.chunks_exact_mut(stride).enumerate() {
+                fill(index * TEXTURE_BLOCK_ROWS + k, &mut row[1..=width]);
+            }
+        });
         let sx = width as f64 / bbox.width();
         let sy = height as f64 / bbox.height();
         let to_texel = Matrix::new(
@@ -69,21 +97,13 @@ impl Texture {
             to_texel,
             width,
             height,
-            rows,
+            texels,
         }
     }
 
     /// Rectángulo (abierto) donde el remuestreo no es nulo, en coordenadas de texel.
     fn texel_rect(&self) -> Rect {
         Rect::new(-1.0, -1.0, self.width as f64, self.height as f64)
-    }
-
-    #[inline(always)]
-    fn at(&self, ix: isize, iy: isize) -> Texel {
-        if ix < 0 || iy < 0 || ix >= self.width as isize || iy >= self.height as isize {
-            return EMPTY;
-        }
-        self.rows[iy as usize][ix as usize]
     }
 
     /// Remuestreo bilineal en coordenadas de texel, con borde vacío: el filtro
@@ -94,18 +114,24 @@ impl Texture {
         if !(u > -1.0 && u < self.width as f64 && v > -1.0 && v < self.height as f64) {
             return EMPTY;
         }
-        let x0 = u.floor();
-        let y0 = v.floor();
-        let tx = (u - x0) as f32;
-        let ty = (v - y0) as f32;
-        let (ix, iy) = (x0 as isize, y0 as isize);
-        let (a, b) = (self.at(ix, iy), self.at(ix + 1, iy));
-        let (c, d) = (self.at(ix, iy + 1), self.at(ix + 1, iy + 1));
+        // Con el marco, el texel (-1, -1) es el primero del bloque.
+        let (x0, y0) = ((u + 1.0).floor(), (v + 1.0).floor());
+        let tx = (u + 1.0 - x0) as f32;
+        let ty = (v + 1.0 - y0) as f32;
+        let stride = self.width + 2;
+        let top = y0 as usize * stride + x0 as usize;
+        let corners = &self.texels[top..top + stride + 2];
+        let (a, b) = (&corners[0], &corners[1]);
+        let (c, d) = (&corners[stride], &corners[stride + 1]);
         let mut out = EMPTY;
-        for ch in 0..8 {
-            let top = a[ch] + (b[ch] - a[ch]) * tx;
-            let bottom = c[ch] + (d[ch] - c[ch]) * tx;
-            out[ch] = top + (bottom - top) * ty;
+        for half in [0, 4] {
+            let (a, b) = (F4::load(a, half), F4::load(b, half));
+            let (c, d) = (F4::load(c, half), F4::load(d, half));
+            let upper = a.mul_add(b - a, F4::splat(tx));
+            let lower = c.mul_add(d - c, F4::splat(tx));
+            upper
+                .mul_add(lower - upper, F4::splat(ty))
+                .store(&mut out, half);
         }
         out
     }
@@ -116,6 +142,17 @@ struct Placement<'a> {
     texture: &'a Texture,
     /// De la rejilla del destino (píxeles o texeles) a texeles de la fuente.
     grid_to_texel: Matrix,
+    alpha: f32,
+    mask: Option<MaskRef>,
+    blend: Blend,
+}
+
+/// Un grupo de la cadena colocado sin textura propia: su contenido se compone
+/// en cada píxel con una pasada interior y después se funde como una sola capa,
+/// igual que un grupo aislado. Se usa en el nivel que se ve a tamaño de página,
+/// cuya textura costaría tanto como la propia página.
+struct GroupPlacement<'a> {
+    pass: Pass<'a>,
     alpha: f32,
     mask: Option<MaskRef>,
     blend: Blend,
@@ -132,14 +169,14 @@ struct Pass<'a> {
     /// las unidades del nodo que mide una celda de la rejilla.
     clip: Option<(Rect, f64)>,
     placements: &'a [Placement<'a>],
+    groups: &'a [GroupPlacement<'a>],
     masks: &'a [super::plan::MaskDef],
 }
 
 impl Pass<'_> {
-    /// Compone todas las colocaciones en la fila de centros a altura `y`.
-    fn compose(&self, y: f64, line: &mut [Texel]) {
-        line.fill(EMPTY);
-        let span = match &self.clip {
+    /// Tramo de la fila que puede tener contenido (todo si no hay recorte).
+    fn span(&self, y: f64, n: usize) -> Range<usize> {
+        match &self.clip {
             Some((rect, cell)) => {
                 let grown = Rect::new(
                     rect.x0() - cell,
@@ -147,69 +184,169 @@ impl Pass<'_> {
                     rect.x1() + cell,
                     rect.y1() + cell,
                 );
-                clip_span(&self.grid_to_node, y, line.len(), &grown)
+                clip_span(&self.grid_to_node, y, n, &grown)
             }
-            None => 0..line.len(),
-        };
+            None => 0..n,
+        }
+    }
+
+    /// Compone todas las colocaciones en la fila de centros a altura `y`.
+    /// Solo escribe en el tramo devuelto; `rows` da las filas de trabajo.
+    fn compose(&self, y: f64, line: &mut [Texel], rows: &mut RowBuffers) -> Range<usize> {
+        let span = self.span(y, line.len());
+        line[span.clone()].fill(EMPTY);
         for placement in self.placements {
-            let m = &placement.grid_to_texel;
-            let inside = clip_span(m, y, line.len(), &placement.texture.texel_rect());
-            let start = m.apply(Point::new(0.5, y));
-            let first = span.start.max(inside.start);
-            let last = span.end.min(inside.end);
-            for (k, out) in line.iter_mut().enumerate().take(last).skip(first) {
-                let kf = k as f64;
-                let sample = placement
-                    .texture
-                    .fetch(start.x + m.a * kf, start.y + m.b * kf);
+            self.compose_texture(placement, y, span.clone(), line, &mut rows.mask);
+        }
+        for group in self.groups {
+            // El grupo usa la fila de máscara antes que su colocación.
+            let mut inner_rows = RowBuffers {
+                group: Vec::new(),
+                mask: std::mem::take(&mut rows.mask),
+            };
+            let inner = group.pass.compose(y, &mut rows.group, &mut inner_rows);
+            rows.mask = inner_rows.mask;
+            let range = overlap(&span, &inner);
+            self.mask_row(group.mask, y, range.clone(), &mut rows.mask);
+            for k in range {
+                let sample = rows.group[k];
                 if sample[3] <= 0.0 {
                     continue;
                 }
-                let factor = match placement.mask {
-                    None => placement.alpha,
-                    Some(mask) => {
-                        let p = self.grid_to_node.apply(Point::new(kf + 0.5, y));
-                        placement.alpha * self.mask_at(mask, p)
-                    }
-                };
+                let factor = group.alpha * rows.mask[k];
                 if factor > 0.0 {
-                    over_moments(out, scaled(sample, factor.min(1.0)), placement.blend);
+                    over_moments(&mut line[k], scaled(sample, factor.min(1.0)), group.blend);
                 }
             }
         }
         if let Some((rect, cell)) = &self.clip {
-            for (k, out) in line.iter_mut().enumerate().take(span.end).skip(span.start) {
-                let p = self.grid_to_node.apply(Point::new(k as f64 + 0.5, y));
-                let coverage = rect_coverage(rect, *cell, p);
-                // El píxel mezcla contenido y vacío: media y segundo momento
-                // escalan igual.
-                *out = out.map(|c| c * coverage);
+            self.clip_edges(rect, *cell, y, span.clone(), line);
+        }
+        span
+    }
+
+    /// Multiplica por la cobertura del recorte los píxeles del tramo que lo
+    /// cruzan; los que caen dentro con media celda de margen quedan enteros.
+    fn clip_edges(&self, rect: &Rect, cell: f64, y: f64, span: Range<usize>, line: &mut [Texel]) {
+        let half = 0.5 * cell;
+        let interior = if rect.width() > cell && rect.height() > cell {
+            let inner = Rect::new(
+                rect.x0() + half,
+                rect.y0() + half,
+                rect.x1() - half,
+                rect.y1() - half,
+            );
+            clip_span(&self.grid_to_node, y, line.len(), &inner)
+        } else {
+            0..0
+        };
+        for k in span {
+            if interior.contains(&k) {
+                continue;
+            }
+            let p = self.grid_to_node.apply(Point::new(k as f64 + 0.5, y));
+            let coverage = rect_coverage(rect, cell, p);
+            // El píxel mezcla contenido y vacío: media y segundo momento
+            // escalan igual.
+            line[k] = line[k].map(|c| c * coverage);
+        }
+    }
+
+    fn compose_texture(
+        &self,
+        placement: &Placement<'_>,
+        y: f64,
+        span: Range<usize>,
+        line: &mut [Texel],
+        mask: &mut [f32],
+    ) {
+        let m = &placement.grid_to_texel;
+        let inside = clip_span(m, y, line.len(), &placement.texture.texel_rect());
+        let start = m.apply(Point::new(0.5, y));
+        let range = overlap(&span, &inside);
+        self.mask_row(placement.mask, y, range.clone(), mask);
+        for k in range {
+            let kf = k as f64;
+            let sample = placement
+                .texture
+                .fetch(start.x + m.a * kf, start.y + m.b * kf);
+            if sample[3] <= 0.0 {
+                continue;
+            }
+            let factor = placement.alpha * mask[k];
+            if factor > 0.0 {
+                over_moments(
+                    &mut line[k],
+                    scaled(sample, factor.min(1.0)),
+                    placement.blend,
+                );
             }
         }
     }
 
-    fn mask_at(&self, mask: MaskRef, p: Point) -> f32 {
-        let run = RunState {
-            origin: p,
-            dir: Point::new(1.0, 0.0),
-            t: 0.0,
+    /// Valor de la máscara en los centros `range` de la fila (1 sin máscara).
+    /// Es la máscara de `mask_value`, con los puntos avanzando a paso fijo.
+    fn mask_row(&self, mask: Option<MaskRef>, y: f64, range: Range<usize>, out: &mut [f32]) {
+        let Some(mask) = mask else {
+            out[range].fill(1.0);
+            return;
         };
-        mask_value(self.masks, mask, run)
+        let Some(def) = self.masks.get(mask.mask) else {
+            out[range].fill(0.0);
+            return;
+        };
+        let to_mask = self.grid_to_node.then(mask.to_mask_node);
+        let to_domain = to_mask.then(def.to_domain);
+        let (m0, dm) = (
+            to_mask.apply(Point::new(0.5, y)),
+            Point::new(to_mask.a, to_mask.b),
+        );
+        let (q0, dq) = (
+            to_domain.apply(Point::new(0.5, y)),
+            Point::new(to_domain.a, to_domain.b),
+        );
+        for k in range {
+            let kf = k as f64;
+            if let Some(bbox) = def.bbox
+                && !bbox.contains(Point::new(m0.x + dm.x * kf, m0.y + dm.y * kf))
+            {
+                out[k] = 0.0;
+                continue;
+            }
+            let dx = q0.x + dq.x * kf - def.cx;
+            let dy = q0.y + dq.y * kf - def.cy;
+            let t = ((dx * dx + dy * dy).sqrt() * def.inv_r1).clamp(0.0, 1.0);
+            let power = if def.n == 1.5 {
+                t * t.sqrt()
+            } else {
+                t.powf(def.n)
+            };
+            out[k] = ((1.0 - power).clamp(0.0, 1.0) * f64::from(def.alpha)).clamp(0.0, 1.0) as f32;
+        }
     }
 
     /// Dibuja la pasada entera como textura sobre `bbox`.
     fn texture(&self, bbox: &Rect) -> Texture {
-        let row = |row: usize| {
-            let mut line = vec![EMPTY; self.width];
-            self.compose(row as f64 + 0.5, &mut line);
-            line
-        };
-        let rows = if self.height >= PARALLEL_ROWS {
-            pool::parallel_map(self.height, row)
-        } else {
-            (0..self.height).map(row).collect()
-        };
-        Texture::new(bbox, rows)
+        let parallel = self.height >= PARALLEL_ROWS;
+        Texture::build(bbox, (self.width, self.height), parallel, |row, line| {
+            self.compose(row as f64 + 0.5, line, &mut RowBuffers::new(0, self.width));
+        })
+    }
+}
+
+/// Filas de trabajo de una pasada: el contenido de un grupo sin textura y
+/// los valores de la máscara.
+struct RowBuffers {
+    group: Vec<Texel>,
+    mask: Vec<f32>,
+}
+
+impl RowBuffers {
+    fn new(group: usize, mask: usize) -> Self {
+        Self {
+            group: vec![EMPTY; group],
+            mask: vec![1.0; mask],
+        }
     }
 }
 
@@ -221,6 +358,12 @@ fn rect_coverage(rect: &Rect, cell: f64, p: Point) -> f32 {
     let x = ramp(p.x - rect.x0()).min(ramp(rect.x1() - p.x));
     let y = ramp(p.y - rect.y0()).min(ramp(rect.y1() - p.y));
     (x * y) as f32
+}
+
+/// Intersección de dos tramos (vacía, pero bien formada, si no se tocan).
+fn overlap(a: &Range<usize>, b: &Range<usize>) -> Range<usize> {
+    let start = a.start.max(b.start);
+    start..a.end.min(b.end).max(start)
 }
 
 /// Índices `k` de la fila cuyo centro `(k + 0.5, y)`, llevado por `m`, cae en `rect`.
@@ -280,12 +423,12 @@ fn base_texture(scene: &Scene, plan: &Plan, scale: f64) -> Option<Texture> {
         .clamp(2.0, 16.0) as usize;
     let dx = bbox.width() / width as f64;
     let dy = bbox.height() / height as f64;
-    let row = |ty: usize| {
+    let parallel = height >= PARALLEL_ROWS / 4;
+    let texture = Texture::build(&bbox, (width, height), parallel, |ty, out| {
         let mut worker = Worker::default();
         let mut ranges = Vec::new();
         let mut jitter = Jitter::new(ty as u64);
-        let mut out = Vec::with_capacity(width);
-        for tx in 0..width {
+        for (tx, texel) in out.iter_mut().enumerate() {
             let mut sum = EMPTY;
             for iy in 0..grid {
                 for ix in 0..grid {
@@ -297,23 +440,17 @@ fn base_texture(scene: &Scene, plan: &Plan, scale: f64) -> Option<Texture> {
                     );
                     let mut canvas = [0.0f32; 4];
                     eval_base_point(scene, plan, p, &mut worker, &mut ranges, &mut canvas);
-                    let texel = point_texel(premultiplied(canvas));
+                    let point = point_texel(premultiplied(canvas));
                     for ch in 0..8 {
-                        sum[ch] += texel[ch];
+                        sum[ch] += point[ch];
                     }
                 }
             }
             let inv = 1.0 / (grid * grid) as f32;
-            out.push(sum.map(|c| c * inv));
+            *texel = sum.map(|c| c * inv);
         }
-        out
-    };
-    let rows = if height >= PARALLEL_ROWS / 4 {
-        pool::parallel_map(height, row)
-    } else {
-        (0..height).map(row).collect()
-    };
-    Some(Texture::new(&bbox, rows))
+    });
+    Some(texture)
 }
 
 /// Generador fijo de desplazamientos dentro de cada submuestra (SplitMix64).
@@ -353,6 +490,7 @@ fn group_texture(plan: &Plan, scale: f64, below: &Texture) -> Option<Texture> {
         grid_to_node,
         clip: None,
         placements: &placements,
+        groups: &[],
         masks: &plan.masks,
     };
     Some(pass.texture(&bbox))
@@ -408,6 +546,11 @@ impl<'a> RootOps<'a> {
         Self { ops, cols, rows }
     }
 
+    #[inline(always)]
+    fn covers(&self, col: usize, row: usize) -> bool {
+        self.rows.contains(&row) && self.cols.contains(&col)
+    }
+
     /// Compone las operaciones sobre `canvas` (color recto) en el centro del píxel.
     #[inline]
     fn paint(
@@ -418,7 +561,7 @@ impl<'a> RootOps<'a> {
         canvas: &mut Sample,
         worker: &mut RootWorker,
     ) {
-        if !self.rows.contains(&row) || !self.cols.contains(&col) {
+        if !self.covers(col, row) {
             return;
         }
         let centre = Point::new(col as f64 + 0.5, row as f64 + 0.5);
@@ -469,35 +612,157 @@ fn straight(premul: Sample) -> Sample {
 fn page_rgb(
     ctx: &EvalCtx<'_>,
     pass: &Pass<'_>,
-    before: &RootOps<'_>,
-    after: &RootOps<'_>,
+    (before, after): (&RootOps<'_>, &RootOps<'_>),
 ) -> Vec<u8> {
     let width = pass.width;
-    let rows = pool::parallel_map(pass.height, |row| {
+    let mut rgb = vec![0u8; width * pass.height * 3];
+    let block = width * 3 * PAGE_BLOCK_ROWS;
+    for_each_block(&mut rgb, block, true, |index, out| {
         let mut line = vec![EMPTY; width];
-        pass.compose(row as f64 + 0.5, &mut line);
+        let groups = if pass.groups.is_empty() { 0 } else { width };
+        let mut buffers = RowBuffers::new(groups, width);
         let mut worker = RootWorker::default();
-        let mut rgb = Vec::with_capacity(width * 3);
-        for (col, texel) in line.iter().enumerate() {
-            let mut back = [0.0f32; 4];
-            before.paint(ctx, col, row, &mut back, &mut worker);
-            let mut canvas = premultiplied(back);
-            over(
-                &mut canvas,
-                [texel[0], texel[1], texel[2], texel[3]],
-                Blend::Normal,
-            );
-            let mut canvas = straight(canvas);
-            after.paint(ctx, col, row, &mut canvas, &mut worker);
-            let alpha = canvas[3].clamp(0.0, 1.0);
-            for &channel in &canvas[..3] {
-                let value = channel.clamp(0.0, 1.0) * alpha + (1.0 - alpha);
-                rgb.push((value.clamp(0.0, 1.0) * 255.0).round() as u8);
+        for (k, out) in out.chunks_exact_mut(width * 3).enumerate() {
+            let row = index * PAGE_BLOCK_ROWS + k;
+            pass.compose(row as f64 + 0.5, &mut line, &mut buffers);
+            for (col, (texel, pixel)) in line.iter().zip(out.as_chunks_mut::<3>().0).enumerate() {
+                let mut canvas = [texel[0], texel[1], texel[2], texel[3]];
+                if before.covers(col, row) || after.covers(col, row) {
+                    canvas = paint_roots(ctx, before, after, (col, row), canvas, &mut worker);
+                }
+                // Sobre fondo blanco: color premultiplicado más lo que deja ver.
+                let alpha = canvas[3].clamp(0.0, 1.0);
+                for (byte, &channel) in pixel.iter_mut().zip(&canvas[..3]) {
+                    let value = channel.clamp(0.0, alpha) + (1.0 - alpha);
+                    *byte = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
             }
         }
-        rgb
     });
-    rows.concat()
+    rgb
+}
+
+/// Reparte `data` en bloques de `block` elementos y llama a `f(índice,
+/// bloque)` en cada uno, entre los hilos del pool si `parallel`. Cada hilo
+/// toma el bloque siguiente cuando acaba el suyo.
+fn for_each_block<T: Send>(
+    data: &mut [T],
+    block: usize,
+    parallel: bool,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let total = data.len().div_ceil(block.max(1));
+    let threads = if parallel {
+        pool::thread_count().min(total)
+    } else {
+        1
+    };
+    let queue = Mutex::new(data.chunks_mut(block.max(1)).enumerate());
+    let drain = || {
+        loop {
+            let next = queue.lock().map(|mut blocks| blocks.next());
+            match next {
+                Ok(Some((index, chunk))) => f(index, chunk),
+                _ => break,
+            }
+        }
+    };
+    if threads <= 1 {
+        drain();
+        return;
+    }
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            std::thread::Builder::new()
+                .stack_size(WORKER_STACK)
+                .spawn_scoped(scope, drain)
+                .expect("no se pudo crear un hilo");
+        }
+        drain();
+    });
+}
+
+/// Compone sobre el píxel la cadena (`chain`, premultiplicada) entre las
+/// operaciones de la raíz anteriores y posteriores; devuelve premultiplicado.
+fn paint_roots(
+    ctx: &EvalCtx<'_>,
+    before: &RootOps<'_>,
+    after: &RootOps<'_>,
+    (col, row): (usize, usize),
+    chain: Sample,
+    worker: &mut RootWorker,
+) -> Sample {
+    let mut canvas = [0.0f32; 4];
+    if before.covers(col, row) {
+        before.paint(ctx, col, row, &mut canvas, worker);
+        canvas = premultiplied(canvas);
+    }
+    over(&mut canvas, chain, Blend::Normal);
+    if after.covers(col, row) {
+        let mut color = straight(canvas);
+        after.paint(ctx, col, row, &mut color, worker);
+        canvas = premultiplied(color);
+    }
+    canvas
+}
+
+/// Dibuja la página con el nivel más alto sin textura: cada colocación de la
+/// plantilla en la página es un grupo que compone, píxel a píxel, las
+/// colocaciones de `top` (el nivel inferior) en su propio espacio.
+fn fused_page_rgb(
+    ctx: &EvalCtx<'_>,
+    view: &View,
+    top: &Texture,
+    roots: (&RootOps<'_>, &RootOps<'_>),
+) -> Vec<u8> {
+    let plan = ctx.plan;
+    let inner: Vec<(Matrix, Vec<Placement<'_>>)> = plan
+        .template
+        .iter()
+        .map(|op| {
+            let grid_to_child = plan.top_inv.then(op.inv);
+            (grid_to_child, template_placements(plan, top, grid_to_child))
+        })
+        .collect();
+    let groups: Vec<GroupPlacement<'_>> = plan
+        .template
+        .iter()
+        .zip(&inner)
+        .filter(|(op, _)| op.state.alpha > 0.0)
+        .map(|(op, (grid_to_child, placements))| GroupPlacement {
+            pass: Pass {
+                width: view.width as usize,
+                height: view.height as usize,
+                grid_to_node: *grid_to_child,
+                clip: Some((plan.base_bbox, grid_to_child.determinant().abs().sqrt())),
+                placements,
+                groups: &[],
+                masks: &plan.masks,
+            },
+            alpha: op.state.alpha.clamp(0.0, 1.0),
+            mask: op.state.mask,
+            blend: op.state.blend,
+        })
+        .collect();
+    page_rgb(ctx, &page_pass(view, plan, &[], &groups), roots)
+}
+
+/// Pasada de la página sobre el nodo superior, recortada por su `BBox`.
+fn page_pass<'a>(
+    view: &View,
+    plan: &'a Plan,
+    placements: &'a [Placement<'a>],
+    groups: &'a [GroupPlacement<'a>],
+) -> Pass<'a> {
+    Pass {
+        width: view.width as usize,
+        height: view.height as usize,
+        grid_to_node: plan.top_inv,
+        clip: Some((plan.base_bbox, plan.top_inv.determinant().abs().sqrt())),
+        placements,
+        groups,
+        masks: &plan.masks,
+    }
 }
 
 /// Indica si la cadena encaja en las texturas: la plantilla no recorta (el
@@ -507,11 +772,17 @@ fn supported(plan: &Plan) -> bool {
     unclipped && plan.template_count > 0
 }
 
-/// Construye las texturas del nodo base hacia arriba; `None` si no caben.
-fn build_levels(scene: &Scene, plan: &Plan, timings: &mut Timings) -> Option<Texture> {
+/// Construye las texturas del nodo base hacia arriba hasta `levels`; `None`
+/// si no caben.
+fn build_levels(
+    scene: &Scene,
+    plan: &Plan,
+    levels: usize,
+    timings: &mut Timings,
+) -> Option<Texture> {
     let (top_scale, child_scale) = projected_scales(plan)?;
-    let levels = plan.template_count;
-    let level_scale = |level: usize| top_scale * child_scale.powi((levels + 1 - level) as i32);
+    let all = plan.template_count;
+    let level_scale = |level: usize| top_scale * child_scale.powi((all + 1 - level) as i32);
     let start = Instant::now();
     let mut texture = base_texture(scene, plan, level_scale(1))?;
     let base_done = Instant::now();
@@ -539,7 +810,11 @@ pub(super) fn render_timed(
     }
     let start = Instant::now();
     let mut timings = Timings::default();
-    let top = build_levels(scene, plan, &mut timings)?;
+    // El nivel más alto se ve a tamaño de página: se compone en cada píxel en
+    // vez de dibujar su textura.
+    let fused = plan.template_count >= 2;
+    let levels = plan.template_count - usize::from(fused);
+    let top = build_levels(scene, plan, levels, &mut timings)?;
     let page_start = Instant::now();
     let before = RootOps::new(view, plan, &plan.root_before);
     let after = RootOps::new(view, plan, &plan.root_after);
@@ -550,16 +825,13 @@ pub(super) fn render_timed(
         prune: false,
         batches: &[],
     };
-    let placements = template_placements(plan, &top, plan.top_inv);
-    let pass = Pass {
-        width: view.width as usize,
-        height: view.height as usize,
-        grid_to_node: plan.top_inv,
-        clip: Some((plan.base_bbox, plan.top_inv.determinant().abs().sqrt())),
-        placements: &placements,
-        masks: &plan.masks,
+    let roots = (&before, &after);
+    let rgb = if fused {
+        fused_page_rgb(&ctx, view, &top, roots)
+    } else {
+        let placements = template_placements(plan, &top, plan.top_inv);
+        page_rgb(&ctx, &page_pass(view, plan, &placements, &[]), roots)
     };
-    let rgb = page_rgb(&ctx, &pass, &before, &after);
     timings.page_ms = ms(page_start.elapsed());
     timings.draw_ms = ms(start.elapsed());
     Some(Image::new(view.width, view.height, rgb).map(|image| (image, timings)))
