@@ -26,6 +26,10 @@ pub struct Timings {
     pub after_ms: f64,
     pub samples: u32,
     pub seed: u32,
+    pub leaf_ms: f64,
+    pub levels_ms: f64,
+    pub root_ms: f64,
+    pub page_ms: f64,
 }
 
 fn env_u32(name: &str) -> Option<u32> {
@@ -437,7 +441,7 @@ pub(super) fn eval_clips(
     true
 }
 
-fn eval_leaf_ops(
+pub(super) fn eval_leaf_ops(
     leaf: &LeafModelDef,
     run: RunState,
     out: &mut Sample,
@@ -499,6 +503,31 @@ fn eval_leaf_ops(
             }
         }
     }
+}
+
+pub(super) fn eval_leaf_point(
+    scene: &Scene,
+    plan: &Plan,
+    leaf: &LeafModelDef,
+    p: Point,
+    worker: &mut Worker,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+    out: &mut Sample,
+) {
+    let batches: [Option<BatchFunction>; 0] = [];
+    let ctx = EvalCtx {
+        scene,
+        plan,
+        width: 0,
+        prune: false,
+        batches: &batches,
+    };
+    let run = RunState {
+        origin: p,
+        dir: Point::new(1.0, 0.0),
+        t: 0.0,
+    };
+    eval_leaf_ops(leaf, run, out, &ctx, worker, ranges);
 }
 
 fn eval_bottom(
@@ -621,7 +650,7 @@ fn eval_prefix(
     }
 }
 
-fn eval_root_op(
+pub(super) fn eval_root_op(
     op: &RootOp,
     page: RunState,
     out: &mut Sample,
@@ -1321,6 +1350,9 @@ pub(crate) fn render_timed(
     _after: &[Op],
     plan: &Plan,
 ) -> Result<(Image, Timings), Error> {
+    if std::env::var_os("TESEO_PYRAMID_EXACT").is_none() {
+        return super::lod::render_timed(scene, view, _before, _after, plan);
+    }
     let mut timings = Timings::default();
     let (samples, seed) = sample_settings();
     timings.samples = samples;

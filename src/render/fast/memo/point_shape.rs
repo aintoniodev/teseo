@@ -208,6 +208,28 @@ pub(super) struct FastFill {
 impl FastFill {
     pub(super) fn build(segments: &[Segment]) -> Self {
         let tolerance = flatten_tolerance(path_bbox(segments));
+        Self::build_with_tolerance(segments, tolerance)
+    }
+
+    pub(super) fn build_with_tolerance(segments: &[Segment], tolerance: f64) -> Self {
+        Self::build_with_tolerance_cells(segments, tolerance, 4096, 65536)
+    }
+
+    pub(super) fn build_glyph(segments: &[Segment]) -> Self {
+        let bbox = path_bbox(segments);
+        let coarse = bbox
+            .map(|r| 0.0001 * r.width().hypot(r.height()))
+            .unwrap_or(0.0);
+        let tolerance = flatten_tolerance(bbox).max(coarse);
+        Self::build_with_tolerance_cells(segments, tolerance, 64, 256)
+    }
+
+    fn build_with_tolerance_cells(
+        segments: &[Segment],
+        tolerance: f64,
+        min_target: usize,
+        max_target: usize,
+    ) -> Self {
         let mut edges: Vec<Edge> = Vec::new();
         let mut active: Option<(Point, Point)> = None;
         let mut pending: Option<Point> = None;
@@ -275,10 +297,10 @@ impl FastFill {
                 b: start,
             });
         }
-        Self::from_edges(edges)
+        Self::from_edges(edges, min_target, max_target)
     }
 
-    fn from_edges(edges: Vec<Edge>) -> Self {
+    fn from_edges(edges: Vec<Edge>, min_target: usize, max_target: usize) -> Self {
         let empty = |edges: Vec<Edge>| Self {
             edges,
             x_min: 0.0,
@@ -316,7 +338,7 @@ impl FastFill {
         if width <= 0.0 || height <= 0.0 {
             return empty(edges);
         }
-        let target = (edges.len() * 4).clamp(4096, 65536) as f64;
+        let target = (edges.len() * 4).clamp(min_target, max_target) as f64;
         let nx = ((target * width / height).sqrt().round().clamp(8.0, 512.0)) as usize;
         let ny = ((target * height / width).sqrt().round().clamp(8.0, 512.0)) as usize;
         let dx = width / nx as f64;

@@ -419,6 +419,7 @@ fn compile_bottom(
     cache: &mut ShapeCache,
     masks: &mut Vec<MaskDef>,
     mask_map: &mut HashMap<usize, usize>,
+    leaf_scale: f64,
 ) -> Option<(Vec<BottomOp>, Vec<LeafModelDef>)> {
     let ops = &scene.nodes.get(base)?.ops;
     let mut leaf_ids: Vec<usize> = Vec::new();
@@ -452,7 +453,7 @@ fn compile_bottom(
         let leaf_idx = if let Some(pos) = leaf_ids.iter().position(|&id| id == node.index()) {
             pos
         } else {
-            let model = leaf::compile_leaf(scene, node, cache, masks, mask_map)?;
+            let model = leaf::compile_leaf(scene, node, cache, masks, mask_map, leaf_scale)?;
             leaf_ids.push(node.index());
             leaves.push(model);
             leaves.len() - 1
@@ -518,7 +519,7 @@ fn compile_root_ops(
                     let path = font::outline(item.glyph).ok()?;
                     let bbox = path.bbox();
                     let segments: Vec<Segment> = path.segments().collect();
-                    let fast = Arc::new(FastFill::build(&segments));
+                    let fast = Arc::new(FastFill::build_glyph(&segments));
                     if let Some(page_bbox) = bbox.map(|b| b.transform_bbox(&matrix)) {
                         union = Some(match union {
                             Some(existing) => existing.union(&page_bbox),
@@ -636,13 +637,53 @@ pub(crate) fn compile(
     }
     let mut masks = Vec::new();
     let mut mask_map = HashMap::new();
+    let top_to_device = root_matrix.then(view.page_to_pixel);
+    let top_scale = super::super::types::norm(&top_to_device);
+    let mut child_scale = 1.0f64;
+    for op in &scene.nodes[chain[1]].ops {
+        if let Op::Child { to_node, .. } = *op {
+            let m = scene.matrices.get(to_node.index())?;
+            child_scale = child_scale.min(
+                m.invert()
+                    .map(|inv| {
+                        let det = inv.a * inv.d - inv.b * inv.c;
+                        1.0 / det.abs().sqrt()
+                    })
+                    .unwrap_or(0.0),
+            );
+        }
+    }
     let template = compile_template(scene, chain[1], base_bbox, &mut masks, &mut mask_map)?;
     let mut cache = ShapeCache::default();
-    let (bottom, leaves) = compile_bottom(scene, base_idx, &mut cache, &mut masks, &mut mask_map)?;
+    let mut leaf_scale = top_scale * child_scale.powi((chain.len() - 1) as i32);
+    let base_ops = &scene.nodes[base_idx].ops;
+    for op in base_ops {
+        if let Op::Child { to_node, .. } = *op {
+            let m = scene.matrices.get(to_node.index())?;
+            let child = m.invert()?;
+            let det = child.a * child.d - child.b * child.c;
+            leaf_scale *= 1.0 / det.abs().sqrt();
+        }
+    }
+    let projected_leaf_px = base_bbox.width().max(base_bbox.height()) * leaf_scale;
+    let tolerance_px = if projected_leaf_px > 4.0 {
+        0.02
+    } else {
+        0.00002
+    };
+    cache.tolerance = Some((tolerance_px / leaf_scale.max(1e-9)).max(1e-4));
+    let (bottom, leaves) = compile_bottom(
+        scene,
+        base_idx,
+        &mut cache,
+        &mut masks,
+        &mut mask_map,
+        leaf_scale,
+    )?;
+    cache.tolerance = None;
     let root_before =
         compile_root_ops(scene, &layout.before, &mut cache, &mut masks, &mut mask_map)?;
     let root_after = compile_root_ops(scene, &layout.after, &mut cache, &mut masks, &mut mask_map)?;
-    let top_to_device = root_matrix.then(view.page_to_pixel);
     let top_inv = top_to_device.invert()?;
     let root_inv = root_matrix.invert()?;
     let device_to_root = view.page_to_pixel.invert()?;

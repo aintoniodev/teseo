@@ -25,6 +25,7 @@ struct StrokeEntry {
 pub(super) struct ShapeCache {
     fills: Vec<FillEntry>,
     strokes: Vec<StrokeEntry>,
+    pub(super) tolerance: Option<f64>,
 }
 
 pub(crate) enum LeafKindDef {
@@ -64,7 +65,10 @@ impl ShapeCache {
                 return Some(entry.fast.clone());
             }
         }
-        let fast = Arc::new(FastFill::build(&segments));
+        let fast = match self.tolerance {
+            Some(tolerance) => Arc::new(FastFill::build_with_tolerance(&segments, tolerance)),
+            None => Arc::new(FastFill::build(&segments)),
+        };
         self.fills.push(FillEntry {
             segments,
             fast: fast.clone(),
@@ -199,8 +203,8 @@ fn compile_leaf_op(
             let matrix = *scene.matrices.get(to_node.index())?;
             let inv = matrix.invert()?;
             let color = paint_rgb(scene, paint)?;
-            let shape = cache.stroke(scene, path, style)?;
             let st = plan::compile_state(scene, state, true, Some(cache), masks, map)?;
+            let shape = cache.stroke(scene, path, style)?;
             let kind = LeafKindDef::Stroke { shape, inv, color };
             let bounds = op_bounds(&kind, &st);
             Some(LeafOpDef {
@@ -235,6 +239,7 @@ pub(super) fn compile_leaf(
     cache: &mut ShapeCache,
     masks: &mut Vec<MaskDef>,
     map: &mut HashMap<usize, usize>,
+    leaf_scale: f64,
 ) -> Option<LeafModelDef> {
     let node = scene.nodes.get(node_id.index())?;
     let bbox = node.bbox?;
@@ -249,6 +254,12 @@ pub(super) fn compile_leaf(
     }
     let mut ops = Vec::with_capacity(node.ops.len());
     for op in &node.ops {
+        if let Op::Stroke { style, .. } = op {
+            let stroke = scene.strokes.get(style.index())?;
+            if stroke.width * leaf_scale < 0.01 {
+                continue;
+            }
+        }
         ops.push(compile_leaf_op(scene, op, cache, masks, map)?);
     }
     if ops.is_empty() {
@@ -267,11 +278,9 @@ pub(super) fn compile_leaf(
             None => bound,
         });
     }
-    let content_bounds = union
-        .and_then(|bounds| bounds.intersect(&bbox))
-        .unwrap_or(bbox);
+    let _ = union;
     Some(LeafModelDef {
-        content_bounds,
+        content_bounds: bbox,
         ops,
     })
 }

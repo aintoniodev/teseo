@@ -596,3 +596,164 @@ fn unsupported_conditions_return_none() {
     }
     assert!(recognize(&bad_matrix, &view).is_none());
 }
+
+fn fixed_placement(cx: f64, cy: f64, scale: f64, degrees: f64) -> Matrix {
+    let angle = degrees.to_radians();
+    let (sn, cs) = angle.sin_cos();
+    let a = scale * cs;
+    let b = scale * sn;
+    let c = -scale * sn;
+    let d = scale * cs;
+    let e = cx - (a * 500.0 + c * 500.0);
+    let f = cy - (b * 500.0 + d * 500.0);
+    Matrix::new(a, b, c, d, e, f)
+}
+
+fn radial_mask_node(scene: &mut Scene) -> NodeId {
+    let inner = Function {
+        kind: FunctionKind::Type2 {
+            domain: [0.0, 1.0],
+            c0: vec![1.0],
+            c1: vec![0.0],
+            n: 1.5,
+            range: None,
+        },
+    };
+    let function = Arc::new(Function {
+        kind: FunctionKind::GrayToRgb {
+            inner: Box::new(inner),
+        },
+    });
+    let shading = scene.add_shading(Shading {
+        kind: ShadingKind::Radial {
+            coords: [500.0, 500.0, 0.0, 500.0, 500.0, 520.0],
+            domain: [0.0, 1.0],
+            function,
+            extend: [true, true],
+        },
+        background: None,
+        bbox: None,
+    });
+    let state = scene.add_state(State::default());
+    scene.add_node(Node {
+        bbox: Some(Rect::new(0.0, 0.0, 1000.0, 1000.0)),
+        group: Some(Group {
+            isolated: false,
+            knockout: false,
+        }),
+        ops: vec![Op::Shade {
+            shading,
+            to_node: MatrixId(0),
+            state,
+        }],
+    })
+}
+
+fn pyramid_scene(blend: Blend, with_mask: bool) -> Scene {
+    let mut scene = Scene::new();
+    let mask_node = with_mask.then(|| radial_mask_node(&mut scene));
+    let normal = scene.add_state(State::default());
+    let shade = radial_shading(&mut scene, [0.95, 0.6, 0.2], [0.1, 0.25, 0.65]);
+    let leaf = scene.add_node(Node {
+        bbox: Some(Rect::new(0.0, 0.0, 1000.0, 1000.0)),
+        group: None,
+        ops: vec![Op::Shade {
+            shading: shade,
+            to_node: MatrixId(0),
+            state: normal,
+        }],
+    });
+    let base_placements = [
+        fixed_placement(500.0, 500.0, 1.5, 0.0),
+        fixed_placement(500.0, 500.0, 1.5, 25.0),
+    ];
+    let mut base_ops = Vec::new();
+    for matrix in base_placements {
+        let to_node = scene.add_matrix(matrix);
+        base_ops.push(Op::Child {
+            node: leaf,
+            to_node,
+            state: normal,
+        });
+    }
+    let base = scene.add_node(Node {
+        bbox: Some(Rect::new(0.0, 0.0, 1000.0, 1000.0)),
+        group: Some(Group {
+            isolated: true,
+            knockout: false,
+        }),
+        ops: base_ops,
+    });
+    let soft_mask = mask_node.map(|node| SoftMask {
+        node,
+        to_node: Matrix::identity(),
+    });
+    let top_state = scene.add_state(State {
+        clip: None,
+        blend,
+        fill_alpha: 0.85,
+        stroke_alpha: 0.85,
+        soft_mask,
+    });
+    let template_placements = [
+        fixed_placement(500.0, 500.0, 1.5, 12.0),
+        fixed_placement(500.0, 500.0, 1.5, -21.0),
+    ];
+    let mut top_ops = Vec::new();
+    for matrix in template_placements {
+        let to_node = scene.add_matrix(matrix);
+        top_ops.push(Op::Child {
+            node: base,
+            to_node,
+            state: top_state,
+        });
+    }
+    let top = scene.add_node(Node {
+        bbox: Some(Rect::new(0.0, 0.0, 1000.0, 1000.0)),
+        group: Some(Group {
+            isolated: true,
+            knockout: false,
+        }),
+        ops: top_ops,
+    });
+    let root_matrix = scene.add_matrix(fixed_placement(500.0, 500.0, 1.5, 0.0));
+    let root = scene.root.index();
+    scene.nodes[root].ops.push(Op::Child {
+        node: top,
+        to_node: root_matrix,
+        state: normal,
+    });
+    scene
+}
+
+#[test]
+fn lod_cache_blend_modes_and_soft_mask_match_exact() {
+    let mut cases: Vec<(Blend, bool)> = BLENDS.iter().map(|&b| (b, false)).collect();
+    cases.extend(BLENDS.iter().map(|&b| (b, true)));
+    for (blend, with_mask) in cases {
+        let scene = pyramid_scene(blend, with_mask);
+        let view = page_view(128);
+        assert!(
+            recognize(&scene, &view).is_some(),
+            "no se reconoció la pirámide {blend:?} máscara {with_mask}"
+        );
+        let exact = render::render(
+            &scene,
+            &view,
+            &Options {
+                mode: Mode::Exact {
+                    samples: 512,
+                    seed: 7,
+                },
+            },
+        )
+        .expect("modo exacto");
+        let fast =
+            render::render(&scene, &view, &Options { mode: Mode::Fast }).expect("camino rápido");
+        let (mean, p99) = image_diff(&exact, &fast);
+        assert!(
+            mean <= 2.1 && p99 <= 8,
+            "{blend:?} máscara {with_mask}: media {mean:.3}, p99 {p99}"
+        );
+    }
+}
