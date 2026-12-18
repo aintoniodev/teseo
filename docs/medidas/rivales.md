@@ -43,7 +43,8 @@ Diferencia sobre 255 con el modo exacto de Teseo (64 muestras, media de dos semi
 
 - En `infinito` la diferencia está en el detalle fino del fractal. Con un filtro de caja de 4 píxeles baja a 1,1 de media: los dos rivales reparten bien la tinta, pero no dibujan el detalle de cada píxel.
 - En `abismo` los dos salen más claros, en todos los canales y en toda la página: +4,5 kret-pdf-engine, +2 Quijote. Es el error de *conflation* al componer una tras otra las coberturas de figuras que se tocan. El modo exacto a 64 muestras tiene aquí un ruido propio de 3,6 de media entre semillas, así que la cifra de Quijote está en el límite de lo que se puede medir.
-- `fractal` aún no tiene referencia exacta a 1000 px. Entre ellos, los dos rivales difieren 3,3 de media (p99 11).
+- `fractal` a 1000 px, frente al dibujo estricto de Teseo: kret-pdf-engine 3,58 / 13 y Quijote 2,11 / 8. Entre ellos, los dos rivales difieren 3,3 de media (p99 11).
+- En `fractal` e `infinito` Teseo aproxima como la arena acepta, sin alejarse más que el rival más fiel (ADR 0009).
 
 ## Error real, sin el ruido de la referencia
 
