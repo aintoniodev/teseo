@@ -845,13 +845,23 @@ impl StrokeShape {
         segments: impl Iterator<Item = Segment>,
         style: &StrokeStyle,
     ) -> Result<Self, Error> {
-        let pattern_build = build_pattern(style)?;
         let segments: Vec<Segment> = segments.collect();
         let bbox = path_bbox(&segments);
         // El trazo necesita algo más de precisión que el relleno: la dirección
         // de un tramo aplanado fija la orientación de extremos y uniones, y su
         // error angular va como la raíz de la tolerancia, no como la tolerancia.
         let tolerance = flatten_tolerance(bbox) * 0.04;
+        Self::new_with_tolerance(segments.into_iter(), style, tolerance)
+    }
+
+    /// Construye la forma del trazo con una tolerancia de aplanado dada.
+    pub fn new_with_tolerance(
+        segments: impl Iterator<Item = Segment>,
+        style: &StrokeStyle,
+        tolerance: f64,
+    ) -> Result<Self, Error> {
+        let pattern_build = build_pattern(style)?;
+        let segments: Vec<Segment> = segments.collect();
         let subpaths = build_subpaths(&segments, tolerance);
         let r = style.width * 0.5;
         let geometry = match pattern_build {

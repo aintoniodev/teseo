@@ -1526,3 +1526,89 @@ fn random_periodic_programs_match_scalar() {
         "pocos programas periódicos enrollados: {rolled}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Reconocimiento semántico de Mandelbrot y pasos parecidos
+// ---------------------------------------------------------------------------
+
+fn loop_mandelbrot_flags(batch: &BatchFunction) -> Vec<bool> {
+    batch
+        .compiled
+        .as_ref()
+        .map(|compiled| {
+            compiled
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    compile::OuterOp::Loop { body, .. } => Some(body.mandelbrot),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn oracle_program_single_step(step: &str, steps: usize) -> String {
+    let mut text = String::from("{ 0 0 0\n");
+    for _ in 0..steps {
+        text.push_str(step);
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "pop pop 3 1 roll pop pop dup {steps} ge {{pop 0 0 0}} {{sqrt 40 mul dup sin 1 add 2 div exch dup 50 add sin 1 add 2 div exch 110 add sin 1 add 2 div}} ifelse }}"
+    ));
+    text
+}
+
+#[test]
+fn mandelbrot_equivalent_rewrites_are_recognized() {
+    let dom = [[-2.1, 0.7], [-1.4, 1.4]];
+    for seed in [3u64, 11, 2026, 0xfeed] {
+        let prog = oracle_program_with(300, 300, Some(seed));
+        let function = Function::from_type4(prog.as_bytes(), &dom, &[[0.0, 1.0]; 3]).unwrap();
+        let batch = function.batch();
+        let flags = loop_mandelbrot_flags(&batch);
+        assert!(
+            !flags.is_empty() && flags.iter().all(|&f| f),
+            "semilla {seed}: se esperaba reconocer el bucle: {flags:?}"
+        );
+        check_points(
+            &function,
+            &batch,
+            &same_points(),
+            &format!("Mandelbrot reescrito {seed}"),
+        );
+    }
+}
+
+#[test]
+fn mandelbrot_lookalikes_stay_in_general_path() {
+    let dom = [[-2.1, 0.7], [-1.4, 1.4]];
+    let modified = [
+        (
+            "otra constante de escape",
+            ORACLE_STEP.replace("add 4 lt", "add 5 lt"),
+        ),
+        ("condición le", ORACLE_STEP.replace("4 lt", "4 le")),
+        (
+            "otra fórmula",
+            ORACLE_STEP.replace("sub 4 index add", "sub 4 index add 1 add"),
+        ),
+    ];
+    for (name, step) in modified {
+        let prog = oracle_program_single_step(&step, 300);
+        let function = Function::from_type4(prog.as_bytes(), &dom, &[[0.0, 1.0]; 3]).unwrap();
+        let batch = function.batch();
+        let flags = loop_mandelbrot_flags(&batch);
+        assert!(
+            !flags.is_empty() && flags.iter().all(|&f| !f),
+            "{name}: no debía reconocerse: {flags:?}"
+        );
+        check_points(
+            &function,
+            &batch,
+            &same_points(),
+            &format!("parecido {name}"),
+        );
+    }
+}
