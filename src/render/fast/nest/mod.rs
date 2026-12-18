@@ -78,6 +78,7 @@ pub(super) struct TilingGeom {
     pub y_step: f64,
     pub(super) inv_x_step: f64,
     pub(super) inv_y_step: f64,
+    pub(super) periodic: bool,
 }
 
 impl TilingGeom {
@@ -88,6 +89,7 @@ impl TilingGeom {
             y_step,
             inv_x_step: 1.0 / x_step,
             inv_y_step: 1.0 / y_step,
+            periodic: close(x_step, bbox.width()) && close(y_step, bbox.height()),
         }
     }
 
@@ -151,6 +153,7 @@ pub(super) struct ChildRef {
     pub forward: Matrix,
     pub inv: Matrix,
     pub det_abs: f64,
+    pub inv_det_abs: f64,
     pub geom: TilingGeom,
 }
 
@@ -238,6 +241,8 @@ pub(super) struct Cell {
     pub flat_band: std::sync::OnceLock<FlatBand>,
     pub flat_ok: bool,
     pub flat_max_scale: f64,
+    pub phase_max_scale: f64,
+    pub phases: [std::sync::OnceLock<green::PhaseTable>; 8],
     pub mean_scale: f64,
     pub mean: [f32; 3],
     pub coverage: f64,
@@ -254,6 +259,16 @@ impl Cell {
     #[inline(always)]
     pub(super) fn y_index(&self, value: f64) -> Option<usize> {
         grid_index(&self.ys, &self.y_lut, self.y_inv_span, value)
+    }
+
+    #[inline(always)]
+    pub(super) fn x_index_inside(&self, value: f64) -> usize {
+        grid_index_inside(&self.xs, &self.x_lut, self.x_inv_span, value)
+    }
+
+    #[inline(always)]
+    pub(super) fn y_index_inside(&self, value: f64) -> usize {
+        grid_index_inside(&self.ys, &self.y_lut, self.y_inv_span, value)
     }
 }
 
@@ -392,17 +407,79 @@ impl Nest {
         let linear = start.map.linear;
         let origin = start.map.origin;
         let quad_area = (linear.a * linear.d - linear.b * linear.c).abs();
+        let use_phase = width * height > 65_536;
+        let fills = if use_phase {
+            let t = std::time::Instant::now();
+            let out = self.row_fills(start, quad_area);
+            if std::env::var_os("TESEO_FILL_STATS").is_some() {
+                eprintln!("row_fills {:.3} ms", t.elapsed().as_secs_f64() * 1000.0);
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        if std::env::var_os("TESEO_FILL_STATS").is_some() {
+            let filled: usize = fills
+                .iter()
+                .map(|r| r.iter().map(|seg| seg.end - seg.start).sum::<usize>())
+                .sum();
+            eprintln!("fills={} exact={}", filled, width * height - filled);
+        }
         let parts = std::sync::Mutex::new(Vec::new());
         pool::parallel_chunks(height, chunk, |_worker, rows| {
             let mut local = Vec::with_capacity((rows.end - rows.start) * width * 3);
             let mut scratch = green::Scratch::default();
             scratch.approx = true;
+            scratch.use_phase = use_phase;
             for row in rows.clone() {
                 let dy = row as f64 - origin.y;
                 let dx = -origin.x;
                 let mut px = linear.a * dx + linear.c * dy;
                 let mut py = linear.b * dx + linear.d * dy;
-                for _ in 0..width {
+                let segments = &fills[row];
+                let mut next_fill = 0usize;
+                let mut col = 0usize;
+                while col < width {
+                    if next_fill < segments.len() {
+                        let seg = &segments[next_fill];
+                        if col < seg.start {
+                            let quad = [
+                                (px, py),
+                                (px + linear.a, py + linear.b),
+                                (px + linear.a + linear.c, py + linear.b + linear.d),
+                                (px + linear.c, py + linear.d),
+                            ];
+                            let rgb =
+                                self.pixel_area_green_quad(start, quad, quad_area, &mut scratch);
+                            local.extend_from_slice(&rgb);
+                            px += linear.a;
+                            py += linear.b;
+                            col += 1;
+                            continue;
+                        }
+                        if col == seg.start {
+                            let run = seg.end - seg.start;
+                            local.reserve(run * 3);
+                            if seg.phase {
+                                for offset in 0..run {
+                                    let rgb =
+                                        self.fill_segment_pixel(seg, col + offset, row, &mut scratch);
+                                    local.extend_from_slice(&rgb);
+                                }
+                            } else {
+                                for _ in 0..run {
+                                    local.extend_from_slice(&seg.solid);
+                                }
+                            }
+                            px += linear.a * run as f64;
+                            py += linear.b * run as f64;
+                            col = seg.end;
+                            next_fill += 1;
+                            continue;
+                        }
+                        next_fill += 1;
+                        continue;
+                    }
                     let quad = [
                         (px, py),
                         (px + linear.a, py + linear.b),
@@ -413,6 +490,7 @@ impl Nest {
                     local.extend_from_slice(&rgb);
                     px += linear.a;
                     py += linear.b;
+                    col += 1;
                 }
             }
             parts.lock().unwrap().push((rows.start, local));
@@ -446,6 +524,7 @@ impl Nest {
             let mut local = Vec::with_capacity((rows.end - rows.start) * bx * 3);
             let mut scratch = green::Scratch::default();
             scratch.approx = true;
+            scratch.use_phase = bx * by > 65_536;
             for row in rows.clone() {
                 let dy = row as f64 - origin.y;
                 let dx = -origin.x;
@@ -759,6 +838,27 @@ pub(super) fn span_inverse(cuts: &[f64]) -> f64 {
 }
 
 #[inline(always)]
+fn grid_index_inside(cuts: &[f64], lut: &[u16], inv_span: f64, value: f64) -> usize {
+    let intervals = cuts.len() - 1;
+    if intervals <= 1 {
+        return 0;
+    }
+    let scaled = ((value - cuts[0]) * inv_span) * LUT_BINS as f64;
+    let bin = if scaled >= LUT_BINS as f64 {
+        LUT_BINS - 1
+    } else {
+        (scaled as usize).min(LUT_BINS - 1)
+    };
+    let mut index = lut[bin] as usize;
+    while index + 1 < cuts.len() && cuts[index + 1] <= value {
+        index += 1;
+    }
+    while index > 0 && cuts[index] > value {
+        index -= 1;
+    }
+    index.min(intervals - 1)
+}
+
 fn grid_index(cuts: &[f64], lut: &[u16], inv_span: f64, value: f64) -> Option<usize> {
     let first = *cuts.first()?;
     let last = *cuts.last()?;
@@ -825,3 +925,4 @@ fn average_to_rgb(color: [f64; 3]) -> [u8; 3] {
 fn to_byte(value: f64) -> u8 {
     (value * 255.0).round().clamp(0.0, 255.0) as u8
 }
+
