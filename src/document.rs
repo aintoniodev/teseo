@@ -139,8 +139,8 @@ impl XrefTable {
             XrefStorage::Sparse(entries) => {
                 let mut out: Vec<u32> = entries
                     .iter()
-                    .filter(|(_, e)| e.tag() == 2)
-                    .map(|(_, e)| e.stream())
+                    .filter(|(_, entry)| entry.tag() == 2)
+                    .map(|(_, entry)| entry.stream())
                     .collect();
                 out.sort_unstable();
                 out.dedup();
@@ -150,7 +150,57 @@ impl XrefTable {
     }
 }
 
+/// Atajo para una xref en un solo tramo contiguo que empieza en 0: evita el
+/// pase previo para hallar el máximo y la puesta a cero de la tabla densa.
+fn build_single_dense(section: &Section) -> Option<XrefTable> {
+    let first = section.runs.first()?;
+    if first.first != 0 || first.entries.is_empty() {
+        return None;
+    }
+    let mut total_len = 0usize;
+    for run in &section.runs {
+        if run.first as usize != total_len || run.entries.is_empty() {
+            return None;
+        }
+        total_len = total_len.checked_add(run.entries.len())?;
+    }
+    if total_len == 0 || total_len > u32::MAX as usize + 1 {
+        return None;
+    }
+    let last = section.runs.last()?.entries.last()?;
+    if last.tag() == 0 {
+        return None;
+    }
+    let max_num = (total_len - 1) as u32;
+    let dense_limit = total_len as u64;
+    if dense_limit > MAX_DENSE_XREF || dense_limit > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut count = 0usize;
+    for run in &section.runs {
+        for entry in &run.entries {
+            if entry.tag() != 0 {
+                count += 1;
+            }
+        }
+    }
+    let mut table = Vec::with_capacity(total_len);
+    for run in &section.runs {
+        table.extend_from_slice(&run.entries);
+    }
+    Some(XrefTable {
+        storage: XrefStorage::Dense(table),
+        count,
+        max_num,
+    })
+}
+
 fn build_xref(sections: Vec<Section>) -> XrefTable {
+    if sections.len() == 1
+        && let Some(table) = build_single_dense(&sections[0])
+    {
+        return table;
+    }
     let mut max_num = 0u32;
     let mut slots = 0u64;
     for section in &sections {
@@ -257,6 +307,7 @@ pub struct Document {
     xref: XrefTable,
     trailer: Dict,
     objstm_cache: Mutex<ObjStreamCache>,
+    incremental: bool,
 }
 
 struct Section {
@@ -808,6 +859,7 @@ impl Document {
         if trailer.get(b"Root").is_none() {
             return Err(Error::Missing("Root"));
         }
+        let incremental = sections.len() > 1;
         let xref = build_xref(sections);
         Ok(Self {
             source,
@@ -818,6 +870,7 @@ impl Document {
                 total: 0,
                 tick: 0,
             }),
+            incremental,
         })
     }
 
@@ -839,6 +892,29 @@ impl Document {
     /// Object streams distintos citados por entradas comprimidas de la xref.
     pub(crate) fn compressed_streams(&self) -> Vec<u32> {
         self.xref.compressed_streams()
+    }
+
+    /// Indica si la xref viene de varias secciones (actualización incremental).
+    pub(crate) fn is_incremental(&self) -> bool {
+        self.incremental
+    }
+
+    /// Resuelve un objeto de la xref que debe ser un flujo directo, sin pasar
+    /// por la caché de object streams.
+    pub(crate) fn direct_stream(&self, num: u32) -> Result<Arc<Stream>, Error> {
+        let entry = self.xref.get(num);
+        if entry.tag() != 1 {
+            return Err(Error::Invalid("object stream no es objeto directo".into()));
+        }
+        let reference = ObjRef {
+            num,
+            r#gen: entry.generation(),
+        };
+        let mut stack = Vec::new();
+        match self.resolve_ref(reference, &mut stack, 0)? {
+            Obj::Stream(stream) => Ok(stream),
+            _ => Err(Error::Invalid("object stream no es un flujo".into())),
+        }
     }
 
     /// Ubicación comprimida que la xref señala para `num`, si es de tipo 2.
