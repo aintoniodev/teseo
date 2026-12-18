@@ -129,6 +129,19 @@ impl MeshBlocks {
         }
     }
 
+    /// Anchura y altura de la caja de toda la malla en dispositivo.
+    pub(super) fn root_extent(&self) -> Option<(f64, f64)> {
+        let root = *self.levels.last()?.first()?;
+        if root.min_x.is_finite() && root.max_x.is_finite() {
+            Some((
+                f64::from(root.max_x - root.min_x).max(0.0),
+                f64::from(root.max_y - root.min_y).max(0.0),
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Indica si alguna celda tiene su caja sobre el píxel `(col, row)`.
     pub(super) fn touches_pixel(
         &self,
@@ -706,9 +719,6 @@ pub(super) fn rasterize_refined_tiles(
                         let cell_max_x = v00[0].max(v10[0]).max(v01[0]).max(v11[0]);
                         let cell_min_y = v00[1].min(v10[1]).min(v01[1]).min(v11[1]);
                         let cell_max_y = v00[1].max(v10[1]).max(v01[1]).max(v11[1]);
-                        if !state.has_pending(cell_min_x, cell_min_y, cell_max_x, cell_max_y) {
-                            continue;
-                        }
                         let (first, ok0) = edge_coeffs(v00, v01, v10);
                         let (second, ok1) = edge_coeffs(v01, v10, v11);
                         let t0_min_x = v00[0].min(v01[0]).min(v10[0]);
