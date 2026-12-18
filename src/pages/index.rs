@@ -13,6 +13,7 @@ use crate::pages::{
 };
 use crate::pool;
 use crate::syntax::{Dict, Lexer, Obj, ObjRef};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const TAG_LEAF: u32 = 1;
@@ -989,7 +990,11 @@ impl ChainIndex {
         let max_num = doc.max_object_number() as usize;
         let incremental = doc.is_incremental();
         let collected = Mutex::new(Vec::<StreamExtract>::new());
+        let failed = AtomicBool::new(false);
         pool::parallel_chunks(streams.len(), 4, |_, range| {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
             let mut chunk_out = StreamExtract {
                 ok: true,
                 ..StreamExtract::default()
@@ -997,7 +1002,11 @@ impl ChainIndex {
             for &stream_num in &streams[range] {
                 let part = extract_chain_stream(doc, stream_num, count, incremental);
                 if !part.ok {
-                    chunk_out.ok = false;
+                    failed.store(true, Ordering::Relaxed);
+                    return;
+                }
+                if failed.load(Ordering::Relaxed) {
+                    return;
                 }
                 chunk_out.nodes.extend(part.nodes);
                 chunk_out.media.extend(part.media);
@@ -1006,53 +1015,25 @@ impl ChainIndex {
             }
             collected.lock().unwrap().push(chunk_out);
         });
-        let mut outs = collected.into_inner().unwrap();
-        let total = count as usize;
-        let mut pages = vec![ZERO_REF; total];
-        let mut nodes = vec![ZERO_REF; total];
-        let mut next = vec![ZERO_REF; total];
-        let mut is_node = vec![false; max_num + 1];
-        let mut media = Vec::new();
-        let mut rotates = Vec::new();
-        let mut resources = Vec::new();
-        let mut valid = true;
-        for out in &mut outs {
-            if !out.ok {
-                valid = false;
-                continue;
-            }
-            media.append(&mut out.media);
-            rotates.append(&mut out.rotates);
-            resources.append(&mut out.resources);
-            for node in out.nodes.drain(..) {
-                if !place_node(
-                    node,
-                    count,
-                    max_num,
-                    &mut pages,
-                    &mut nodes,
-                    &mut next,
-                    &mut is_node,
-                ) {
-                    valid = false;
-                }
-            }
-        }
-        if !valid
-            || root.r#gen != 0
-            || nodes.first() != Some(&root)
-            || !validate_chain(&pages, &nodes, &next, &is_node)
-        {
+        if failed.load(Ordering::Relaxed) {
             return None;
         }
-        media.sort_by_key(|(depth, _)| *depth);
-        rotates.sort_by_key(|(depth, _)| *depth);
-        resources.sort_by_key(|(depth, _)| *depth);
+        let mut outs = collected.into_inner().unwrap();
+        let mut merged = merge_chain(nodes_capacity(count), max_num, &mut outs)?;
+        if root.r#gen != 0 || merged.nodes.first() != Some(&root) {
+            return None;
+        }
+        if !validate_chain(&merged.pages, &merged.nodes, &merged.next, &merged.is_node) {
+            return None;
+        }
+        merged.media.sort_by_key(|(depth, _)| *depth);
+        merged.rotates.sort_by_key(|(depth, _)| *depth);
+        merged.resources.sort_by_key(|(depth, _)| *depth);
         Some(Self {
-            pages,
-            media,
-            rotates,
-            resources,
+            pages: merged.pages,
+            media: merged.media,
+            rotates: merged.rotates,
+            resources: merged.resources,
         })
     }
 
@@ -1112,6 +1093,60 @@ impl ChainIndex {
         }
         Ok(None)
     }
+}
+
+struct ChainArrays {
+    pages: Vec<ObjRef>,
+    nodes: Vec<ObjRef>,
+    next: Vec<ObjRef>,
+    is_node: Vec<bool>,
+    media: Vec<(u32, Rect)>,
+    rotates: Vec<(u32, Rotate)>,
+    resources: Vec<(u32, Obj)>,
+}
+
+fn nodes_capacity(count: u32) -> usize {
+    count as usize
+}
+
+fn merge_chain(total: usize, max_num: usize, outs: &mut [StreamExtract]) -> Option<ChainArrays> {
+    let mut pages = vec![ZERO_REF; total];
+    let mut nodes = vec![ZERO_REF; total];
+    let mut next = vec![ZERO_REF; total];
+    let mut is_node = vec![false; max_num + 1];
+    let mut media = Vec::new();
+    let mut rotates = Vec::new();
+    let mut resources = Vec::new();
+    for out in outs.iter_mut() {
+        if !out.ok {
+            return None;
+        }
+        media.append(&mut out.media);
+        rotates.append(&mut out.rotates);
+        resources.append(&mut out.resources);
+        for node in out.nodes.drain(..) {
+            if !place_node(
+                node,
+                total as u32,
+                max_num,
+                &mut pages,
+                &mut nodes,
+                &mut next,
+                &mut is_node,
+            ) {
+                return None;
+            }
+        }
+    }
+    Some(ChainArrays {
+        pages,
+        nodes,
+        next,
+        is_node,
+        media,
+        rotates,
+        resources,
+    })
 }
 
 fn latest<T>(defs: &[(u32, T)], depth: u32) -> Option<&(u32, T)> {
@@ -1205,134 +1240,6 @@ const KIND_MEDIA: u8 = 2;
 const KIND_ROTATE: u8 = 3;
 const KIND_RESOURCES: u8 = 4;
 
-struct ChainWalker<'a> {
-    doc: &'a Document,
-    stream_num: u32,
-    data: &'a [u8],
-    pairs: &'a [(u32, u32)],
-    first: usize,
-    total: u32,
-    incremental: bool,
-    pair_idx: usize,
-    current: usize,
-    acc: NodeAcc,
-    out: &'a mut StreamExtract,
-}
-
-impl ChainWalker<'_> {
-    fn event(&mut self, pos: usize, kind: u8) -> bool {
-        let data_len = self.data.len();
-        while self.pair_idx + 1 < self.pairs.len()
-            && self.first + self.pairs[self.pair_idx + 1].1 as usize <= pos
-        {
-            if self.current != usize::MAX && !self.finish_current() {
-                return false;
-            }
-            self.current = usize::MAX;
-            self.acc = NodeAcc::default();
-            self.pair_idx += 1;
-        }
-        if self.pair_idx >= self.pairs.len() {
-            return false;
-        }
-        if self.current == usize::MAX {
-            self.current = self.pair_idx;
-        }
-        let start = self.first + self.pairs[self.pair_idx].1 as usize;
-        let end = if self.pair_idx + 1 < self.pairs.len() {
-            self.first + self.pairs[self.pair_idx + 1].1 as usize
-        } else {
-            data_len
-        };
-        if start > end || end > data_len || pos < start {
-            return false;
-        }
-        let value_start = pos + key_len(kind);
-        if value_start > end {
-            self.acc.bad = true;
-            return true;
-        }
-        apply_event(&mut self.acc, kind, &self.data[value_start..end]);
-        true
-    }
-
-    fn finish_current(&mut self) -> bool {
-        if !self.acc.has_kids {
-            return true;
-        }
-        if self.acc.bad || self.acc.kids_len == 0 || self.acc.kids_len > 2 {
-            return false;
-        }
-        let num = self.pairs[self.current].0;
-        if self.incremental
-            && self.doc.authoritative_compressed_location(num)
-                != Some((self.stream_num, self.current as u32))
-        {
-            return true;
-        }
-        let Some(count) = self.acc.count else {
-            return false;
-        };
-        if count == 0 || count > self.total {
-            return false;
-        }
-        let depth = self.total - count;
-        self.out.nodes.push(NodeOut {
-            num,
-            count,
-            kid0: self.acc.kids[0],
-            kid1: self.acc.kids[1],
-            kids_len: self.acc.kids_len,
-        });
-        if let Some(rect) = self.acc.media {
-            self.out.media.push((depth, rect));
-        }
-        if let Some(rotate) = self.acc.rotate {
-            self.out.rotates.push((depth, rotate));
-        }
-        if let Some(resources) = self.acc.resources.take() {
-            self.out.resources.push((depth, resources));
-        }
-        true
-    }
-}
-
-fn extract_chain_stream(
-    doc: &Document,
-    stream_num: u32,
-    total: u32,
-    incremental: bool,
-) -> StreamExtract {
-    let mut out = StreamExtract::default();
-    let Some((data, first, pairs)) = load_chain_stream(doc, stream_num) else {
-        return out;
-    };
-    out.ok = true;
-    if data.len() > u32::MAX as usize {
-        return failed_extract();
-    }
-    let mut walker = ChainWalker {
-        doc,
-        stream_num,
-        data: &data,
-        pairs: &pairs,
-        first,
-        total,
-        incremental,
-        pair_idx: 0,
-        current: usize::MAX,
-        acc: NodeAcc::default(),
-        out: &mut out,
-    };
-    if !scan_events(&data, first, &mut walker) {
-        return failed_extract();
-    }
-    if walker.current != usize::MAX && !walker.finish_current() {
-        return failed_extract();
-    }
-    out
-}
-
 struct NodeAcc {
     has_kids: bool,
     kids: [ObjRef; 2],
@@ -1359,6 +1266,146 @@ impl Default for NodeAcc {
             bad: false,
         }
     }
+}
+
+struct ScanState<'a> {
+    doc: &'a Document,
+    stream_num: u32,
+    total: u32,
+    incremental: bool,
+    pairs: &'a [(u32, u32)],
+    first: usize,
+    pair_idx: usize,
+    last_parsed: Option<usize>,
+    out: StreamExtract,
+}
+
+impl ScanState<'_> {
+    fn kids_at(&mut self, data: &[u8], slash: usize) -> bool {
+        let Some(relative) = slash.checked_sub(self.first) else {
+            return false;
+        };
+        while self.pair_idx + 1 < self.pairs.len()
+            && self.pairs[self.pair_idx + 1].1 as usize <= relative
+        {
+            self.pair_idx += 1;
+        }
+        if self.pair_idx >= self.pairs.len() || self.last_parsed == Some(self.pair_idx) {
+            return self.last_parsed == Some(self.pair_idx) && self.pair_idx < self.pairs.len();
+        }
+        let start = self.first + self.pairs[self.pair_idx].1 as usize;
+        let end = if self.pair_idx + 1 < self.pairs.len() {
+            self.first + self.pairs[self.pair_idx + 1].1 as usize
+        } else {
+            data.len()
+        };
+        if start > end || end > data.len() || slash < start || slash >= end {
+            return false;
+        }
+        let acc = parse_node_object(&data[start..end]);
+        let ok = self.finish_node(acc, self.pairs[self.pair_idx].0);
+        self.last_parsed = Some(self.pair_idx);
+        ok
+    }
+
+    fn finish_node(&mut self, mut acc: NodeAcc, num: u32) -> bool {
+        if !acc.has_kids {
+            return true;
+        }
+        if acc.bad || acc.kids_len == 0 || acc.kids_len > 2 {
+            return false;
+        }
+        if self.incremental
+            && self.doc.authoritative_compressed_location(num)
+                != Some((self.stream_num, self.pair_idx as u32))
+        {
+            return true;
+        }
+        let Some(count) = acc.count else {
+            return false;
+        };
+        if count == 0 || count > self.total {
+            return false;
+        }
+        let depth = self.total - count;
+        self.out.nodes.push(NodeOut {
+            num,
+            count,
+            kid0: acc.kids[0],
+            kid1: acc.kids[1],
+            kids_len: acc.kids_len,
+        });
+        if let Some(rect) = acc.media {
+            self.out.media.push((depth, rect));
+        }
+        if let Some(rotate) = acc.rotate {
+            self.out.rotates.push((depth, rotate));
+        }
+        if let Some(resources) = acc.resources.take() {
+            self.out.resources.push((depth, resources));
+        }
+        true
+    }
+}
+
+fn extract_chain_stream(
+    doc: &Document,
+    stream_num: u32,
+    total: u32,
+    incremental: bool,
+) -> StreamExtract {
+    let mut out = StreamExtract::default();
+    let Some((data, first, pairs)) = load_chain_stream(doc, stream_num) else {
+        return out;
+    };
+    out.ok = true;
+    if data.len() > u32::MAX as usize {
+        return failed_extract();
+    }
+    let mut state = ScanState {
+        doc,
+        stream_num,
+        total,
+        incremental,
+        pairs: &pairs,
+        first,
+        pair_idx: 0,
+        last_parsed: None,
+        out,
+    };
+    if !scan_nodes(&data, first.min(data.len()), data.len(), &mut state) {
+        return failed_extract();
+    }
+    state.out
+}
+
+fn parse_node_object(slice: &[u8]) -> NodeAcc {
+    let mut acc = NodeAcc::default();
+    let mut pos = 0usize;
+    while pos < slice.len() {
+        let Some(relative) = slice[pos..].iter().position(|&b| b == b'/') else {
+            break;
+        };
+        let at = pos + relative;
+        let name_start = at + 1;
+        let mut end = name_start;
+        while end < slice.len() && !is_white(slice[end]) && !is_delimiter(slice[end]) {
+            end += 1;
+        }
+        let kind = match &slice[name_start..end] {
+            b"Kids" => Some(KIND_KIDS),
+            b"Count" => Some(KIND_COUNT),
+            b"MediaBox" => Some(KIND_MEDIA),
+            b"Rotate" => Some(KIND_ROTATE),
+            b"Resources" => Some(KIND_RESOURCES),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            apply_event(&mut acc, kind, &slice[end..]);
+        }
+        pos = end.max(at + 1);
+    }
+    acc
 }
 
 fn apply_event(acc: &mut NodeAcc, kind: u8, value: &[u8]) {
@@ -1582,48 +1629,30 @@ fn parse_pairs_fast(
     Some(pairs)
 }
 
-fn slash_mask(word: u64) -> u64 {
-    const SLASH: u64 = 0x2f2f_2f2f_2f2f_2f2f;
+fn kids_byte_mask(word: u64) -> u64 {
+    const K_BYTES: u64 = 0x4b4b_4b4b_4b4b_4b4b;
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIGHS: u64 = 0x8080_8080_8080_8080;
-    let x = word ^ SLASH;
+    let x = word ^ K_BYTES;
     x.wrapping_sub(ONES) & !x & HIGHS
 }
 
-fn key_len(kind: u8) -> usize {
-    match kind {
-        KIND_KIDS => 5,
-        KIND_COUNT => 6,
-        KIND_MEDIA => 9,
-        KIND_ROTATE => 7,
-        _ => 10,
+fn is_kids_start(data: &[u8], end: usize, at: usize) -> bool {
+    if at == 0 || data[at - 1] != b'/' {
+        return false;
     }
+    let after = at + 4;
+    if after > end || data.get(at + 1..after) != Some(b"ids") {
+        return false;
+    }
+    after == data.len()
+        || data
+            .get(after)
+            .is_some_and(|&b| is_white(b) || is_delimiter(b))
 }
 
-fn key_kind(data: &[u8], pos: usize) -> Option<u8> {
-    let rest = data.get(pos + 1..)?;
-    let (kind, len) = match rest.first()? {
-        b'K' if rest.starts_with(b"Kids") => (KIND_KIDS, 4),
-        b'C' if rest.starts_with(b"Count") => (KIND_COUNT, 5),
-        b'M' if rest.starts_with(b"MediaBox") => (KIND_MEDIA, 8),
-        b'R' if rest.starts_with(b"Rotate") => (KIND_ROTATE, 6),
-        b'R' if rest.starts_with(b"Resources") => (KIND_RESOURCES, 9),
-        _ => return None,
-    };
-    let after = pos + 1 + len;
-    if after == data.len() || is_white(data[after]) || is_delimiter(data[after]) {
-        Some(kind)
-    } else {
-        None
-    }
-}
-
-/// Recorre el cuerpo descomprimido buscando la barra con palabras de 8 bytes
-/// y entrega cada clave relevante con su posición.
-fn scan_events(data: &[u8], first: usize, walker: &mut ChainWalker<'_>) -> bool {
-    let len = data.len();
-    let mut pos = first.min(len);
-    while pos + 8 <= len {
+fn next_kids(data: &[u8], mut pos: usize, end: usize) -> Option<usize> {
+    while pos + 8 <= end {
         let word = u64::from_le_bytes([
             data[pos],
             data[pos + 1],
@@ -1634,27 +1663,33 @@ fn scan_events(data: &[u8], first: usize, walker: &mut ChainWalker<'_>) -> bool 
             data[pos + 6],
             data[pos + 7],
         ]);
-        let mut mask = slash_mask(word);
+        let mut mask = kids_byte_mask(word);
         while mask != 0 {
             let lane = (mask.trailing_zeros() / 8) as usize;
             let at = pos + lane;
-            if let Some(kind) = key_kind(data, at)
-                && !walker.event(at, kind)
-            {
-                return false;
+            if is_kids_start(data, end, at) {
+                return Some(at - 1);
             }
             mask &= mask - 1;
         }
         pos += 8;
     }
-    while pos < len {
-        if data[pos] == b'/'
-            && let Some(kind) = key_kind(data, pos)
-            && !walker.event(pos, kind)
-        {
-            return false;
+    while pos + 4 <= end {
+        if data[pos] == b'K' && is_kids_start(data, end, pos) {
+            return Some(pos - 1);
         }
         pos += 1;
+    }
+    None
+}
+
+fn scan_nodes(data: &[u8], from: usize, end: usize, state: &mut ScanState<'_>) -> bool {
+    let mut pos = from;
+    while let Some(slash) = next_kids(data, pos, end) {
+        if !state.kids_at(data, slash) {
+            return false;
+        }
+        pos = slash + 5;
     }
     true
 }

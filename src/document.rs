@@ -80,7 +80,6 @@ struct XrefTable {
     storage: XrefStorage,
     count: usize,
     max_num: u32,
-    compressed: Vec<u32>,
 }
 
 impl XrefTable {
@@ -107,7 +106,47 @@ impl XrefTable {
 
     /// Números de object stream distintos citados por entradas comprimidas.
     fn compressed_streams(&self) -> Vec<u32> {
-        self.compressed.clone()
+        match &self.storage {
+            XrefStorage::Dense(entries) => {
+                let words = (self.max_num as usize / 64 + 1).max(1);
+                let mut bits = vec![0u64; words];
+                let mut extra = Vec::new();
+                for entry in entries {
+                    if entry.tag() != 2 {
+                        continue;
+                    }
+                    let stream = entry.stream();
+                    if stream <= self.max_num {
+                        bits[stream as usize / 64] |= 1u64 << (stream % 64);
+                    } else {
+                        extra.push(stream);
+                    }
+                }
+                let mut out = Vec::new();
+                for (word_index, &word) in bits.iter().enumerate() {
+                    let mut word = word;
+                    while word != 0 {
+                        let bit = word.trailing_zeros() as usize;
+                        out.push((word_index * 64 + bit) as u32);
+                        word &= word - 1;
+                    }
+                }
+                out.extend(extra);
+                out.sort_unstable();
+                out.dedup();
+                out
+            }
+            XrefStorage::Sparse(entries) => {
+                let mut out: Vec<u32> = entries
+                    .iter()
+                    .filter(|(_, entry)| entry.tag() == 2)
+                    .map(|(_, entry)| entry.stream())
+                    .collect();
+                out.sort_unstable();
+                out.dedup();
+                out
+            }
+        }
     }
 }
 
@@ -137,23 +176,11 @@ fn build_single_dense(section: &Section) -> Option<XrefTable> {
     if dense_limit > MAX_DENSE_XREF || dense_limit > 64 * 1024 * 1024 {
         return None;
     }
-    let words = max_num as usize / 64 + 1;
-    let mut bits = vec![0u64; words];
-    let mut extra = Vec::new();
     let mut count = 0usize;
     for run in &section.runs {
         for entry in &run.entries {
-            if entry.tag() == 0 {
-                continue;
-            }
-            count += 1;
-            if entry.tag() == 2 {
-                let stream = entry.stream();
-                if stream <= max_num {
-                    bits[stream as usize / 64] |= 1u64 << (stream % 64);
-                } else {
-                    extra.push(stream);
-                }
+            if entry.tag() != 0 {
+                count += 1;
             }
         }
     }
@@ -161,23 +188,10 @@ fn build_single_dense(section: &Section) -> Option<XrefTable> {
     for run in &section.runs {
         table.extend_from_slice(&run.entries);
     }
-    let mut compressed = Vec::new();
-    for (word_index, &word) in bits.iter().enumerate() {
-        let mut word = word;
-        while word != 0 {
-            let bit = word.trailing_zeros() as usize;
-            compressed.push((word_index * 64 + bit) as u32);
-            word &= word - 1;
-        }
-    }
-    compressed.extend(extra);
-    compressed.sort_unstable();
-    compressed.dedup();
     Some(XrefTable {
         storage: XrefStorage::Dense(table),
         count,
         max_num,
-        compressed,
     })
 }
 
@@ -213,9 +227,6 @@ fn build_xref(sections: Vec<Section>) -> XrefTable {
         && dense_limit <= 64 * 1024 * 1024;
     if dense {
         let mut table = vec![XrefEntry::ABSENT; dense_limit as usize];
-        let words = max_num as usize / 64 + 1;
-        let mut bits = vec![0u64; words];
-        let mut extra = Vec::new();
         let mut count = 0usize;
         for section in &sections {
             for run in &section.runs {
@@ -227,35 +238,14 @@ fn build_xref(sections: Vec<Section>) -> XrefTable {
                     if table[num].tag() == 0 {
                         table[num] = entry;
                         count += 1;
-                        if entry.tag() == 2 {
-                            let stream = entry.stream();
-                            if stream <= max_num {
-                                bits[stream as usize / 64] |= 1u64 << (stream % 64);
-                            } else {
-                                extra.push(stream);
-                            }
-                        }
                     }
                 }
             }
         }
-        let mut compressed = Vec::new();
-        for (word_index, &word) in bits.iter().enumerate() {
-            let mut word = word;
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                compressed.push((word_index * 64 + bit) as u32);
-                word &= word - 1;
-            }
-        }
-        compressed.extend(extra);
-        compressed.sort_unstable();
-        compressed.dedup();
         return XrefTable {
             storage: XrefStorage::Dense(table),
             count,
             max_num,
-            compressed,
         };
     }
     let mut entries: Vec<(u32, XrefEntry)> = Vec::new();
@@ -285,18 +275,10 @@ fn build_xref(sections: Vec<Section>) -> XrefTable {
     }
     entries.truncate(write);
     let count = entries.len();
-    let mut compressed: Vec<u32> = entries
-        .iter()
-        .filter(|(_, entry)| entry.tag() == 2)
-        .map(|(_, entry)| entry.stream())
-        .collect();
-    compressed.sort_unstable();
-    compressed.dedup();
     XrefTable {
         storage: XrefStorage::Sparse(entries),
         count,
         max_num,
-        compressed,
     }
 }
 
