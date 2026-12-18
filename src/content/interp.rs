@@ -463,7 +463,6 @@ impl<'d> Builder<'d> {
             run_glyphs: Vec::new(),
             last_font: None,
         };
-        let mut lex = Lexer::<true>::new_range(chunks, start, end);
         let finish = |exec: Exec<'_>, boundary_bad: bool| -> ExecOutcome {
             let Exec {
                 ops,
@@ -486,13 +485,33 @@ impl<'d> Builder<'d> {
                 spec,
             }
         };
+        let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+        // Un rango que abarca todos los flujos no necesita comprobar el
+        // límite artificial en cada byte: va con el léxico sin rango.
+        let boundary_bad = if start == 0 && end >= total {
+            let mut lex = Lexer::new(chunks);
+            self.run_exec::<SPEC, false>(&mut exec, &mut lex)?
+        } else {
+            let mut lex = Lexer::<true>::new_range(chunks, start, end);
+            self.run_exec::<SPEC, true>(&mut exec, &mut lex)?
+        };
+        Ok(finish(exec, boundary_bad))
+    }
+
+    /// Bucle de `execute_range`; devuelve si una pieza quedó cortada por el
+    /// límite artificial del rango.
+    fn run_exec<'a, const SPEC: bool, const B: bool>(
+        &mut self,
+        exec: &mut Exec<'a>,
+        lex: &mut Lexer<'a, B>,
+    ) -> Result<bool, Error> {
         loop {
             let tok = match lex.next() {
                 Ok(Some(tok)) => tok,
                 Ok(None) => break,
                 Err(e) => {
                     if lex.boundary_bad() {
-                        return Ok(finish(exec, true));
+                        return Ok(true);
                     }
                     return Err(e);
                 }
@@ -502,23 +521,23 @@ impl<'d> Builder<'d> {
                 TokenKind::Name(n) => exec.operands.push(Operand::Name(n)),
                 TokenKind::Literal(s) => exec.operands.push(Operand::Str(s, StringKind::Literal)),
                 TokenKind::Hex(s) => exec.operands.push(Operand::Str(s, StringKind::Hex)),
-                TokenKind::ArrayStart => match parse_array(&mut lex, &mut exec.arena, tok.offset) {
+                TokenKind::ArrayStart => match parse_array(lex, &mut exec.arena, tok.offset) {
                     Ok((start, len)) => exec.operands.push(Operand::Array {
                         start: start as u32,
                         len: len as u32,
                     }),
                     Err(e) => {
                         if lex.boundary_bad() {
-                            return Ok(finish(exec, true));
+                            return Ok(true);
                         }
                         return Err(e);
                     }
                 },
-                TokenKind::DictStart => match skip_dict(&mut lex) {
+                TokenKind::DictStart => match skip_dict(lex) {
                     Ok(()) => exec.operands.push(Operand::Dict),
                     Err(e) => {
                         if lex.boundary_bad() {
-                            return Ok(finish(exec, true));
+                            return Ok(true);
                         }
                         return Err(e);
                     }
@@ -539,7 +558,7 @@ impl<'d> Builder<'d> {
                     b"true" | b"false" => exec.operands.push(Operand::Bool),
                     b"null" => exec.operands.push(Operand::Null),
                     _ => {
-                        self.handle_operator::<SPEC>(&mut exec, word, tok.offset)?;
+                        self.handle_operator::<SPEC>(exec, word, tok.offset)?;
                         exec.operands.reset();
                         exec.arena.clear();
                         if SPEC && exec.spec.as_ref().is_some_and(|s| s.renounced) {
@@ -549,8 +568,7 @@ impl<'d> Builder<'d> {
                 },
             }
         }
-        let boundary_bad = lex.boundary_bad();
-        Ok(finish(exec, boundary_bad))
+        Ok(lex.boundary_bad())
     }
 
     #[inline]

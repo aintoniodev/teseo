@@ -42,6 +42,24 @@ impl GlyphBBoxes {
         Self::from_scene_sequential(scene, want_areas)
     }
 
+    /// Tablas de todos los glifos WinAnsi de la fuente incluida, para el
+    /// camino en flujo, que no conserva la escena para saber cuáles se usaron.
+    pub(super) fn all_winansi(want_areas: bool) -> Result<Self, Error> {
+        let table = font::code_to_glyph_table();
+        let mut bits = vec![0u64; 1024];
+        let mut max_id = 0u32;
+        for &id in table {
+            if id >= 65_536 {
+                continue;
+            }
+            bits[(id >> 6) as usize] |= 1u64 << (id & 63);
+            if id > max_id {
+                max_id = id;
+            }
+        }
+        Self::from_bits(bits, max_id, want_areas)
+    }
+
     fn from_bits(bits: Vec<u64>, max_id: u32, want_areas: bool) -> Result<Self, Error> {
         let use_dense_areas = max_id <= 4096;
         let mut dense_areas: Vec<Option<GlyphAreaInfo>> = if use_dense_areas {

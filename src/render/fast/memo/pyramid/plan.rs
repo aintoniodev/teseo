@@ -1,7 +1,7 @@
 //! Reconocimiento y compilación de la cadena uniforme de grupos aislados.
 
 use super::super::point_shape::FastFill;
-use super::super::types::{ClipData, ShadeEval};
+use super::super::types::{ClipData, ShadeEval, norm};
 use super::MAX_LEVELS;
 use super::leaf::{self, LeafModelDef, ShapeCache};
 use crate::font;
@@ -347,7 +347,7 @@ pub(super) fn compile_state(
         let mut steps = 0usize;
         while let Some(clip_id) = current {
             let clip = scene.clips.get(clip_id.index())?;
-            let fast = cache.fill(scene, clip.path)?;
+            let fast = cache.fill(scene, clip.path, &clip.to_node)?;
             let inv = clip.to_node.invert()?;
             clips.push(ClipData {
                 shape: None,
@@ -518,7 +518,7 @@ fn compile_root_ops(
                     let path = font::outline(item.glyph).ok()?;
                     let bbox = path.bbox();
                     let segments: Vec<Segment> = path.segments().collect();
-                    let fast = Arc::new(FastFill::build(&segments));
+                    let fast = Arc::new(cache.build_fill(&segments, &matrix));
                     if let Some(page_bbox) = bbox.map(|b| b.transform_bbox(&matrix)) {
                         union = Some(match union {
                             Some(existing) => existing.union(&page_bbox),
@@ -548,7 +548,7 @@ fn compile_root_ops(
                 };
                 let matrix = *scene.matrices.get(to_node.index())?;
                 let inv = matrix.invert()?;
-                let fast = cache.fill(scene, path)?;
+                let fast = cache.fill(scene, path, &matrix)?;
                 let st = compile_state(scene, state, false, Some(cache), masks, mask_map)?;
                 out.push(RootOp {
                     state: st,
@@ -572,7 +572,7 @@ fn compile_root_ops(
                 };
                 let matrix = *scene.matrices.get(to_node.index())?;
                 let inv = matrix.invert()?;
-                let shape = cache.stroke(scene, path, style)?;
+                let shape = cache.stroke(scene, path, style, &matrix)?;
                 let st = compile_state(scene, state, true, Some(cache), masks, mask_map)?;
                 out.push(RootOp {
                     state: st,
@@ -600,6 +600,24 @@ fn compile_root_ops(
         }
     }
     Some(out)
+}
+
+/// Cota superior de los píxeles del dispositivo por unidad de una hoja: la
+/// escala mayor de cada colocación, compuesta por todos los niveles.
+fn leaf_device_scale(scene: &Scene, chain: &[usize], top_to_device: &Matrix) -> Option<f64> {
+    let largest = |node: usize| -> Option<f64> {
+        let mut scale = 0.0f64;
+        for op in &scene.nodes.get(node)?.ops {
+            if let Op::Child { to_node, .. } = *op {
+                scale = scale.max(norm(scene.matrices.get(to_node.index())?));
+            }
+        }
+        Some(scale)
+    };
+    let template = largest(*chain.get(1)?)?;
+    let bottom = largest(chain[0])?;
+    let levels = i32::try_from(chain.len() - 1).ok()?;
+    Some(norm(top_to_device) * template.powi(levels) * bottom)
 }
 
 /// Reconoce y compila la pirámide; `None` si la escena no tiene esta forma.
@@ -637,12 +655,14 @@ pub(crate) fn compile(
     let mut masks = Vec::new();
     let mut mask_map = HashMap::new();
     let template = compile_template(scene, chain[1], base_bbox, &mut masks, &mut mask_map)?;
-    let mut cache = ShapeCache::default();
+    let top_to_device = root_matrix.then(view.page_to_pixel);
+    let mut cache =
+        ShapeCache::with_device_scale(leaf_device_scale(scene, &chain, &top_to_device)?);
     let (bottom, leaves) = compile_bottom(scene, base_idx, &mut cache, &mut masks, &mut mask_map)?;
+    cache.set_device_scale(norm(&view.page_to_pixel));
     let root_before =
         compile_root_ops(scene, &layout.before, &mut cache, &mut masks, &mut mask_map)?;
     let root_after = compile_root_ops(scene, &layout.after, &mut cache, &mut masks, &mut mask_map)?;
-    let top_to_device = root_matrix.then(view.page_to_pixel);
     let top_inv = top_to_device.invert()?;
     let root_inv = root_matrix.invert()?;
     let device_to_root = view.page_to_pixel.invert()?;

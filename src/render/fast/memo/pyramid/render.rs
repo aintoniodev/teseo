@@ -26,6 +26,10 @@ pub struct Timings {
     pub after_ms: f64,
     pub samples: u32,
     pub seed: u32,
+    pub leaf_ms: f64,
+    pub levels_ms: f64,
+    pub root_ms: f64,
+    pub page_ms: f64,
 }
 
 fn env_u32(name: &str) -> Option<u32> {
@@ -501,6 +505,30 @@ fn eval_leaf_ops(
     }
 }
 
+/// Evalúa el nodo base (las hojas colocadas) en un punto de su espacio.
+pub(super) fn eval_base_point(
+    scene: &Scene,
+    plan: &Plan,
+    p: Point,
+    worker: &mut Worker,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+    out: &mut Sample,
+) {
+    let ctx = EvalCtx {
+        scene,
+        plan,
+        width: 0,
+        prune: false,
+        batches: &[],
+    };
+    let run = RunState {
+        origin: p,
+        dir: Point::new(1.0, 0.0),
+        t: 0.0,
+    };
+    eval_bottom(plan, run, out, &ctx, worker, ranges);
+}
+
 fn eval_bottom(
     plan: &Plan,
     run: RunState,
@@ -621,7 +649,7 @@ fn eval_prefix(
     }
 }
 
-fn eval_root_op(
+pub(super) fn eval_root_op(
     op: &RootOp,
     page: RunState,
     out: &mut Sample,
@@ -1321,6 +1349,9 @@ pub(crate) fn render_timed(
     _after: &[Op],
     plan: &Plan,
 ) -> Result<(Image, Timings), Error> {
+    if let Some(result) = super::lod::render_timed(scene, view, plan) {
+        return result;
+    }
     let mut timings = Timings::default();
     let (samples, seed) = sample_settings();
     timings.samples = samples;

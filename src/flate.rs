@@ -221,13 +221,11 @@ impl Default for DecodeTables {
     }
 }
 
-fn reverse_bits(mut code: u32, len: u8) -> u32 {
-    let mut out = 0;
-    for _ in 0..len {
-        out = (out << 1) | (code & 1);
-        code >>= 1;
+fn reverse_bits(code: u32, len: u8) -> u32 {
+    if len == 0 {
+        return 0;
     }
-    out
+    code.reverse_bits() >> (32 - len as u32)
 }
 
 fn empty_entry(kind: TableKind) -> u32 {
@@ -886,13 +884,10 @@ fn decode_fast_fallback(
     mut out_pos: usize,
     mut bitbuf: u64,
     mut bitcount: u32,
-    inp: &mut &[u8],
 ) -> Result<(usize, u64, u32, Option<usize>), Error> {
-    let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
-    let advance = ((63 - bitcount) >> 3) as usize;
-    bitbuf |= word << bitcount;
-    *inp = &inp[advance..];
-    bitcount |= 56;
+    // Quien llama acaba de recargar: hay al menos 56 bits y el peor símbolo
+    // con su distancia gasta 48.
+    debug_assert!(bitcount >= 56);
     let mut l_entry = tables.litlen[(bitbuf & (LITLEN_PRIMARY_SIZE as u64 - 1)) as usize];
     if l_entry & SUBTABLE != 0 {
         let offset = ((l_entry >> ENTRY_SHIFT) as usize) & (LITLEN_SUB_SIZE - 1);
@@ -942,6 +937,17 @@ fn decode_fast_fallback(
     Ok((out_pos, bitbuf, bitcount, None))
 }
 
+/// Recarga sin ramas: con 8 bytes de entrada deja al menos 56 bits válidos.
+/// Los bits por encima de `bitcount` son los siguientes del flujo, así que
+/// volver a cargarlos no cambia nada.
+#[inline(always)]
+pub(crate) fn refill(input: &[u8], in_pos: &mut usize, bitbuf: &mut u64, bitcount: &mut u32) {
+    let word = u64::from_le_bytes(input[*in_pos..*in_pos + 8].try_into().unwrap());
+    *bitbuf |= word << *bitcount;
+    *in_pos += ((63 - *bitcount) >> 3) as usize;
+    *bitcount |= 56;
+}
+
 #[inline(never)]
 fn decode_fast(
     input: &[u8],
@@ -959,69 +965,70 @@ fn decode_fast(
         return Ok((out_pos, pos, bitbuf, bitcount, None));
     }
     let out_limit = buf.len() - HUFFMAN_SLACK;
-    let mut inp = &input[pos..];
-    'outer: while inp.len() >= 8 && out_pos <= out_limit {
-        {
-            let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
-            let advance = ((63 - bitcount) >> 3) as usize;
-            bitbuf |= word << bitcount;
-            inp = &inp[advance..];
-            bitcount |= 56;
-        }
-        for _ in 0..2 {
-            let entry = tables.combined[(bitbuf & (LITLEN_PRIMARY_SIZE as u64 - 1)) as usize];
-            if (entry as i64) < 0 {
-                if entry & LITERAL_ENTRY != 0 {
-                    let nb = (entry & 0x3F) as u32;
-                    bitbuf >>= nb;
-                    bitcount -= nb;
-                    buf[out_pos] = ((entry >> 10) & 0xFF) as u8;
-                    out_pos += 1;
-                    continue;
-                }
-                if inp.len() < 8 {
-                    let new_pos = input.len() - inp.len();
-                    let clean = (1u64 << bitcount) - 1;
-                    return Ok((out_pos, new_pos, bitbuf & clean, bitcount, None));
-                }
-                let (new_out, new_buf, new_count, eob) =
-                    decode_fast_fallback(tables, buf, out_pos, bitbuf, bitcount, &mut inp)?;
-                out_pos = new_out;
-                bitbuf = new_buf;
-                bitcount = new_count;
-                if let Some(end) = eob {
-                    let new_pos = input.len() - inp.len();
-                    let clean = (1u64 << bitcount) - 1;
-                    return Ok((end, new_pos, bitbuf & clean, bitcount, Some(end)));
-                }
-                continue 'outer;
-            }
-            let total = (entry & 0x3F) as u32;
-            let prefix = ((entry >> 6) & 0xF) as u32;
-            let mask = (entry >> 10) & 0x1FFF;
-            let dbase = ((entry >> 23) & 0x7FFF) as usize;
-            let length = ((entry >> 38) & 0x1FF) as usize;
-            let dist = dbase + (((bitbuf >> prefix) & mask) as usize);
-            bitbuf >>= total;
-            bitcount -= total;
-            if dist > out_pos {
-                return Err(invalid("flate: distancia mayor que lo escrito"));
-            }
-            if length <= 16 {
-                if dist < length {
-                    copy_match_pattern(buf, out_pos, dist, length);
-                } else {
-                    copy_16(buf, out_pos - dist, out_pos);
-                }
-            } else {
-                copy_match(buf, out_pos, dist, length);
-            }
-            out_pos += length;
-        }
+    let mut in_pos = pos;
+    let table = &tables.combined;
+    const MASK: u64 = LITLEN_PRIMARY_SIZE as u64 - 1;
+    // Cada vuelta recarga sin ramas hasta 56 bits y gasta un símbolo de 24
+    // bits como mucho: al consultar el siguiente quedan al menos 32 válidos,
+    // así que la consulta sale antes de la copia y no espera a la recarga.
+    if in_pos + 8 > input.len() {
+        return Ok((out_pos, in_pos, bitbuf, bitcount, None));
     }
-    let new_pos = input.len() - inp.len();
+    refill(input, &mut in_pos, &mut bitbuf, &mut bitcount);
+    let mut entry = table[(bitbuf & MASK) as usize];
+    while in_pos + 8 <= input.len() && out_pos <= out_limit {
+        refill(input, &mut in_pos, &mut bitbuf, &mut bitcount);
+        if (entry as i64) < 0 {
+            if entry & LITERAL_ENTRY != 0 {
+                let nb = (entry & 0x3F) as u32;
+                bitbuf >>= nb;
+                bitcount -= nb;
+                buf[out_pos] = ((entry >> 10) & 0xFF) as u8;
+                out_pos += 1;
+                entry = table[(bitbuf & MASK) as usize];
+                continue;
+            }
+            let (new_out, new_buf, new_count, eob) =
+                decode_fast_fallback(tables, buf, out_pos, bitbuf, bitcount)?;
+            out_pos = new_out;
+            bitbuf = new_buf;
+            bitcount = new_count;
+            if let Some(end) = eob {
+                let clean = (1u64 << bitcount) - 1;
+                return Ok((end, in_pos, bitbuf & clean, bitcount, Some(end)));
+            }
+            if in_pos + 8 > input.len() {
+                break;
+            }
+            refill(input, &mut in_pos, &mut bitbuf, &mut bitcount);
+            entry = table[(bitbuf & MASK) as usize];
+            continue;
+        }
+        let total = (entry & 0x3F) as u32;
+        let prefix = ((entry >> 6) & 0xF) as u32;
+        let mask = (entry >> 10) & 0x1FFF;
+        let dbase = ((entry >> 23) & 0x7FFF) as usize;
+        let length = ((entry >> 38) & 0x1FF) as usize;
+        let dist = dbase + (((bitbuf >> prefix) & mask) as usize);
+        bitbuf >>= total;
+        bitcount -= total;
+        entry = table[(bitbuf & MASK) as usize];
+        if dist > out_pos {
+            return Err(invalid("flate: distancia mayor que lo escrito"));
+        }
+        if length <= 16 {
+            if dist < length {
+                copy_match_pattern(buf, out_pos, dist, length);
+            } else {
+                copy_16(buf, out_pos - dist, out_pos);
+            }
+        } else {
+            copy_match(buf, out_pos, dist, length);
+        }
+        out_pos += length;
+    }
     let clean = (1u64 << bitcount) - 1;
-    Ok((out_pos, new_pos, bitbuf & clean, bitcount, None))
+    Ok((out_pos, in_pos, bitbuf & clean, bitcount, None))
 }
 
 fn copy_match_generic(buf: &mut [u8], out_pos: usize, dist: usize, length: usize) {

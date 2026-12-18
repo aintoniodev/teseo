@@ -9,7 +9,11 @@
 
 mod index;
 mod merge;
+pub(crate) mod render;
 mod stream;
+
+pub(crate) use render::stream_accepted;
+pub use render::{StreamPhases, last_stream_phases};
 mod sync;
 #[cfg(test)]
 mod tests;

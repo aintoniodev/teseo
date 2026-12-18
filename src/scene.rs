@@ -82,6 +82,14 @@ impl PathData {
     pub fn bbox(&self) -> Option<Rect> {
         bbox_points(&self.points)
     }
+
+    /// Vista prestada del trazado sin copiarlo.
+    pub(crate) fn path_ref(&self) -> PathRef<'_> {
+        PathRef {
+            verbs: &self.verbs,
+            points: &self.points,
+        }
+    }
 }
 
 /// Constructor de un trazado.
@@ -198,6 +206,11 @@ pub struct PathRef<'a> {
 }
 
 impl<'a> PathRef<'a> {
+    /// Número de puntos del trazado.
+    pub fn point_count(&self) -> usize {
+        self.points.len()
+    }
+
     pub fn segments(&self) -> Segments<'a> {
         Segments {
             verbs: self.verbs,

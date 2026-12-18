@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 const LABEL_MAX: f64 = 0.15;
-const MIN_OPS: usize = 20_000;
-const SIMPLE_BAND_HEIGHT: usize = 16;
+pub(super) const MIN_OPS: usize = 20_000;
+pub(super) const SIMPLE_BAND_HEIGHT: usize = 16;
 
 const SUB: usize = 16;
 
@@ -121,6 +121,7 @@ pub(super) fn try_prepare(scene: &Scene, view: &View) -> Result<Option<SimplePla
                 band_height,
                 view.width,
                 view.height,
+                None,
             );
             (op_index, fast)
         });
@@ -198,11 +199,14 @@ fn render_simple_band(
                 ..
             } => {
                 let color = paint_color(scene, paint);
+                let Some(data) = scene.paths.get(path) else {
+                    continue;
+                };
                 draw_fill(
                     worker,
                     scene,
                     plan.node_to_device,
-                    path,
+                    data,
                     to_node,
                     rule,
                     hint,
@@ -313,30 +317,27 @@ pub(super) fn render(scene: &Scene, plan: &Plan, view: &View) -> Result<Image, E
     Image::new(view.width, view.height, rgb)
 }
 
+/// Acumulador persistente de una banda: rejilla fina de color premultiplicado
+/// sobre blanco opaco.
 #[derive(Default)]
-struct Worker {
+pub(super) struct BandBuffer {
     /// RGB premultiplicado sobre blanco opaco: cada subcelda empieza blanca.
     rgb: Vec<f32>,
     width: usize,
     band_top: i32,
     band_h: usize,
     band_region: Region,
-    lines: Vec<Line>,
-    rasterizer: super::coverage::Rasterizer,
-    coverage: super::coverage::Coverage,
-    glyph_cache: GlyphCache,
-    batch_cov: Vec<f32>,
-    batch_color: Option<[f32; 3]>,
-    batch_touched: Vec<usize>,
+    /// Lote de un mismo color aún sin componer cuando la banda se guarda
+    /// entre bloques del camino en flujo: celda y cobertura acumulada.
+    pending: Vec<(u32, f32)>,
+    pending_color: Option<[f32; 3]>,
 }
 
-impl Worker {
-    fn reset(&mut self, view: &View, plan: &Plan, band: usize) {
-        let band_top = (band * plan.band_height) as i32;
-        let band_h = (view.height as usize)
-            .saturating_sub(band * plan.band_height)
-            .min(plan.band_height);
-        self.reset_region(view.width as usize, band_top, band_h);
+impl BandBuffer {
+    pub(super) fn new(width: usize, band_top: i32, band_h: usize) -> Self {
+        let mut band = Self::default();
+        band.reset_region(width, band_top, band_h);
+        band
     }
 
     fn reset_region(&mut self, width: usize, band_top: i32, band_h: usize) {
@@ -352,12 +353,6 @@ impl Worker {
         let len = self.width * band_h * SUB * 3;
         self.rgb.clear();
         self.rgb.resize(len, 1.0);
-        let cells = self.width * band_h * SUB;
-        if self.batch_cov.len() < cells {
-            self.batch_cov.resize(cells, 0.0);
-        }
-        self.batch_color = None;
-        self.batch_touched.clear();
     }
 
     #[inline]
@@ -378,46 +373,7 @@ impl Worker {
         self.rgb[base + 2] = (self.rgb[base + 2] * inv + a * color[2]).clamp(0.0, 1.0);
     }
 
-    #[inline]
-    fn ensure_batch_color(&mut self, color: [f32; 3]) {
-        if self.batch_color != Some(color) {
-            self.flush_batch();
-            self.batch_color = Some(color);
-        }
-    }
-
-    #[inline]
-    fn add_batch_ready(&mut self, px: i32, py: i32, sub: usize, alpha: f32) {
-        if alpha <= 0.0 {
-            return;
-        }
-        let row = (py - self.band_top) as usize;
-        let cell = ((row * self.width) + px as usize) * SUB + sub;
-        if self.batch_cov[cell] == 0.0 {
-            self.batch_touched.push(cell);
-        }
-        self.batch_cov[cell] += alpha.clamp(0.0, 1.0);
-    }
-
-    fn flush_batch(&mut self) {
-        let Some(color) = self.batch_color.take() else {
-            return;
-        };
-        let touched = std::mem::take(&mut self.batch_touched);
-        for &cell in &touched {
-            let a = self.batch_cov[cell].clamp(0.0, 1.0);
-            self.batch_cov[cell] = 0.0;
-            self.composite_sub_index(cell, color, a);
-        }
-        self.batch_touched = touched;
-        self.batch_touched.clear();
-    }
-
     fn composite_pixel(&mut self, px: i32, py: i32, color: [f32; 3], alpha: f32) {
-        if alpha <= 0.0 || px < 0 || px >= self.width as i32 || !self.row_ok(py) {
-            return;
-        }
-        self.flush_batch();
         let row = (py - self.band_top) as usize;
         let pixel = ((row * self.width) + px as usize) * SUB;
         if alpha >= 1.0 - 1e-6 {
@@ -448,7 +404,6 @@ impl Worker {
         region: &Region,
         coverage: &super::coverage::Coverage,
     ) {
-        self.flush_batch();
         let width = self.width as i32;
         let bottom = self.band_top + self.band_h as i32;
         for span in coverage.spans() {
@@ -475,6 +430,140 @@ impl Worker {
                 self.composite_sub_index(cell, color, cov);
             }
         }
+    }
+
+    pub(super) fn finish(&self, width: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(width * self.band_h * 3);
+        let inv_sub = 1.0f32 / SUB as f32;
+        for pixel in 0..width * self.band_h {
+            let base = pixel * SUB * 3;
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            for sub in 0..SUB {
+                let i = base + sub * 3;
+                r += self.rgb[i];
+                g += self.rgb[i + 1];
+                b += self.rgb[i + 2];
+            }
+            out.push(((r * inv_sub).clamp(0.0, 1.0) * 255.0).round() as u8);
+            out.push(((g * inv_sub).clamp(0.0, 1.0) * 255.0).round() as u8);
+            out.push(((b * inv_sub).clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+        out
+    }
+}
+
+#[derive(Default)]
+struct Worker {
+    band: BandBuffer,
+    lines: Vec<Line>,
+    rasterizer: super::coverage::Rasterizer,
+    coverage: super::coverage::Coverage,
+    glyph_cache: GlyphCache,
+    batch_cov: Vec<f32>,
+    batch_color: Option<[f32; 3]>,
+    batch_touched: Vec<usize>,
+}
+
+impl Worker {
+    fn reset(&mut self, view: &View, plan: &Plan, band: usize) {
+        let band_top = (band * plan.band_height) as i32;
+        let band_h = (view.height as usize)
+            .saturating_sub(band * plan.band_height)
+            .min(plan.band_height);
+        self.reset_region(view.width as usize, band_top, band_h);
+    }
+
+    fn reset_region(&mut self, width: usize, band_top: i32, band_h: usize) {
+        self.band.reset_region(width, band_top, band_h);
+        let cells = width * band_h * SUB;
+        if self.batch_cov.len() < cells {
+            self.batch_cov.resize(cells, 0.0);
+        }
+        self.batch_color = None;
+        self.batch_touched.clear();
+    }
+
+    #[inline]
+    fn row_ok(&self, py: i32) -> bool {
+        self.band.row_ok(py)
+    }
+
+    #[inline]
+    fn ensure_batch_color(&mut self, color: [f32; 3]) {
+        if self.batch_color != Some(color) {
+            self.flush_batch();
+            self.batch_color = Some(color);
+        }
+    }
+
+    #[inline]
+    fn add_batch_ready(&mut self, px: i32, py: i32, sub: usize, alpha: f32) {
+        if alpha <= 0.0 {
+            return;
+        }
+        let row = (py - self.band.band_top) as usize;
+        let cell = ((row * self.band.width) + px as usize) * SUB + sub;
+        if self.batch_cov[cell] == 0.0 {
+            self.batch_touched.push(cell);
+        }
+        self.batch_cov[cell] += alpha.clamp(0.0, 1.0);
+    }
+
+    /// Guarda en la banda el lote pendiente, sin componerlo, para retomarlo
+    /// en el bloque siguiente igual que si no hubiera corte entre bloques.
+    fn suspend_batch(&mut self) {
+        self.band.pending_color = self.batch_color.take();
+        let mut pending = Vec::with_capacity(self.batch_touched.len());
+        for &cell in &self.batch_touched {
+            // Las celdas de una banda caben de sobra en `u32`.
+            pending.push((cell as u32, self.batch_cov[cell]));
+            self.batch_cov[cell] = 0.0;
+        }
+        self.band.pending = pending;
+        self.batch_touched.clear();
+    }
+
+    /// Recupera el lote que dejó `suspend_batch` en la banda activa.
+    fn resume_batch(&mut self) {
+        self.batch_color = self.band.pending_color.take();
+        for (cell, cov) in std::mem::take(&mut self.band.pending) {
+            self.batch_cov[cell as usize] = cov;
+            self.batch_touched.push(cell as usize);
+        }
+    }
+
+    fn flush_batch(&mut self) {
+        let Some(color) = self.batch_color.take() else {
+            return;
+        };
+        let touched = std::mem::take(&mut self.batch_touched);
+        for &cell in &touched {
+            let a = self.batch_cov[cell].clamp(0.0, 1.0);
+            self.batch_cov[cell] = 0.0;
+            self.band.composite_sub_index(cell, color, a);
+        }
+        self.batch_touched = touched;
+        self.batch_touched.clear();
+    }
+
+    fn composite_pixel(&mut self, px: i32, py: i32, color: [f32; 3], alpha: f32) {
+        if alpha <= 0.0 || px < 0 || px >= self.band.width as i32 || !self.band.row_ok(py) {
+            return;
+        }
+        self.flush_batch();
+        self.band.composite_pixel(px, py, color, alpha);
+    }
+
+    fn composite_subcoverage(
+        &mut self,
+        color: [f32; 3],
+        region: &Region,
+        coverage: &super::coverage::Coverage,
+    ) {
+        self.flush_batch();
+        self.band.composite_subcoverage(color, region, coverage);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -520,24 +609,7 @@ impl Worker {
     }
 
     fn finish_band(&self, width: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(width * self.band_h * 3);
-        let inv_sub = 1.0f32 / SUB as f32;
-        for pixel in 0..width * self.band_h {
-            let base = pixel * SUB * 3;
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            for sub in 0..SUB {
-                let i = base + sub * 3;
-                r += self.rgb[i];
-                g += self.rgb[i + 1];
-                b += self.rgb[i + 2];
-            }
-            out.push(((r * inv_sub).clamp(0.0, 1.0) * 255.0).round() as u8);
-            out.push(((g * inv_sub).clamp(0.0, 1.0) * 255.0).round() as u8);
-            out.push(((b * inv_sub).clamp(0.0, 1.0) * 255.0).round() as u8);
-        }
-        out
+        self.band.finish(width)
     }
 }
 
@@ -579,11 +651,14 @@ fn render_band(
                 ..
             } => {
                 let color = paint_color(scene, paint);
+                let Some(data) = scene.paths.get(path) else {
+                    continue;
+                };
                 draw_fill(
                     worker,
                     scene,
                     context.node_to_device,
-                    path,
+                    data,
                     to_node,
                     rule,
                     hint,
@@ -626,7 +701,7 @@ fn draw_fill(
     worker: &mut Worker,
     scene: &Scene,
     node_to_device: Matrix,
-    path: crate::scene::PathId,
+    data: crate::scene::PathRef<'_>,
     to_node: crate::scene::MatrixId,
     rule: FillRule,
     hint: Region,
@@ -634,10 +709,7 @@ fn draw_fill(
 ) {
     let to_mat = scene.matrices[to_node.index()];
     let m = to_mat.then(node_to_device);
-    let Some(data) = scene.paths.get(path) else {
-        return;
-    };
-    let region = super::canvas::intersect(worker.band_region, hint);
+    let region = super::canvas::intersect(worker.band.band_region, hint);
     if region.is_empty() {
         return;
     }
@@ -680,7 +752,7 @@ fn draw_small_grid(worker: &mut Worker, grid: &SmallGrid, color: [f32; 3]) {
             }
             let sx = grid.ox + col as i32;
             let px = sx.div_euclid(4);
-            if px < 0 || px >= worker.width as i32 {
+            if px < 0 || px >= worker.band.width as i32 {
                 continue;
             }
             let sub = sub_y * 4 + sx.rem_euclid(4) as usize;
@@ -705,7 +777,7 @@ fn draw_subgrid(worker: &mut Worker, grid: &SubGrid, color: [f32; 3]) {
             }
             let sx = grid.ox + col as i32;
             let px = sx.div_euclid(4);
-            if px < 0 || px >= worker.width as i32 {
+            if px < 0 || px >= worker.band.width as i32 {
                 continue;
             }
             let sub = sub_y * 4 + sx.rem_euclid(4) as usize;
@@ -737,7 +809,7 @@ fn draw_rect_stroke(worker: &mut Worker, fast: &RectStroke, band: usize, color: 
     let r = fast.half_width;
     let r4 = r * 4.0;
     let cut = fast.corner != Corner::Miter && r >= 0.08;
-    let region = worker.band_region;
+    let region = worker.band.band_region;
     let rx0 = region.x0 as f64;
     let rx1 = region.x1 as f64;
     let ry0 = region.y0 as f64;
@@ -895,7 +967,7 @@ fn draw_glyphs(
     }
     let color = paint_color(scene, run.paint);
     let r = run.to_node.then(node_to_device);
-    let region = super::canvas::intersect(worker.band_region, hint);
+    let region = super::canvas::intersect(worker.band.band_region, hint);
     if region.is_empty() {
         return Ok(());
     }
@@ -1068,7 +1140,7 @@ fn draw_one_glyph(
         bbox.x1() + tx,
         bbox.y1() + ty,
     );
-    let gbox = super::canvas::pixel_box(translated, worker.width as u32, u32::MAX);
+    let gbox = super::canvas::pixel_box(translated, worker.band.width as u32, u32::MAX);
     let region = super::canvas::intersect(*base_region, gbox);
     if region.is_empty() {
         return Ok(());
@@ -1104,4 +1176,174 @@ fn draw_one_glyph(
     worker.composite_subcoverage(color, &region_sub, &coverage);
     worker.coverage = coverage;
     Ok(())
+}
+
+/// Rejilla de bandas de un hilo en el camino en flujo. Cada banda conserva su
+/// color acumulado entre bloques; el lote de cobertura se vuelca al final de
+/// cada bloque, así que el búfer de lote se comparte entre bandas.
+pub(super) struct StreamBands {
+    scratch: Worker,
+    /// Bandas de este hilo; cada una se reserva la primera vez que se pinta.
+    bands: Vec<Option<BandBuffer>>,
+    first: usize,
+    width: usize,
+    height: usize,
+    band_height: usize,
+}
+
+impl StreamBands {
+    pub(super) fn new(view: &View, first: usize, end: usize, band_height: usize) -> Self {
+        let width = view.width as usize;
+        let scratch = Worker {
+            batch_cov: vec![0.0; width * band_height * SUB],
+            ..Worker::default()
+        };
+        Self {
+            scratch,
+            bands: (first..end).map(|_| None).collect(),
+            first,
+            width,
+            height: view.height as usize,
+            band_height,
+        }
+    }
+
+    /// Banda blanca nueva para el índice global `band`.
+    fn blank_band(&self, band: usize) -> BandBuffer {
+        let top = band * self.band_height;
+        let rows = self.height.saturating_sub(top).min(self.band_height);
+        BandBuffer::new(self.width, top as i32, rows)
+    }
+
+    /// Aplica las operaciones de un bloque a las bandas de este hilo. El
+    /// reparto `offsets`/`band_ops` da, para cada banda, los índices de las
+    /// operaciones que la tocan en el orden original.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_chunk(
+        &mut self,
+        scene: &Scene,
+        ops: &[Op],
+        boxes: &[Region],
+        glyph_bbox: &GlyphBBoxes,
+        strokes: &[Option<Arc<RectStroke>>],
+        view: &View,
+        offsets: &[u32],
+        band_ops: &[u32],
+        path_override: Option<(crate::scene::PathId, &crate::scene::PathData)>,
+    ) -> Result<(), Error> {
+        for slot in 0..self.bands.len() {
+            let band = self.first + slot;
+            let start = offsets[band] as usize;
+            let end = offsets[band + 1] as usize;
+            if start == end {
+                continue;
+            }
+            if self.bands[slot].is_none() {
+                self.bands[slot] = Some(self.blank_band(band));
+            }
+            let Some(buffer) = self.bands[slot].as_mut() else {
+                continue;
+            };
+            std::mem::swap(&mut self.scratch.band, buffer);
+            self.scratch.resume_batch();
+            let result = self.draw_band_ops(
+                scene,
+                ops,
+                boxes,
+                glyph_bbox,
+                strokes,
+                view,
+                band,
+                &band_ops[start..end],
+                path_override,
+            );
+            self.scratch.suspend_batch();
+            if let Some(buffer) = self.bands[slot].as_mut() {
+                std::mem::swap(&mut self.scratch.band, buffer);
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_band_ops(
+        &mut self,
+        scene: &Scene,
+        ops: &[Op],
+        boxes: &[Region],
+        glyph_bbox: &GlyphBBoxes,
+        strokes: &[Option<Arc<RectStroke>>],
+        view: &View,
+        band: usize,
+        indices: &[u32],
+        path_override: Option<(crate::scene::PathId, &crate::scene::PathData)>,
+    ) -> Result<(), Error> {
+        let worker = &mut self.scratch;
+        for &raw_index in indices {
+            let op_index = raw_index as usize;
+            let hint = boxes[op_index];
+            match *ops
+                .get(op_index)
+                .ok_or(Error::Invalid("índice fuera de rango".into()))?
+            {
+                Op::Fill {
+                    path,
+                    to_node,
+                    rule,
+                    paint,
+                    ..
+                } => {
+                    let color = paint_color(scene, paint);
+                    let data = match path_override {
+                        Some((pid, data)) if pid == path => data.path_ref(),
+                        _ => match scene.paths.get(path) {
+                            Some(data) => data,
+                            None => continue,
+                        },
+                    };
+                    draw_fill(
+                        worker,
+                        scene,
+                        view.page_to_pixel,
+                        data,
+                        to_node,
+                        rule,
+                        hint,
+                        color,
+                    );
+                }
+                Op::Stroke { paint, .. } => {
+                    let Some(Some(fast)) = strokes.get(op_index) else {
+                        return Err(Error::Invalid("trazo sin rejilla rápida".into()));
+                    };
+                    let color = paint_color(scene, paint);
+                    draw_rect_stroke(worker, fast, band, color);
+                }
+                Op::Glyphs { run, .. } => {
+                    draw_glyphs(worker, scene, glyph_bbox, view.page_to_pixel, run, hint)?;
+                }
+                _ => return Err(Error::Invalid("operación inesperada en subpíxeles".into())),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Vec<(usize, Vec<u8>)> {
+        let mut out = Vec::with_capacity(self.bands.len());
+        for slot in 0..self.bands.len() {
+            let band = self.first + slot;
+            let mut buffer = match self.bands[slot].take() {
+                Some(buffer) => buffer,
+                None => self.blank_band(band),
+            };
+            std::mem::swap(&mut self.scratch.band, &mut buffer);
+            self.scratch.resume_batch();
+            self.scratch.flush_batch();
+            let bytes = self.scratch.band.finish(self.width);
+            std::mem::swap(&mut self.scratch.band, &mut buffer);
+            out.push((self.first + slot, bytes));
+        }
+        out
+    }
 }
