@@ -282,11 +282,7 @@ fn template_prefix(plan: &Plan, tile: &Rect) -> Prefix {
     }
 }
 
-pub(super) fn pixel_prefix(plan: &Plan, col: usize, row: usize) -> (Prefix, Tile) {
-    let x0 = col as f64;
-    let y0 = row as f64;
-    let x1 = x0 + 1.0;
-    let y1 = y0 + 1.0;
+pub(super) fn rect_prefix(plan: &Plan, x0: f64, y0: f64, x1: f64, y1: f64) -> (Prefix, Tile) {
     let m = plan.top_inv;
     let mut tile = Tile {
         p: [
@@ -304,6 +300,12 @@ pub(super) fn pixel_prefix(plan: &Plan, col: usize, row: usize) -> (Prefix, Tile
         }
     }
     (prefix, tile)
+}
+
+pub(super) fn pixel_prefix(plan: &Plan, col: usize, row: usize) -> (Prefix, Tile) {
+    let x0 = col as f64;
+    let y0 = row as f64;
+    rect_prefix(plan, x0, y0, x0 + 1.0, y0 + 1.0)
 }
 
 /// Nodo del árbol podado por píxel: nivel 0 es una lista de colocaciones de hoja.
@@ -1107,6 +1109,8 @@ fn render_row(ctx: &EvalCtx<'_>, row: u32, samples: u32, seed: u32) -> Vec<u8> {
             accumulate_sample(&sample, &mut sums);
             push_pixel_bytes(&sums, 1.0, &mut out);
         }
+    } else if let Some(result) = super::tiled::render_row_tiled(ctx, row, samples, seed) {
+        return result;
     } else if let Some(result) = super::deferred::render_row_batched(ctx, row, samples, seed) {
         return result;
     } else {
@@ -1327,7 +1331,7 @@ pub(crate) fn render_timed(
         .iter()
         .map(|shading| match &shading.kind {
             crate::shading::ShadingKind::FunctionBased { function, .. }
-            | crate::shading::ShadingKind::Radial { function, .. } => Some(function.batch()),
+            | crate::shading::ShadingKind::Radial { function, .. } => Some(function.batch_fast()),
             crate::shading::ShadingKind::LatticeMesh { .. } => None,
         })
         .collect();

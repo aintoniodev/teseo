@@ -156,6 +156,13 @@ pub(super) fn composite(pixel: &mut Sample, source: [f32; 3], alpha: f32, mode: 
         source[1].clamp(0.0, 1.0),
         source[2].clamp(0.0, 1.0),
     ];
+    if pixel[3] == 0.0 {
+        pixel[0] = 0.0 + cs[0];
+        pixel[1] = 0.0 + cs[1];
+        pixel[2] = 0.0 + cs[2];
+        pixel[3] = alpha;
+        return;
+    }
     let cb = [pixel[0], pixel[1], pixel[2]];
     let ab = pixel[3];
     let ar = ab + alpha - ab * alpha;
