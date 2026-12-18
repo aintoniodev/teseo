@@ -17,11 +17,15 @@ use crate::pages::PageInfo;
 use crate::scene::Scene;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
+#[cfg(feature = "bench_phases")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "bench_phases")]
+use std::time::Instant;
 
-/// Tiempos y volumenes de la ultima construccion en flujo.
+/// Tiempos y volúmenes de la última construcción en flujo. Solo se rellenan
+/// con la característica `bench_phases`; sin ella quedan a cero.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct StreamPhases {
     pub inflate: Duration,
@@ -33,18 +37,37 @@ pub struct StreamPhases {
     pub bytes: u64,
 }
 
+#[cfg(feature = "bench_phases")]
 static LAST_PHASES: Mutex<Option<StreamPhases>> = Mutex::new(None);
 
-pub fn last_phases() -> Option<StreamPhases> {
-    *LAST_PHASES.lock().unwrap()
+fn last_phases() -> Option<StreamPhases> {
+    #[cfg(feature = "bench_phases")]
+    {
+        *LAST_PHASES.lock().unwrap()
+    }
+    #[cfg(not(feature = "bench_phases"))]
+    {
+        None
+    }
 }
 
+pub fn public_last_phases() -> Option<StreamPhases> {
+    last_phases()
+}
+
+#[cfg(feature = "bench_phases")]
 pub(crate) static C_COPY: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "bench_phases")]
 pub(crate) static C_CUT: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "bench_phases")]
 pub(crate) static C_INFLATE: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "bench_phases")]
 pub(crate) static C_INTERP: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "bench_phases")]
 pub(crate) static C_MERGE: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "bench_phases")]
 pub(crate) static C_BLOCKS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "bench_phases")]
 pub(crate) static C_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Tamaño de bloque objetivo del contenido inflado.
@@ -61,6 +84,10 @@ const MAX_BLOCK: usize = 64 << 20;
 const PREDICT_PREFIX: usize = 64 << 10;
 /// Tope de contenido comprimido para inflarlo entero en paralelo.
 const INFLATED_PARALLEL_LIMIT: usize = 16 << 20;
+/// Tope de bytes inflados esperando recomposición en orden. El trozo que la
+/// recomposición necesita ahora siempre puede entrar, así que la espera no
+/// puede bloquearse.
+const MAX_PENDING_BYTES: usize = 8 << 20;
 
 #[derive(Default)]
 struct QueueState {
@@ -299,12 +326,20 @@ impl Reorder {
             return;
         }
         let mut st = self.state.lock().unwrap();
+        while !st.cancelled
+            && offset != st.next
+            && st.bytes.saturating_add(bytes.len()) > MAX_PENDING_BYTES
+        {
+            st = self.cond.wait(st).unwrap();
+        }
         if st.cancelled {
             return;
         }
-        st.bytes += bytes.len();
+        #[cfg(feature = "bench_phases")]
         let t = Instant::now();
+        st.bytes += bytes.len();
         st.pending.insert(offset, bytes.to_vec());
+        #[cfg(feature = "bench_phases")]
         C_COPY.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         self.cond.notify_all();
     }
@@ -351,16 +386,18 @@ fn produce_blocks_parallel(raws: &[&[u8]], pipeline: &Pipeline) -> bool {
         let mut base = 0u64;
         let mut ok = true;
         let threads = crate::pool::thread_count().max(1);
-        // Deja dos nucleos para el interprete; el inflado no debe acumular
+        // Deja núcleos para el intérprete; el inflado no debe acumular
         // demasiados bloques por delante.
-        let inflate_threads = (threads * 4).div_ceil(5).max(2);
+        let inflate_threads = (threads * 3).div_ceil(5).max(2);
         for raw in raws {
             let start = base;
+            #[cfg(feature = "bench_phases")]
             let ti = Instant::now();
             let result =
                 crate::flate::inflate_chunks_with_threads(raw, inflate_threads, |offset, bytes| {
                     reorder.push(start + offset, bytes);
                 });
+            #[cfg(feature = "bench_phases")]
             C_INFLATE.fetch_add(ti.elapsed().as_nanos() as u64, Ordering::Relaxed);
             match result {
                 Ok(total) => base += total,
@@ -384,13 +421,14 @@ fn produce_blocks_parallel(raws: &[&[u8]], pipeline: &Pipeline) -> bool {
 
 fn assemble_blocks(reorder: &Reorder, pipeline: &Pipeline) -> bool {
     let mut current: Vec<u8> = Vec::with_capacity(TARGET_BLOCK + (1 << 20));
+    #[cfg(feature = "bench_phases")]
+    let tcut = Instant::now();
     while let Some(piece) = reorder.take() {
         if current.is_empty() {
             current = piece;
         } else {
             current.extend_from_slice(&piece);
         }
-        let tcut = Instant::now();
         loop {
             if current.len() < TARGET_BLOCK {
                 break;
@@ -415,8 +453,9 @@ fn assemble_blocks(reorder: &Reorder, pipeline: &Pipeline) -> bool {
             }
             break;
         }
-        C_CUT.fetch_add(tcut.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
+    #[cfg(feature = "bench_phases")]
+    C_CUT.fetch_add(tcut.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if pipeline.aborted() {
         reorder.cancel();
         return false;
@@ -507,7 +546,10 @@ pub(crate) fn build_scene_streaming(
     page: &PageInfo,
     raws: &[&[u8]],
 ) -> Result<Option<Scene>, Error> {
-    *LAST_PHASES.lock().unwrap() = None;
+    #[cfg(feature = "bench_phases")]
+    {
+        *LAST_PHASES.lock().unwrap() = None;
+    }
     let threads = crate::pool::thread_count();
     if threads <= 1 {
         return Ok(None);
@@ -538,6 +580,7 @@ pub(crate) fn build_scene_streaming(
     let mut merger = IncrementalMerge::new();
     let preloaded_ref = preloaded.as_deref();
     let pipeline_ref = &pipeline;
+    #[cfg(feature = "bench_phases")]
     for (a, _) in [
         (&C_COPY, 0),
         (&C_CUT, 0),
@@ -560,11 +603,15 @@ pub(crate) fn build_scene_streaming(
         for _ in 0..threads.clamp(1, MAX_AHEAD) {
             scope.spawn(|| {
                 while let Some((index, block)) = pipeline.pop_block() {
+                    #[cfg(feature = "bench_phases")]
                     let t = Instant::now();
+                    #[cfg(feature = "bench_phases")]
                     C_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "bench_phases")]
                     C_BYTES.fetch_add(block.len() as u64, Ordering::Relaxed);
                     let scene = recycled.lock().unwrap().pop().unwrap_or_default();
                     let result = run_stream_block(doc, page, block, &predicted, scene);
+                    #[cfg(feature = "bench_phases")]
                     C_INTERP.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     pipeline.put_result(index, result);
                 }
@@ -584,15 +631,18 @@ pub(crate) fn build_scene_streaming(
     }
     scene.nodes[0].group = page.group;
     scene.validate()?;
-    *LAST_PHASES.lock().unwrap() = Some(StreamPhases {
-        inflate: Duration::from_nanos(C_INFLATE.load(Ordering::Relaxed)),
-        copy: Duration::from_nanos(C_COPY.load(Ordering::Relaxed)),
-        cut: Duration::from_nanos(C_CUT.load(Ordering::Relaxed)),
-        interpret: Duration::from_nanos(C_INTERP.load(Ordering::Relaxed)),
-        merge: Duration::from_nanos(C_MERGE.load(Ordering::Relaxed)),
-        blocks: C_BLOCKS.load(Ordering::Relaxed),
-        bytes: C_BYTES.load(Ordering::Relaxed),
-    });
+    #[cfg(feature = "bench_phases")]
+    {
+        *LAST_PHASES.lock().unwrap() = Some(StreamPhases {
+            inflate: Duration::from_nanos(C_INFLATE.load(Ordering::Relaxed)),
+            copy: Duration::from_nanos(C_COPY.load(Ordering::Relaxed)),
+            cut: Duration::from_nanos(C_CUT.load(Ordering::Relaxed)),
+            interpret: Duration::from_nanos(C_INTERP.load(Ordering::Relaxed)),
+            merge: Duration::from_nanos(C_MERGE.load(Ordering::Relaxed)),
+            blocks: C_BLOCKS.load(Ordering::Relaxed),
+            bytes: C_BYTES.load(Ordering::Relaxed),
+        });
+    }
     Ok(Some(scene))
 }
 
@@ -624,6 +674,7 @@ fn consume_results(
     loop {
         match take_next(pipeline, expected) {
             Wait::Result(SpecTry::Ready(chunk)) => {
+                #[cfg(feature = "bench_phases")]
                 let t = Instant::now();
                 let Some((scene, ops, path_override, bases)) =
                     session.accept_spec(*chunk, predicted)
@@ -638,6 +689,7 @@ fn consume_results(
                     bases,
                 });
                 recycled.lock().unwrap().push(empty);
+                #[cfg(feature = "bench_phases")]
                 C_MERGE.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 session.stats.accepted_first += 1;
                 expected += 1;

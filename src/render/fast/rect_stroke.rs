@@ -30,7 +30,19 @@ pub(super) enum Corner {
 pub(super) struct RectStroke {
     pub half_width: f64,
     pub corner: Corner,
-    pub bands: Vec<Vec<RectF>>,
+    /// Solo las bandas no vacías, ordenadas por índice.
+    pub bands: Vec<(u32, Vec<RectF>)>,
+}
+
+impl RectStroke {
+    /// Rectángulos que tocan una banda.
+    #[inline]
+    pub(super) fn band(&self, band: usize) -> &[RectF] {
+        let Ok(index) = self.bands.binary_search_by_key(&(band as u32), |&(b, _)| b) else {
+            return &[];
+        };
+        &self.bands[index].1
+    }
 }
 
 /// Cobertura de una celda por el anillo de un rectángulo. `rect`, `r` y las
@@ -196,7 +208,7 @@ pub(super) fn parse_grid(
     band_height: usize,
     view_width: u32,
     view_height: u32,
-) -> Option<Vec<Vec<RectF>>> {
+) -> Option<Vec<(u32, Vec<RectF>)>> {
     let mut bands: Vec<Vec<RectF>> = (0..band_count).map(|_| Vec::new()).collect();
     let mut parser = GridParser::new(m);
     let mut count = 0usize;
@@ -235,12 +247,18 @@ pub(super) fn parse_grid(
     if count == 0 {
         return None;
     }
-    for band in &mut bands {
+    let mut compact: Vec<(u32, Vec<RectF>)> = Vec::new();
+    for (index, band) in bands.into_iter().enumerate() {
+        if band.is_empty() {
+            continue;
+        }
+        let mut band = band;
         if band.capacity() > band.len() + 16 {
             band.shrink_to_fit();
         }
+        compact.push((index as u32, band));
     }
-    Some(bands)
+    Some(compact)
 }
 
 struct GridParser {

@@ -782,7 +782,7 @@ impl<'a> BandWorker<'a> {
         let rx1 = region.x1 as f64;
         let ry0 = region.y0 as f64;
         let ry1 = region.y1 as f64;
-        let rects = &fast.bands[band_index];
+        let rects = fast.band(band_index);
         for rect in rects {
             let ox0 = f64::from(rect.x0) - r;
             let ox1 = f64::from(rect.x1) + r;

@@ -55,8 +55,8 @@ const MIN_DECODE_RESERVE: usize = 4 << 20;
 /// Memoria que conservan los grupos de búferes reutilizables entre llamadas
 /// para que las arenas del asignador de los hilos no acumulen reservas nuevas
 /// en cada flujo.
-pub(super) const U16_POOL_BUDGET: usize = 300 << 20;
-pub(super) const U8_POOL_BUDGET: usize = 16 << 20;
+pub(super) const U16_POOL_BUDGET: usize = 64 << 20;
+pub(super) const U8_POOL_BUDGET: usize = 8 << 20;
 
 /// Reserva por decodificación en curso. Un trozo puede pasarse de
 /// `max_output` en su última frontera de bloque y, antes de cambiar a bytes,

@@ -945,7 +945,7 @@ fn draw_rect_stroke(worker: &mut Worker, fast: &RectStroke, band: usize, color: 
     let rx1 = region.x1 as f64;
     let ry0 = region.y0 as f64;
     let ry1 = region.y1 as f64;
-    for rect in &fast.bands[band] {
+    for rect in fast.band(band) {
         let ox0 = f64::from(rect.x0) - r;
         let ox1 = f64::from(rect.x1) + r;
         let oy0 = f64::from(rect.y0) - r;

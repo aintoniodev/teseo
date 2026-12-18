@@ -17,6 +17,10 @@ path = "src/bin/teseo.rs"
 name = "teseo-verify"
 path = "src/bin/teseo-verify.rs"
 
+[features]
+# Instrumentación de fases del camino en flujo, solo para bancos.
+bench_phases = []
+
 [dependencies]
 
 [lints.rust]
