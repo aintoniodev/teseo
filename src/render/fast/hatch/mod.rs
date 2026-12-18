@@ -6,6 +6,7 @@
 //! rápidas en el toro.
 
 mod cache;
+mod fast;
 #[cfg(test)]
 mod tests;
 mod torus;
@@ -13,7 +14,7 @@ mod torus;
 use crate::geom::{Matrix, Point};
 use crate::image::Image;
 use crate::pool;
-use crate::scene::{Blend, ClipId, Op, Paint, Scene, Segment};
+use crate::scene::{Blend, ClipId, LineCap, Op, Paint, Scene, Segment};
 use crate::view::View;
 use cache::{ColorCache, DELTA_BINS, NO_STRIP, color_key};
 use torus::{torus_covariation_average, torus_intersection};
@@ -35,6 +36,7 @@ pub struct Hatch {
     subrows: usize,
     families: Vec<Family>,
     relation: Option<Relation>,
+    fast: bool,
 }
 
 struct Family {
@@ -43,6 +45,8 @@ struct Family {
     g: Option<Point>,
     strips: Vec<Strip>,
     bounds: Vec<Boundary>,
+    fast_ink: Vec<f32>,
+    fast_shift: Vec<f32>,
 }
 
 struct Strip {
@@ -52,6 +56,7 @@ struct Strip {
     ink: f64,
     color: [f64; 3],
     relation_shift: f64,
+    intervals: Option<Vec<(f64, f64)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +75,16 @@ struct StrokeSettings {
     width: f64,
     dash_phase: f64,
     color: [f64; 3],
-    dash: Option<(f64, f64)>,
+    dash: Option<DashSummary>,
+    cap: LineCap,
+}
+
+struct DashSummary {
+    period: f64,
+    ink: f64,
+    single: bool,
+    dashes: usize,
+    intervals: Option<Vec<(f64, f64)>>,
 }
 
 struct LineInfo {
@@ -83,6 +97,7 @@ struct LineInfo {
     phase_cycles: f64,
     ink: f64,
     color: [f64; 3],
+    intervals: Option<Vec<(f64, f64)>>,
 }
 
 struct RawFamily {
@@ -127,18 +142,130 @@ pub fn recognize(scene: &Scene, view: &View) -> Option<Hatch> {
         apply_relation_shifts(&mut families, &relation.coeff);
     }
     let subrows = choose_subrows(&families, relation.as_ref(), view);
+    let fast = fast_eligible(&families, relation.as_ref(), view);
     Some(Hatch {
         width: view.width,
         height: view.height,
         subrows,
         families,
         relation,
+        fast,
     })
+}
+
+/// Indica si la trama cumple las condiciones del camino rápido de franjas.
+fn fast_eligible(families: &[Family], relation: Option<&Relation>, view: &View) -> bool {
+    if families.len() != 3 {
+        return false;
+    }
+    let mut horizontals = 0usize;
+    let corners = [
+        (0.0, 0.0),
+        (f64::from(view.width), 0.0),
+        (f64::from(view.width), f64::from(view.height)),
+        (0.0, f64::from(view.height)),
+    ];
+    for family in families {
+        let nx = family.normal.x;
+        let ny = family.normal.y;
+        let horizontal = nx.abs() < 1e-12;
+        if horizontal {
+            horizontals += 1;
+            if horizontals > 1 || ny.abs() < 0.5 {
+                return false;
+            }
+        } else if nx.abs() <= ny.abs() + 1e-9 {
+            return false;
+        }
+        let Some(first_strip) = family.strips.first() else {
+            return false;
+        };
+        let color = first_strip.color;
+        let mut min_w = f64::INFINITY;
+        let mut max_w = f64::NEG_INFINITY;
+        for &(x, y) in &corners {
+            let w = nx * x + ny * y;
+            min_w = min_w.min(w);
+            max_w = max_w.max(w);
+        }
+        if first_strip.lo > min_w + 1e-9
+            || family
+                .strips
+                .last()
+                .is_none_or(|strip| strip.hi < max_w - 1e-9)
+        {
+            return false;
+        }
+        for pair in family.strips.windows(2) {
+            if (pair[1].lo - pair[0].hi).abs() > 1e-6 {
+                return false;
+            }
+        }
+        let mut max_step = 0.0f64;
+        for strip in &family.strips {
+            if strip.intervals.is_some() {
+                return false;
+            }
+            if strip
+                .color
+                .iter()
+                .zip(color)
+                .any(|(a, b)| (*a - b).abs() > 1e-12)
+            {
+                return false;
+            }
+            let span = nx.abs() + ny.abs();
+            if strip.hi - strip.lo <= span + 1e-9 {
+                return false;
+            }
+        }
+        for pair in family.strips.windows(2) {
+            max_step = max_step.max((pair[1].ink - pair[0].ink).abs());
+        }
+        if max_step > 0.12 {
+            return false;
+        }
+    }
+    if horizontals != 1 {
+        return false;
+    }
+    if let Some(relation) = relation {
+        let rx = relation.residual.x.abs();
+        let ry = relation.residual.y.abs();
+        if !rx.is_finite() || !ry.is_finite() {
+            return false;
+        }
+        let mut max_span_x = 0.0f64;
+        for family in families {
+            let nx = family.normal.x;
+            if nx.abs() < 1e-12 {
+                continue;
+            }
+            let bounds = &family.bounds;
+            let mut spacing = 0.0f64;
+            for pair in bounds.windows(2) {
+                spacing = spacing.max((pair[1].b - pair[0].b).abs() / nx.abs());
+            }
+            max_span_x = max_span_x.max(spacing);
+        }
+        let delta_span = rx * max_span_x + ry;
+        if !delta_span.is_finite() || delta_span > 4e-3 {
+            return false;
+        }
+    }
+    true
 }
 
 impl Hatch {
     /// Dibuja la trama reconocida sobre la vista guardada.
     pub fn render(&self) -> Image {
+        if self.fast {
+            return fast::render_fast(self);
+        }
+        self.render_legacy()
+    }
+
+    fn render_legacy(&self) -> Image {
         let width = self.width as usize;
         let height = self.height as usize;
         if width == 0 || height == 0 {
@@ -268,13 +395,12 @@ impl Hatch {
             let s0 = &self.families[0].strips[i0 as usize];
             let s1 = &self.families[1].strips[i1 as usize];
             let s2 = &self.families[2].strips[i2 as usize];
-            let shift = s0.relation_shift + s1.relation_shift + s2.relation_shift;
             let rx = relation.residual.x;
             let ry = relation.residual.y;
             let span = rx * (x1 - x0);
             if span.abs() <= SPAN_AVERAGE_LIMIT {
                 let xm = 0.5 * (x0 + x1);
-                let raw = rx * xm + ry * y + shift;
+                let raw = rx * xm + ry * y;
                 let delta = raw - raw.floor();
                 let bin = ((delta * DELTA_BINS as f64) as usize).min(DELTA_BINS - 1) as u16;
                 let key = color_key(i0, i1, i2, bin);
@@ -282,14 +408,14 @@ impl Hatch {
                     return color;
                 }
                 let center = (f64::from(bin) + 0.5) / DELTA_BINS as f64;
-                let color = relation_color(s0, s1, s2, center);
+                let color = relation_color_coeff(s0, s1, s2, &relation.coeff, center);
                 let value = [color[0] as f32, color[1] as f32, color[2] as f32];
                 cache.insert(key, value);
                 return value;
             }
             let strips = [s0, s1, s2];
-            let at_start = rx * x0 + ry * y + shift;
-            let mean = torus_covariation_average(s0.ink, s1.ink, s2.ink, at_start, span);
+            let at_start = rx * x0 + ry * y;
+            let mean = covariance_average_coeff(s0, s1, s2, &relation.coeff, at_start, span);
             let color = relation_color_from_covariation(&strips, mean);
             return [color[0] as f32, color[1] as f32, color[2] as f32];
         }
@@ -336,11 +462,94 @@ fn inks(strips: &[&Strip; 3]) -> [f64; 3] {
 }
 
 #[inline]
-fn relation_color(s0: &Strip, s1: &Strip, s2: &Strip, delta_eff: f64) -> [f64; 3] {
+fn strip_piece(strip: &Strip, index: usize) -> (f64, f64) {
+    match &strip.intervals {
+        Some(intervals) => intervals[index],
+        None => (strip.start, strip.ink),
+    }
+}
+
+#[inline]
+fn strip_piece_count(strip: &Strip) -> usize {
+    match &strip.intervals {
+        Some(intervals) => intervals.len(),
+        None => 1,
+    }
+}
+
+#[inline]
+fn piece_shift(coeff: i8, start: f64, length: f64) -> f64 {
+    if coeff < 0 { start + length } else { -start }
+}
+
+#[inline]
+fn relation_torus(s0: &Strip, s1: &Strip, s2: &Strip, coeff: &[i8; 3], delta_pos: f64) -> f64 {
+    let n0 = strip_piece_count(s0);
+    let n1 = strip_piece_count(s1);
+    let n2 = strip_piece_count(s2);
+    let mut total = 0.0;
+    for a in 0..n0 {
+        let (start0, len0) = strip_piece(s0, a);
+        let shift0 = piece_shift(coeff[0], start0, len0);
+        for b in 0..n1 {
+            let (start1, len1) = strip_piece(s1, b);
+            let shift1 = piece_shift(coeff[1], start1, len1);
+            for c in 0..n2 {
+                let (start2, len2) = strip_piece(s2, c);
+                let shift2 = piece_shift(coeff[2], start2, len2);
+                total += torus_intersection(len0, len1, len2, delta_pos + shift0 + shift1 + shift2);
+            }
+        }
+    }
+    total
+}
+
+fn covariance_average_coeff(
+    s0: &Strip,
+    s1: &Strip,
+    s2: &Strip,
+    coeff: &[i8; 3],
+    delta_start: f64,
+    span: f64,
+) -> f64 {
+    let n0 = strip_piece_count(s0);
+    let n1 = strip_piece_count(s1);
+    let n2 = strip_piece_count(s2);
+    let mut total = 0.0;
+    for a in 0..n0 {
+        let (start0, len0) = strip_piece(s0, a);
+        let shift0 = piece_shift(coeff[0], start0, len0);
+        for b in 0..n1 {
+            let (start1, len1) = strip_piece(s1, b);
+            let shift1 = piece_shift(coeff[1], start1, len1);
+            for c in 0..n2 {
+                let (start2, len2) = strip_piece(s2, c);
+                let shift2 = piece_shift(coeff[2], start2, len2);
+                total += torus_covariation_average(
+                    len0,
+                    len1,
+                    len2,
+                    delta_start + shift0 + shift1 + shift2,
+                    span,
+                );
+            }
+        }
+    }
+    total
+}
+
+#[inline]
+fn relation_color_coeff(
+    s0: &Strip,
+    s1: &Strip,
+    s2: &Strip,
+    coeff: &[i8; 3],
+    delta_pos: f64,
+) -> [f64; 3] {
     let p0 = s0.ink;
     let p1 = s1.ink;
     let p2 = s2.ink;
-    let d = torus_intersection(p0, p1, p2, delta_eff) - p0 * p1 * p2;
+    let d = relation_torus(s0, s1, s2, coeff, delta_pos) - p0 * p1 * p2;
     let c0 = s0.color;
     let c1 = s1.color;
     let c2 = s2.color;
@@ -466,6 +675,11 @@ fn apply_relation_shifts(families: &mut [Family], coeff: &[i8; 3]) {
                 -strip.start
             };
         }
+        families[family].fast_shift = families[family]
+            .strips
+            .iter()
+            .map(|strip| strip.relation_shift as f32)
+            .collect();
     }
 }
 
@@ -597,11 +811,11 @@ fn eval_active(
         && families.len() == MAX_FAMILIES
         && let (Some(i0), Some(i1), Some(i2)) = (active[0], active[1], active[2])
     {
+        let relation = relation.expect("relación comprobada");
         let s0 = &families[0].strips[i0 as usize];
         let s1 = &families[1].strips[i1 as usize];
         let s2 = &families[2].strips[i2 as usize];
-        let shift = s0.relation_shift + s1.relation_shift + s2.relation_shift;
-        return relation_color(s0, s1, s2, delta + shift);
+        return relation_color_coeff(s0, s1, s2, &relation.coeff, delta);
     }
     let mut color = [1.0, 1.0, 1.0];
     for family in 0..families.len().min(MAX_FAMILIES) {
@@ -703,6 +917,7 @@ fn stroke_settings(
         dash_phase: style_ref.dash_phase,
         color,
         dash,
+        cap: style_ref.cap,
     })
 }
 
@@ -723,6 +938,7 @@ fn parse_line(scene: &Scene, view: &View, op: &Op) -> Option<LineInfo> {
     let dash_phase = settings.dash_phase;
     let color = settings.color;
     let dash = settings.dash;
+    let cap = settings.cap;
     let matrix = scene
         .matrices
         .get(to_node.index())?
@@ -756,19 +972,36 @@ fn parse_line(scene: &Scene, view: &View, op: &Op) -> Option<LineInfo> {
     let dir = canonical_direction(normalize(pixel_vector)?);
     let normal = Point::new(-dir.y, dir.x);
     let center = normal.x * a_pix.x + normal.y * a_pix.y;
-    let (g, phase_cycles, ink) = match dash {
-        None => (None, 0.0, 1.0),
-        Some((period, ink)) => {
+    let (g, phase_cycles, ink, intervals) = match dash {
+        None => (None, 0.0, 1.0, None),
+        Some(summary) => {
+            let period = summary.period;
             let period_px = period * (distance(a_pix, b_pix) / length_obj);
             if !period_px.is_finite() || period_px <= 0.0 || period_px >= MAX_PERIOD_PX {
                 return None;
+            }
+            let mut ink = summary.ink;
+            if cap != LineCap::Butt {
+                let width_px = 2.0 * half;
+                let extra = match cap {
+                    LineCap::Square => summary.dashes as f64 * width_px / period_px,
+                    LineCap::Round => {
+                        summary.dashes as f64 * std::f64::consts::FRAC_PI_4 * width_px / period_px
+                    }
+                    LineCap::Butt => 0.0,
+                };
+                ink = (ink + extra).min(1.0);
             }
             let raw = transpose_mul(&inverse, dir_obj);
             let g = Point::new(raw.x / period, raw.y / period);
             if !finite_point(g) {
                 return None;
             }
-            (Some(g), dash_phase / period, ink)
+            if summary.single {
+                (Some(g), dash_phase / period, ink, None)
+            } else {
+                (Some(g), dash_phase / period, ink, summary.intervals)
+            }
         }
     };
     Some(LineInfo {
@@ -781,6 +1014,7 @@ fn parse_line(scene: &Scene, view: &View, op: &Op) -> Option<LineInfo> {
         phase_cycles,
         ink,
         color,
+        intervals,
     })
 }
 
@@ -828,9 +1062,11 @@ fn family_index(
     Some(index)
 }
 
-fn strip_start(family: &mut RawFamily, line: &LineInfo) -> Option<f64> {
+type StripIntervals = Option<Vec<(f64, f64)>>;
+
+fn strip_start(family: &mut RawFamily, line: &LineInfo) -> Option<(f64, StripIntervals)> {
     let Some(original) = line.g else {
-        return Some(0.0);
+        return Some((0.0, None));
     };
     let canonical = match family.g {
         None => {
@@ -857,17 +1093,30 @@ fn strip_start(family: &mut RawFamily, line: &LineInfo) -> Option<f64> {
     } else {
         -1.0
     };
-    if sign > 0.0 {
-        Some((-c0).rem_euclid(1.0))
-    } else {
-        Some((c0 - line.ink).rem_euclid(1.0))
+    if let Some(pattern) = &line.intervals {
+        let mut intervals = Vec::with_capacity(pattern.len());
+        for &(offset, length) in pattern {
+            let start = if sign > 0.0 {
+                (-c0 + offset).rem_euclid(1.0)
+            } else {
+                (c0 - offset - length).rem_euclid(1.0)
+            };
+            intervals.push((start, length));
+        }
+        return Some((intervals[0].0, Some(intervals)));
     }
+    let start = if sign > 0.0 {
+        (-c0).rem_euclid(1.0)
+    } else {
+        (c0 - line.ink).rem_euclid(1.0)
+    };
+    Some((start, None))
 }
 
 fn add_line(families: &mut Vec<RawFamily>, line: LineInfo, last: &mut Option<usize>) -> Option<()> {
     let index = family_index(families, line.dir, line.normal, last)?;
     let family = &mut families[index];
-    let start = strip_start(family, &line)?;
+    let (start, intervals) = strip_start(family, &line)?;
     family.strips.push(Strip {
         lo: line.center - line.half,
         hi: line.center + line.half,
@@ -875,6 +1124,7 @@ fn add_line(families: &mut Vec<RawFamily>, line: LineInfo, last: &mut Option<usi
         ink: line.ink,
         color: line.color,
         relation_shift: 0.0,
+        intervals,
     });
     Some(())
 }
@@ -913,12 +1163,19 @@ fn finish_family(raw: RawFamily) -> Option<Family> {
     }
     let nx = raw.normal.x;
     let inv_nx = if nx != 0.0 { 1.0 / nx } else { 0.0 };
+    let fast_ink = strips.iter().map(|strip| strip.ink as f32).collect();
+    let fast_shift = strips
+        .iter()
+        .map(|strip| strip.relation_shift as f32)
+        .collect();
     Some(Family {
         normal: raw.normal,
         inv_nx,
         g: raw.g,
         strips,
         bounds,
+        fast_ink,
+        fast_shift,
     })
 }
 
@@ -1026,7 +1283,7 @@ fn parse_color(scene: &Scene, paint: crate::scene::PaintId) -> Option<[f64; 3]> 
     Some(color)
 }
 
-fn reduce_dash(raw: &[f64], phase: f64) -> Option<Option<(f64, f64)>> {
+fn reduce_dash(raw: &[f64], phase: f64) -> Option<Option<DashSummary>> {
     if raw.is_empty() {
         return Some(None);
     }
@@ -1048,6 +1305,9 @@ fn reduce_dash(raw: &[f64], phase: f64) -> Option<Option<(f64, f64)>> {
         if length % divisor != 0 {
             continue;
         }
+        if divisor != 1 && !divisor.is_multiple_of(2) {
+            continue;
+        }
         if (divisor..length).all(|index| value_at(index) == value_at(index % divisor)) {
             period_length = divisor;
             break;
@@ -1058,7 +1318,13 @@ fn reduce_dash(raw: &[f64], phase: f64) -> Option<Option<(f64, f64)>> {
             if raw[0] <= 0.0 {
                 return None;
             }
-            Some(Some((2.0 * raw[0], 0.5)))
+            Some(Some(DashSummary {
+                period: 2.0 * raw[0],
+                ink: 0.5,
+                single: true,
+                dashes: 1,
+                intervals: None,
+            }))
         }
         2 => {
             let on = raw[0];
@@ -1070,9 +1336,49 @@ fn reduce_dash(raw: &[f64], phase: f64) -> Option<Option<(f64, f64)>> {
             if !period.is_finite() {
                 return None;
             }
-            Some(Some((period, on / period)))
+            Some(Some(DashSummary {
+                period,
+                ink: on / period,
+                single: true,
+                dashes: 1,
+                intervals: None,
+            }))
         }
-        _ => None,
+        _ => {
+            if !period_length.is_multiple_of(2) {
+                return None;
+            }
+            let mut period = 0.0f64;
+            let mut on_total = 0.0f64;
+            for index in 0..period_length {
+                let value = value_at(index);
+                if value <= 0.0 {
+                    return None;
+                }
+                period += value;
+                if index.is_multiple_of(2) {
+                    on_total += value;
+                }
+            }
+            if !period.is_finite() {
+                return None;
+            }
+            let mut intervals = Vec::with_capacity(period_length / 2);
+            let mut cursor = 0.0f64;
+            for index in (0..period_length).step_by(2) {
+                let on = value_at(index);
+                let off = value_at(index + 1);
+                intervals.push((cursor / period, on / period));
+                cursor += on + off;
+            }
+            Some(Some(DashSummary {
+                period,
+                ink: on_total / period,
+                single: false,
+                dashes: period_length / 2,
+                intervals: Some(intervals),
+            }))
+        }
     }
 }
 
