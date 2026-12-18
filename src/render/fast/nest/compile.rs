@@ -80,6 +80,19 @@ pub(super) fn build_nest(scene: &Scene, view: &View) -> Option<Nest> {
     };
     let shallow = max_depth <= SHALLOW_DEPTH;
     let mean_area = if shallow { 0.0 } else { MEAN_CELL_AREA };
+    let mut cells = cells;
+    let flat_scales: Vec<f64> = cells
+        .iter()
+        .map(|cell| flat_max_scale(&cells, cell, mean_area))
+        .collect();
+    for (cell, flat_max_scale) in cells.iter_mut().zip(flat_scales) {
+        cell.flat_max_scale = flat_max_scale;
+        cell.mean_scale = if cell.opaque && mean_area > 0.0 {
+            mean_area / cell.area
+        } else {
+            0.0
+        };
+    }
     let simple = cells.iter().all(|cell| {
         cell.rects
             .iter()
@@ -539,6 +552,27 @@ fn detect_period(nest: &Nest) -> Option<Period> {
     })
 }
 
+fn flat_max_scale(cells: &[Cell], cell: &Cell, mean_area: f64) -> f64 {
+    if !cell.opaque || !cell.flat_ok {
+        return -1.0;
+    }
+    let mut max_scale = f64::INFINITY;
+    for child in &cell.children {
+        let Some(child_cell) = cells.get(child.cell as usize) else {
+            return -1.0;
+        };
+        if !child_cell.opaque {
+            return -1.0;
+        }
+        let denom = child_cell.area * child.det_abs;
+        if denom <= 0.0 {
+            return -1.0;
+        }
+        max_scale = max_scale.min(mean_area / denom);
+    }
+    max_scale
+}
+
 impl Compiler<'_> {
     fn compile_node(
         &mut self,
@@ -779,10 +813,15 @@ fn build_cell(
     } else {
         (Vec::new(), None)
     };
-    let (flat_colors, flat_prefix, flat_row_total, flat_ok) = if full {
+    let slot_rect = if full {
+        build_slot_rect(&xs, &ys, &rects)
+    } else {
+        Vec::new()
+    };
+    let flat = if full {
         build_flat(&slots, &xs, &ys, children, compiled)
     } else {
-        (Vec::new(), Vec::new(), Vec::new(), false)
+        FlatData::empty()
     };
     let x_lut = if full {
         super::build_lut(&xs)
@@ -804,14 +843,17 @@ fn build_cell(
         x_inv_span,
         y_inv_span,
         slots: if full { slots } else { Vec::new() },
+        slot_rect,
         rects,
         compact,
         children: children.to_vec(),
         stacks,
-        flat_colors,
-        flat_prefix,
-        flat_row_total,
-        flat_ok,
+        flat_colors: flat.colors,
+        flat_prefix: flat.prefix,
+        flat_ops: flat.ops,
+        flat_ok: flat.ok,
+        flat_max_scale: 0.0,
+        mean_scale: 0.0,
         mean,
         coverage,
         opaque,
@@ -856,7 +898,23 @@ fn tiling_depth(scene: &Scene, root_cell: NodeId) -> usize {
     max_depth
 }
 
-type FlatData = (Vec<[f32; 3]>, Vec<[f64; 3]>, Vec<[f64; 3]>, bool);
+struct FlatData {
+    colors: Vec<[f64; 3]>,
+    prefix: Vec<[f64; 3]>,
+    ops: Vec<super::FlatOp>,
+    ok: bool,
+}
+
+impl FlatData {
+    fn empty() -> Self {
+        Self {
+            colors: Vec::new(),
+            prefix: Vec::new(),
+            ops: Vec::new(),
+            ok: false,
+        }
+    }
+}
 
 fn build_flat(
     slots: &[Slot],
@@ -867,15 +925,21 @@ fn build_flat(
 ) -> FlatData {
     let nx = xs.len() - 1;
     let ny = ys.len() - 1;
-    let mut colors = vec![[0.0f32; 3]; nx * ny];
+    let mut colors = vec![[0.0f64; 3]; nx * ny];
     let mut ok = true;
     for (index, slot) in slots.iter().enumerate() {
         match *slot {
-            Slot::Solid(color) => colors[index] = color,
+            Slot::Solid(color) => {
+                for channel in 0..3 {
+                    colors[index][channel] = f64::from(color[channel]);
+                }
+            }
             Slot::Child(child) => {
                 if let Some(reference) = children.get(child as usize) {
                     if let Some(cell) = compiled.get(reference.cell as usize) {
-                        colors[index] = cell.mean;
+                        for channel in 0..3 {
+                            colors[index][channel] = f64::from(cell.mean[channel]);
+                        }
                     } else {
                         ok = false;
                     }
@@ -887,8 +951,16 @@ fn build_flat(
         }
     }
     let mut prefix = vec![[0.0f64; 3]; nx * ny];
-    let mut row_total = vec![[0.0f64; 3]; ny];
-    for (iy, total) in row_total.iter_mut().enumerate() {
+    let mut ops = vec![
+        super::FlatOp {
+            color: [0.0; 3],
+            base: [0.0; 3],
+            slope: [0.0; 3],
+        };
+        nx * ny
+    ];
+    let step_x = xs[nx] - xs[0];
+    for iy in 0..ny {
         let mut running = [0.0f64; 3];
         for ix in 0..nx {
             let index = iy * nx + ix;
@@ -896,12 +968,27 @@ fn build_flat(
             let width = xs[ix + 1] - xs[ix];
             let color = colors[index];
             for channel in 0..3 {
-                running[channel] += f64::from(color[channel]) * width;
+                running[channel] += color[channel] * width;
             }
         }
-        *total = running;
+        for (ix, &left) in xs.iter().enumerate().take(nx) {
+            let index = iy * nx + ix;
+            let color = colors[index];
+            let mut base = [0.0; 3];
+            let mut slope = [0.0; 3];
+            for channel in 0..3 {
+                base[channel] = prefix[index][channel] - color[channel] * left;
+                slope[channel] = running[channel] - color[channel] * step_x;
+            }
+            ops[index] = super::FlatOp { color, base, slope };
+        }
     }
-    (colors, prefix, row_total, ok)
+    FlatData {
+        colors,
+        prefix,
+        ops,
+        ok,
+    }
 }
 
 fn simple_rects(coverage: &Coverage) -> Option<Vec<Rect>> {
@@ -1162,6 +1249,25 @@ fn build_visible_rects(xs: &[f64], ys: &[f64], slots: &[Slot]) -> Vec<super::Vis
         }
     }
     merged
+}
+
+fn build_slot_rect(xs: &[f64], ys: &[f64], rects: &[super::VisRect]) -> Vec<u16> {
+    let nx = xs.len() - 1;
+    let ny = ys.len() - 1;
+    let mut out = vec![u16::MAX; nx * ny];
+    for iy in 0..ny {
+        let cy = 0.5 * (ys[iy] + ys[iy + 1]);
+        for ix in 0..nx {
+            let cx = 0.5 * (xs[ix] + xs[ix + 1]);
+            if let Some(index) = rects
+                .iter()
+                .position(|rect| cx >= rect.x0 && cx <= rect.x1 && cy >= rect.y0 && cy <= rect.y1)
+            {
+                out[iy * nx + ix] = index as u16;
+            }
+        }
+    }
+    out
 }
 
 fn collect_entries(

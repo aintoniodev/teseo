@@ -76,8 +76,8 @@ pub(super) struct TilingGeom {
     pub bbox: Rect,
     pub x_step: f64,
     pub y_step: f64,
-    inv_x_step: f64,
-    inv_y_step: f64,
+    pub(super) inv_x_step: f64,
+    pub(super) inv_y_step: f64,
 }
 
 impl TilingGeom {
@@ -187,6 +187,14 @@ pub(super) enum Slot {
     Stack(u32),
 }
 
+/// Datos de una casilla plana para integrar rápido por el borde.
+#[derive(Clone, Copy)]
+pub(super) struct FlatOp {
+    pub color: [f64; 3],
+    pub base: [f64; 3],
+    pub slope: [f64; 3],
+}
+
 /// Celda compilada de un mosaico.
 pub(super) struct Cell {
     pub xs: Vec<f64>,
@@ -196,14 +204,17 @@ pub(super) struct Cell {
     pub x_inv_span: f64,
     pub y_inv_span: f64,
     pub slots: Vec<Slot>,
+    pub slot_rect: Vec<u16>,
     pub rects: Vec<VisRect>,
     pub compact: Option<Compact>,
     pub children: Vec<ChildRef>,
     pub stacks: Vec<Vec<StackEntry>>,
-    pub flat_colors: Vec<[f32; 3]>,
+    pub flat_colors: Vec<[f64; 3]>,
     pub flat_prefix: Vec<[f64; 3]>,
-    pub flat_row_total: Vec<[f64; 3]>,
+    pub flat_ops: Vec<FlatOp>,
     pub flat_ok: bool,
+    pub flat_max_scale: f64,
+    pub mean_scale: f64,
     pub mean: [f32; 3],
     pub coverage: f64,
     pub opaque: bool,
@@ -355,13 +366,28 @@ impl Nest {
         let output = std::sync::Mutex::new(vec![0u8; width * height * 3]);
         let threads = pool::thread_count();
         let chunk = height.div_ceil(threads.saturating_mul(8).max(1)).max(1);
+        let linear = start.map.linear;
+        let origin = start.map.origin;
+        let quad_area = (linear.a * linear.d - linear.b * linear.c).abs();
         pool::parallel_chunks(height, chunk, |_worker, rows| {
             let mut local = Vec::with_capacity((rows.end - rows.start) * width * 3);
             let mut scratch = green::Scratch::default();
             for row in rows.clone() {
-                for col in 0..width {
-                    let rgb = self.pixel_area_green(start, col as u32, row as u32, &mut scratch);
+                let dy = row as f64 - origin.y;
+                let dx = -origin.x;
+                let mut px = linear.a * dx + linear.c * dy;
+                let mut py = linear.b * dx + linear.d * dy;
+                for _ in 0..width {
+                    let quad = [
+                        (px, py),
+                        (px + linear.a, py + linear.b),
+                        (px + linear.a + linear.c, py + linear.b + linear.d),
+                        (px + linear.c, py + linear.d),
+                    ];
+                    let rgb = self.pixel_area_green_quad(start, quad, quad_area, &mut scratch);
                     local.extend_from_slice(&rgb);
+                    px += linear.a;
+                    py += linear.b;
                 }
             }
             let start_byte = rows.start * width * 3;
@@ -383,13 +409,28 @@ impl Nest {
         let block = std::sync::Mutex::new(vec![0u8; bx * by * 3]);
         let threads = pool::thread_count();
         let chunk = by.div_ceil(threads.max(1)).max(1);
+        let linear = start.map.linear;
+        let origin = start.map.origin;
+        let quad_area = (linear.a * linear.d - linear.b * linear.c).abs();
         pool::parallel_chunks(by, chunk, |_worker, rows| {
             let mut local = Vec::with_capacity((rows.end - rows.start) * bx * 3);
             let mut scratch = green::Scratch::default();
             for row in rows.clone() {
-                for col in 0..bx {
-                    let rgb = self.pixel_area_green(&start, col as u32, row as u32, &mut scratch);
+                let dy = row as f64 - origin.y;
+                let dx = -origin.x;
+                let mut px = linear.a * dx + linear.c * dy;
+                let mut py = linear.b * dx + linear.d * dy;
+                for _ in 0..bx {
+                    let quad = [
+                        (px, py),
+                        (px + linear.a, py + linear.b),
+                        (px + linear.a + linear.c, py + linear.b + linear.d),
+                        (px + linear.c, py + linear.d),
+                    ];
+                    let rgb = self.pixel_area_green_quad(&start, quad, quad_area, &mut scratch);
                     local.extend_from_slice(&rgb);
+                    px += linear.a;
+                    py += linear.b;
                 }
             }
             let offset = rows.start * bx * 3;
