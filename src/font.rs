@@ -36,6 +36,11 @@ pub fn glyph_for_code(code: u8) -> GlyphId {
     GlyphId(font().code_to_glyph[code as usize])
 }
 
+/// Tabla completa de glifos por código WinAnsi, ya inicializada.
+pub fn code_to_glyph_table() -> &'static [u32; 256] {
+    &font().code_to_glyph
+}
+
 /// Avance del glifo en milésimas de em.
 pub fn advance(glyph: GlyphId) -> f64 {
     let index = glyph.0 as usize;

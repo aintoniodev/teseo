@@ -328,16 +328,6 @@ impl RunBuilder {
         }
     }
 
-    fn push_glyph(&mut self, glyph: GlyphId) {
-        let scale_x = self.font_size * self.hscale;
-        let x = if scale_x == 0.0 {
-            0.0
-        } else {
-            self.local_x / scale_x
-        };
-        self.glyphs.push(RunGlyph { glyph, x: x as f32 });
-    }
-
     fn to_node(&self) -> Matrix {
         Matrix::scale(self.font_size * self.hscale, self.font_size)
             .then(Matrix::translate(0.0, self.rise))
@@ -358,6 +348,7 @@ pub struct Exec<'a> {
     bx_depth: u32,
     spec: Option<Box<SpecControl>>,
     run_glyphs: Vec<RunGlyph>,
+    last_font: Option<(Vec<u8>, crate::content::state::FontDefId)>,
 }
 
 enum ResolvedPaint {
@@ -392,6 +383,7 @@ impl<'d> Builder<'d> {
             bx_depth: 0,
             spec: None,
             run_glyphs: Vec::new(),
+            last_font: None,
         };
         let mut lex = Lexer::new(chunks);
         while let Some(tok) = lex.next()? {
@@ -469,6 +461,7 @@ impl<'d> Builder<'d> {
             bx_depth,
             spec,
             run_glyphs: Vec::new(),
+            last_font: None,
         };
         let mut lex = Lexer::<true>::new_range(chunks, start, end);
         let finish = |exec: Exec<'_>, boundary_bad: bool| -> ExecOutcome {
@@ -828,9 +821,16 @@ impl<'d> Builder<'d> {
             b"Tf" => {
                 exec.operands.require(2, "Tf")?;
                 let raw = exec.operands.name(1, "Tf")?;
-                let name = decode_name(raw)?;
                 let size = exec.operands.number(0, "Tf")?;
-                let font = self.get_font(exec.scope, name.as_ref())?;
+                let cached = matches!(&exec.last_font, Some((name, _)) if name.as_slice() == raw);
+                let font = if cached {
+                    exec.last_font.as_ref().expect("fuente en caché").1
+                } else {
+                    let name = decode_name(raw)?;
+                    let font = self.get_font(exec.scope, name.as_ref())?;
+                    exec.last_font = Some((raw.to_vec(), font));
+                    font
+                };
                 exec.state.font = Some(font);
                 exec.state.font_size = size;
                 if SPEC {
@@ -1542,30 +1542,60 @@ impl<'d> Builder<'d> {
         let word_spacing = exec.state.word_spacing;
         let render_text = exec.state.render_mode == 0;
         let outline = text::outline_table();
+        let glyph_codes = font::code_to_glyph_table();
+        let advances = text::advance_table();
         let widths = self.font_def(font_id).widths.as_ref();
-        for &code in bytes {
-            let glyph = font::glyph_for_code(code);
-            let width = match widths {
-                Some(table) => {
-                    let index = i64::from(code) - table.first_char;
-                    if index >= 0 && (index as usize) < table.widths.len() {
-                        table.widths[index as usize]
-                    } else {
-                        text::code_advance(code)
+        let scale_x = font_size * hscale;
+        let mut m = exec.state.text_matrix;
+        let mut local_x = run.local_x;
+        if render_text {
+            for &code in bytes {
+                let glyph = GlyphId(glyph_codes[code as usize]);
+                let width = match widths {
+                    Some(table) => {
+                        let index = i64::from(code) - table.first_char;
+                        if index >= 0 && (index as usize) < table.widths.len() {
+                            table.widths[index as usize]
+                        } else {
+                            advances[code as usize]
+                        }
                     }
+                    None => advances[code as usize],
+                };
+                if outline[code as usize] {
+                    let x = if scale_x == 0.0 {
+                        0.0
+                    } else {
+                        local_x / scale_x
+                    };
+                    run.glyphs.push(RunGlyph { glyph, x: x as f32 });
                 }
-                None => text::code_advance(code),
-            };
-            if render_text && outline[code as usize] {
-                run.push_glyph(glyph);
+                let spacing = if code == 32 { word_spacing } else { 0.0 };
+                let tx = (width / 1000.0 * font_size + char_spacing + spacing) * hscale;
+                m = Matrix::new(m.a, m.b, m.c, m.d, tx * m.a + m.e, tx * m.b + m.f);
+                local_x += tx;
             }
-            let spacing = if code == 32 { word_spacing } else { 0.0 };
-            let tx = (width / 1000.0 * font_size + char_spacing + spacing) * hscale;
-            let m = exec.state.text_matrix;
-            exec.state.text_matrix =
-                Matrix::new(m.a, m.b, m.c, m.d, tx * m.a + m.e, tx * m.b + m.f);
-            run.local_x += tx;
+        } else {
+            for &code in bytes {
+                let width = match widths {
+                    Some(table) => {
+                        let index = i64::from(code) - table.first_char;
+                        if index >= 0 && (index as usize) < table.widths.len() {
+                            table.widths[index as usize]
+                        } else {
+                            advances[code as usize]
+                        }
+                    }
+                    None => advances[code as usize],
+                };
+                let spacing = if code == 32 { word_spacing } else { 0.0 };
+                let tx = (width / 1000.0 * font_size + char_spacing + spacing) * hscale;
+                m = Matrix::new(m.a, m.b, m.c, m.d, tx * m.a + m.e, tx * m.b + m.f);
+                local_x += tx;
+            }
         }
+        exec.state.text_matrix = m;
+        run.local_x = local_x;
         Ok(())
     }
 

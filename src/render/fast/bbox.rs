@@ -3,6 +3,7 @@
 use super::canvas::pixel_box;
 use super::clip::{CLIP_EMPTY, CLIP_NONE};
 use super::flatten::Region;
+use super::glyphs::GlyphBBoxes;
 use super::plan::Context;
 use super::plan::{Plan, Step, intersect_bounds, op_state};
 use super::tiny::invertible;
@@ -64,7 +65,7 @@ fn finalize(rect: Rect, ctx: &Context, clip: Option<Rect>, width: u32, height: u
 }
 
 fn op_box(
-    plan: &Plan,
+    glyph_bbox: &GlyphBBoxes,
     scene: &Scene,
     op: &Op,
     ctx: &Context,
@@ -166,7 +167,7 @@ fn op_box(
                 return empty();
             }
             let r = glyph_run.to_node.then(ctx.node_to_device);
-            let dense = plan.glyph_bbox.dense();
+            let dense = glyph_bbox.dense();
             let mut min_x = f64::INFINITY;
             let mut max_x = f64::NEG_INFINITY;
             let mut min_y = f64::INFINITY;
@@ -178,7 +179,7 @@ fn op_box(
                 };
                 let bbox = match dense {
                     Some(d) if (item.glyph.0 as usize) < d.len() => d[item.glyph.0 as usize],
-                    _ => plan.glyph_bbox.get(item.glyph),
+                    _ => glyph_bbox.get(item.glyph),
                 };
                 let Some(bbox) = bbox else {
                     continue;
@@ -221,7 +222,7 @@ fn step_box(plan: &Plan, scene: &Scene, view: &View, index: usize) -> Region {
         Err(()) => return empty(),
     };
     op_box(
-        plan,
+        &plan.glyph_bbox,
         scene,
         &op,
         context,
@@ -237,4 +238,42 @@ pub(super) fn compute_boxes(plan: &Plan, scene: &Scene, view: &View) -> Vec<Regi
         return Vec::new();
     }
     pool::parallel_map(plan.steps.len(), |i| step_box(plan, scene, view, i))
+}
+
+fn pack_region(r: Region) -> [u16; 4] {
+    [
+        r.x0.clamp(0, i32::from(u16::MAX)) as u16,
+        r.y0.clamp(0, i32::from(u16::MAX)) as u16,
+        r.x1.clamp(0, i32::from(u16::MAX)) as u16,
+        r.y1.clamp(0, i32::from(u16::MAX)) as u16,
+    ]
+}
+
+/// Como `compute_simple_boxes`, pero con cada caja empaquetada en cuatro u16.
+pub(super) fn compute_simple_boxes_compact(
+    scene: &Scene,
+    glyph_bbox: &GlyphBBoxes,
+    view: &View,
+) -> Vec<[u16; 4]> {
+    let ops = &scene.nodes[scene.root.index()].ops;
+    if ops.is_empty() {
+        return Vec::new();
+    }
+    let ctx = Context {
+        node_to_device: view.page_to_pixel,
+        in_cell: false,
+        depth: 0,
+        bounds: None,
+    };
+    pool::parallel_map(ops.len(), |i| {
+        pack_region(op_box(
+            glyph_bbox,
+            scene,
+            &ops[i],
+            &ctx,
+            None,
+            view.width,
+            view.height,
+        ))
+    })
 }
