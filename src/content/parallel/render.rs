@@ -16,8 +16,9 @@ use std::thread;
 
 #[cfg(feature = "bench_phases")]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 #[cfg(feature = "bench_phases")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Tiempos del último recorrido en flujo; solo se llenan con `bench_phases`.
 #[derive(Clone, Copy, Default, Debug)]
