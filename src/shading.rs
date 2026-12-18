@@ -571,8 +571,21 @@ impl DecodeSink {
         if v0 < v1 {
             let byte_start = v0 * 7 - pos;
             let full = &bytes[byte_start..byte_start + (v1 - v0) * 7];
-            for (k, chunk) in full.as_chunks::<7>().0.iter().enumerate() {
-                self.write(v0 + k, decode_table_vertex(chunk, &self.tables));
+            let mut buffer = [MeshVertex::zero(); 64];
+            for (block_index, block) in full.as_chunks::<7>().0.chunks(64).enumerate() {
+                let mut count = 0usize;
+                for chunk in block {
+                    buffer[count] = decode_table_vertex(chunk, &self.tables);
+                    count += 1;
+                }
+                let start_index = v0 + block_index * 64;
+                if start_index + count <= self.out.capacity() {
+                    self.out.write_run(start_index, &buffer[..count]);
+                } else {
+                    self.overflow
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
             }
         }
         if pos.is_multiple_of(7) && end_byte.is_multiple_of(7) {
