@@ -1666,6 +1666,11 @@ fn run_pipeline<'a>(
     if state.expected_adler != Some(adler) {
         return Err(invalid("flate: Adler-32 incorrecto"));
     }
+    if std::env::var_os("TESEO_FLATE_STATS").is_some() {
+        let s = state.stats;
+        let d: Vec<u64> = super::super::super::flate::DBG.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        eprintln!("stats: {:?} total={} plans={} seg_bytes={} max_output={} dbg={:?}", s, state.total_len, state.plans.len(), state.cfg.chunk_bytes, state.cfg.max_output, d);
+    }
     Ok(RunOutcome::Done(state.total_len, state.stats))
 }
 

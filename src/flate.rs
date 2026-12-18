@@ -7,6 +7,8 @@
 
 use crate::error::Error;
 use std::io::Read;
+#[cfg(feature="none")] use std::sync::atomic::AtomicU64;
+pub static DBG: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 mod parallel;
 pub use parallel::{inflate_chunks, inflate_parallel};
@@ -615,11 +617,13 @@ impl DecodeTables {
             }
         }
         let copy_weight = short_weight + long_weight;
-        if copy_weight > literal_weight && short_weight > long_weight {
+        if false && copy_weight > literal_weight && short_weight > long_weight {
             self.build_combined(&lens[..hlit], &lens[hlit..total]);
             self.use_combined = true;
+            DBG[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         } else {
             self.use_combined = false;
+            DBG[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }
@@ -758,6 +762,7 @@ fn decode_fast_legacy(
     }
     let out_limit = buf.len() - HUFFMAN_SLACK;
     let mut inp = &input[pos..];
+    let mut nl = 0u64; let mut nc = 0u64;
     while inp.len() >= 8 && out_pos <= out_limit {
         if bitcount < 15 {
             let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
@@ -780,7 +785,7 @@ fn decode_fast_legacy(
                     INVALID
                 };
                 buf[out_pos] = (entry >> ENTRY_SHIFT) as u8;
-                out_pos += 1;
+                out_pos += 1; nl += 1;
                 entry = next;
                 if entry & (INVALID | SUBTABLE | EOB | LENGTH) != 0 {
                     break;
@@ -866,8 +871,9 @@ fn decode_fast_legacy(
             return Err(invalid("flate: distancia mayor que lo escrito"));
         }
         copy_match(buf, out_pos, dist, length);
-        out_pos += length;
+        out_pos += length; nc += 1;
     }
+    DBG[2].fetch_add(nl, std::sync::atomic::Ordering::Relaxed); DBG[3].fetch_add(nc, std::sync::atomic::Ordering::Relaxed);
     let new_pos = input.len() - inp.len();
     Ok((out_pos, new_pos, bitbuf, bitcount, None))
 }
@@ -957,6 +963,7 @@ fn decode_fast(
     }
     let out_limit = buf.len() - HUFFMAN_SLACK;
     let mut inp = &input[pos..];
+    let mut nl = 0u64; let mut nc = 0u64;
     'outer: while inp.len() >= 8 && out_pos <= out_limit {
         {
             let word = u64::from_le_bytes(inp[..8].try_into().unwrap());
@@ -973,11 +980,12 @@ fn decode_fast(
                     bitbuf >>= nb;
                     bitcount -= nb;
                     buf[out_pos] = ((entry >> 10) & 0xFF) as u8;
-                    out_pos += 1;
+                    out_pos += 1; nl += 1;
                     continue;
                 }
                 if inp.len() < 8 {
                     let new_pos = input.len() - inp.len();
+                    DBG[4].fetch_add(nl, std::sync::atomic::Ordering::Relaxed); DBG[5].fetch_add(nc, std::sync::atomic::Ordering::Relaxed);
                     let clean = (1u64 << bitcount) - 1;
                     return Ok((out_pos, new_pos, bitbuf & clean, bitcount, None));
                 }
@@ -988,6 +996,7 @@ fn decode_fast(
                 bitcount = new_count;
                 if let Some(end) = eob {
                     let new_pos = input.len() - inp.len();
+                    DBG[4].fetch_add(nl, std::sync::atomic::Ordering::Relaxed); DBG[5].fetch_add(nc, std::sync::atomic::Ordering::Relaxed);
                     let clean = (1u64 << bitcount) - 1;
                     return Ok((end, new_pos, bitbuf & clean, bitcount, Some(end)));
                 }
@@ -1013,9 +1022,10 @@ fn decode_fast(
             } else {
                 copy_match(buf, out_pos, dist, length);
             }
-            out_pos += length;
+            out_pos += length; nc += 1;
         }
     }
+    DBG[4].fetch_add(nl, std::sync::atomic::Ordering::Relaxed); DBG[5].fetch_add(nc, std::sync::atomic::Ordering::Relaxed);
     let new_pos = input.len() - inp.len();
     let clean = (1u64 << bitcount) - 1;
     Ok((out_pos, new_pos, bitbuf & clean, bitcount, None))
