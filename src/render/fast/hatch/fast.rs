@@ -520,59 +520,22 @@ fn fill_family<const REL: bool>(
         let lo_c = raw_lo.max(0) as usize;
         let hi_c = raw_hi.min(width_i - 1) as usize;
         if pos < lo_c {
-            if REL {
-                let w0 = current_w[0];
-                let w1 = current_w[1];
-                for (((value, w_r), w_i), _) in p[pos..lo_c]
-                    .iter_mut()
-                    .zip(wr[pos..lo_c].iter_mut())
-                    .zip(wi[pos..lo_c].iter_mut())
-                    .zip(0..)
-                {
-                    *value = current_ink;
-                    *w_r = w0;
-                    *w_i = w1;
-                }
-            } else {
-                for value in &mut p[pos..lo_c] {
-                    *value = current_ink;
-                }
-            }
+            fill_run::<REL>(p, wr, wi, pos..lo_c, current_ink, current_w);
         }
         if raw_lo == raw_hi {
             let delta = if raw_lo == idx { frac } else { frac - 1.0 };
-            let weight = unit_cdf(delta, dx, inv_dx);
-            let wl = weight as f32;
-            let right = 1.0 - wl;
-            let left_ink = transition.ink_left;
-            let right_ink = transition.ink_right;
-            p[lo_c] = wl * left_ink + right * right_ink;
-            if REL {
-                wr[lo_c] = transition.w_left[0] * wl + transition.w_right[0] * right;
-                wi[lo_c] = transition.w_left[1] * wl + transition.w_right[1] * right;
-            }
+            let wl = unit_cdf(delta, dx, inv_dx) as f32;
+            blend_edge::<REL>(p, wr, wi, lo_c, wl, transition);
         } else {
             let t_low = frac + 0.5 * total - 1.0;
             let rest = dx - t_low;
             let w0 = (1.0 - 0.5 * rest * rest * inv_dx) as f32;
             let w1 = (0.5 * t_low * t_low * inv_dx) as f32;
-            let left_ink = transition.ink_left;
-            let right_ink = transition.ink_right;
             if raw_lo >= 0 {
-                let index = raw_lo as usize;
-                p[index] = w0 * left_ink + (1.0 - w0) * right_ink;
-                if REL {
-                    wr[index] = transition.w_left[0] * w0 + transition.w_right[0] * (1.0 - w0);
-                    wi[index] = transition.w_left[1] * w0 + transition.w_right[1] * (1.0 - w0);
-                }
+                blend_edge::<REL>(p, wr, wi, raw_lo as usize, w0, transition);
             }
             if raw_hi < width_i {
-                let index = raw_hi as usize;
-                p[index] = w1 * left_ink + (1.0 - w1) * right_ink;
-                if REL {
-                    wr[index] = transition.w_left[0] * w1 + transition.w_right[0] * (1.0 - w1);
-                    wi[index] = transition.w_left[1] * w1 + transition.w_right[1] * (1.0 - w1);
-                }
+                blend_edge::<REL>(p, wr, wi, raw_hi as usize, w1, transition);
             }
         }
         pos = hi_c + 1;
@@ -582,17 +545,43 @@ fn fill_family<const REL: bool>(
         }
     }
     if pos < width {
-        for value in &mut p[pos..width] {
-            *value = current_ink;
-        }
-        if REL {
-            for value in &mut wr[pos..width] {
-                *value = current_w[0];
-            }
-            for value in &mut wi[pos..width] {
-                *value = current_w[1];
-            }
-        }
+        fill_run::<REL>(p, wr, wi, pos..width, current_ink, current_w);
+    }
+}
+
+/// Rellena `range` con la tinta y el armónico vigentes entre dos fronteras.
+#[inline(always)]
+fn fill_run<const REL: bool>(
+    p: &mut [f32],
+    wr: &mut [f32],
+    wi: &mut [f32],
+    range: std::ops::Range<usize>,
+    ink: f32,
+    w: [f32; 2],
+) {
+    p[range.clone()].fill(ink);
+    if REL {
+        wr[range.clone()].fill(w[0]);
+        wi[range].fill(w[1]);
+    }
+}
+
+/// Mezcla en el píxel `index` los dos lados de una frontera; `wl` es el peso
+/// del lado izquierdo.
+#[inline(always)]
+fn blend_edge<const REL: bool>(
+    p: &mut [f32],
+    wr: &mut [f32],
+    wi: &mut [f32],
+    index: usize,
+    wl: f32,
+    edge: &Transition,
+) {
+    let right = 1.0 - wl;
+    p[index] = wl * edge.ink_left + right * edge.ink_right;
+    if REL {
+        wr[index] = edge.w_left[0] * wl + edge.w_right[0] * right;
+        wi[index] = edge.w_left[1] * wl + edge.w_right[1] * right;
     }
 }
 
