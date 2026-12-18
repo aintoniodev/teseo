@@ -8,6 +8,7 @@
 //! cruza y cada tramo se integra de forma exacta.
 
 use super::area::Accum;
+use super::phase::{self, PhaseSet};
 use super::{Cell, ChildRef, Nest, Slot, StackEntry, TilingGeom};
 use crate::geom::Matrix;
 
@@ -119,51 +120,71 @@ impl GPoly {
 }
 
 /// Cuadrilátero convexo pequeño en coordenadas locales de una celda.
+/// Sus esquinas son `p`, `p + u`, `p + u + v` y `p + v`.
 #[derive(Clone, Copy)]
 struct Quad {
-    pts: [(f64, f64); 4],
+    p: (f64, f64),
+    u: (f64, f64),
+    v: (f64, f64),
 }
 
 impl Quad {
     #[inline(always)]
+    fn from_points(pts: [(f64, f64); 4]) -> Self {
+        Self {
+            p: pts[0],
+            u: (pts[1].0 - pts[0].0, pts[1].1 - pts[0].1),
+            v: (pts[3].0 - pts[0].0, pts[3].1 - pts[0].1),
+        }
+    }
+
+    #[inline(always)]
+    fn corners(&self) -> [(f64, f64); 4] {
+        let (px, py) = self.p;
+        let (ux, uy) = self.u;
+        let (vx, vy) = self.v;
+        [
+            (px, py),
+            (px + ux, py + uy),
+            (px + ux + vx, py + uy + vy),
+            (px + vx, py + vy),
+        ]
+    }
+
+    #[inline(always)]
     fn to_gpoly(self) -> GPoly {
-        GPoly::from_quad(self.pts)
+        GPoly::from_quad(self.corners())
     }
 
     #[inline(always)]
     fn transform(&self, m: &Matrix) -> Self {
-        let mut pts = [(0.0, 0.0); 4];
-        for (slot, &(x, y)) in pts.iter_mut().zip(self.pts.iter()) {
-            *slot = (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f);
+        let (px, py) = self.p;
+        let (ux, uy) = self.u;
+        let (vx, vy) = self.v;
+        Self {
+            p: (m.a * px + m.c * py + m.e, m.b * px + m.d * py + m.f),
+            u: (m.a * ux + m.c * uy, m.b * ux + m.d * uy),
+            v: (m.a * vx + m.c * vy, m.b * vx + m.d * vy),
         }
-        Self { pts }
     }
 
     #[inline(always)]
     fn translate(&self, dx: f64, dy: f64) -> Self {
-        if dx == 0.0 && dy == 0.0 {
-            return *self;
+        Self {
+            p: (self.p.0 - dx, self.p.1 - dy),
+            u: self.u,
+            v: self.v,
         }
-        let mut pts = [(0.0, 0.0); 4];
-        for (slot, &(x, y)) in pts.iter_mut().zip(self.pts.iter()) {
-            *slot = (x - dx, y - dy);
-        }
-        Self { pts }
     }
 
     #[inline(always)]
     fn bbox(&self) -> (f64, f64, f64, f64) {
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for &(x, y) in &self.pts {
-            min_x = min_x.min(x);
-            max_x = max_x.max(x);
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
-        }
-        (min_x, min_y, max_x, max_y)
+        (
+            self.p.0 + self.u.0.min(0.0) + self.v.0.min(0.0),
+            self.p.1 + self.u.1.min(0.0) + self.v.1.min(0.0),
+            self.p.0 + self.u.0.max(0.0) + self.v.0.max(0.0),
+            self.p.1 + self.u.1.max(0.0) + self.v.1.max(0.0),
+        )
     }
 }
 
@@ -366,16 +387,39 @@ impl Nest {
         start: &super::Start,
         quad: [(f64, f64); 4],
         quad_area: f64,
+        phases: Option<&PhaseSet>,
         scratch: &mut Scratch,
     ) -> [u8; 3] {
-        let q = Quad { pts: quad };
-        let acc = self.fast_chain(start.cell, &start.geom, &q, quad_area, start.area, scratch);
+        let q = Quad::from_points(quad);
+        let acc = self.fast_chain(
+            start.cell,
+            &start.geom,
+            &q,
+            quad_area,
+            start.area,
+            phases,
+            scratch,
+        );
         let scale = start.area;
         [
             super::to_byte(acc.color[0] * scale),
             super::to_byte(acc.color[1] * scale),
             super::to_byte(acc.color[2] * scale),
         ]
+    }
+
+    /// Integral de un cuadrilátero por la vía general, para las tablas de fase.
+    pub(super) fn integrate_quad_area(
+        &self,
+        cell_id: u32,
+        geom: &TilingGeom,
+        quad: [(f64, f64); 4],
+        poly_area: f64,
+        area_scale: f64,
+        scratch: &mut Scratch,
+    ) -> Accum {
+        let poly = GPoly::from_quad(quad);
+        self.integrate_tiling_area(cell_id, geom, &poly, poly_area, area_scale, scratch)
     }
 
     #[cfg(test)]
@@ -401,6 +445,7 @@ impl Nest {
         quad: &Quad,
         poly_area: f64,
         area_scale: f64,
+        phases: Option<&PhaseSet>,
         scratch: &mut Scratch,
     ) -> Accum {
         let mut cell_id = cell_id;
@@ -408,8 +453,7 @@ impl Nest {
         let mut quad = *quad;
         let mut poly_area = poly_area;
         let mut area_scale = area_scale;
-        let mut factors = [0.0f64; 32];
-        let mut depth = 0usize;
+        let mut factor = 1.0f64;
         let mut acc;
         loop {
             let Some(cell) = self.cells.get(cell_id as usize) else {
@@ -428,14 +472,17 @@ impl Nest {
                 acc = value;
                 break;
             }
-            if cell.flat_ok
-                && geom.x_step == geom.bbox.width()
-                && geom.y_step == geom.bbox.height()
-                && area_scale <= cell.flat_max_scale
-            {
+            let periodic = geom.periodic;
+            if cell.flat_ok && periodic && area_scale <= cell.flat_max_scale {
                 let poly = quad.to_gpoly();
                 acc = integrate_flat_periodic(cell, &poly, poly_area, area_scale, scratch)
                     .unwrap_or_default();
+                break;
+            }
+            if let Some(entry) = phases.and_then(|set| set.find(cell_id, &geom, quad.u, quad.v)) {
+                let origin = (cell.xs[0], cell.ys[0]);
+                let inv_step = (geom.inv_x_step, geom.inv_y_step);
+                acc = phase::lookup(&entry.table, origin, inv_step, quad.p, poly_area);
                 break;
             }
             if cell.slots.is_empty() {
@@ -473,17 +520,19 @@ impl Nest {
                     .integrate_tiling_area(cell_id, &geom, &poly, poly_area, area_scale, scratch);
                 break;
             }
-            let (Some(ix), Some(iy)) = (cell.x_index(lmin_x), cell.y_index(lmin_y)) else {
-                let poly = quad.to_gpoly();
-                acc = self
-                    .integrate_tiling_area(cell_id, &geom, &poly, poly_area, area_scale, scratch);
-                break;
-            };
-            if !(lmin_x >= cell.xs[ix]
+            let (ix, iy) = (cell.x_index_inside(lmin_x), cell.y_index_inside(lmin_y));
+            let inside = lmin_x >= cell.xs[ix]
                 && lmax_x <= cell.xs[ix + 1]
                 && lmin_y >= cell.ys[iy]
-                && lmax_y <= cell.ys[iy + 1])
-            {
+                && lmax_y <= cell.ys[iy + 1];
+            let slot = if inside {
+                Some(cell.slots[iy * nx + ix])
+            } else {
+                let ix1 = cell.x_index_inside(lmax_x);
+                let iy1 = cell.y_index_inside(lmax_y);
+                uniform_slot(cell, ix..=ix1, iy..=iy1)
+            };
+            let Some(slot) = slot else {
                 let poly = local.to_gpoly();
                 if let Some(value) = self.integrate_in_cell(
                     cell, &poly, poly_area, lmin_x, lmin_y, lmax_x, lmax_y, area_scale, scratch,
@@ -495,8 +544,8 @@ impl Nest {
                 acc = self
                     .integrate_tiling_area(cell_id, &geom, &poly, poly_area, area_scale, scratch);
                 break;
-            }
-            match cell.slots[iy * nx + ix] {
+            };
+            match slot {
                 Slot::Empty => {
                     acc = Accum::default();
                     break;
@@ -513,18 +562,10 @@ impl Nest {
                         );
                         break;
                     };
-                    if depth >= factors.len() {
-                        let poly = quad.to_gpoly();
-                        acc = self.integrate_tiling_area(
-                            cell_id, &geom, &poly, poly_area, area_scale, scratch,
-                        );
-                        break;
-                    }
-                    factors[depth] = child.det_abs;
-                    depth += 1;
                     quad = local.transform(&child.inv);
-                    poly_area /= child.det_abs;
+                    poly_area *= child.inv_det_abs;
                     area_scale *= child.det_abs;
+                    factor *= child.det_abs;
                     geom = child.geom;
                     cell_id = child.cell;
                 }
@@ -537,9 +578,8 @@ impl Nest {
                 }
             }
         }
-        while depth > 0 {
-            depth -= 1;
-            acc = acc.scaled(factors[depth]);
+        if factor != 1.0 {
+            acc = acc.scaled(factor);
         }
         acc
     }
@@ -678,12 +718,9 @@ impl Nest {
         }
         let ix0 = cell.x_index(min_x)?;
         let iy0 = cell.y_index(min_y)?;
-        if min_x >= cell.xs[ix0]
-            && max_x <= cell.xs[ix0 + 1]
-            && min_y >= cell.ys[iy0]
-            && max_y <= cell.ys[iy0 + 1]
-        {
-            let slot = cell.slots[iy0 * nx + ix0];
+        let ix1 = cell.x_index(max_x)?;
+        let iy1 = cell.y_index(max_y)?;
+        if let Some(slot) = uniform_slot(cell, ix0..=ix1, iy0..=iy1) {
             return match slot {
                 Slot::Empty => Some(Accum::default()),
                 Slot::Solid(color) => Some(Accum::solid(color, poly_area)),
@@ -700,8 +737,6 @@ impl Nest {
                 }
             };
         }
-        let ix1 = cell.x_index(max_x)?;
-        let iy1 = cell.y_index(max_y)?;
         Some(self.integrate_grid_pieces(
             cell, poly, min_x, min_y, max_x, max_y, ix0, ix1, iy0, iy1, area_scale, scratch,
         ))
@@ -1022,6 +1057,34 @@ impl Nest {
             }
         }
     }
+}
+
+/// Casillas a recorrer como mucho para ver si un píxel que cruza cortes de la
+/// rejilla cae en casillas iguales.
+const MAX_UNIFORM_SLOTS: usize = 16;
+
+/// Contenido común de las casillas del rango, si todas son iguales. Los cortes
+/// entre casillas iguales no separan nada: el mismo hijo con la misma matriz
+/// sigue sin costura de una a otra, así que el píxel se integra como si
+/// estuviera dentro de una sola.
+fn uniform_slot(
+    cell: &Cell,
+    xs: std::ops::RangeInclusive<usize>,
+    ys: std::ops::RangeInclusive<usize>,
+) -> Option<Slot> {
+    let nx = cell.xs.len() - 1;
+    if xs.clone().count() * ys.clone().count() > MAX_UNIFORM_SLOTS {
+        return None;
+    }
+    let first = cell.slots[ys.start() * nx + xs.start()];
+    for iy in ys {
+        for ix in xs.clone() {
+            if cell.slots[iy * nx + ix] != first {
+                return None;
+            }
+        }
+    }
+    Some(first)
 }
 
 /// Integral exacta de una celda plana sobre el polígono convexo `poly`.
