@@ -21,6 +21,8 @@ use std::sync::{Condvar, Mutex};
 
 /// Tamaño de bloque objetivo del contenido inflado.
 const TARGET_BLOCK: usize = 2 << 20;
+/// Tamaño de bloque del contenido ya inflado en paralelo.
+const SLICE_BLOCK: usize = 1 << 20;
 /// Tope de bytes de bloques esperando intérprete.
 const MAX_QUEUE_BYTES: usize = 8 << 20;
 /// Máximo de bloques por delante del que consume resultados.
@@ -29,6 +31,8 @@ const MAX_AHEAD: usize = 12;
 const MAX_BLOCK: usize = 64 << 20;
 /// Tamaño del prefijo para predecir el estado inicial.
 const PREDICT_PREFIX: usize = 64 << 10;
+/// Tope de contenido comprimido para inflarlo entero en paralelo.
+const INFLATED_PARALLEL_LIMIT: usize = 16 << 20;
 
 #[derive(Default)]
 struct QueueState {
@@ -323,6 +327,54 @@ fn produce_blocks(raws: &[&[u8]], pipeline: &Pipeline) {
     chunker.finish();
 }
 
+/// Infla los flujos de un contenido pequeño en paralelo; `None` si no toca
+/// o si algún flujo no se deja inflar.
+fn inflate_raws(raws: &[&[u8]]) -> Option<Vec<u8>> {
+    let raw_total: usize = raws.iter().map(|r| r.len()).sum();
+    if raw_total > INFLATED_PARALLEL_LIMIT {
+        return None;
+    }
+    let parts: Vec<Result<Vec<u8>, Error>> = crate::pool::parallel_map(raws.len(), |i| {
+        let raw = raws[i];
+        crate::flate::inflate_parallel(raw, Some(raw.len().saturating_mul(4)))
+    });
+    let mut data = Vec::new();
+    for part in parts {
+        match part {
+            Ok(out) => data.extend_from_slice(&out),
+            Err(_) => return None,
+        }
+    }
+    Some(data)
+}
+
+/// Reparte un contenido ya inflado en bloques seguros y los entrega al
+/// intérprete; evita la descompresión en serie cuando el flujo es pequeño.
+fn produce_blocks_slice(data: &[u8], pipeline: &Pipeline) {
+    let mut pos = 0usize;
+    while data.len() - pos > SLICE_BLOCK {
+        let Some(cut) = find_cut(data, pos + SLICE_BLOCK) else {
+            // Sin operador seguro hasta el final: el resto va en un bloque,
+            // con el mismo tope que el camino en streaming.
+            if data.len() - pos >= MAX_BLOCK {
+                pipeline.fail();
+                return;
+            }
+            break;
+        };
+        if cut <= pos || cut > data.len() {
+            pipeline.fail();
+            return;
+        }
+        pipeline.push_block(data[pos..cut].to_vec());
+        pos = cut;
+    }
+    if pos < data.len() {
+        pipeline.push_block(data[pos..].to_vec());
+    }
+    pipeline.finish();
+}
+
 fn decode_prefix(raws: &[&[u8]]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(PREDICT_PREFIX + 1024);
     let mut buf = vec![0u8; PREDICT_PREFIX];
@@ -365,6 +417,7 @@ pub(crate) fn build_scene_streaming(
     let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
     let predicted = predict_state(doc, page, &chunks, total);
     chunks.clear();
+    let preloaded = inflate_raws(raws);
 
     let pipeline = Pipeline::new();
     let mut session = Session {
@@ -381,8 +434,16 @@ pub(crate) fn build_scene_streaming(
     };
     let recycled: Mutex<Vec<Scene>> = Mutex::new(Vec::new());
     let mut merger = IncrementalMerge::new();
+    let preloaded_ref = preloaded.as_deref();
+    let pipeline_ref = &pipeline;
     let completed = std::thread::scope(|scope| {
-        scope.spawn(|| produce_blocks(raws, &pipeline));
+        scope.spawn(move || {
+            if let Some(data) = preloaded_ref {
+                produce_blocks_slice(data, pipeline_ref);
+            } else {
+                produce_blocks(raws, pipeline_ref);
+            }
+        });
         for _ in 0..threads.clamp(1, MAX_AHEAD) {
             scope.spawn(|| {
                 while let Some((index, block)) = pipeline.pop_block() {
