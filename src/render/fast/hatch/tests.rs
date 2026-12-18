@@ -987,3 +987,53 @@ fn byte_identical_with_one_thread_and_all() {
     let hatch = recognize(&synthesized, &base_view()).expect("trama");
     assert_eq!(hatch.render(), render_one_thread(&hatch));
 }
+
+#[test]
+fn dash_period_just_below_and_above_threshold() {
+    let view = identity_view(12, 12);
+    let mut rng = Random(0x5EED_0005);
+    for (factor, recognized) in [(0.98, true), (1.02, false)] {
+        let period = MAX_PERIOD_PX * factor;
+        let dash = [0.7 * period, 0.3 * period];
+        let scene = three_family_fixture(&mut rng, 2.5, 2.5, &dash, 0.13, LineCap::Butt);
+        let hatch = recognize(&scene, &view);
+        assert_eq!(
+            hatch.is_some(),
+            recognized,
+            "periodo {period} px: se esperaba recognized={recognized}"
+        );
+        if let Some(hatch) = hatch {
+            let image = hatch.render();
+            assert_eq!(image.rgb.len(), 12 * 12 * 3);
+        } else {
+            let general = crate::render::render(&scene, &view, &Options::default()).unwrap();
+            assert_eq!(general.rgb.len(), 12 * 12 * 3);
+        }
+    }
+}
+
+fn dummy_family(g: Point) -> Family {
+    Family {
+        normal: Point::new(0.0, 1.0),
+        inv_nx: 0.0,
+        g: Some(g),
+        strips: Vec::new(),
+        bounds: Vec::new(),
+        fast_ink: Vec::new(),
+        fast_shift: Vec::new(),
+    }
+}
+
+#[test]
+fn two_families_with_related_phases_fall_back_to_general_path() {
+    let related = vec![
+        dummy_family(Point::new(1000.0, 0.0)),
+        dummy_family(Point::new(-999.99, 5.0)),
+    ];
+    assert!(detect_relation(&related).is_err());
+    let independent = vec![
+        dummy_family(Point::new(1000.0, 0.0)),
+        dummy_family(Point::new(-300.0, 800.0)),
+    ];
+    assert!(detect_relation(&independent).is_ok());
+}
