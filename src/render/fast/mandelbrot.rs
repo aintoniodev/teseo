@@ -5,8 +5,9 @@
 //! principal y del disco de periodo 2 se pinta directamente en negro; el
 //! resto se evalúa en carriles anchos por filas, y los puntos que aguantan
 //! 64 iteraciones pasan a una segunda fase con detección de periodicidad
-//! (tipo Brent con tolerancia). Cada píxel se calcula de forma independiente,
-//! así que la imagen es idéntica byte a byte con uno o con todos los hilos.
+//! (tipo Brent, con igualdad exacta: si `z` se repite, el bucle no escapa
+//! nunca, porque cada paso es determinista). Cada píxel se calcula de forma
+//! independiente, así que la imagen es idéntica byte a byte con uno o con todos los hilos.
 
 use crate::error::Error;
 use crate::geom::Matrix;
@@ -23,8 +24,6 @@ const PHASE1_W: usize = 8;
 const PHASE2_W: usize = 16;
 /// Iteraciones de la primera fase antes de pasar a la fase con periodicidad.
 const CAP: u32 = 64;
-/// Cuadrado de la tolerancia de periodicidad de la segunda fase.
-const PERIOD_TOL2: f64 = 1.0e-10;
 
 #[derive(Clone, Copy)]
 struct RenderParams {
@@ -370,7 +369,7 @@ impl Phase2Lanes {
 }
 
 /// Un paso de los 16 carriles activos: avance de `z`/`n`, detección de
-/// periodicidad de Brent con tolerancia y decisión de fin. Sin ramas por
+/// periodicidad de Brent con igualdad exacta y decisión de fin. Sin ramas por
 /// carril para que el compilador lo vectorice con NEON.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -423,7 +422,8 @@ fn phase2_step(
         let det = go
             & keep
             & u32::from(new_n > CAP + 4)
-            & u32::from(diff_r * diff_r + diff_i * diff_i < PERIOD_TOL2);
+            & u32::from(diff_r == 0.0)
+            & u32::from(diff_i == 0.0);
         let black = det | (go & u32::from(new_n >= threshold));
         finished[lane] = stop | black;
         escaped[lane] = stop;
