@@ -828,12 +828,185 @@ enum Geometry {
     },
 }
 
+/// Rejilla de cajas de primitivas para consultar un punto sin recorrer el árbol.
+#[derive(Debug, Clone)]
+struct PointGrid {
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    inv_dx: f64,
+    inv_dy: f64,
+    nx: usize,
+    ny: usize,
+    pad: f64,
+    boxes: Vec<Rect>,
+    occupied: Vec<u64>,
+    offsets: Vec<u32>,
+    entries: Vec<u32>,
+}
+
+impl PointGrid {
+    fn build(primitives: &[Primitive]) -> Option<Self> {
+        if primitives.is_empty() {
+            return None;
+        }
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        let boxes: Vec<Rect> = primitives
+            .iter()
+            .map(|prim| {
+                let rect = prim.bbox();
+                x0 = x0.min(rect.x0());
+                y0 = y0.min(rect.y0());
+                x1 = x1.max(rect.x1());
+                y1 = y1.max(rect.y1());
+                rect
+            })
+            .collect();
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return None;
+        }
+        let span = (x1 - x0).max(y1 - y0).max(1.0);
+        let pad = span * 1e-9;
+        x0 -= pad;
+        y0 -= pad;
+        x1 += pad;
+        y1 += pad;
+        let width = x1 - x0;
+        let height = y1 - y0;
+        let target = (primitives.len() * 8).clamp(4096, 1_048_576) as f64;
+        let nx = ((target * width / height).sqrt().round().clamp(1.0, 1024.0)) as usize;
+        let ny = ((target * height / width).sqrt().round().clamp(1.0, 1024.0)) as usize;
+        let inv_dx = nx as f64 / width;
+        let inv_dy = ny as f64 / height;
+        let total = nx * ny;
+        let mut counts = vec![0u32; total];
+        let cell_of = |pos: f64, origin: f64, inv: f64, cells: usize| -> usize {
+            if cells <= 1 {
+                return 0;
+            }
+            let scaled = ((pos - origin) * inv).floor();
+            if scaled <= 0.0 {
+                0
+            } else if scaled >= (cells - 1) as f64 {
+                cells - 1
+            } else {
+                scaled as usize
+            }
+        };
+        for rect in &boxes {
+            let ix0 = cell_of(rect.x0() - pad, x0, inv_dx, nx);
+            let ix1 = cell_of(rect.x1() + pad, x0, inv_dx, nx);
+            let iy0 = cell_of(rect.y0() - pad, y0, inv_dy, ny);
+            let iy1 = cell_of(rect.y1() + pad, y0, inv_dy, ny);
+            for iy in iy0.min(iy1)..=iy0.max(iy1) {
+                for slot in counts
+                    .iter_mut()
+                    .take(iy * nx + ix0.max(ix1) + 1)
+                    .skip(iy * nx + ix0.min(ix1))
+                {
+                    *slot += 1;
+                }
+            }
+        }
+        let mut offsets = Vec::with_capacity(total + 1);
+        let mut acc = 0u32;
+        for &count in &counts {
+            offsets.push(acc);
+            acc += count;
+        }
+        offsets.push(acc);
+        let mut cursor = offsets[..total].to_vec();
+        let mut entries = vec![0u32; acc as usize];
+        for (raw, rect) in boxes.iter().enumerate() {
+            let ix0 = cell_of(rect.x0() - pad, x0, inv_dx, nx);
+            let ix1 = cell_of(rect.x1() + pad, x0, inv_dx, nx);
+            let iy0 = cell_of(rect.y0() - pad, y0, inv_dy, ny);
+            let iy1 = cell_of(rect.y1() + pad, y0, inv_dy, ny);
+            for iy in iy0.min(iy1)..=iy0.max(iy1) {
+                for slot in cursor
+                    .iter_mut()
+                    .take(iy * nx + ix0.max(ix1) + 1)
+                    .skip(iy * nx + ix0.min(ix1))
+                {
+                    let pos = *slot as usize;
+                    entries[pos] = raw as u32;
+                    *slot += 1;
+                }
+            }
+        }
+        let mut occupied = vec![0u64; total.div_ceil(64)];
+        for cell in 0..total {
+            if offsets[cell + 1] > offsets[cell] {
+                occupied[cell >> 6] |= 1u64 << (cell & 63);
+            }
+        }
+        Some(Self {
+            x0,
+            x1,
+            y0,
+            y1,
+            inv_dx,
+            inv_dy,
+            nx,
+            ny,
+            pad,
+            boxes,
+            occupied,
+            offsets,
+            entries,
+        })
+    }
+
+    #[inline]
+    fn contains_point(&self, px: f64, py: f64) -> bool {
+        px >= self.x0 && px <= self.x1 && py >= self.y0 && py <= self.y1
+    }
+
+    #[inline]
+    fn query(&self, primitives: &[Primitive], origin: Point, dir: Point, t: f64) -> bool {
+        let px = origin.x + dir.x * t;
+        let py = origin.y + dir.y * t;
+        let ix = (((px - self.x0) * self.inv_dx).floor() as isize).clamp(0, self.nx as isize - 1)
+            as usize;
+        let iy = (((py - self.y0) * self.inv_dy).floor() as isize).clamp(0, self.ny as isize - 1)
+            as usize;
+        let cell = iy * self.nx + ix;
+        if self.occupied[cell >> 6] & (1u64 << (cell & 63)) == 0 {
+            return false;
+        }
+        let start = self.offsets[cell] as usize;
+        let end = self.offsets[cell + 1] as usize;
+        for &raw in &self.entries[start..end] {
+            let rect = self.boxes[raw as usize];
+            if px < rect.x0() - self.pad
+                || px > rect.x1() + self.pad
+                || py < rect.y0() - self.pad
+                || py > rect.y1() + self.pad
+            {
+                continue;
+            }
+            if primitives[raw as usize]
+                .clip(origin.x, origin.y, dir.x, dir.y, t, t)
+                .is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Trazo de un trazado, en el espacio del objeto (el grosor también está en ese espacio).
 #[derive(Debug, Clone)]
 pub struct StrokeShape {
     geometry: Geometry,
     half_width: f64,
     cap: LineCap,
+    point_grid: Option<PointGrid>,
 }
 
 impl StrokeShape {
@@ -879,11 +1052,47 @@ impl StrokeShape {
                 pattern,
             ),
         };
+        let point_grid = match &geometry {
+            Geometry::Solid { primitives, .. } => PointGrid::build(primitives),
+            Geometry::Dashed { .. } => None,
+        };
         Ok(Self {
             geometry,
             half_width: r,
             cap: style.cap,
+            point_grid,
         })
+    }
+
+    /// Indica si la muestra única de `run` cae dentro del trazo.
+    pub(crate) fn point_covered(
+        &self,
+        run: &Run<'_>,
+        scratch: &mut Scratch,
+        out: &mut Vec<Range<usize>>,
+    ) -> bool {
+        if run.t.len() != 1 {
+            self.cover(run, scratch, out);
+            return !out.is_empty();
+        }
+        match &self.geometry {
+            Geometry::Solid { primitives, index } => {
+                let t = run.t[0];
+                if let Some(grid) = &self.point_grid {
+                    let px = run.origin.x + run.dir.x * t;
+                    let py = run.origin.y + run.dir.y * t;
+                    if grid.contains_point(px, py) {
+                        return grid.query(primitives, run.origin, run.dir, t);
+                    }
+                }
+                solid_cover(primitives, index, run, scratch, out);
+                !out.is_empty()
+            }
+            Geometry::Dashed { .. } => {
+                self.cover(run, scratch, out);
+                !out.is_empty()
+            }
+        }
     }
 
     /// Escribe en `out` (vaciándolo antes) los tramos de índices de muestra que están dentro:
@@ -1353,6 +1562,102 @@ mod tests {
         assert!(!covered(&shape, Point::new(-0.3, 0.2)));
         // Dentro del sector exterior de la unión redonda: debe pintarse.
         assert!(covered(&shape, Point::new(0.45, -0.6)));
+    }
+
+    struct GridRng(u64);
+
+    impl GridRng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1) ^ 0x9E37_79B9_7F4A_7C15)
+        }
+
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    fn grid_rosette_path() -> Vec<Segment> {
+        let mut path = Vec::new();
+        let center = Point::new(500.0, 500.0);
+        path.push(Segment::Move(Point::new(500.0, 500.0)));
+        for i in 0..40 {
+            let a0 = std::f64::consts::TAU * (2.0 * i as f64) / 40.0;
+            let a1 = std::f64::consts::TAU * (2.0 * i as f64 + 1.0) / 40.0;
+            let p1 = Point::new(center.x + 120.0 * a1.cos(), center.y + 120.0 * a1.sin());
+            let c = Point::new(center.x + 300.0 * a0.cos(), center.y + 300.0 * a0.sin());
+            let c2 = Point::new(center.x + 220.0 * a1.cos(), center.y + 220.0 * a1.sin());
+            path.push(Segment::Cubic(c, c2, p1));
+        }
+        path.push(Segment::Close);
+        path
+    }
+
+    #[test]
+    fn point_grid_matches_direct_cover() {
+        let path = grid_rosette_path();
+        let style = style(0.8, LineCap::Butt, LineJoin::Round, vec![], 0.0);
+        let shape = StrokeShape::new(path.iter().copied(), &style).expect("trazo");
+        let mut rng = GridRng::new(11);
+        let mut sample_points: Vec<Point> = Vec::with_capacity(4000);
+        if let Geometry::Solid { primitives, .. } = &shape.geometry {
+            for prim in primitives.iter().take(1000) {
+                let r = prim.bbox();
+                sample_points.push(Point::new((r.x0() + r.x1()) * 0.5, (r.y0() + r.y1()) * 0.5));
+            }
+            for prim in primitives.iter().skip(1000).take(1000) {
+                let r = prim.bbox();
+                sample_points.push(Point::new(r.x0(), r.y0()));
+            }
+        }
+        for seg in &path {
+            if let Segment::Cubic(c1, c2, p) = *seg {
+                sample_points.push(p);
+                sample_points.push(Point::new((c1.x + c2.x) * 0.5, (c1.y + c2.y) * 0.5));
+            }
+        }
+        let mut covered = 0usize;
+        let mut out_direct = Vec::new();
+        let mut out_fast = Vec::new();
+        let mut scratch_direct = Scratch::default();
+        let mut scratch_fast = Scratch::default();
+        for index in 0..100_000usize {
+            let (p, origin, dir, t) = if index < sample_points.len() {
+                let p = sample_points[index];
+                (p, p, Point::new(1.0, 0.0), 0.0)
+            } else {
+                let p = Point::new(-50.0 + rng.unit() * 1100.0, -50.0 + rng.unit() * 1100.0);
+                let angle = rng.unit() * std::f64::consts::TAU;
+                let dir = Point::new(angle.cos(), angle.sin());
+                let t = if index % 3 == 0 { 0.0 } else { rng.unit() };
+                let origin = Point::new(p.x - dir.x * t, p.y - dir.y * t);
+                (p, origin, dir, t)
+            };
+            let run = Run {
+                origin,
+                dir,
+                t: &[t],
+            };
+            shape.cover(&run, &mut scratch_direct, &mut out_direct);
+            let direct = !out_direct.is_empty();
+            let fast = shape.point_covered(&run, &mut scratch_fast, &mut out_fast);
+            assert_eq!(
+                fast, direct,
+                "punto {p:?} origen {origin:?} dir {dir:?} t {t}"
+            );
+            if direct {
+                covered += 1;
+            }
+        }
+        assert!(covered > 100, "pocos puntos cubiertos: {covered}");
     }
 
     #[test]
