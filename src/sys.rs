@@ -48,6 +48,30 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
     fn getpagesize() -> c_int;
+    fn getrusage(who: c_int, usage: *mut i64) -> c_int;
+}
+
+/// `RUSAGE_SELF` en macOS y Linux.
+const RUSAGE_SELF: c_int = 0;
+
+/// Tiempo de CPU del proceso (usuario más sistema), para los bancos de medida.
+/// Devuelve cero si el sistema no lo da.
+pub fn process_cpu_time() -> std::time::Duration {
+    // `struct rusage` ocupa 144 bytes en macOS y Linux de 64 bits; empieza por
+    // dos `timeval` de 16 bytes (segundos en 64 bits y microsegundos en los 32
+    // bits bajos del segundo campo).
+    let mut usage = [0i64; 18];
+    // SAFETY: el búfer tiene el tamaño y la alineación de `struct rusage` y
+    // `getrusage` solo escribe en él durante la llamada.
+    let status = unsafe { getrusage(RUSAGE_SELF, usage.as_mut_ptr()) };
+    if status != 0 {
+        return std::time::Duration::ZERO;
+    }
+    let micros = |sec: i64, usec: i64| {
+        let usec = (usec & 0xFFFF_FFFF) as u64;
+        std::time::Duration::from_secs(sec.max(0) as u64) + std::time::Duration::from_micros(usec)
+    };
+    micros(usage[0], usage[1]) + micros(usage[2], usage[3])
 }
 
 /// Consejo de acceso para el sistema operativo.

@@ -17,11 +17,11 @@ use super::super::{
 };
 use super::marker::{
     ChunkBody, HISTORY, ResolveLut, U16Buf, body_len, decode_marker_huffman, history_values,
-    needs_window, resolve_values_into, resolve_values_lut, should_switch, window_after_body,
+    needs_window, resolve_adler, should_switch, window_after_body,
 };
 use super::search::find_candidate;
 use super::{
-    Config, EXPANSION_ESTIMATE, IN_FLIGHT_BUDGET, MAX_INITIAL_CHUNK_OUTPUT, Pools,
+    Config, EXPANSION_ESTIMATE, HUGE_STREAM, IN_FLIGHT_BUDGET, MAX_INITIAL_CHUNK_OUTPUT, Pools,
     SERIAL_THRESHOLD, U8_POOL_BUDGET, U16_POOL_BUDGET, decode_reserve, default_config, invalid,
 };
 use crate::error::Error;
@@ -1312,11 +1312,7 @@ fn deliver_values(
 ) -> Result<(), Error> {
     for slice in values.chunks(DELIVERY_SLICE) {
         let n = slice.len();
-        match lut {
-            Some(lut) => resolve_values_lut(slice, lut, &mut buf[..n]),
-            None => resolve_values_into(slice, window, &mut buf[..n])?,
-        }
-        *adler = adler32_update(*adler, &buf[..n]);
+        *adler = resolve_adler(slice, lut, window, &mut buf[..n], *adler)?;
         callback(base_offset + *written as u64, &buf[..n]);
         *written += n;
     }
@@ -1367,36 +1363,19 @@ fn perform_delivery(
             }
             ChunkBody::U16 { values, start, len } => {
                 let lut = ResolveLut::new(&window_before);
-                let mut values_left = &values[start..len];
-                let mut rest = dest;
-                while !values_left.is_empty() {
-                    let n = values_left.len().min(DELIVERY_SLICE);
-                    let (to, tail) = rest.split_at_mut(n);
-                    match &lut {
-                        Some(lut) => resolve_values_lut(&values_left[..n], lut, to),
-                        None => resolve_values_into(&values_left[..n], &window_before, to)?,
-                    }
-                    adler = adler32_update(adler, to);
-                    values_left = &values_left[n..];
-                    rest = tail;
-                }
+                adler = resolve_adler(
+                    &values[start..len],
+                    lut.as_ref(),
+                    &window_before,
+                    dest,
+                    adler,
+                )?;
                 return_u16(pools, values);
             }
             ChunkBody::Split { old, tail } => {
                 let lut = ResolveLut::new(&window_before);
-                let mut rest = dest;
-                let mut old_left = &old[..];
-                while !old_left.is_empty() {
-                    let n = old_left.len().min(DELIVERY_SLICE);
-                    let (to, rest_tail) = rest.split_at_mut(n);
-                    match &lut {
-                        Some(lut) => resolve_values_lut(&old_left[..n], lut, to),
-                        None => resolve_values_into(&old_left[..n], &window_before, to)?,
-                    }
-                    adler = adler32_update(adler, to);
-                    old_left = &old_left[n..];
-                    rest = rest_tail;
-                }
+                let (head, rest) = dest.split_at_mut(old.len());
+                adler = resolve_adler(&old, lut.as_ref(), &window_before, head, adler)?;
                 for (to, from) in rest
                     .chunks_mut(DELIVERY_SLICE)
                     .zip(tail.chunks(DELIVERY_SLICE))
@@ -1716,7 +1695,7 @@ fn build_shared<'a>(
         active_decodes: 0,
         in_flight_bytes: 0,
         decode_reserve: decode_reserve(cfg.max_output),
-        in_flight_limit: if payload_len > 208 << 20 {
+        in_flight_limit: if payload_len > HUGE_STREAM {
             128 << 20
         } else {
             IN_FLIGHT_BUDGET
