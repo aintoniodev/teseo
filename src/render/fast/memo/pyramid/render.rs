@@ -4,7 +4,7 @@
 use super::super::eval::shade_color;
 use super::super::types::{Sample, composite};
 use super::leaf::{LeafKindDef, LeafModelDef};
-use super::plan::{Plan, PyState, RootKind, RootOp, TemplateOp};
+use super::plan::{Plan, PyState, RootKind, RootOp};
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::image::Image;
@@ -139,8 +139,98 @@ fn rect_disjoint(a: &Rect, b: &Rect) -> bool {
     a.x1() < b.x0() - e || a.x0() > b.x1() + e || a.y1() < b.y0() - e || a.y0() > b.y1() + e
 }
 
-// La tesela del píxel es la caja en el sistema del nodo superior; se encoge con
-// margen para que las decisiones por píxel sean conservadoras.
+// La tesela del píxel es un paralelogramo orientado; se transforma por sus
+// cuatro esquinas para que no crezca al girar en cada nivel.
+#[derive(Clone, Copy)]
+struct Tile {
+    p: [Point; 4],
+}
+
+impl Tile {
+    fn bbox(&self) -> Rect {
+        let min_x = self.p[0]
+            .x
+            .min(self.p[1].x)
+            .min(self.p[2].x)
+            .min(self.p[3].x);
+        let min_y = self.p[0]
+            .y
+            .min(self.p[1].y)
+            .min(self.p[2].y)
+            .min(self.p[3].y);
+        let max_x = self.p[0]
+            .x
+            .max(self.p[1].x)
+            .max(self.p[2].x)
+            .max(self.p[3].x);
+        let max_y = self.p[0]
+            .y
+            .max(self.p[1].y)
+            .max(self.p[2].y)
+            .max(self.p[3].y);
+        Rect::new(min_x, min_y, max_x, max_y)
+    }
+
+    fn transform(&self, m: &Matrix) -> Self {
+        Self {
+            p: [
+                m.apply(self.p[0]),
+                m.apply(self.p[1]),
+                m.apply(self.p[2]),
+                m.apply(self.p[3]),
+            ],
+        }
+    }
+
+    fn disjoint_rect(&self, rect: &Rect) -> bool {
+        if rect_disjoint(&self.bbox(), rect) {
+            return true;
+        }
+        let e1 = Point::new(self.p[1].x - self.p[0].x, self.p[1].y - self.p[0].y);
+        let e2 = Point::new(self.p[3].x - self.p[0].x, self.p[3].y - self.p[0].y);
+        let corners = [
+            (rect.x0(), rect.y0()),
+            (rect.x1(), rect.y0()),
+            (rect.x1(), rect.y1()),
+            (rect.x0(), rect.y1()),
+        ];
+        for (nx, ny) in [(-e1.y, e1.x), (-e2.y, e2.x)] {
+            let tol = 1e-7 * (nx.abs() + ny.abs());
+            if tol == 0.0 {
+                continue;
+            }
+            let mut min_t = f64::INFINITY;
+            let mut max_t = f64::NEG_INFINITY;
+            for q in &self.p {
+                let v = nx * q.x + ny * q.y;
+                min_t = min_t.min(v);
+                max_t = max_t.max(v);
+            }
+            let mut min_r = f64::INFINITY;
+            let mut max_r = f64::NEG_INFINITY;
+            for &(x, y) in &corners {
+                let v = nx * x + ny * y;
+                min_r = min_r.min(v);
+                max_r = max_r.max(v);
+            }
+            if max_t < min_r - tol || max_r < min_t - tol {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn inside_rect(&self, rect: &Rect) -> bool {
+        let e = 1e-7;
+        self.p.iter().all(|p| {
+            p.x >= rect.x0() + e
+                && p.x <= rect.x1() - e
+                && p.y >= rect.y0() + e
+                && p.y <= rect.y1() - e
+        })
+    }
+}
+
 fn template_prefix(plan: &Plan, tile: &Rect) -> Prefix {
     let bbox = &plan.base_bbox;
     if rect_disjoint(tile, bbox) {
@@ -191,52 +281,63 @@ fn template_prefix(plan: &Plan, tile: &Rect) -> Prefix {
     }
 }
 
-fn pixel_prefix(plan: &Plan, col: usize, row: usize) -> Prefix {
+fn pixel_prefix(plan: &Plan, col: usize, row: usize) -> (Prefix, Tile) {
     let x0 = col as f64;
     let y0 = row as f64;
     let x1 = x0 + 1.0;
     let y1 = y0 + 1.0;
     let m = plan.top_inv;
-    let corners = [
-        m.apply(Point::new(x0, y0)),
-        m.apply(Point::new(x1, y0)),
-        m.apply(Point::new(x1, y1)),
-        m.apply(Point::new(x0, y1)),
-    ];
-    let min_x = corners[0]
-        .x
-        .min(corners[1].x)
-        .min(corners[2].x)
-        .min(corners[3].x);
-    let max_x = corners[0]
-        .x
-        .max(corners[1].x)
-        .max(corners[2].x)
-        .max(corners[3].x);
-    let min_y = corners[0]
-        .y
-        .min(corners[1].y)
-        .min(corners[2].y)
-        .min(corners[3].y);
-    let max_y = corners[0]
-        .y
-        .max(corners[1].y)
-        .max(corners[2].y)
-        .max(corners[3].y);
-    let tile = Rect::new(min_x, min_y, max_x, max_y);
-    template_prefix(plan, &tile)
+    let mut tile = Tile {
+        p: [
+            m.apply(Point::new(x0, y0)),
+            m.apply(Point::new(x1, y0)),
+            m.apply(Point::new(x1, y1)),
+            m.apply(Point::new(x0, y1)),
+        ],
+    };
+    let prefix = template_prefix(plan, &tile.bbox());
+    if !prefix.empty {
+        for level in 0..prefix.depth as usize {
+            let op = &plan.template[prefix.path[level] as usize];
+            tile = tile.transform(&op.inv);
+        }
+    }
+    (prefix, tile)
 }
+
+/// Nodo del árbol podado por píxel: nivel 0 es una lista de colocaciones de hoja.
+#[derive(Clone, Copy)]
+struct PruneNode {
+    level: u16,
+    start: u32,
+    count: u32,
+}
+
+/// Operación hija superviviente de un nodo podado; `child` es el nodo siguiente.
+#[derive(Clone, Copy)]
+struct PruneChild {
+    op: u8,
+    flags: u8,
+    child: u32,
+    dir: Point,
+}
+
+const MAX_PRUNE_BRANCH: usize = 64;
 
 #[derive(Default)]
 struct Worker {
     geom: GeomScratch,
     ranges: Vec<std::ops::Range<usize>>,
+    nodes: Vec<PruneNode>,
+    edges: Vec<PruneChild>,
+    prefix_dirs: Vec<Point>,
 }
 
 struct EvalCtx<'a> {
     scene: &'a Scene,
     plan: &'a Plan,
     width: usize,
+    prune: bool,
 }
 
 #[inline(always)]
@@ -287,11 +388,10 @@ fn exact_stroke_run(
         dir: run.dir,
         t: &t,
     };
-    shape.cover(&local, &mut worker.geom, ranges);
-    !ranges.is_empty()
+    shape.point_covered(&local, &mut worker.geom, ranges)
 }
 
-#[inline]
+#[inline(always)]
 fn eval_clips(
     state: &PyState,
     run: RunState,
@@ -402,41 +502,6 @@ fn eval_bottom(
     }
 }
 
-fn eval_template_op(
-    op: &TemplateOp,
-    level: usize,
-    run: RunState,
-    out: &mut Sample,
-    ctx: &EvalCtx<'_>,
-    worker: &mut Worker,
-    ranges: &mut Vec<std::ops::Range<usize>>,
-) {
-    if op.state.alpha <= 0.0 {
-        return;
-    }
-    if !rect_contains(&op.placed, run.point()) {
-        return;
-    }
-    let child_run = run.transform(&op.inv);
-    if !rect_contains(&ctx.plan.base_bbox, child_run.point()) {
-        return;
-    }
-    let mut child = [0.0f32; 4];
-    if level <= 1 {
-        eval_bottom(ctx.plan, child_run, &mut child, ctx, worker, ranges);
-    } else {
-        eval_node(ctx, level - 1, child_run, &mut child, worker, ranges);
-    }
-    if child[3] <= 0.0 {
-        return;
-    }
-    let alpha = state_alpha(&op.state, run, &ctx.plan.masks);
-    let alpha = child[3] * alpha;
-    if alpha > 0.0 {
-        composite(out, [child[0], child[1], child[2]], alpha, op.state.blend);
-    }
-}
-
 fn eval_node(
     ctx: &EvalCtx<'_>,
     level: usize,
@@ -449,8 +514,33 @@ fn eval_node(
         eval_bottom(ctx.plan, run, out, ctx, worker, ranges);
         return;
     }
+    let parent_point = run.point();
+    let base_bbox = &ctx.plan.base_bbox;
     for op in &ctx.plan.template {
-        eval_template_op(op, level, run, out, ctx, worker, ranges);
+        if op.state.alpha <= 0.0 || !rect_contains(&op.placed, parent_point) {
+            continue;
+        }
+        let child_run = run.transform(&op.inv);
+        if !rect_contains(base_bbox, child_run.point()) {
+            continue;
+        }
+        let mut child = [0.0f32; 4];
+        if level <= 1 {
+            eval_bottom(ctx.plan, child_run, &mut child, ctx, worker, ranges);
+        } else {
+            eval_node(ctx, level - 1, child_run, &mut child, worker, ranges);
+        }
+        if child[3] <= 0.0 {
+            continue;
+        }
+        let alpha = match op.state.mask {
+            Some(_) => state_alpha(&op.state, run, &ctx.plan.masks),
+            None => op.state.alpha.clamp(0.0, 1.0),
+        };
+        let alpha = child[3] * alpha;
+        if alpha > 0.0 {
+            composite(out, [child[0], child[1], child[2]], alpha, op.state.blend);
+        }
     }
 }
 
@@ -600,6 +690,332 @@ fn eval_root_op(
     }
 }
 
+fn build_pruned_node(
+    plan: &Plan,
+    level: usize,
+    tile: &Tile,
+    dir: Point,
+    nodes: &mut Vec<PruneNode>,
+    edges: &mut Vec<PruneChild>,
+) -> u32 {
+    let index = nodes.len() as u32;
+    nodes.push(PruneNode {
+        level: level as u16,
+        start: 0,
+        count: 0,
+    });
+    if level == 0 {
+        let start = edges.len() as u32;
+        for (oi, op) in plan.bottom.iter().enumerate() {
+            if tile.disjoint_rect(&op.placed) {
+                continue;
+            }
+            let child_tile = tile.transform(&op.inv);
+            let leaf = &plan.leaves[op.leaf];
+            if child_tile.disjoint_rect(&leaf.bbox) {
+                continue;
+            }
+            if oi > u8::MAX as usize {
+                return index;
+            }
+            let mut flags = 0u8;
+            if tile.inside_rect(&op.placed) {
+                flags |= 1;
+            }
+            if child_tile.inside_rect(&leaf.bbox) {
+                flags |= 2;
+            }
+            let child_dir = op.inv.apply_vector(dir);
+            edges.push(PruneChild {
+                op: oi as u8,
+                flags,
+                child: 0,
+                dir: child_dir,
+            });
+        }
+        nodes[index as usize].start = start;
+        nodes[index as usize].count = (edges.len() as u32) - start;
+        return index;
+    }
+    let mut local = [PruneChild {
+        op: 0,
+        flags: 0,
+        child: 0,
+        dir: Point::new(0.0, 0.0),
+    }; MAX_PRUNE_BRANCH];
+    let mut count = 0usize;
+    for (oi, op) in plan.template.iter().enumerate() {
+        if op.state.alpha <= 0.0 || tile.disjoint_rect(&op.placed) {
+            continue;
+        }
+        let child_tile = tile.transform(&op.inv);
+        if child_tile.disjoint_rect(&plan.base_bbox) {
+            continue;
+        }
+        let child_dir = op.inv.apply_vector(dir);
+        let child = build_pruned_node(plan, level - 1, &child_tile, child_dir, nodes, edges);
+        if nodes[child as usize].count == 0 {
+            continue;
+        }
+        if count < MAX_PRUNE_BRANCH {
+            let mut flags = 0u8;
+            if tile.inside_rect(&op.placed) {
+                flags |= 1;
+            }
+            if child_tile.inside_rect(&plan.base_bbox) {
+                flags |= 2;
+            }
+            local[count] = PruneChild {
+                op: oi as u8,
+                flags,
+                child,
+                dir: child_dir,
+            };
+            count += 1;
+        }
+    }
+    let start = edges.len() as u32;
+    edges.extend_from_slice(&local[..count]);
+    nodes[index as usize].start = start;
+    nodes[index as usize].count = count as u32;
+    index
+}
+
+/// Construye el árbol podado del píxel; devuelve el nodo raíz si queda algo.
+fn build_pixel_tree(
+    ctx: &EvalCtx<'_>,
+    prefix: &Prefix,
+    tile: &Tile,
+    root_dir: Point,
+    nodes: &mut Vec<PruneNode>,
+    edges: &mut Vec<PruneChild>,
+    prefix_dirs: &mut Vec<Point>,
+) -> Option<u32> {
+    let plan = ctx.plan;
+    if prefix.empty {
+        return None;
+    }
+    if plan.template.len() > MAX_PRUNE_BRANCH || plan.bottom.len() > u8::MAX as usize {
+        return None;
+    }
+    if prefix.depth as usize > plan.template_count {
+        return None;
+    }
+    let mut dir = root_dir;
+    prefix_dirs.clear();
+    prefix_dirs.push(dir);
+    for level in 0..prefix.depth as usize {
+        let op = &plan.template[prefix.path[level] as usize];
+        dir = op.inv.apply_vector(dir);
+        prefix_dirs.push(dir);
+    }
+    let level = plan.template_count - prefix.depth as usize;
+    nodes.clear();
+    edges.clear();
+    let root = build_pruned_node(plan, level, tile, dir, nodes, edges);
+    if nodes[root as usize].count == 0 {
+        return None;
+    }
+    Some(root)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_pruned_node(
+    ctx: &EvalCtx<'_>,
+    root: u32,
+    run: RunState,
+    out: &mut Sample,
+    nodes: &[PruneNode],
+    edges: &[PruneChild],
+    worker: &mut Worker,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) {
+    let node = nodes[root as usize];
+    let start = node.start as usize;
+    let end = start + node.count as usize;
+    if node.level == 0 {
+        let p = run.point();
+        for entry in &edges[start..end] {
+            let op = &ctx.plan.bottom[entry.op as usize];
+            if entry.flags & 1 == 0 && !rect_contains(&op.placed, p) {
+                continue;
+            }
+            let child_run = RunState {
+                origin: op.inv.apply(run.origin),
+                dir: entry.dir,
+                t: run.t,
+            };
+            if entry.flags & 2 == 0 {
+                let q = child_run.point();
+                let leaf = &ctx.plan.leaves[op.leaf];
+                if !rect_contains(&leaf.bbox, q) {
+                    continue;
+                }
+            }
+            let leaf = &ctx.plan.leaves[op.leaf];
+            eval_leaf_ops(leaf, child_run, out, ctx, worker, ranges);
+        }
+        return;
+    }
+    for entry in &edges[start..end] {
+        let op = &ctx.plan.template[entry.op as usize];
+        if op.state.alpha <= 0.0 {
+            continue;
+        }
+        if entry.flags & 1 == 0 && !rect_contains(&op.placed, run.point()) {
+            continue;
+        }
+        let child_run = RunState {
+            origin: op.inv.apply(run.origin),
+            dir: entry.dir,
+            t: run.t,
+        };
+        if entry.flags & 2 == 0 && !rect_contains(&ctx.plan.base_bbox, child_run.point()) {
+            continue;
+        }
+        let mut child = [0.0f32; 4];
+        eval_pruned_node(
+            ctx,
+            entry.child,
+            child_run,
+            &mut child,
+            nodes,
+            edges,
+            worker,
+            ranges,
+        );
+        if child[3] <= 0.0 {
+            continue;
+        }
+        let alpha = state_alpha(&op.state, run, &ctx.plan.masks);
+        let alpha = child[3] * alpha;
+        if alpha > 0.0 {
+            composite(out, [child[0], child[1], child[2]], alpha, op.state.blend);
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_prefix_pruned(
+    ctx: &EvalCtx<'_>,
+    root_origin: Point,
+    prefix: &Prefix,
+    prefix_dirs: &[Point],
+    root: Option<u32>,
+    nodes: &[PruneNode],
+    edges: &[PruneChild],
+    t: f64,
+    canvas: &mut Sample,
+    worker: &mut Worker,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) {
+    if prefix.empty {
+        return;
+    }
+    let mut run = RunState {
+        origin: root_origin,
+        dir: prefix_dirs.first().copied().unwrap_or(Point::new(0.0, 0.0)),
+        t,
+    };
+    if prefix.check_top && !rect_contains(&ctx.plan.base_bbox, run.point()) {
+        return;
+    }
+    let mut factors = [[0.0f32; 2]; super::MAX_LEVELS];
+    for level in 0..prefix.depth as usize {
+        let op = &ctx.plan.template[prefix.path[level] as usize];
+        if op.state.alpha <= 0.0 {
+            return;
+        }
+        let mask = match op.state.mask {
+            Some(m) => mask_value(&ctx.plan.masks, m, run),
+            None => 1.0,
+        };
+        factors[level] = [op.state.alpha, mask];
+        run = RunState {
+            origin: op.inv.apply(run.origin),
+            dir: prefix_dirs[level + 1],
+            t,
+        };
+    }
+    let Some(root) = root else {
+        return;
+    };
+    let mut sample = [0.0f32; 4];
+    eval_pruned_node(ctx, root, run, &mut sample, nodes, edges, worker, ranges);
+    for level in (0..prefix.depth as usize).rev() {
+        let [alpha, mask] = factors[level];
+        sample[3] = ((sample[3] * alpha) * mask).clamp(0.0, 1.0);
+        if sample[3] <= 0.0 {
+            return;
+        }
+    }
+    if sample[3] > 0.0 {
+        composite(
+            canvas,
+            [sample[0], sample[1], sample[2]],
+            sample[3],
+            Blend::Normal,
+        );
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_point_pruned(
+    ctx: &EvalCtx<'_>,
+    page: RunState,
+    root_origin: Point,
+    prefix: &Prefix,
+    prefix_dirs: &[Point],
+    root: Option<u32>,
+    nodes: &[PruneNode],
+    edges: &[PruneChild],
+    worker: &mut Worker,
+) -> [f32; 4] {
+    let mut ranges = std::mem::take(&mut worker.ranges);
+    let mut canvas = [0.0f32; 4];
+    let has_root = !ctx.plan.root_before.is_empty() || !ctx.plan.root_after.is_empty();
+    if has_root {
+        for op in &ctx.plan.root_before {
+            eval_root_op(op, page, &mut canvas, ctx, worker, &mut ranges);
+        }
+        eval_prefix_pruned(
+            ctx,
+            root_origin,
+            prefix,
+            prefix_dirs,
+            root,
+            nodes,
+            edges,
+            page.t,
+            &mut canvas,
+            worker,
+            &mut ranges,
+        );
+        for op in &ctx.plan.root_after {
+            eval_root_op(op, page, &mut canvas, ctx, worker, &mut ranges);
+        }
+    } else {
+        eval_prefix_pruned(
+            ctx,
+            root_origin,
+            prefix,
+            prefix_dirs,
+            root,
+            nodes,
+            edges,
+            page.t,
+            &mut canvas,
+            worker,
+            &mut ranges,
+        );
+    }
+    ranges.clear();
+    worker.ranges = ranges;
+    canvas
+}
+
 #[inline]
 fn eval_point(ctx: &EvalCtx<'_>, page: RunState, prefix: &Prefix, worker: &mut Worker) -> [f32; 4] {
     let mut ranges = std::mem::take(&mut worker.ranges);
@@ -623,9 +1039,118 @@ fn eval_point(ctx: &EvalCtx<'_>, page: RunState, prefix: &Prefix, worker: &mut W
 
 fn render_row(ctx: &EvalCtx<'_>, row: u32, samples: u32, seed: u32) -> Vec<u8> {
     let width = ctx.width;
+    let page = ctx.plan.device_to_root;
+    let page_dir = page.apply_vector(Point::new(1.0, 0.0));
+    let root_dir = ctx.plan.root_inv.apply_vector(page_dir);
+    let can_prune =
+        ctx.plan.template.len() <= MAX_PRUNE_BRANCH && ctx.plan.bottom.len() <= u8::MAX as usize;
+    let mut worker = Worker::default();
+    if !ctx.prune || !can_prune {
+        return render_row_legacy(ctx, row, samples, seed);
+    }
+    let mut out = Vec::with_capacity(width * 3);
+    let mut nodes = std::mem::take(&mut worker.nodes);
+    let mut edges = std::mem::take(&mut worker.edges);
+    let mut prefix_dirs = std::mem::take(&mut worker.prefix_dirs);
+    if samples == 1 {
+        let y = f64::from(row) + 0.5;
+        let origin = page.apply(Point::new(0.0, y));
+        let root_origin = ctx.plan.root_inv.apply(origin);
+        for col in 0..width {
+            let (prefix, tile) = pixel_prefix(ctx.plan, col, row as usize);
+            let root = build_pixel_tree(
+                ctx,
+                &prefix,
+                &tile,
+                root_dir,
+                &mut nodes,
+                &mut edges,
+                &mut prefix_dirs,
+            );
+            let page_run = RunState {
+                origin,
+                dir: page_dir,
+                t: col as f64 + 0.5,
+            };
+            let mut sums = [0.0f64; 3];
+            let sample = eval_point_pruned(
+                ctx,
+                page_run,
+                root_origin,
+                &prefix,
+                &prefix_dirs,
+                root,
+                &nodes,
+                &edges,
+                &mut worker,
+            );
+            accumulate_sample(&sample, &mut sums);
+            push_pixel_bytes(&sums, 1.0, &mut out);
+        }
+    } else {
+        let n = f64::from(samples);
+        let ry = hash_unit(hash_ry(row, seed));
+        let origins: Vec<Point> = (0..samples)
+            .map(|s| {
+                let y = f64::from(row) + frac((f64::from(s) + 0.5) / n + ry);
+                page.apply(Point::new(0.0, y))
+            })
+            .collect();
+        let root_origins: Vec<Point> = origins
+            .iter()
+            .map(|&origin| ctx.plan.root_inv.apply(origin))
+            .collect();
+        let radicals: Vec<f64> = (0..samples)
+            .map(|s| f64::from(s.reverse_bits()) / 4_294_967_296.0)
+            .collect();
+        let inv = 1.0 / f64::from(samples);
+        for col in 0..width {
+            let base = hash_unit(hash_rx(row, col as u32, seed));
+            let (prefix, tile) = pixel_prefix(ctx.plan, col, row as usize);
+            let root = build_pixel_tree(
+                ctx,
+                &prefix,
+                &tile,
+                root_dir,
+                &mut nodes,
+                &mut edges,
+                &mut prefix_dirs,
+            );
+            let mut sums = [0.0f64; 3];
+            for s in 0..samples as usize {
+                let x = col as f64 + frac(radicals[s] + base);
+                let page_run = RunState {
+                    origin: origins[s],
+                    dir: page_dir,
+                    t: x,
+                };
+                let sample = eval_point_pruned(
+                    ctx,
+                    page_run,
+                    root_origins[s],
+                    &prefix,
+                    &prefix_dirs,
+                    root,
+                    &nodes,
+                    &edges,
+                    &mut worker,
+                );
+                accumulate_sample(&sample, &mut sums);
+            }
+            push_pixel_bytes(&sums, inv, &mut out);
+        }
+    }
+    worker.nodes = nodes;
+    worker.edges = edges;
+    worker.prefix_dirs = prefix_dirs;
+    out
+}
+
+fn render_row_legacy(ctx: &EvalCtx<'_>, row: u32, samples: u32, seed: u32) -> Vec<u8> {
+    let width = ctx.width;
     let mut sums = vec![0.0f64; width * 3];
     let prefixes: Vec<Prefix> = (0..width)
-        .map(|col| pixel_prefix(ctx.plan, col, row as usize))
+        .map(|col| pixel_prefix(ctx.plan, col, row as usize).0)
         .collect();
     let page = ctx.plan.device_to_root;
     let page_dir = page.apply_vector(Point::new(1.0, 0.0));
@@ -671,6 +1196,23 @@ fn render_row(ctx: &EvalCtx<'_>, row: u32, samples: u32, seed: u32) -> Vec<u8> {
 }
 
 #[inline]
+fn accumulate_sample(sample: &[f32; 4], sums: &mut [f64; 3]) {
+    let alpha = sample[3].clamp(0.0, 1.0);
+    for ch in 0..3 {
+        let c = sample[ch].clamp(0.0, 1.0);
+        let out = (c * alpha + (1.0 - alpha)).clamp(0.0, 1.0);
+        sums[ch] += f64::from(out) * 255.0;
+    }
+}
+
+#[inline]
+fn push_pixel_bytes(sums: &[f64; 3], inv: f64, out: &mut Vec<u8>) {
+    for &value in sums {
+        out.push((value * inv).round().clamp(0.0, 255.0) as u8);
+    }
+}
+
+#[inline]
 fn accumulate_pixel_run(
     ctx: &EvalCtx<'_>,
     col: usize,
@@ -687,6 +1229,51 @@ fn accumulate_pixel_run(
         let out = (c * alpha + (1.0 - alpha)).clamp(0.0, 1.0);
         sums[base + ch] += f64::from(out) * 255.0;
     }
+}
+
+/// Decide si la poda por píxel compensa: en hojas subpíxel el árbol podado
+/// crece mucho más de lo que ahorra y conviene el recorrido directo.
+fn choose_pruning(plan: &Plan, width: usize, height: usize) -> bool {
+    if plan.template.len() > MAX_PRUNE_BRANCH || plan.bottom.len() > u8::MAX as usize {
+        return false;
+    }
+    let page = plan.device_to_root;
+    let page_dir = page.apply_vector(Point::new(1.0, 0.0));
+    let root_dir = plan.root_inv.apply_vector(page_dir);
+    let samples = [
+        (0, 0),
+        (width / 2, height / 2),
+        (width - 1, height - 1),
+        (width / 3, height / 3),
+    ];
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    let mut prefix_dirs = Vec::new();
+    for (col, row) in samples {
+        if col >= width || row >= height {
+            continue;
+        }
+        let (prefix, tile) = pixel_prefix(plan, col, row);
+        if prefix.empty {
+            continue;
+        }
+        nodes.clear();
+        edges.clear();
+        prefix_dirs.clear();
+        let mut dir = root_dir;
+        prefix_dirs.push(dir);
+        for level in 0..prefix.depth as usize {
+            let op = &plan.template[prefix.path[level] as usize];
+            dir = op.inv.apply_vector(dir);
+            prefix_dirs.push(dir);
+        }
+        let level = plan.template_count.saturating_sub(prefix.depth as usize);
+        build_pruned_node(plan, level, &tile, dir, &mut nodes, &mut edges);
+        if nodes.len() > 256 {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn render_plan(
@@ -712,10 +1299,12 @@ pub(crate) fn render_timed(
     let (samples, seed) = sample_settings();
     timings.samples = samples;
     timings.seed = seed;
+    let prune = choose_pruning(plan, view.width as usize, view.height as usize);
     let ctx = EvalCtx {
         scene,
         plan,
         width: view.width as usize,
+        prune,
     };
     let t = Instant::now();
     let rows = pool::parallel_map(view.height as usize, |row| {
