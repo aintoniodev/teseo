@@ -872,22 +872,14 @@ fn prepare_stroke_fast(
     out
 }
 
-/// Prepara un trazo que sea una rejilla de rectángulos alineados con los ejes.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_rect_stroke(
+/// Comprobaciones comunes de un trazo de rejilla: matriz de usuario a
+/// dispositivo, semiancho en píxeles y forma de las esquinas.
+fn rect_stroke_setup(
     scene: &Scene,
     op: &Op,
     node_to_device: &Matrix,
-    in_cell: bool,
-    has_bounds: bool,
-    band_count: usize,
-    band_height: usize,
-    width: u32,
-    height: u32,
-    path_override: Option<&crate::scene::PathData>,
-) -> Option<Arc<RectStroke>> {
+) -> Option<(Matrix, f64, rect_stroke::Corner)> {
     let Op::Stroke {
-        path,
         to_node,
         style,
         paint,
@@ -904,9 +896,6 @@ pub(super) fn build_rect_stroke(
     if !matches!(scene.paints.get(paint.index()), Some(Paint::Rgb(_))) {
         return None;
     }
-    if in_cell || has_bounds {
-        return None;
-    }
     let style = scene.strokes.get(style.index())?;
     if !style.dash.is_empty()
         || !style.width.is_finite()
@@ -920,16 +909,48 @@ pub(super) fn build_rect_stroke(
         return None;
     }
     let m = to_mat.then(*node_to_device);
-    if m.b != 0.0 || m.c != 0.0 || m.a == 0.0 || m.a.abs() != m.d.abs() {
-        return None;
-    }
-    if !m.e.is_finite() || !m.f.is_finite() {
+    if !grid_matrix(&m) {
         return None;
     }
     let half_width = style.width * 0.5 * m.a.abs();
     if !half_width.is_finite() {
         return None;
     }
+    Some((m, half_width, rect_stroke::corner_for(style)))
+}
+
+/// La matriz lleva rectángulos alineados a rectángulos alineados, con la
+/// misma escala en los dos ejes.
+pub(super) fn grid_matrix(m: &Matrix) -> bool {
+    m.b == 0.0
+        && m.c == 0.0
+        && m.a != 0.0
+        && m.a.abs() == m.d.abs()
+        && m.e.is_finite()
+        && m.f.is_finite()
+}
+
+/// Prepara un trazo que sea una rejilla de rectángulos alineados con los ejes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_rect_stroke(
+    scene: &Scene,
+    op: &Op,
+    node_to_device: &Matrix,
+    in_cell: bool,
+    has_bounds: bool,
+    band_count: usize,
+    band_height: usize,
+    width: u32,
+    height: u32,
+    path_override: Option<&crate::scene::PathData>,
+) -> Option<Arc<RectStroke>> {
+    if in_cell || has_bounds {
+        return None;
+    }
+    let (m, half_width, corner) = rect_stroke_setup(scene, op, node_to_device)?;
+    let Op::Stroke { path, .. } = *op else {
+        return None;
+    };
     let data = match path_override {
         Some(data) => data.path_ref(),
         None => scene.paths.get(path)?,
@@ -938,7 +959,42 @@ pub(super) fn build_rect_stroke(
         rect_stroke::parse_grid(data, &m, half_width, band_count, band_height, width, height)?;
     Some(Arc::new(RectStroke {
         half_width,
-        corner: rect_stroke::corner_for(style),
+        corner,
+        bands,
+    }))
+}
+
+/// Igual que `build_rect_stroke` para un trazado cuya primera parte ya se
+/// leyó en `spill`; `rest` es lo que queda.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_spilled_rect_stroke(
+    scene: &Scene,
+    op: &Op,
+    node_to_device: &Matrix,
+    spill: rect_stroke::GridSpill,
+    rest: &crate::scene::PathData,
+    band_count: usize,
+    band_height: usize,
+    width: u32,
+    height: u32,
+) -> Option<Arc<RectStroke>> {
+    let (m, half_width, corner) = rect_stroke_setup(scene, op, node_to_device)?;
+    let same = |x: f64, y: f64| x.to_bits() == y.to_bits();
+    let sm = spill.matrix();
+    if !(same(m.a, sm.a) && same(m.d, sm.d) && same(m.e, sm.e) && same(m.f, sm.f)) {
+        return None;
+    }
+    let bands = spill.finish(
+        rest.path_ref(),
+        half_width,
+        band_count,
+        band_height,
+        width,
+        height,
+    )?;
+    Some(Arc::new(RectStroke {
+        half_width,
+        corner,
         bands,
     }))
 }

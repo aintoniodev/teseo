@@ -2,8 +2,8 @@
 //! paralelo y entrega los bloques aceptados en orden a quien los dibuje.
 
 use super::stream::{
-    Pipeline, PipelineLimits, Wait, decode_prefix, inflate_raws, produce_blocks,
-    produce_blocks_slice, run_stream_block, take_next,
+    Pipeline, PipelineLimits, SinkFn, Wait, decode_prefix, inflate_blocks, inflate_raws,
+    produce_blocks, produce_blocks_slice, run_stream_block, slice_blocks, take_next,
 };
 use super::{ChunkKind, OutputChunk, ParallelStats, Session, SpecTry, TableCounts};
 use crate::content::interp::PathState;
@@ -86,8 +86,8 @@ pub fn last_stream_phases() -> StreamPhases {
 /// hilo retrasado por otros procesos frena toda la tubería.
 const STREAM_LIMITS: PipelineLimits = PipelineLimits {
     target_block: 512 << 10,
-    max_queue_bytes: 8 << 20,
-    max_ahead: 16,
+    max_queue_bytes: 3 << 20,
+    max_ahead: 8,
 };
 
 /// Escenas vacías reutilizables entre bloques. Se conservan las capacidades
@@ -131,7 +131,7 @@ pub(crate) fn return_scene(pool: &ScenePool, mut scene: Scene) {
         scene.nodes[0].ops = Vec::new();
     }
     let mut pool = pool.lock().unwrap();
-    if pool.len() < 32 {
+    if pool.len() < 8 {
         pool.push(scene);
     }
 }
@@ -165,6 +165,47 @@ fn new_session() -> Session {
     }
 }
 
+/// Trazado abierto de la sesión justo después de aceptar un bloque. Quien
+/// dibuja puede quitar del principio subtrazados completos ya leídos, para no
+/// guardar entero un trazado enorme que cruza muchos bloques.
+pub(crate) struct OpenPath<'a> {
+    pub(crate) builder: &'a mut crate::scene::PathBuilder,
+    /// Matriz con la que se construyó el trazado abierto.
+    pub(crate) ctm: crate::geom::Matrix,
+    pub(crate) open: bool,
+    /// El trazado abierto antes del bloque acabó en él, pintado o descartado.
+    pub(crate) reset: bool,
+}
+
+impl Session {
+    /// Acepta un bloque y lo entrega con el trazado que queda abierto.
+    fn accept_and_deliver(
+        &mut self,
+        chunk: super::SpecChunk,
+        predicted: &super::Predicted,
+        on_chunk: &mut impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
+    ) -> bool {
+        let reset = chunk.spec.resets > 0;
+        let Some((scene, ops, path_override, bases)) = self.accept_spec(chunk, predicted) else {
+            return false;
+        };
+        let accepted = OutputChunk {
+            kind: ChunkKind::Spec,
+            scene,
+            ops,
+            path_override,
+            bases,
+        };
+        let open = OpenPath {
+            builder: &mut self.path.builder,
+            ctm: self.path.path_ctm,
+            open: self.path.has_path,
+            reset,
+        };
+        on_chunk(accepted, open)
+    }
+}
+
 /// Recorre el contenido en flujo y llama a `on_chunk` con cada bloque ya
 /// aceptado, en orden. Si la tubería no puede seguir, devuelve `false`.
 pub(crate) fn stream_accepted(
@@ -173,7 +214,7 @@ pub(crate) fn stream_accepted(
     raws: &[&[u8]],
     interpreters: usize,
     pool: &ScenePool,
-    mut on_chunk: impl FnMut(OutputChunk) -> bool,
+    mut on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
 ) -> bool {
     let Some((predicted, preloaded)) = stream_predict(doc, page, raws) else {
         return false;
@@ -186,7 +227,7 @@ pub(crate) fn stream_accepted(
             if let Some(data) = preloaded_ref {
                 produce_blocks_slice(data, pipeline_ref);
             } else {
-                produce_blocks(raws, pipeline_ref);
+                produce_blocks(doc.source(), raws, pipeline_ref);
             }
         });
         for _ in 0..interpreters.max(1) {
@@ -196,8 +237,9 @@ pub(crate) fn stream_accepted(
                 while let Some((index, block)) = pipeline.pop_block() {
                     let scene = pool.lock().unwrap().pop().unwrap_or_default();
                     let start = Instant::now();
-                    let result = run_stream_block(doc, page, block, &predicted, scene);
+                    let (result, block) = run_stream_block(doc, page, block, &predicted, scene);
                     add_phase(Phase::Interpret, start);
+                    pipeline.recycle(block);
                     BLOCKS.fetch_add(1, Ordering::Relaxed);
                     pipeline.put_result(index, result);
                 }
@@ -208,20 +250,7 @@ pub(crate) fn stream_accepted(
         loop {
             match take_next(&pipeline, expected) {
                 Wait::Result(SpecTry::Ready(chunk)) => {
-                    let Some((scene, ops, path_override, bases)) =
-                        session.accept_spec(*chunk, &predicted)
-                    else {
-                        pipeline.fail();
-                        return false;
-                    };
-                    let accepted = OutputChunk {
-                        kind: ChunkKind::Spec,
-                        scene,
-                        ops,
-                        path_override,
-                        bases,
-                    };
-                    if !on_chunk(accepted) {
+                    if !session.accept_and_deliver(*chunk, &predicted, &mut on_chunk) {
                         pipeline.fail();
                         return false;
                     }
@@ -237,4 +266,37 @@ pub(crate) fn stream_accepted(
             }
         }
     })
+}
+
+/// Igual que `stream_accepted`, pero todo en el hilo que llama: cada bloque
+/// se infla, se interpreta y se entrega en cuanto se corta. Los bloques son
+/// los mismos que en la tubería, así que el resultado no depende de los hilos.
+pub(crate) fn stream_accepted_serial(
+    doc: &Document,
+    page: &PageInfo,
+    raws: &[&[u8]],
+    pool: &ScenePool,
+    mut on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
+) -> bool {
+    let Some((predicted, preloaded)) = stream_predict(doc, page, raws) else {
+        return false;
+    };
+    let mut session = new_session();
+    let sink = SinkFn::new(|block: Vec<u8>| {
+        let scene = pool.lock().unwrap().pop().unwrap_or_default();
+        let start = Instant::now();
+        let (result, block) = run_stream_block(doc, page, block, &predicted, scene);
+        add_phase(Phase::Interpret, start);
+        BLOCKS.fetch_add(1, Ordering::Relaxed);
+        let SpecTry::Ready(chunk) = result else {
+            return None;
+        };
+        session
+            .accept_and_deliver(*chunk, &predicted, &mut on_chunk)
+            .then_some(block)
+    });
+    match preloaded.as_deref() {
+        Some(data) => slice_blocks(data, sink),
+        None => inflate_blocks(doc.source(), raws, STREAM_LIMITS.target_block, sink),
+    }
 }

@@ -1571,6 +1571,167 @@ impl Read for Decoder<'_> {
     }
 }
 
+/// Bytes de entrada comprimida que tiene a mano `WindowDecoder`.
+const WINDOW_SIZE: usize = 4 << 20;
+/// Entrada que debe quedar por delante antes de descomprimir un trozo. Un
+/// trozo de salida cabe en mucha menos entrada salvo en flujos patológicos,
+/// que fallan como truncados y el llamador sigue por otro camino.
+const WINDOW_MARGIN: usize = 2 << 20;
+
+/// Descompresor por trozos que lee la entrada comprimida por ventanas con
+/// `fetch(desplazamiento, destino)`, sin tenerla entera en memoria. Así un
+/// flujo enorme de un archivo mapeado no ocupa memoria residente.
+pub struct WindowDecoder<F> {
+    fetch: F,
+    /// Longitud total de la entrada comprimida.
+    total: usize,
+    window: Vec<u8>,
+    /// Desplazamiento en la entrada del primer byte de `window`.
+    window_start: usize,
+    /// Estado del lector de bits, relativo a `window`.
+    pos: usize,
+    bitbuf: u64,
+    bitcount: u32,
+    tables: Option<SpareTables>,
+    state: BlockState,
+    buf: Vec<u8>,
+    start: usize,
+    end: usize,
+    adler: u32,
+    done: bool,
+    failed: bool,
+}
+
+impl<F: FnMut(usize, &mut [u8]) -> Result<usize, Error>> WindowDecoder<F> {
+    /// Prepara la descompresión de un flujo zlib de `total` bytes.
+    pub fn new(total: usize, fetch: F) -> Result<Self, Error> {
+        let mut decoder = Self {
+            fetch,
+            total,
+            window: Vec::with_capacity(WINDOW_SIZE.min(total)),
+            window_start: 0,
+            pos: 0,
+            bitbuf: 0,
+            bitcount: 0,
+            tables: Some(SpareTables::take()),
+            state: BlockState::Header,
+            buf: vec![0u8; BUF_SIZE],
+            start: 0,
+            end: 0,
+            adler: 1,
+            done: false,
+            failed: false,
+        };
+        decoder.fill_window()?;
+        let header = decoder.window.len() - parse_zlib_header(&decoder.window)?.len();
+        decoder.pos = header;
+        Ok(decoder)
+    }
+
+    /// Desplaza la ventana hasta la posición de lectura y la rellena.
+    fn fill_window(&mut self) -> Result<(), Error> {
+        let keep = self.pos.min(self.window.len());
+        self.window.drain(..keep);
+        self.window_start += keep;
+        self.pos -= keep;
+        let have = self.window_start + self.window.len();
+        let want = (self.total - have).min(WINDOW_SIZE - self.window.len());
+        let old = self.window.len();
+        self.window.resize(old + want, 0);
+        let mut filled = old;
+        while filled < self.window.len() {
+            let n = (self.fetch)(self.window_start + filled, &mut self.window[filled..])?;
+            if n == 0 {
+                return Err(invalid("flate: entrada truncada"));
+            }
+            filled += n;
+        }
+        Ok(())
+    }
+
+    fn decode_step(&mut self, keep: usize) -> Result<ChunkResult, Error> {
+        let at_end = self.window_start + self.window.len() >= self.total;
+        if !at_end && self.window.len() - self.pos.min(self.window.len()) < WINDOW_MARGIN {
+            self.fill_window()?;
+        }
+        let tables = self
+            .tables
+            .take()
+            .ok_or_else(|| invalid("flate: error previo"))?;
+        let mut core = InflateCore {
+            bits: BitReader {
+                input: &self.window,
+                pos: self.pos,
+                bitbuf: self.bitbuf,
+                bitcount: self.bitcount,
+            },
+            tables,
+            state: std::mem::replace(&mut self.state, BlockState::Done),
+        };
+        let result = core.decode_chunk(&mut self.buf, keep);
+        let adler = match &result {
+            Ok(chunk) if chunk.finished => Some(core.read_adler()),
+            _ => None,
+        };
+        self.pos = core.bits.pos;
+        self.bitbuf = core.bits.bitbuf;
+        self.bitcount = core.bits.bitcount;
+        self.state = core.state;
+        self.tables = Some(core.tables);
+        let chunk = result?;
+        let end = chunk.end;
+        if end > keep {
+            self.adler = adler32_update(self.adler, &self.buf[keep..end]);
+        }
+        if let Some(expected) = adler {
+            if expected? != self.adler {
+                return Err(invalid("flate: Adler-32 incorrecto"));
+            }
+            self.done = true;
+        }
+        Ok(chunk)
+    }
+}
+
+impl<F: FnMut(usize, &mut [u8]) -> Result<usize, Error>> Read for WindowDecoder<F> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.failed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "flate: error previo",
+            ));
+        }
+        loop {
+            if self.start < self.end {
+                let n = (self.end - self.start).min(out.len());
+                out[..n].copy_from_slice(&self.buf[self.start..self.start + n]);
+                self.start += n;
+                return Ok(n);
+            }
+            if self.done {
+                return Ok(0);
+            }
+            let total = self.end;
+            let keep = total.min(HISTORY_SIZE);
+            if total != keep {
+                self.buf.copy_within(total - keep..total, 0);
+            }
+            self.start = keep;
+            self.end = keep;
+            match self.decode_step(keep) {
+                Ok(chunk) => self.end = chunk.end,
+                Err(e) => {
+                    self.failed = true;
+                    return Err(to_io_error(e));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 const EMPTY_ZLIB: &[u8] = &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
 #[cfg(test)]

@@ -7,7 +7,7 @@
 
 use super::tiny::{bevel_cut_rect, overlap, quarter_disk_rect};
 use crate::geom::Matrix;
-use crate::scene::{LineJoin, PathRef, Segment, StrokeStyle};
+use crate::scene::{LineJoin, PathRef, Segment, StrokeStyle, VERB_CLOSE, VERB_LINE, VERB_MOVE};
 
 /// Rectángulo en coordenadas de dispositivo, normalizado.
 #[derive(Debug, Clone, Copy)]
@@ -241,6 +241,142 @@ pub(super) fn parse_grid(
         }
     }
     Some(bands)
+}
+
+/// Rejilla de rectángulos de un trazado enorme leída por partes: los
+/// subtrazados completos se convierten en cuanto llegan y el trazado abierto
+/// no tiene que guardarse entero. Al final da lo mismo que `parse_grid`
+/// sobre el trazado completo.
+pub(super) struct GridSpill {
+    parser: GridParser,
+    /// Filas de la rejilla: `y0`, `y1` y cuántos rectángulos seguidos las
+    /// comparten.
+    rows: Vec<(f32, f32, u32)>,
+    /// `x0` y `x1` de cada rectángulo, en trozos de tamaño fijo: crecer no
+    /// copia ni duplica.
+    spans: Vec<Vec<[f32; 2]>>,
+    matrix: Matrix,
+}
+
+/// Rectángulos por trozo de `GridSpill`.
+const SPILL_CHUNK: usize = 1 << 15;
+
+impl GridSpill {
+    pub(super) fn new(m: &Matrix) -> Self {
+        Self {
+            parser: GridParser::new(m),
+            rows: Vec::new(),
+            spans: Vec::new(),
+            matrix: *m,
+        }
+    }
+
+    /// Matriz de usuario a dispositivo con la que se leen los puntos.
+    pub(super) fn matrix(&self) -> Matrix {
+        self.matrix
+    }
+
+    fn push(&mut self, rect: RectF) {
+        match self.rows.last_mut() {
+            Some((y0, y1, count))
+                if y0.to_bits() == rect.y0.to_bits()
+                    && y1.to_bits() == rect.y1.to_bits()
+                    && *count < u32::MAX =>
+            {
+                *count += 1;
+            }
+            _ => self.rows.push((rect.y0, rect.y1, 1)),
+        }
+        let span = [rect.x0, rect.x1];
+        match self.spans.last_mut() {
+            Some(chunk) if chunk.len() < SPILL_CHUNK => chunk.push(span),
+            _ => {
+                let mut chunk = Vec::with_capacity(SPILL_CHUNK);
+                chunk.push(span);
+                self.spans.push(chunk);
+            }
+        }
+    }
+
+    /// Lee subtrazados en verbos y puntos crudos. `None` si alguno no es un
+    /// rectángulo de la rejilla.
+    pub(super) fn feed(&mut self, verbs: &[u8], points: &[crate::geom::Point]) -> Option<()> {
+        let mut next = 0usize;
+        for &verb in verbs {
+            match verb {
+                VERB_MOVE => {
+                    let p = *points.get(next)?;
+                    next += 1;
+                    if let Some(rect) = self.parser.finish_subpath()? {
+                        self.push(rect);
+                    }
+                    self.parser.begin(p);
+                }
+                VERB_LINE => {
+                    let p = *points.get(next)?;
+                    next += 1;
+                    self.parser.line(p)?;
+                }
+                VERB_CLOSE => self.parser.close()?,
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    /// Termina con el resto del trazado y reparte todos los rectángulos.
+    pub(super) fn finish(
+        mut self,
+        rest: PathRef<'_>,
+        half_width: f64,
+        band_count: usize,
+        band_height: usize,
+        view_width: u32,
+        view_height: u32,
+    ) -> Option<Vec<Vec<RectF>>> {
+        for segment in rest.segments() {
+            match segment {
+                Segment::Move(p) => {
+                    if let Some(rect) = self.parser.finish_subpath()? {
+                        self.push(rect);
+                    }
+                    self.parser.begin(p);
+                }
+                Segment::Line(p) => self.parser.line(p)?,
+                Segment::Close => self.parser.close()?,
+                Segment::Cubic(..) => return None,
+            }
+        }
+        if let Some(rect) = self.parser.finish_subpath()? {
+            self.push(rect);
+        }
+        if self.rows.is_empty() {
+            return None;
+        }
+        let mut bands: Vec<Vec<RectF>> = (0..band_count).map(|_| Vec::new()).collect();
+        let rows = self
+            .rows
+            .iter()
+            .flat_map(|&(y0, y1, count)| std::iter::repeat_n((y0, y1), count as usize));
+        // Cada trozo se suelta en cuanto se reparte.
+        for ((y0, y1), [x0, x1]) in rows.zip(self.spans.into_iter().flatten()) {
+            let rect = RectF { x0, y0, x1, y1 };
+            push_rect(
+                &mut bands,
+                rect,
+                half_width,
+                band_height,
+                view_width,
+                view_height,
+            );
+        }
+        for band in &mut bands {
+            if band.capacity() > band.len() + 16 {
+                band.shrink_to_fit();
+            }
+        }
+        Some(bands)
+    }
 }
 
 struct GridParser {

@@ -317,20 +317,72 @@ pub(super) fn render(scene: &Scene, plan: &Plan, view: &View) -> Result<Image, E
     Image::new(view.width, view.height, rgb)
 }
 
+/// Intensidad plena de un canal de subcelda: 10 bits por canal.
+const UNIT: f32 = 1023.0;
+/// Subcelda blanca: los tres canales a `UNIT`.
+const WHITE: u32 = 0x3FFF_FFFF;
+
+/// Umbral de redondeo de cada subcelda de un píxel, repartido en `[0, 1)`.
+/// Redondear siempre hacia el mismo lado sesgaría el color con 10 bits; con
+/// umbrales distintos en las dieciséis subceldas, el error medio del píxel se
+/// anula. No depende del orden de pintado ni de los hilos.
+const DITHER: [[f32; 3]; SUB] = {
+    let mut table = [[0.0f32; 3]; SUB];
+    let order = [0usize, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+    let mut sub = 0;
+    while sub < SUB {
+        let mut k = 0;
+        while k < 3 {
+            table[sub][k] = (order[(sub + 5 * k) % SUB] as f32 + 0.5) / SUB as f32;
+            k += 1;
+        }
+        sub += 1;
+    }
+    table
+};
+
+#[inline(always)]
+fn unpack(cell: u32) -> [f32; 3] {
+    [
+        (cell & 0x3FF) as f32,
+        ((cell >> 10) & 0x3FF) as f32,
+        (cell >> 20) as f32,
+    ]
+}
+
+/// Empaqueta tres canales ya escalados. La conversión a entero satura por
+/// abajo, y por arriba se recorta a 10 bits.
+#[inline(always)]
+fn pack(rgb: [f32; 3], dither: [f32; 3]) -> u32 {
+    let channel = |k: usize| ((rgb[k] + dither[k]) as u32).min(0x3FF);
+    channel(0) | (channel(1) << 10) | (channel(2) << 20)
+}
+
+/// Compone sobre una subcelda; `a_c` es alfa por color ya escalado.
+#[inline(always)]
+fn over(cell: u32, inv: f32, a_c: [f32; 3], dither: [f32; 3]) -> u32 {
+    let v = unpack(cell);
+    pack(
+        [
+            v[0] * inv + a_c[0],
+            v[1] * inv + a_c[1],
+            v[2] * inv + a_c[2],
+        ],
+        dither,
+    )
+}
+
 /// Acumulador persistente de una banda: rejilla fina de color premultiplicado
 /// sobre blanco opaco.
 #[derive(Default)]
 pub(super) struct BandBuffer {
-    /// RGB premultiplicado sobre blanco opaco: cada subcelda empieza blanca.
-    rgb: Vec<f32>,
+    /// RGB sobre blanco opaco, 10 bits por canal en un `u32` por subcelda:
+    /// un tercio de la memoria de `f32` y de sobra para la salida de 8 bits.
+    rgb: Vec<u32>,
     width: usize,
     band_top: i32,
     band_h: usize,
     band_region: Region,
-    /// Lote de un mismo color aún sin componer cuando la banda se guarda
-    /// entre bloques del camino en flujo: celda y cobertura acumulada.
-    pending: Vec<(u32, f32)>,
-    pending_color: Option<[f32; 3]>,
 }
 
 impl BandBuffer {
@@ -350,9 +402,9 @@ impl BandBuffer {
             x1: width as i32,
             y1: band_top + band_h as i32,
         };
-        let len = self.width * band_h * SUB * 3;
+        let len = self.width * band_h * SUB;
         self.rgb.clear();
-        self.rgb.resize(len, 1.0);
+        self.rgb.resize(len, WHITE);
     }
 
     #[inline]
@@ -366,32 +418,27 @@ impl BandBuffer {
         if a <= 0.0 {
             return;
         }
-        let base = cell * 3;
-        let inv = 1.0 - a;
-        self.rgb[base] = (self.rgb[base] * inv + a * color[0]).clamp(0.0, 1.0);
-        self.rgb[base + 1] = (self.rgb[base + 1] * inv + a * color[1]).clamp(0.0, 1.0);
-        self.rgb[base + 2] = (self.rgb[base + 2] * inv + a * color[2]).clamp(0.0, 1.0);
+        let scaled = a * UNIT;
+        let a_c = color.map(|c| scaled * c);
+        self.rgb[cell] = over(self.rgb[cell], 1.0 - a, a_c, DITHER[cell % SUB]);
     }
 
     fn composite_pixel(&mut self, px: i32, py: i32, color: [f32; 3], alpha: f32) {
         let row = (py - self.band_top) as usize;
         let pixel = ((row * self.width) + px as usize) * SUB;
+        let cells = &mut self.rgb[pixel..pixel + SUB];
         if alpha >= 1.0 - 1e-6 {
-            for sub in 0..SUB {
-                let base = (pixel + sub) * 3;
-                self.rgb[base] = color[0];
-                self.rgb[base + 1] = color[1];
-                self.rgb[base + 2] = color[2];
+            let full = color.map(|c| c * UNIT);
+            for (cell, dither) in cells.iter_mut().zip(&DITHER) {
+                *cell = pack(full, *dither);
             }
             return;
         }
         let a = alpha.clamp(0.0, 1.0);
         let inv = 1.0 - a;
-        for sub in 0..SUB {
-            let base = (pixel + sub) * 3;
-            self.rgb[base] = (self.rgb[base] * inv + a * color[0]).clamp(0.0, 1.0);
-            self.rgb[base + 1] = (self.rgb[base + 1] * inv + a * color[1]).clamp(0.0, 1.0);
-            self.rgb[base + 2] = (self.rgb[base + 2] * inv + a * color[2]).clamp(0.0, 1.0);
+        let a_c = color.map(|c| a * UNIT * c);
+        for (cell, dither) in cells.iter_mut().zip(&DITHER) {
+            *cell = over(*cell, inv, a_c, *dither);
         }
     }
 
@@ -434,21 +481,17 @@ impl BandBuffer {
 
     pub(super) fn finish(&self, width: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(width * self.band_h * 3);
-        let inv_sub = 1.0f32 / SUB as f32;
-        for pixel in 0..width * self.band_h {
-            let base = pixel * SUB * 3;
-            let mut r = 0.0f32;
-            let mut g = 0.0f32;
-            let mut b = 0.0f32;
-            for sub in 0..SUB {
-                let i = base + sub * 3;
-                r += self.rgb[i];
-                g += self.rgb[i + 1];
-                b += self.rgb[i + 2];
+        let scale = 255.0 / (SUB as f32 * UNIT);
+        for pixel in self.rgb[..width * self.band_h * SUB].as_chunks::<SUB>().0 {
+            let mut sum = [0u32; 3];
+            for &cell in pixel {
+                sum[0] += cell & 0x3FF;
+                sum[1] += (cell >> 10) & 0x3FF;
+                sum[2] += cell >> 20;
             }
-            out.push(((r * inv_sub).clamp(0.0, 1.0) * 255.0).round() as u8);
-            out.push(((g * inv_sub).clamp(0.0, 1.0) * 255.0).round() as u8);
-            out.push(((b * inv_sub).clamp(0.0, 1.0) * 255.0).round() as u8);
+            for channel in sum {
+                out.push((channel as f32 * scale).round() as u8);
+            }
         }
         out
     }
@@ -509,29 +552,6 @@ impl Worker {
             self.batch_touched.push(cell);
         }
         self.batch_cov[cell] += alpha.clamp(0.0, 1.0);
-    }
-
-    /// Guarda en la banda el lote pendiente, sin componerlo, para retomarlo
-    /// en el bloque siguiente igual que si no hubiera corte entre bloques.
-    fn suspend_batch(&mut self) {
-        self.band.pending_color = self.batch_color.take();
-        let mut pending = Vec::with_capacity(self.batch_touched.len());
-        for &cell in &self.batch_touched {
-            // Las celdas de una banda caben de sobra en `u32`.
-            pending.push((cell as u32, self.batch_cov[cell]));
-            self.batch_cov[cell] = 0.0;
-        }
-        self.band.pending = pending;
-        self.batch_touched.clear();
-    }
-
-    /// Recupera el lote que dejó `suspend_batch` en la banda activa.
-    fn resume_batch(&mut self) {
-        self.batch_color = self.band.pending_color.take();
-        for (cell, cov) in std::mem::take(&mut self.band.pending) {
-            self.batch_cov[cell as usize] = cov;
-            self.batch_touched.push(cell as usize);
-        }
     }
 
     fn flush_batch(&mut self) {
@@ -1179,7 +1199,7 @@ fn draw_one_glyph(
 }
 
 /// Rejilla de bandas de un hilo en el camino en flujo. Cada banda conserva su
-/// color acumulado entre bloques; el lote de cobertura se vuelca al final de
+/// color acumulado entre bloques; el lote de cobertura se compone al final de
 /// cada bloque, así que el búfer de lote se comparte entre bandas.
 pub(super) struct StreamBands {
     scratch: Worker,
@@ -1245,7 +1265,6 @@ impl StreamBands {
                 continue;
             };
             std::mem::swap(&mut self.scratch.band, buffer);
-            self.scratch.resume_batch();
             let result = self.draw_band_ops(
                 scene,
                 ops,
@@ -1257,7 +1276,9 @@ impl StreamBands {
                 &band_ops[start..end],
                 path_override,
             );
-            self.scratch.suspend_batch();
+            // El lote se compone al final de cada bloque y no pasa al
+            // siguiente: guardarlo por banda costaba decenas de MB.
+            self.scratch.flush_batch();
             if let Some(buffer) = self.bands[slot].as_mut() {
                 std::mem::swap(&mut self.scratch.band, buffer);
             }
@@ -1333,16 +1354,11 @@ impl StreamBands {
         let mut out = Vec::with_capacity(self.bands.len());
         for slot in 0..self.bands.len() {
             let band = self.first + slot;
-            let mut buffer = match self.bands[slot].take() {
+            let buffer = match self.bands[slot].take() {
                 Some(buffer) => buffer,
                 None => self.blank_band(band),
             };
-            std::mem::swap(&mut self.scratch.band, &mut buffer);
-            self.scratch.resume_batch();
-            self.scratch.flush_batch();
-            let bytes = self.scratch.band.finish(self.width);
-            std::mem::swap(&mut self.scratch.band, &mut buffer);
-            out.push((self.first + slot, bytes));
+            out.push((band, buffer.finish(self.width)));
         }
         out
     }
