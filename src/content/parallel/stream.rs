@@ -47,8 +47,7 @@ const SCENE_LIMITS: PipelineLimits = PipelineLimits {
     max_ahead: 12,
 };
 
-#[derive(Default)]
-struct QueueState {
+struct QueueState<R> {
     queue: VecDeque<(usize, Vec<u8>)>,
     queued_bytes: usize,
     produced: usize,
@@ -56,11 +55,28 @@ struct QueueState {
     consumed: usize,
     finished: bool,
     aborted: bool,
-    results: HashMap<usize, SpecTry>,
+    results: HashMap<usize, R>,
 }
 
-pub(super) struct Pipeline {
-    state: Mutex<QueueState>,
+impl<R> Default for QueueState<R> {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            queued_bytes: 0,
+            produced: 0,
+            active: 0,
+            consumed: 0,
+            finished: false,
+            aborted: false,
+            results: HashMap::new(),
+        }
+    }
+}
+
+/// Tubería de bloques inflados: un productor, varios intérpretes que dejan
+/// un resultado `R` por bloque y un consumidor que los toma en orden.
+pub(super) struct Pipeline<R = SpecTry> {
+    state: Mutex<QueueState<R>>,
     cond: Condvar,
     limits: PipelineLimits,
     /// Búferes de bloques ya interpretados, para no pedir memoria nueva por
@@ -71,7 +87,7 @@ pub(super) struct Pipeline {
 /// Búferes de bloque que se guardan para reutilizar.
 const SPARE_BLOCKS: usize = 8;
 
-impl Pipeline {
+impl<R> Pipeline<R> {
     pub(super) fn new(limits: PipelineLimits) -> Self {
         Self {
             state: Mutex::new(QueueState::default()),
@@ -152,7 +168,7 @@ impl Pipeline {
         self.cond.notify_all();
     }
 
-    pub(super) fn put_result(&self, index: usize, result: SpecTry) {
+    pub(super) fn put_result(&self, index: usize, result: R) {
         let mut st = self.state.lock().unwrap();
         st.results.insert(index, result);
         st.active -= 1;
@@ -160,13 +176,13 @@ impl Pipeline {
     }
 }
 
-pub(super) enum Wait {
-    Result(SpecTry),
+pub(super) enum Wait<R = SpecTry> {
+    Result(R),
     Done,
     Abort,
 }
 
-pub(super) fn take_next(pipeline: &Pipeline, expected: usize) -> Wait {
+pub(super) fn take_next<R>(pipeline: &Pipeline<R>, expected: usize) -> Wait<R> {
     let mut st = pipeline.state.lock().unwrap();
     loop {
         if let Some(result) = st.results.remove(&expected) {
@@ -320,7 +336,7 @@ impl<F: FnMut(Vec<u8>) -> Option<Vec<u8>>> BlockSink for SinkFn<F> {
     }
 }
 
-impl BlockSink for &Pipeline {
+impl<R> BlockSink for &Pipeline<R> {
     fn push(&mut self, block: Vec<u8>) -> bool {
         self.push_block(block);
         !self.aborted()
@@ -429,7 +445,7 @@ pub(super) fn inflate_blocks(
 }
 
 /// Productor de la tubería: infla, corta y avisa del final o del fallo.
-pub(super) fn produce_blocks(source: &Source, raws: &[&[u8]], pipeline: &Pipeline) {
+pub(super) fn produce_blocks<R>(source: &Source, raws: &[&[u8]], pipeline: &Pipeline<R>) {
     if inflate_blocks(source, raws, pipeline.limits.target_block, pipeline) && !pipeline.aborted() {
         pipeline.finish();
     } else {

@@ -7,11 +7,13 @@
 //! trozos seguidos que no se pudieron preparar, en una sola ejecución con el
 //! estado real ya conocido. Las tablas se unen después en paralelo.
 
+mod direct;
 mod index;
 mod merge;
 pub(crate) mod render;
 mod stream;
 
+pub(crate) use direct::{DirectEnd, stream_direct, stream_direct_serial};
 pub(crate) use render::stream_accepted;
 pub use render::{StreamPhases, last_stream_phases};
 mod sync;

@@ -65,6 +65,11 @@ pub(crate) fn add_phase(phase: Phase, start: Instant) {
     PHASE_NANOS[phase as usize].fetch_add(nanos, Ordering::Relaxed);
 }
 
+/// Cuenta un bloque interpretado.
+pub(crate) fn count_block() {
+    BLOCKS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Tiempos del último recorrido en flujo. Si se dibujan varias páginas a la
 /// vez, se mezclan: solo sirve para medir una página cada vez.
 pub fn last_stream_phases() -> StreamPhases {
@@ -84,7 +89,7 @@ pub fn last_stream_phases() -> StreamPhases {
 /// Límites para dibujar en flujo: bloques medianos y cola acotada, para que
 /// la memoria viva no dependa del tamaño del contenido. Con menos cola, un
 /// hilo retrasado por otros procesos frena toda la tubería.
-const STREAM_LIMITS: PipelineLimits = PipelineLimits {
+pub(super) const STREAM_LIMITS: PipelineLimits = PipelineLimits {
     target_block: 512 << 10,
     max_queue_bytes: 3 << 20,
     max_ahead: 8,
