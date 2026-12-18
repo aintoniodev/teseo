@@ -77,7 +77,7 @@ pub(super) struct Accum {
 }
 
 impl Accum {
-    fn scaled(self, factor: f64) -> Self {
+    pub(super) fn scaled(self, factor: f64) -> Self {
         Self {
             color: [
                 self.color[0] * factor,
@@ -88,14 +88,14 @@ impl Accum {
         }
     }
 
-    fn add(&mut self, other: Self) {
+    pub(super) fn add(&mut self, other: Self) {
         self.color[0] += other.color[0];
         self.color[1] += other.color[1];
         self.color[2] += other.color[2];
         self.area += other.area;
     }
 
-    fn solid(color: [f32; 3], area: f64) -> Self {
+    pub(super) fn solid(color: [f32; 3], area: f64) -> Self {
         Self {
             color: [
                 f64::from(color[0]) * area,
