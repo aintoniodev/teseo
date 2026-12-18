@@ -703,6 +703,7 @@ impl Compiler<'_> {
             forward: tiling.to_node,
             inv,
             det_abs,
+            inv_det_abs: 1.0 / det_abs,
             geom,
         });
         Some((children.len() - 1) as u32)
@@ -855,6 +856,14 @@ fn build_cell(
         flat_band: std::sync::OnceLock::new(),
         flat_ok: flat.ok,
         flat_max_scale: 0.0,
+        // Un periodo de la celda cubre como mucho 160 píxeles: el lado del
+        // píxel es al menos 1/12,6 del periodo y la tabla de fases, con 48
+        // fases por lado, lo muestrea casi cuatro veces por píxel.
+        phase_max_scale: if total_area > 0.0 {
+            160.0 / total_area
+        } else {
+            0.0
+        },
         mean_scale: 0.0,
         mean,
         coverage,
