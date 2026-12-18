@@ -6,6 +6,7 @@
 pub mod coverage;
 pub mod flatten;
 pub mod hatch;
+pub mod nest;
 pub mod stroke;
 
 pub(crate) mod stream_image;
@@ -115,6 +116,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     let scene = materialized.as_ref().unwrap_or(scene);
     if let Some(hatch) = hatch::recognize(scene, view) {
         return Ok(hatch.render());
+    }
+    if let Some(nest) = nest::recognize(scene, view) {
+        return Ok(nest.render());
     }
     if let Some(image) = mesh::try_render(scene, view)? {
         return Ok(image);
