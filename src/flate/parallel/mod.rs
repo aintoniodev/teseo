@@ -51,7 +51,7 @@ const MIN_CHUNK_OUTPUT_CAP: usize = 1 << 20;
 /// búferes dentro de los 400 MB de memoria propia.
 pub(super) const IN_FLIGHT_BUDGET: usize = 192 << 20;
 /// Reserva mínima de memoria por decodificación en curso.
-const MIN_DECODE_RESERVE: usize = 9 << 20;
+const MIN_DECODE_RESERVE: usize = 4 << 20;
 /// Memoria que conservan los grupos de búferes reutilizables entre llamadas
 /// para que las arenas del asignador de los hilos no acumulen reservas nuevas
 /// en cada flujo.
@@ -108,9 +108,19 @@ pub(super) fn default_max_output(threads: usize) -> usize {
 
 pub(super) fn default_config(payload_len: usize) -> Config {
     let threads = crate::pool::thread_count();
+    // Los flujos enormes usan el presupuesto de memoria más estrecho (128 MB):
+    // trozos de 1 MiB de salida dejan reserva para que todos los hilos decodifiquen
+    // a la vez. En flujos menores el tope es 192 MB y compensa trozos mayores,
+    // que ahorran cabeceras y entregas en flujos muy comprimidos.
+    let max_output = if payload_len > 208 << 20 {
+        (MEMORY_BUDGET / threads.max(1).saturating_mul(30).max(1))
+            .clamp(MIN_CHUNK_OUTPUT_CAP, MAX_CHUNK_OUTPUT_CAP)
+    } else {
+        default_max_output(threads)
+    };
     Config {
         chunk_bytes: choose_chunk_bytes(payload_len, threads),
         threads,
-        max_output: default_max_output(threads),
+        max_output,
     }
 }

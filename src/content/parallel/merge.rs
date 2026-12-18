@@ -1,25 +1,12 @@
-//! Unión de los trozos ya validados en la escena final.
-//!
-//! Los identificadores de los trozos especulativos se recalculan en paralelo
-//! dentro de cada escena local. Los rehechos ya traen sus identificadores
-//! globales, pero sus tablas también son locales y se concatenan igual que las
-//! de los especulativos. Cada tabla se une de una en una reutilizando el primer
-//! vector local como acumulador, de modo que cada escena local se libera en
-//! cuanto se copia y no hay dos copias completas de las tablas grandes vivas a
-//! la vez.
+//! Unión de los trozos ya validados en la escena final, copiando las tablas
+//! grandes en paralelo. Cada tabla se toma de los trozos y se libera en
+//! cuanto queda copiada.
 
 use crate::content::parallel::{ChunkKind, OutputChunk, TableBases, TableCounts};
 use crate::geom::Matrix;
 use crate::scene::{
-    Group, MatrixId, Node, NodeId, Op, Paint, PaintId, PathSpan, PathStore, RunGlyph, Scene,
+    Group, MatrixId, Node, NodeId, Op, PaintId, PathData, PathId, PathSpan, PathStore, Scene,
 };
-use std::sync::Mutex;
-
-impl ChunkKind {
-    fn is_spec(self) -> bool {
-        matches!(self, ChunkKind::Spec)
-    }
-}
 
 fn map_matrix(base: usize, id: MatrixId) -> MatrixId {
     if id.0 == 0 {
@@ -95,101 +82,128 @@ fn remap_op(op: &mut Op, bases: TableBases) {
     }
 }
 
-fn remap_ids_in_parallel(store: &[Mutex<Option<OutputChunk>>], len: usize, threads: usize) {
-    let work = |i: usize| {
-        let mut guard = store[i].lock().unwrap();
-        let Some(chunk) = guard.as_mut() else {
-            return;
-        };
-        if chunk.kind.is_spec() {
-            let bases = chunk.bases;
-            for op in &mut chunk.ops {
-                remap_op(op, bases);
-            }
-            for run in &mut chunk.scene.runs {
-                let start = run.glyphs.start as usize + bases.glyph;
-                let end = run.glyphs.end as usize + bases.glyph;
-                run.glyphs = start as u32..end as u32;
-                run.paint = PaintId(bases.paint as u32 + run.paint.0);
-            }
-        }
-    };
-    if threads <= 1 {
-        for i in 0..len {
-            work(i);
-        }
-    } else {
-        super::run_tasks(threads, len, work);
+fn remap_chunk(chunk: &mut OutputChunk) {
+    if !matches!(chunk.kind, ChunkKind::Spec) {
+        return;
+    }
+    let bases = chunk.bases;
+    for op in &mut chunk.ops {
+        remap_op(op, bases);
+    }
+    for run in &mut chunk.scene.runs {
+        let start = run.glyphs.start as usize + bases.glyph;
+        let end = run.glyphs.end as usize + bases.glyph;
+        run.glyphs = start as u32..end as u32;
+        run.paint = PaintId(bases.paint as u32 + run.paint.0);
     }
 }
 
-fn take_chunk<T>(
-    store: &[Mutex<Option<OutputChunk>>],
-    i: usize,
-    f: impl FnOnce(&mut OutputChunk) -> T,
-) -> T {
-    let mut guard = store[i].lock().unwrap();
-    let chunk = guard.as_mut().expect("trozo ya retirado");
-    f(chunk)
+fn remap_ids(chunks: &mut [OutputChunk], threads: usize) {
+    if chunks.is_empty() {
+        return;
+    }
+    if threads <= 1 || chunks.len() == 1 {
+        for chunk in chunks.iter_mut() {
+            remap_chunk(chunk);
+        }
+        return;
+    }
+    let workers = threads.min(chunks.len());
+    let per = chunks.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        for slice in chunks.chunks_mut(per) {
+            scope.spawn(move || {
+                for chunk in slice {
+                    remap_chunk(chunk);
+                }
+            });
+        }
+    });
 }
 
-fn build_ops(store: &[Mutex<Option<OutputChunk>>], len: usize, total_ops: usize) -> Vec<Op> {
-    if len == 0 {
-        return Vec::new();
-    }
-    let mut out = take_chunk(store, 0, |chunk| std::mem::take(&mut chunk.ops));
-    out.reserve(total_ops.saturating_sub(out.len()));
-    for i in 1..len {
-        let ops = take_chunk(store, i, |chunk| std::mem::take(&mut chunk.ops));
-        out.extend(ops);
+fn parallel_concat<T: Send>(parts: Vec<Vec<T>>, total: usize) -> Vec<T> {
+    let mut out = Vec::with_capacity(total);
+    for mut part in parts {
+        out.append(&mut part);
     }
     out
+}
+
+struct Parts {
+    chunks: Vec<OutputChunk>,
+}
+
+impl Parts {
+    fn take<F, T>(&mut self, f: F) -> Vec<T>
+    where
+        F: FnMut(&mut OutputChunk) -> T,
+    {
+        self.chunks.iter_mut().map(f).collect()
+    }
 }
 
 fn build_paths(
-    store: &[Mutex<Option<OutputChunk>>],
-    len: usize,
-    counts: TableCounts,
+    parts: &mut Parts,
+    _counts: TableCounts,
     total_verbs: usize,
     total_points: usize,
 ) -> PathStore {
-    if len == 0 {
-        return PathStore::new();
-    }
-    let (mut out, first_override) = take_chunk(store, 0, |chunk| {
-        let paths = std::mem::take(&mut chunk.scene.paths);
-        let ov = chunk.path_override.take();
-        (paths, ov)
-    });
-    if first_override.is_some() {
-        // El primer trozo no puede continuar un trazado anterior; si por
-        // alguna razón lo hiciera, se reconstruye como cualquier otro.
-        let mut fresh = PathStore::new();
-        fresh.spans.reserve(counts.path);
-        append_paths(&mut fresh, out, first_override);
-        out = fresh;
-    }
-    out.verbs
-        .reserve(total_verbs.saturating_sub(out.verbs.len()));
-    out.points
-        .reserve(total_points.saturating_sub(out.points.len()));
-    out.spans
-        .reserve(counts.path.saturating_sub(out.spans.len()));
-    for i in 1..len {
-        let (paths, override_data) = take_chunk(store, i, |chunk| {
+    let has_override = parts.chunks.iter().any(|c| c.path_override.is_some());
+    if has_override {
+        let mut out = PathStore::new();
+        out.verbs.reserve(total_verbs);
+        out.points.reserve(total_points);
+        for chunk in &mut parts.chunks {
             let paths = std::mem::take(&mut chunk.scene.paths);
             let ov = chunk.path_override.take();
-            (paths, ov)
-        });
-        append_local_paths(&mut out, paths, override_data);
+            append_local_paths(&mut out, paths, ov);
+        }
+        return out;
     }
-    out
+    let stores = parts.take(|c| std::mem::take(&mut c.scene.paths));
+    let mut verbs = Vec::with_capacity(stores.len());
+    let mut points = Vec::with_capacity(stores.len());
+    let mut spans = Vec::with_capacity(stores.len());
+    for store in stores {
+        verbs.push(store.verbs);
+        points.push(store.points);
+        spans.push(store.spans);
+    }
+    let mut out_verbs = parallel_concat(verbs, total_verbs);
+    let mut out_points = parallel_concat(points, total_points);
+    let total_spans: usize = spans.iter().map(Vec::len).sum();
+    if total_spans == 0 {
+        return PathStore {
+            verbs: out_verbs,
+            points: out_points,
+            spans: Vec::new(),
+        };
+    }
+    let mut out_spans: Vec<PathSpan> = Vec::with_capacity(total_spans);
+    let mut vbase = 0usize;
+    let mut pbase = 0usize;
+    for part in &spans {
+        for span in part {
+            out_spans.push(PathSpan {
+                verbs: vbase + span.verbs.start..vbase + span.verbs.end,
+                points: pbase + span.points.start..pbase + span.points.end,
+            });
+        }
+        vbase += part.last().map_or(0, |s| s.verbs.end);
+        pbase += part.last().map_or(0, |s| s.points.end);
+    }
+    let _ = (&mut out_verbs, &mut out_points);
+    PathStore {
+        verbs: out_verbs,
+        points: out_points,
+        spans: out_spans,
+    }
 }
 
 fn append_local_paths(
     out: &mut PathStore,
     paths: PathStore,
-    override_data: Option<(crate::scene::PathId, crate::scene::PathData)>,
+    override_data: Option<(PathId, PathData)>,
 ) {
     let Some(override_data) = override_data else {
         let vbase = out.verbs.len();
@@ -208,11 +222,7 @@ fn append_local_paths(
     append_paths(out, paths, Some(override_data));
 }
 
-fn append_paths(
-    out: &mut PathStore,
-    paths: PathStore,
-    override_data: Option<(crate::scene::PathId, crate::scene::PathData)>,
-) {
+fn append_paths(out: &mut PathStore, paths: PathStore, override_data: Option<(PathId, PathData)>) {
     let override_data = override_data.map(|(pid, data)| (pid.index(), data));
     for local_idx in 0..paths.spans.len() {
         let verb_start = out.verbs.len();
@@ -236,146 +246,19 @@ fn append_paths(
     }
 }
 
-fn build_glyphs(
-    store: &[Mutex<Option<OutputChunk>>],
-    len: usize,
-    counts: TableCounts,
-) -> (Vec<crate::scene::GlyphRun>, Vec<RunGlyph>) {
-    if len == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    let (mut runs, mut glyphs) = take_chunk(store, 0, |chunk| {
-        let r = std::mem::take(&mut chunk.scene.runs);
-        let g = std::mem::take(&mut chunk.scene.glyphs);
-        (r, g)
-    });
-    runs.reserve(counts.run.saturating_sub(runs.len()));
-    glyphs.reserve(counts.glyph.saturating_sub(glyphs.len()));
-    for i in 1..len {
-        let (chunk_runs, chunk_glyphs) = take_chunk(store, i, |chunk| {
-            let r = std::mem::take(&mut chunk.scene.runs);
-            let g = std::mem::take(&mut chunk.scene.glyphs);
-            (r, g)
-        });
-        runs.extend(chunk_runs);
-        glyphs.extend(chunk_glyphs);
-    }
-    (runs, glyphs)
-}
-
-fn build_paints(
-    store: &[Mutex<Option<OutputChunk>>],
-    len: usize,
-    counts: TableCounts,
-) -> Vec<Paint> {
-    if len == 0 {
-        return Vec::new();
-    }
-    let mut out = take_chunk(store, 0, |chunk| std::mem::take(&mut chunk.scene.paints));
-    out.reserve(counts.paint.saturating_sub(out.len()));
-    for i in 1..len {
-        let paints = take_chunk(store, i, |chunk| std::mem::take(&mut chunk.scene.paints));
-        out.extend(paints);
-    }
-    out
-}
-
-struct SmallTables {
-    states: Vec<crate::scene::State>,
-    clips: Vec<crate::scene::Clip>,
-    strokes: Vec<crate::scene::StrokeStyle>,
-    matrices: Vec<Matrix>,
-}
-
-fn build_small_tables(
-    store: &[Mutex<Option<OutputChunk>>],
-    len: usize,
-    counts: TableCounts,
-) -> SmallTables {
-    let mut out = SmallTables {
-        states: Vec::with_capacity(counts.state),
-        clips: Vec::with_capacity(counts.clip),
-        strokes: Vec::with_capacity(counts.stroke),
-        matrices: Vec::with_capacity(counts.matrix),
-    };
-    out.matrices.push(Matrix::identity());
-    for i in 0..len {
-        let (states, clips, strokes, matrices) = take_chunk(store, i, |chunk| {
-            let s = std::mem::take(&mut chunk.scene.states);
-            let c = std::mem::take(&mut chunk.scene.clips);
-            let st = std::mem::take(&mut chunk.scene.strokes);
-            let m = std::mem::take(&mut chunk.scene.matrices);
-            (s, c, st, m)
-        });
-        out.states.extend(states);
-        out.clips.extend(clips);
-        out.strokes.extend(strokes);
-        out.matrices.extend(matrices.into_iter().skip(1));
-    }
-    out
-}
-
-struct OtherTables {
-    shadings: Vec<crate::shading::Shading>,
-    images: Vec<crate::scene::ImageSource>,
-    tilings: Vec<crate::scene::Tiling>,
-}
-
-fn build_other_tables(
-    store: &[Mutex<Option<OutputChunk>>],
-    len: usize,
-    counts: TableCounts,
-) -> OtherTables {
-    let mut out = OtherTables {
-        shadings: Vec::with_capacity(counts.shading),
-        images: Vec::with_capacity(counts.image),
-        tilings: Vec::with_capacity(counts.tiling),
-    };
-    for i in 0..len {
-        let (shadings, images, tilings) = take_chunk(store, i, |chunk| {
-            let s = std::mem::take(&mut chunk.scene.shadings);
-            let im = std::mem::take(&mut chunk.scene.images);
-            let t = std::mem::take(&mut chunk.scene.tilings);
-            (s, im, t)
-        });
-        out.shadings.extend(shadings);
-        out.images.extend(images);
-        out.tilings.extend(tilings);
-    }
-    out
-}
-
-fn build_child_nodes(
-    store: &[Mutex<Option<OutputChunk>>],
-    len: usize,
-    counts: TableCounts,
-) -> Vec<Node> {
-    let mut out = Vec::with_capacity(counts.node.saturating_sub(1));
-    for i in 0..len {
-        let nodes = take_chunk(store, i, |chunk| std::mem::take(&mut chunk.scene.nodes));
-        out.extend(nodes.into_iter().skip(1));
-    }
-    out
-}
-
 pub(crate) fn merge_outputs(
     outputs: Vec<OutputChunk>,
     counts: TableCounts,
     group: Option<Group>,
     threads: usize,
 ) -> Scene {
-    let len = outputs.len();
-    let store: Vec<Mutex<Option<OutputChunk>>> =
-        outputs.into_iter().map(|o| Mutex::new(Some(o))).collect();
+    let mut parts = Parts { chunks: outputs };
+    remap_ids(&mut parts.chunks, threads);
     let (total_ops, total_verbs, total_points) = {
         let mut ops = 0usize;
         let mut verbs = 0usize;
         let mut points = 0usize;
-        for slot in &store {
-            let guard = slot.lock().unwrap();
-            let Some(chunk) = guard.as_ref() else {
-                continue;
-            };
+        for chunk in &parts.chunks {
             ops += chunk.ops.len();
             verbs += chunk.scene.paths.verbs.len();
             points += chunk.scene.paths.points.len();
@@ -390,26 +273,41 @@ pub(crate) fn merge_outputs(
         }
         (ops, verbs, points)
     };
-    remap_ids_in_parallel(&store, len, threads);
-    let (paths, glyphs_and_runs) = if threads <= 1 {
-        let paths = build_paths(&store, len, counts, total_verbs, total_points);
-        let glyphs = build_glyphs(&store, len, counts);
-        (paths, glyphs)
-    } else {
-        let store_ref = &store;
-        std::thread::scope(|scope| {
-            let paths_h =
-                scope.spawn(move || build_paths(store_ref, len, counts, total_verbs, total_points));
-            let glyphs_h = scope.spawn(move || build_glyphs(store_ref, len, counts));
-            (paths_h.join().unwrap(), glyphs_h.join().unwrap())
-        })
-    };
-    let root_ops = build_ops(&store, len, total_ops);
-    let paints = build_paints(&store, len, counts);
-    let small = build_small_tables(&store, len, counts);
-    let other = build_other_tables(&store, len, counts);
-    let child_nodes = build_child_nodes(&store, len, counts);
-    let (runs, glyphs) = glyphs_and_runs;
+    let paths = build_paths(&mut parts, counts, total_verbs, total_points);
+    let glyph_parts = parts.take(|c| std::mem::take(&mut c.scene.glyphs));
+    let total_glyphs: usize = glyph_parts.iter().map(Vec::len).sum();
+    let glyphs = parallel_concat(glyph_parts, total_glyphs);
+    let run_parts = parts.take(|c| std::mem::take(&mut c.scene.runs));
+    let total_runs: usize = run_parts.iter().map(Vec::len).sum();
+    let runs = parallel_concat(run_parts, total_runs);
+    let ops_parts = parts.take(|c| std::mem::take(&mut c.ops));
+    let root_ops = parallel_concat(ops_parts, total_ops);
+    let paint_parts = parts.take(|c| std::mem::take(&mut c.scene.paints));
+    let total_paints: usize = paint_parts.iter().map(Vec::len).sum();
+    let paints = parallel_concat(paint_parts, total_paints);
+    let mut states = Vec::with_capacity(counts.state);
+    let mut clips = Vec::with_capacity(counts.clip);
+    let mut strokes = Vec::with_capacity(counts.stroke);
+    let mut matrices = Vec::with_capacity(counts.matrix);
+    matrices.push(Matrix::identity());
+    let mut shadings = Vec::with_capacity(counts.shading);
+    let mut images = Vec::with_capacity(counts.image);
+    let mut tilings = Vec::with_capacity(counts.tiling);
+    let mut child_nodes = Vec::with_capacity(counts.node.saturating_sub(1));
+    for chunk in &mut parts.chunks {
+        states.extend(std::mem::take(&mut chunk.scene.states));
+        clips.extend(std::mem::take(&mut chunk.scene.clips));
+        strokes.extend(std::mem::take(&mut chunk.scene.strokes));
+        matrices.extend(
+            std::mem::take(&mut chunk.scene.matrices)
+                .into_iter()
+                .skip(1),
+        );
+        shadings.extend(std::mem::take(&mut chunk.scene.shadings));
+        images.extend(std::mem::take(&mut chunk.scene.images));
+        tilings.extend(std::mem::take(&mut chunk.scene.tilings));
+        child_nodes.extend(std::mem::take(&mut chunk.scene.nodes).into_iter().skip(1));
+    }
     let mut nodes = Vec::with_capacity(child_nodes.len() + 1);
     nodes.push(Node {
         bbox: None,
@@ -421,14 +319,14 @@ pub(crate) fn merge_outputs(
         root: NodeId(0),
         nodes,
         paths,
-        states: small.states,
-        clips: small.clips,
-        shadings: other.shadings,
-        images: other.images,
-        strokes: small.strokes,
-        matrices: small.matrices,
+        states,
+        clips,
+        shadings,
+        images,
+        strokes,
+        matrices,
         paints,
-        tilings: other.tilings,
+        tilings,
         runs,
         glyphs,
     }
