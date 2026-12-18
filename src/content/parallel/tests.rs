@@ -265,3 +265,68 @@ fn clip_before_path_then_text_and_next_run() {
     );
     assert_parallel_equals_serial(pdf, 5);
 }
+
+#[test]
+fn random_streams_match_serial_with_strings_arrays_comments_and_state_cuts() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+    let mut rng = Rng(0x1234_5678);
+    for case in 0..6usize {
+        let mut content = String::from("/F1 20 Tf ");
+        let mut depth = 0usize;
+        for _ in 0..30 {
+            match rng.below(11) {
+                0 => {
+                    content.push_str("q ");
+                    depth += 1;
+                }
+                1 if depth > 0 => {
+                    content.push_str("Q ");
+                    depth -= 1;
+                }
+                2 => content.push_str("1 0 0 1 2 3 cm "),
+                3 => content.push_str("0.2 0.3 0.4 rg "),
+                4 => content.push_str("0 0 10 10 re "),
+                5 => content.push_str("f "),
+                6 => content.push_str("[(a b) -20 (c\\)d)] TJ "),
+                7 => content.push_str("(hola \\(mundo\\) 1 2 re) Tj "),
+                8 => content.push_str("% comentario con re Q f\n"),
+                9 => content.push_str("/Tag <</K [(x)] /V 1>> BDC "),
+                _ => content.push_str("EMC "),
+            }
+        }
+        while depth > 0 {
+            content.push_str("Q ");
+            depth -= 1;
+        }
+        let pdf = make_page_pdf("<< /Font << /F1 5 0 R >> >>", &content, &[font_object()]);
+        let doc = Document::from_bytes(pdf).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        let page = tree.page(&doc, 1).unwrap();
+        let serial = build_scene(&doc, &page).unwrap();
+        let (parallel, stats) = build_scene_with_options_stats(
+            &doc,
+            &page,
+            ParallelOptions {
+                chunk_bytes: 1 + rng.below(30),
+                threads: 2,
+            },
+        )
+        .unwrap();
+        assert!(
+            same_scene(&serial, &parallel),
+            "caso {case}: el índice estructural difiere de la serie ({stats:?})"
+        );
+    }
+}

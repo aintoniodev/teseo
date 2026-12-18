@@ -14,21 +14,21 @@ pub(super) fn invertible(m: &Matrix) -> bool {
     det != 0.0 && det.is_finite()
 }
 
-/// Rejilla de cobertura de un polígono diminuto, como mucho 4×4 píxeles.
-pub(super) struct TinyPoly {
+/// Rejilla de cobertura de un polígono diminuto, como mucho N×N celdas.
+pub(super) struct TinyPoly<const N: usize> {
     pub width: usize,
     pub height: usize,
-    partial: [[f64; 4]; 4],
-    delta: [[f64; 5]; 4],
+    partial: [[f64; N]; N],
+    delta: [[f64; N]; N],
 }
 
-impl TinyPoly {
+impl<const N: usize> TinyPoly<N> {
     pub fn new(width: usize, height: usize) -> Self {
         Self {
             width,
             height,
-            partial: [[0.0; 4]; 4],
-            delta: [[0.0; 5]; 4],
+            partial: [[0.0; N]; N],
+            delta: [[0.0; N]; N],
         }
     }
 
@@ -64,7 +64,8 @@ impl TinyPoly {
             let hi = xa.max(xb);
             let right_start = hi.ceil() as i32;
             if right_start < self.width as i32 {
-                self.delta[row as usize][right_start as usize] += orient * dy;
+                let col = right_start.max(0) as usize;
+                self.delta[row as usize][col] += orient * dy;
             }
             let c0 = (lo.floor() as i32).max(0);
             let c1 = (right_start - 1).min(self.width as i32 - 1);
@@ -83,8 +84,8 @@ impl TinyPoly {
     ///
     /// Devuelve `None` si la orientación se mezcla o alguna celda supera el
     /// píxel: en ese caso el llamador vuelve al camino general.
-    pub fn finish(&self) -> Option<[[f32; 4]; 4]> {
-        let mut cells = [[0.0f64; 4]; 4];
+    pub fn finish(&self) -> Option<[[f32; N]; N]> {
+        let mut cells = [[0.0f64; N]; N];
         let mut total = 0.0;
         for row in 0..self.height {
             let mut carry = 0.0;
@@ -99,7 +100,7 @@ impl TinyPoly {
             }
         }
         let sign = if total < 0.0 { -1.0 } else { 1.0 };
-        let mut out = [[0.0f32; 4]; 4];
+        let mut out = [[0.0f32; N]; N];
         for (out_row, cell_row) in out.iter_mut().zip(cells.iter()) {
             for (slot, &value) in out_row.iter_mut().zip(cell_row.iter()) {
                 let v = value * sign;
@@ -155,7 +156,7 @@ pub(super) fn polygon_coverage(
     if width == 0 || height == 0 || width > 4 || height > 4 {
         return None;
     }
-    let mut grid = TinyPoly::new(width, height);
+    let mut grid = TinyPoly::<4>::new(width, height);
     let mut start: Option<Point> = None;
     let mut current: Option<Point> = None;
     let mut moves = 0usize;
@@ -213,6 +214,189 @@ pub(super) fn polygon_coverage(
         }
     }
     grid.finish()
+}
+
+/// Rejilla de cobertura de un polígono para subpíxeles de cuarto de píxel.
+pub(super) struct SubGrid {
+    pub ox: i32,
+    pub oy: i32,
+    pub width: usize,
+    pub height: usize,
+    pub cells: [[f32; 8]; 8],
+}
+
+/// Igual que `polygon_coverage`, pero en coordenadas ya escaladas por 4 y con
+/// la rejilla ajustada a la caja del polígono. Devuelve `None` si no cabe en
+/// 8×8 celdas o si el trazado no es un único contorno lineal cerrado.
+pub(super) fn polygon_subgrid(path: PathRef<'_>, m: &Matrix, rule: FillRule) -> Option<SubGrid> {
+    if rule != FillRule::NonZero {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut moves = 0usize;
+    let mut closed = false;
+    for segment in path.segments() {
+        match segment {
+            Segment::Move(p) => {
+                if moves > 0 || closed {
+                    return None;
+                }
+                moves += 1;
+                let q = m.apply(p);
+                if !q.x.is_finite() || !q.y.is_finite() {
+                    return None;
+                }
+                min_x = min_x.min(q.x);
+                max_x = max_x.max(q.x);
+                min_y = min_y.min(q.y);
+                max_y = max_y.max(q.y);
+            }
+            Segment::Line(p) => {
+                if closed {
+                    return None;
+                }
+                let q = m.apply(p);
+                if !q.x.is_finite() || !q.y.is_finite() {
+                    return None;
+                }
+                min_x = min_x.min(q.x);
+                max_x = max_x.max(q.x);
+                min_y = min_y.min(q.y);
+                max_y = max_y.max(q.y);
+            }
+            Segment::Cubic(..) => return None,
+            Segment::Close => {
+                if closed {
+                    return None;
+                }
+                closed = true;
+            }
+        }
+    }
+    if moves != 1 || !min_x.is_finite() {
+        return None;
+    }
+    let ox = min_x.floor() as i32;
+    let oy = min_y.floor() as i32;
+    let width = (max_x.ceil() as i32) - ox;
+    let height = (max_y.ceil() as i32) - oy;
+    if width <= 0 || height <= 0 || width > 8 || height > 8 {
+        return None;
+    }
+    let apply_cells = |grid: [[f32; 8]; 8]| SubGrid {
+        ox,
+        oy,
+        width: width as usize,
+        height: height as usize,
+        cells: grid,
+    };
+    let mut start: Option<Point> = None;
+    let mut current: Option<Point> = None;
+    let local = |p: Point| {
+        let q = m.apply(p);
+        Point::new(q.x - ox as f64, q.y - oy as f64)
+    };
+    if width <= 4 && height <= 4 {
+        let mut grid = TinyPoly::<4>::new(width as usize, height as usize);
+        let mut moves = 0usize;
+        let mut closed = false;
+        for segment in path.segments() {
+            match segment {
+                Segment::Move(p) => {
+                    moves += 1;
+                    let q = local(p);
+                    start = Some(q);
+                    current = Some(q);
+                }
+                Segment::Line(p) => {
+                    if closed {
+                        return None;
+                    }
+                    let q = local(p);
+                    let from = current?;
+                    if from.x != q.x || from.y != q.y {
+                        grid.add_edge(from.x, from.y, q.x, q.y);
+                    }
+                    current = Some(q);
+                }
+                Segment::Close => {
+                    closed = true;
+                    let from = current?;
+                    let to = start?;
+                    if from.x != to.x || from.y != to.y {
+                        grid.add_edge(from.x, from.y, to.x, to.y);
+                    }
+                }
+                Segment::Cubic(..) => return None,
+            }
+        }
+        if moves != 1 {
+            return None;
+        }
+        if !closed {
+            let from = current?;
+            let to = start?;
+            if from.x != to.x || from.y != to.y {
+                grid.add_edge(from.x, from.y, to.x, to.y);
+            }
+        }
+        let small = grid.finish()?;
+        let mut cells = [[0.0f32; 8]; 8];
+        for r in 0..height as usize {
+            for c in 0..width as usize {
+                cells[r][c] = small[r][c];
+            }
+        }
+        return Some(apply_cells(cells));
+    }
+    let mut grid = TinyPoly::<8>::new(width as usize, height as usize);
+    let mut moves = 0usize;
+    let mut closed = false;
+    for segment in path.segments() {
+        match segment {
+            Segment::Move(p) => {
+                moves += 1;
+                let q = local(p);
+                start = Some(q);
+                current = Some(q);
+            }
+            Segment::Line(p) => {
+                if closed {
+                    return None;
+                }
+                let q = local(p);
+                let from = current?;
+                if from.x != q.x || from.y != q.y {
+                    grid.add_edge(from.x, from.y, q.x, q.y);
+                }
+                current = Some(q);
+            }
+            Segment::Close => {
+                closed = true;
+                let from = current?;
+                let to = start?;
+                if from.x != to.x || from.y != to.y {
+                    grid.add_edge(from.x, from.y, to.x, to.y);
+                }
+            }
+            Segment::Cubic(..) => return None,
+        }
+    }
+    if moves != 1 {
+        return None;
+    }
+    if !closed {
+        let from = current?;
+        let to = start?;
+        if from.x != to.x || from.y != to.y {
+            grid.add_edge(from.x, from.y, to.x, to.y);
+        }
+    }
+    let cells = grid.finish()?;
+    Some(apply_cells(cells))
 }
 
 /// Solape de un intervalo `[a, b]` con la columna de píxel `p`.
@@ -333,7 +517,8 @@ impl AreaGrid {
             let hi = xa.max(xb);
             let right_start = hi.ceil() as i32;
             if right_start < self.width as i32 {
-                self.delta[row as usize * (self.width + 1) + right_start as usize] += orient * dy;
+                let col = right_start.max(0) as usize;
+                self.delta[row as usize * (self.width + 1) + col] += orient * dy;
             }
             let c0 = (lo.floor() as i32).max(0);
             let c1 = (right_start - 1).min(self.width as i32 - 1);
