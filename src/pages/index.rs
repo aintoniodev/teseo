@@ -5,11 +5,15 @@
 //! un nodo, su `/Count`, sus hijos y los atributos propios que se heredan.
 
 use crate::document::Document;
+use crate::error::Error;
 use crate::geom::Rect;
-use crate::pages::Rotate;
+use crate::pages::{
+    PageInfo, Rotate, parse_contents, parse_group_value, parse_rect, parse_resources, parse_rotate,
+    parse_user_unit,
+};
 use crate::pool;
 use crate::syntax::{Dict, Lexer, Obj, ObjRef};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const TAG_LEAF: u32 = 1;
 const TAG_NODE: u32 = 2;
@@ -940,4 +944,809 @@ fn scan_record(data: &[u8], scratch: &mut Scratch) -> ScanOutcome {
         count: count.unwrap(),
         attrs,
     })
+}
+
+const ZERO_REF: ObjRef = ObjRef { num: 0, r#gen: 0 };
+
+/// Nodo de la cadena extraído en un trabajador; los atributos van aparte
+/// porque casi ningún nodo los define.
+#[derive(Clone, Copy)]
+struct NodeOut {
+    num: u32,
+    count: u32,
+    kid0: ObjRef,
+    kid1: ObjRef,
+    kids_len: u8,
+}
+
+#[derive(Default)]
+struct StreamExtract {
+    nodes: Vec<NodeOut>,
+    media: Vec<(u32, Rect)>,
+    rotates: Vec<(u32, Rotate)>,
+    resources: Vec<(u32, Obj)>,
+    ok: bool,
+}
+
+/// Índice de una cadena degenerada: la página `p` está en la profundidad
+/// `p - 1` y el `/Count` de cada nodo la sitúa sin recorrer en serie.
+pub(super) struct ChainIndex {
+    pages: Vec<ObjRef>,
+    media: Vec<(u32, Rect)>,
+    rotates: Vec<(u32, Rotate)>,
+    resources: Vec<(u32, Obj)>,
+}
+
+impl ChainIndex {
+    /// Construye el índice solo si el árbol entero tiene forma de cadena
+    /// `[hoja, nodo]` con un `/Count` por profundidad y todas las hojas
+    /// apuntadas desde su nodo. Ante cualquier duda devuelve `None`.
+    pub(super) fn build(doc: &Document, root: ObjRef, count: u32) -> Option<Self> {
+        let streams = doc.compressed_streams();
+        if streams.is_empty() || count == 0 {
+            return None;
+        }
+        let max_num = doc.max_object_number() as usize;
+        let incremental = doc.is_incremental();
+        let collected = Mutex::new(Vec::<StreamExtract>::new());
+        pool::parallel_chunks(streams.len(), 4, |_, range| {
+            let mut chunk_out = StreamExtract {
+                ok: true,
+                ..StreamExtract::default()
+            };
+            for &stream_num in &streams[range] {
+                let part = extract_chain_stream(doc, stream_num, count, incremental);
+                if !part.ok {
+                    chunk_out.ok = false;
+                }
+                chunk_out.nodes.extend(part.nodes);
+                chunk_out.media.extend(part.media);
+                chunk_out.rotates.extend(part.rotates);
+                chunk_out.resources.extend(part.resources);
+            }
+            collected.lock().unwrap().push(chunk_out);
+        });
+        let mut outs = collected.into_inner().unwrap();
+        let total = count as usize;
+        let mut pages = vec![ZERO_REF; total];
+        let mut nodes = vec![ZERO_REF; total];
+        let mut next = vec![ZERO_REF; total];
+        let mut is_node = vec![false; max_num + 1];
+        let mut media = Vec::new();
+        let mut rotates = Vec::new();
+        let mut resources = Vec::new();
+        let mut valid = true;
+        for out in &mut outs {
+            if !out.ok {
+                valid = false;
+                continue;
+            }
+            media.append(&mut out.media);
+            rotates.append(&mut out.rotates);
+            resources.append(&mut out.resources);
+            for node in out.nodes.drain(..) {
+                if !place_node(
+                    node,
+                    count,
+                    max_num,
+                    &mut pages,
+                    &mut nodes,
+                    &mut next,
+                    &mut is_node,
+                ) {
+                    valid = false;
+                }
+            }
+        }
+        if !valid
+            || root.r#gen != 0
+            || nodes.first() != Some(&root)
+            || !validate_chain(&pages, &nodes, &next, &is_node)
+        {
+            return None;
+        }
+        media.sort_by_key(|(depth, _)| *depth);
+        rotates.sort_by_key(|(depth, _)| *depth);
+        resources.sort_by_key(|(depth, _)| *depth);
+        Some(Self {
+            pages,
+            media,
+            rotates,
+            resources,
+        })
+    }
+
+    /// Resuelve una página de la cadena aplicando la herencia de sus ancestros.
+    pub(super) fn page_info(&self, doc: &Document, number: u32) -> Result<PageInfo, Error> {
+        let depth = number
+            .checked_sub(1)
+            .ok_or_else(|| Error::Invalid(format!("página {number} fuera de rango")))?;
+        let page_ref = *self
+            .pages
+            .get(depth as usize)
+            .ok_or_else(|| Error::Invalid(format!("página {number} fuera de rango")))?;
+        let mut inherited_media = latest(&self.media, depth).map(|(_, rect)| *rect);
+        let mut inherited_rotate = latest(&self.rotates, depth).map(|(_, rotate)| *rotate);
+        let mut inherited_resources = self.nearest_resources(doc, depth)?;
+        let page_obj = doc.resolve(page_ref)?;
+        let dict = page_obj
+            .as_dict()
+            .ok_or_else(|| Error::Invalid("nodo del árbol de páginas no es diccionario".into()))?;
+        if let Some(kids) = dict.get(b"Kids")
+            && !matches!(doc.deref(kids)?, Obj::Null)
+        {
+            return Err(Error::Invalid(
+                "la página de la cadena tiene Kids no nulo".into(),
+            ));
+        }
+        apply_page_attrs(
+            doc,
+            dict,
+            &mut inherited_media,
+            &mut inherited_rotate,
+            &mut inherited_resources,
+        )?;
+        let media_box = inherited_media.ok_or(Error::Missing("MediaBox"))?;
+        let rotate = inherited_rotate.unwrap_or(Rotate::Deg0);
+        let resources = inherited_resources.unwrap_or_else(|| Arc::new(Dict::new()));
+        let user_unit = parse_user_unit(doc, dict)?;
+        let contents = parse_contents(doc, dict)?;
+        let group = parse_group_value(doc, dict.get(b"Group"))?;
+        Ok(PageInfo {
+            media_box,
+            rotate,
+            user_unit,
+            resources,
+            contents,
+            group,
+        })
+    }
+
+    fn nearest_resources(&self, doc: &Document, depth: u32) -> Result<Option<Arc<Dict>>, Error> {
+        let end = self.resources.partition_point(|(d, _)| *d <= depth);
+        for (_, value) in self.resources[..end].iter().rev() {
+            if matches!(doc.deref(value)?, Obj::Null) {
+                continue;
+            }
+            return Ok(Some(parse_resources(doc, value)?));
+        }
+        Ok(None)
+    }
+}
+
+fn latest<T>(defs: &[(u32, T)], depth: u32) -> Option<&(u32, T)> {
+    let end = defs.partition_point(|(d, _)| *d <= depth);
+    defs[..end].last()
+}
+
+fn apply_page_attrs(
+    doc: &Document,
+    dict: &Dict,
+    media: &mut Option<Rect>,
+    rotate: &mut Option<Rotate>,
+    resources: &mut Option<Arc<Dict>>,
+) -> Result<(), Error> {
+    if let Some(v) = dict.get(b"MediaBox")
+        && !matches!(doc.deref(v)?, Obj::Null)
+    {
+        *media = Some(parse_rect(doc, v)?);
+    }
+    if let Some(v) = dict.get(b"Rotate")
+        && !matches!(doc.deref(v)?, Obj::Null)
+    {
+        *rotate = Some(parse_rotate(doc, v)?);
+    }
+    if let Some(v) = dict.get(b"Resources")
+        && !matches!(doc.deref(v)?, Obj::Null)
+    {
+        *resources = Some(parse_resources(doc, v)?);
+    }
+    Ok(())
+}
+
+fn place_node(
+    node: NodeOut,
+    total: u32,
+    max_num: usize,
+    pages: &mut [ObjRef],
+    nodes: &mut [ObjRef],
+    next: &mut [ObjRef],
+    is_node: &mut [bool],
+) -> bool {
+    if node.count == 0 || node.count > total || node.num as usize > max_num {
+        return false;
+    }
+    let expected = if node.count == 1 { 1 } else { 2 };
+    if node.kids_len as u32 != expected {
+        return false;
+    }
+    let depth = (total - node.count) as usize;
+    if nodes[depth].num != 0 {
+        return false;
+    }
+    is_node[node.num as usize] = true;
+    nodes[depth] = ObjRef {
+        num: node.num,
+        r#gen: 0,
+    };
+    pages[depth] = node.kid0;
+    next[depth] = if node.kids_len == 2 {
+        node.kid1
+    } else {
+        ZERO_REF
+    };
+    true
+}
+
+fn validate_chain(pages: &[ObjRef], nodes: &[ObjRef], next: &[ObjRef], is_node: &[bool]) -> bool {
+    let total = pages.len();
+    for depth in 0..total {
+        if nodes[depth].num == 0 || pages[depth].num == 0 {
+            return false;
+        }
+        let page_num = pages[depth].num as usize;
+        if page_num < is_node.len() && is_node[page_num] {
+            return false;
+        }
+        if depth + 1 < total {
+            if next[depth] != nodes[depth + 1] {
+                return false;
+            }
+        } else if next[depth].num != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+const KIND_KIDS: u8 = 0;
+const KIND_COUNT: u8 = 1;
+const KIND_MEDIA: u8 = 2;
+const KIND_ROTATE: u8 = 3;
+const KIND_RESOURCES: u8 = 4;
+
+struct ChainWalker<'a> {
+    doc: &'a Document,
+    stream_num: u32,
+    data: &'a [u8],
+    pairs: &'a [(u32, u32)],
+    first: usize,
+    total: u32,
+    incremental: bool,
+    pair_idx: usize,
+    current: usize,
+    acc: NodeAcc,
+    out: &'a mut StreamExtract,
+}
+
+impl ChainWalker<'_> {
+    fn event(&mut self, pos: usize, kind: u8) -> bool {
+        let data_len = self.data.len();
+        while self.pair_idx + 1 < self.pairs.len()
+            && self.first + self.pairs[self.pair_idx + 1].1 as usize <= pos
+        {
+            if self.current != usize::MAX && !self.finish_current() {
+                return false;
+            }
+            self.current = usize::MAX;
+            self.acc = NodeAcc::default();
+            self.pair_idx += 1;
+        }
+        if self.pair_idx >= self.pairs.len() {
+            return false;
+        }
+        if self.current == usize::MAX {
+            self.current = self.pair_idx;
+        }
+        let start = self.first + self.pairs[self.pair_idx].1 as usize;
+        let end = if self.pair_idx + 1 < self.pairs.len() {
+            self.first + self.pairs[self.pair_idx + 1].1 as usize
+        } else {
+            data_len
+        };
+        if start > end || end > data_len || pos < start {
+            return false;
+        }
+        let value_start = pos + key_len(kind);
+        if value_start > end {
+            self.acc.bad = true;
+            return true;
+        }
+        apply_event(&mut self.acc, kind, &self.data[value_start..end]);
+        true
+    }
+
+    fn finish_current(&mut self) -> bool {
+        if !self.acc.has_kids {
+            return true;
+        }
+        if self.acc.bad || self.acc.kids_len == 0 || self.acc.kids_len > 2 {
+            return false;
+        }
+        let num = self.pairs[self.current].0;
+        if self.incremental
+            && self.doc.authoritative_compressed_location(num)
+                != Some((self.stream_num, self.current as u32))
+        {
+            return true;
+        }
+        let Some(count) = self.acc.count else {
+            return false;
+        };
+        if count == 0 || count > self.total {
+            return false;
+        }
+        let depth = self.total - count;
+        self.out.nodes.push(NodeOut {
+            num,
+            count,
+            kid0: self.acc.kids[0],
+            kid1: self.acc.kids[1],
+            kids_len: self.acc.kids_len,
+        });
+        if let Some(rect) = self.acc.media {
+            self.out.media.push((depth, rect));
+        }
+        if let Some(rotate) = self.acc.rotate {
+            self.out.rotates.push((depth, rotate));
+        }
+        if let Some(resources) = self.acc.resources.take() {
+            self.out.resources.push((depth, resources));
+        }
+        true
+    }
+}
+
+fn extract_chain_stream(
+    doc: &Document,
+    stream_num: u32,
+    total: u32,
+    incremental: bool,
+) -> StreamExtract {
+    let mut out = StreamExtract::default();
+    let Some((data, first, pairs)) = load_chain_stream(doc, stream_num) else {
+        return out;
+    };
+    out.ok = true;
+    if data.len() > u32::MAX as usize {
+        return failed_extract();
+    }
+    let mut walker = ChainWalker {
+        doc,
+        stream_num,
+        data: &data,
+        pairs: &pairs,
+        first,
+        total,
+        incremental,
+        pair_idx: 0,
+        current: usize::MAX,
+        acc: NodeAcc::default(),
+        out: &mut out,
+    };
+    if !scan_events(&data, first, &mut walker) {
+        return failed_extract();
+    }
+    if walker.current != usize::MAX && !walker.finish_current() {
+        return failed_extract();
+    }
+    out
+}
+
+struct NodeAcc {
+    has_kids: bool,
+    kids: [ObjRef; 2],
+    kids_len: u8,
+    count: Option<u32>,
+    media: Option<Rect>,
+    rotate: Option<Rotate>,
+    resources: Option<Obj>,
+    seen: [u8; 5],
+    bad: bool,
+}
+
+impl Default for NodeAcc {
+    fn default() -> Self {
+        Self {
+            has_kids: false,
+            kids: [ZERO_REF; 2],
+            kids_len: 0,
+            count: None,
+            media: None,
+            rotate: None,
+            resources: None,
+            seen: [0; 5],
+            bad: false,
+        }
+    }
+}
+
+fn apply_event(acc: &mut NodeAcc, kind: u8, value: &[u8]) {
+    let slot = &mut acc.seen[usize::from(kind)];
+    *slot = slot.saturating_add(1);
+    if *slot > 1 {
+        acc.bad = true;
+        return;
+    }
+    let mut reader = Reader {
+        data: value,
+        pos: 0,
+    };
+    reader.skip_white();
+    match kind {
+        KIND_KIDS => {
+            if reader.consume_null() {
+                acc.has_kids = false;
+                acc.kids_len = 0;
+            } else if value.get(reader.pos) == Some(&b'[') {
+                acc.kids_len = 0;
+                if reader
+                    .parse_kids_fixed(&mut acc.kids, &mut acc.kids_len)
+                    .is_err()
+                {
+                    acc.bad = true;
+                } else {
+                    acc.has_kids = true;
+                }
+            } else {
+                acc.bad = true;
+            }
+        }
+        KIND_COUNT => {
+            if reader.consume_null() {
+                acc.bad = true;
+            } else {
+                match parse_u32_token(&mut reader) {
+                    Some(count) => acc.count = Some(count),
+                    None => acc.bad = true,
+                }
+            }
+        }
+        KIND_MEDIA => {
+            if !reader.consume_null() {
+                match reader.parse_rect_array() {
+                    Ok(rect) => acc.media = Some(rect),
+                    Err(()) => acc.bad = true,
+                }
+            }
+        }
+        KIND_ROTATE => {
+            if !reader.consume_null() {
+                match reader.parse_int_exact().and_then(rotate_from_i64) {
+                    Some(value) => acc.rotate = Some(value),
+                    None => acc.bad = true,
+                }
+            }
+        }
+        KIND_RESOURCES => {
+            if !reader.consume_null() {
+                match reader.parse_resource_value() {
+                    Some(value) => acc.resources = Some(value),
+                    None => acc.bad = true,
+                }
+            }
+        }
+        _ => acc.bad = true,
+    }
+}
+
+fn parse_u32_token(reader: &mut Reader<'_>) -> Option<u32> {
+    reader.skip_white();
+    let start = reader.pos;
+    if reader.data.get(reader.pos).is_some_and(u8::is_ascii_digit) {
+        let mut value = 0u64;
+        while reader.pos < reader.data.len() && reader.data[reader.pos].is_ascii_digit() {
+            value = value * 10 + u64::from(reader.data[reader.pos] - b'0');
+            if value > u64::from(u32::MAX) {
+                return None;
+            }
+            reader.pos += 1;
+        }
+        let next = reader.data.get(reader.pos).copied();
+        if next.is_none_or(|b| is_white(b) || is_delimiter(b)) {
+            return Some(value as u32);
+        }
+        reader.pos = start;
+        return None;
+    }
+    match reader.parse_int_exact() {
+        Some(n) => u32::try_from(n).ok(),
+        None => None,
+    }
+}
+
+fn failed_extract() -> StreamExtract {
+    StreamExtract {
+        ok: false,
+        ..StreamExtract::default()
+    }
+}
+
+type ChainStream = (Vec<u8>, usize, Vec<(u32, u32)>);
+
+fn load_chain_stream(doc: &Document, stream_num: u32) -> Option<ChainStream> {
+    if let Some(fast) = load_chain_stream_fast(doc, stream_num) {
+        return Some(fast);
+    }
+    let stream = doc.object_stream_for_index(stream_num).ok()?;
+    let mut pairs = Vec::with_capacity(stream.pairs.len());
+    for &(num, offset) in &stream.pairs {
+        pairs.push((num, u32::try_from(offset).ok()?));
+    }
+    Some((stream.data.to_vec(), stream.first, pairs))
+}
+
+fn load_chain_stream_fast(doc: &Document, stream_num: u32) -> Option<ChainStream> {
+    let stream = doc.direct_stream(stream_num).ok()?;
+    let dict = &stream.dict;
+    let count = match dict.get(b"N") {
+        Some(Obj::Int(n)) if *n >= 0 => usize::try_from(*n).ok()?,
+        _ => return None,
+    };
+    let first = match dict.get(b"First") {
+        Some(Obj::Int(n)) if *n >= 0 => usize::try_from(*n).ok()?,
+        _ => return None,
+    };
+    let raw = doc.raw_stream(&stream).ok()?;
+    let data = inflate_object_stream(dict, raw)?;
+    if first > data.len() {
+        return None;
+    }
+    let pairs = parse_pairs_fast(&data[..first], count, first, data.len())?;
+    Some((data, first, pairs))
+}
+
+fn inflate_object_stream(dict: &Dict, raw: &[u8]) -> Option<Vec<u8>> {
+    let flate = match dict.get(b"Filter") {
+        None | Some(Obj::Null) => false,
+        Some(Obj::Name(name)) if name.as_ref() == b"FlateDecode" => true,
+        Some(Obj::Array(items))
+            if items.len() == 1 && items[0].as_name() == Some(b"FlateDecode") =>
+        {
+            true
+        }
+        _ => return None,
+    };
+    match dict.get(b"DecodeParms") {
+        None | Some(Obj::Null) => {}
+        _ => return None,
+    }
+    if !flate {
+        return Some(raw.to_vec());
+    }
+    crate::flate::inflate(raw, None).ok()
+}
+
+fn skip_ws_comment(data: &[u8], pos: &mut usize) {
+    loop {
+        while *pos < data.len() && is_white(data[*pos]) {
+            *pos += 1;
+        }
+        if *pos < data.len() && data[*pos] == b'%' {
+            while *pos < data.len() && data[*pos] != b'\r' && data[*pos] != b'\n' {
+                *pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn read_u32_fast(data: &[u8], pos: &mut usize) -> Option<u32> {
+    skip_ws_comment(data, pos);
+    let start = *pos;
+    let mut value = 0u64;
+    while *pos < data.len() && data[*pos].is_ascii_digit() {
+        value = value * 10 + u64::from(data[*pos] - b'0');
+        if value > u64::from(u32::MAX) {
+            return None;
+        }
+        *pos += 1;
+    }
+    if *pos == start {
+        return None;
+    }
+    Some(value as u32)
+}
+
+fn parse_pairs_fast(
+    data: &[u8],
+    count: usize,
+    first: usize,
+    total_len: usize,
+) -> Option<Vec<(u32, u32)>> {
+    if count > data.len() / 2 + 1 {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut pairs = Vec::with_capacity(count);
+    let mut previous = 0u32;
+    for _ in 0..count {
+        let num = read_u32_fast(data, &mut pos)?;
+        let offset = read_u32_fast(data, &mut pos)?;
+        if offset < previous
+            || usize::try_from(offset)
+                .ok()
+                .and_then(|o| first.checked_add(o))
+                .is_none_or(|end| end > total_len)
+        {
+            return None;
+        }
+        previous = offset;
+        pairs.push((num, offset));
+    }
+    skip_ws_comment(data, &mut pos);
+    if pos != data.len() {
+        return None;
+    }
+    Some(pairs)
+}
+
+fn slash_mask(word: u64) -> u64 {
+    const SLASH: u64 = 0x2f2f_2f2f_2f2f_2f2f;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let x = word ^ SLASH;
+    x.wrapping_sub(ONES) & !x & HIGHS
+}
+
+fn key_len(kind: u8) -> usize {
+    match kind {
+        KIND_KIDS => 5,
+        KIND_COUNT => 6,
+        KIND_MEDIA => 9,
+        KIND_ROTATE => 7,
+        _ => 10,
+    }
+}
+
+fn key_kind(data: &[u8], pos: usize) -> Option<u8> {
+    let rest = data.get(pos + 1..)?;
+    let (kind, len) = match rest.first()? {
+        b'K' if rest.starts_with(b"Kids") => (KIND_KIDS, 4),
+        b'C' if rest.starts_with(b"Count") => (KIND_COUNT, 5),
+        b'M' if rest.starts_with(b"MediaBox") => (KIND_MEDIA, 8),
+        b'R' if rest.starts_with(b"Rotate") => (KIND_ROTATE, 6),
+        b'R' if rest.starts_with(b"Resources") => (KIND_RESOURCES, 9),
+        _ => return None,
+    };
+    let after = pos + 1 + len;
+    if after == data.len() || is_white(data[after]) || is_delimiter(data[after]) {
+        Some(kind)
+    } else {
+        None
+    }
+}
+
+/// Recorre el cuerpo descomprimido buscando la barra con palabras de 8 bytes
+/// y entrega cada clave relevante con su posición.
+fn scan_events(data: &[u8], first: usize, walker: &mut ChainWalker<'_>) -> bool {
+    let len = data.len();
+    let mut pos = first.min(len);
+    while pos + 8 <= len {
+        let word = u64::from_le_bytes([
+            data[pos],
+            data[pos + 1],
+            data[pos + 2],
+            data[pos + 3],
+            data[pos + 4],
+            data[pos + 5],
+            data[pos + 6],
+            data[pos + 7],
+        ]);
+        let mut mask = slash_mask(word);
+        while mask != 0 {
+            let lane = (mask.trailing_zeros() / 8) as usize;
+            let at = pos + lane;
+            if let Some(kind) = key_kind(data, at)
+                && !walker.event(at, kind)
+            {
+                return false;
+            }
+            mask &= mask - 1;
+        }
+        pos += 8;
+    }
+    while pos < len {
+        if data[pos] == b'/'
+            && let Some(kind) = key_kind(data, pos)
+            && !walker.event(pos, kind)
+        {
+            return false;
+        }
+        pos += 1;
+    }
+    true
+}
+
+impl Reader<'_> {
+    fn parse_kids_fixed(&mut self, out: &mut [ObjRef; 2], len: &mut u8) -> Result<(), ()> {
+        if self.data.get(self.pos) != Some(&b'[') {
+            return Err(());
+        }
+        self.pos += 1;
+        loop {
+            self.skip_white();
+            match self.data.get(self.pos) {
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                Some(_) => {
+                    let reference = self.parse_reference_fast().ok_or(())?;
+                    if usize::from(*len) < out.len() {
+                        out[usize::from(*len)] = reference;
+                    }
+                    *len = len.saturating_add(1);
+                }
+                None => return Err(()),
+            }
+        }
+    }
+
+    fn read_digits(&mut self) -> Option<u64> {
+        let start = self.pos;
+        let mut value = 0u64;
+        while self.pos < self.data.len() && self.data[self.pos].is_ascii_digit() {
+            value = value * 10 + u64::from(self.data[self.pos] - b'0');
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return None;
+        }
+        let next = self.data.get(self.pos).copied();
+        if next.is_none_or(|b| is_white(b) || is_delimiter(b)) {
+            Some(value)
+        } else {
+            self.pos = start;
+            None
+        }
+    }
+
+    fn parse_reference_fast(&mut self) -> Option<ObjRef> {
+        self.skip_white();
+        let saved = self.pos;
+        let num = self.read_digits()?;
+        if num > u64::from(u32::MAX) {
+            self.pos = saved;
+            return None;
+        }
+        self.skip_white();
+        let generation = self.read_digits()?;
+        if generation > u64::from(u16::MAX) {
+            self.pos = saved;
+            return None;
+        }
+        self.skip_white();
+        if self.read_word() != b"R" {
+            self.pos = saved;
+            return None;
+        }
+        Some(ObjRef {
+            num: num as u32,
+            r#gen: generation as u16,
+        })
+    }
+
+    fn parse_resource_value(&mut self) -> Option<Obj> {
+        let b = *self.data.get(self.pos)?;
+        if b.is_ascii_digit() || b == b'+' || b == b'-' {
+            let saved = self.pos;
+            if let Some(reference) = self.parse_reference_fast() {
+                return Some(Obj::Ref(reference));
+            }
+            self.pos = saved;
+            return None;
+        }
+        if b == b'<' && self.data.get(self.pos + 1) == Some(&b'<') {
+            let start = self.pos;
+            self.skip_value(0).ok()?;
+            let mut lex = Lexer::new(&self.data[start..self.pos], 0);
+            return match lex.parse_object().ok()? {
+                Obj::Dict(dict) => Some(Obj::Dict(dict)),
+                _ => None,
+            };
+        }
+        None
+    }
 }

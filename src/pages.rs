@@ -7,13 +7,17 @@ use crate::error::Error;
 use crate::geom::Rect;
 use crate::scene::Group;
 use crate::syntax::{Dict, Obj, ObjRef};
-use index::{Indexed, PageIndex};
+use index::{ChainIndex, Indexed, PageIndex};
 use std::sync::{Arc, OnceLock};
 
 /// Secuencias de objetos distintas que el recorrido sin índice puede tocar antes
 /// de construir el índice estructural. En `infinito`, leer 128 secuencias cuesta
 /// unos 31 ms y construir el índice unos 200 ms.
 const INDEX_STREAM_THRESHOLD: usize = 128;
+
+/// A partir de este número de páginas se intenta el índice de cadena al abrir,
+/// para que saltar a una página honda no pague su construcción.
+const CHAIN_OPEN_THRESHOLD: u32 = 256;
 
 /// Giro de la página en sentido horario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,6 +57,7 @@ pub struct PageTree {
     root: ObjRef,
     count: u32,
     index: OnceLock<Option<Arc<PageIndex>>>,
+    chain: Option<Arc<ChainIndex>>,
 }
 
 fn parse_rect(doc: &Document, value: &Obj) -> Result<Rect, Error> {
@@ -233,10 +238,16 @@ impl PageTree {
             .as_i64()
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| Error::Invalid("Count no válido".into()))?;
+        let chain = if count >= CHAIN_OPEN_THRESHOLD {
+            ChainIndex::build(doc, root, count).map(Arc::new)
+        } else {
+            None
+        };
         Ok(Self {
             root,
             count,
             index: OnceLock::new(),
+            chain,
         })
     }
 
@@ -257,6 +268,9 @@ impl PageTree {
                 "página {number} fuera de rango (1..={})",
                 self.count
             )));
+        }
+        if let Some(chain) = &self.chain {
+            return chain.page_info(doc, number);
         }
         if let Some(slot) = self.index.get() {
             return match slot {
@@ -1515,6 +1529,248 @@ mod tests {
         let missing_doc = Document::from_bytes(missing_pdf.bytes).unwrap();
         let missing_tree = PageTree::open(&missing_doc).unwrap();
         let error = check_both_error(&missing_doc, &missing_tree, 1);
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
+    }
+
+    fn shuffled_chain_numbers(count: usize) -> (Vec<u32>, Vec<u32>, u32) {
+        let mut numbers: Vec<u32> = (2..2 + 2 * count as u32 + 1).collect();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for i in (1..numbers.len()).rev() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let j = (state >> 33) as usize % (i + 1);
+            numbers.swap(i, j);
+        }
+        let resources = numbers.pop().unwrap();
+        let (nodes, pages) = numbers.split_at(count);
+        (nodes.to_vec(), pages.to_vec(), resources)
+    }
+
+    fn chain_specs(
+        count: usize,
+        nodes: &[u32],
+        pages: &[u32],
+        resources: u32,
+        edit: impl FnOnce(&mut [Spec]),
+    ) -> Vec<Spec> {
+        let mut specs = vec![spec(1, "<< /Type /Catalog /Pages 2 0 R >>", Place::Direct)];
+        specs[0].body = format!("<< /Type /Catalog /Pages {} 0 R >>", nodes[0]);
+        for k in 0..count {
+            let kids = if k + 1 < count {
+                format!("[{} 0 R {} 0 R]", pages[k], nodes[k + 1])
+            } else {
+                format!("[{} 0 R]", pages[k])
+            };
+            let mut pairs = vec![
+                ("/Type".to_string(), "/Pages".to_string()),
+                ("/Kids".to_string(), kids),
+                ("/Count".to_string(), (count - k).to_string()),
+            ];
+            if k > 0 {
+                pairs.push(("/Parent".to_string(), format!("{} 0 R", nodes[k - 1])));
+            }
+            if k == 0 {
+                pairs.push(("/MediaBox".to_string(), "[0 0 500 600]".to_string()));
+                pairs.push(("/Resources".to_string(), format!("{} 0 R", resources)));
+            }
+            if k == 10 {
+                pairs.push(("/Rotate".to_string(), "90".to_string()));
+            }
+            if k == 150 {
+                pairs.push(("/MediaBox".to_string(), "[0 0 100 200]".to_string()));
+            }
+            if k == 200 {
+                pairs.push(("/Rotate".to_string(), "270".to_string()));
+            }
+            if k == 250 {
+                pairs.push((
+                    "/Resources".to_string(),
+                    "<< /Font << /F1 77 0 R >> >>".to_string(),
+                ));
+            }
+            if k % 3 == 1 {
+                pairs.reverse();
+            }
+            let separator = if k % 2 == 0 { " " } else { "\n" };
+            let body: String = pairs
+                .iter()
+                .map(|(key, value)| format!("{key}{separator}{value}"))
+                .collect::<Vec<_>>()
+                .join(separator);
+            specs.push(spec(nodes[k], &format!("<< {body} >>"), Place::Stream(0)));
+            let mut page_pairs = vec![
+                ("/Type".to_string(), "/Page".to_string()),
+                ("/Parent".to_string(), format!("{} 0 R", nodes[k])),
+            ];
+            if k == 5 {
+                page_pairs.push(("/MediaBox".to_string(), "[10 20 110 220]".to_string()));
+            }
+            if k == 6 {
+                page_pairs.push(("/Rotate".to_string(), "null".to_string()));
+            }
+            if k == 7 {
+                page_pairs.push(("/Rotate".to_string(), "180".to_string()));
+            }
+            let page_body: String = page_pairs
+                .iter()
+                .map(|(key, value)| format!("{key}{separator}{value}"))
+                .collect::<Vec<_>>()
+                .join(separator);
+            specs.push(spec(
+                pages[k],
+                &format!("<< {page_body} >>"),
+                Place::Stream(0),
+            ));
+        }
+        specs.push(spec(
+            resources,
+            "<< /Font << >> /XObject << >> >>",
+            Place::Stream(0),
+        ));
+        edit(&mut specs);
+        specs
+    }
+
+    fn chain_document(specs: Vec<Spec>) -> (Document, PageTree) {
+        let built = build_stream_pdf(&specs);
+        let doc = Document::from_bytes(built.bytes).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        (doc, tree)
+    }
+
+    #[test]
+    fn chain_with_shuffled_numbers_and_distant_inheritance() {
+        let count = 300usize;
+        let (nodes, pages, resources) = shuffled_chain_numbers(count);
+        let specs = chain_specs(count, &nodes, &pages, resources, |_| {});
+        let (doc, tree) = chain_document(specs);
+        assert!(
+            tree.chain.is_some(),
+            "el árbol en cadena debe usar el índice de cadena"
+        );
+        for number in 1..=count as u32 {
+            let chain = tree.page(&doc, number);
+            let plain = tree.page_plain(&doc, number);
+            assert_same_page(&chain, &plain);
+        }
+        let p1 = tree.page(&doc, 1).unwrap();
+        assert_eq!(p1.media_box, Rect::new(0.0, 0.0, 500.0, 600.0));
+        assert_eq!(p1.rotate, Rotate::Deg0);
+        assert!(p1.resources.get(b"XObject").is_some());
+        let p6 = tree.page(&doc, 6).unwrap();
+        assert_eq!(p6.media_box, Rect::new(10.0, 20.0, 110.0, 220.0));
+        let p7 = tree.page(&doc, 7).unwrap();
+        assert_eq!(
+            p7.rotate,
+            Rotate::Deg0,
+            "/Rotate null no hereda el del padre"
+        );
+        let p8 = tree.page(&doc, 8).unwrap();
+        assert_eq!(p8.rotate, Rotate::Deg180);
+        let p11 = tree.page(&doc, 11).unwrap();
+        assert_eq!(p11.rotate, Rotate::Deg90);
+        let p151 = tree.page(&doc, 151).unwrap();
+        assert_eq!(p151.media_box, Rect::new(0.0, 0.0, 100.0, 200.0));
+        let p201 = tree.page(&doc, 201).unwrap();
+        assert_eq!(p201.rotate, Rotate::Deg270);
+        let p250 = tree.page(&doc, 250).unwrap();
+        assert!(p250.resources.get(b"XObject").is_some());
+        let p300 = tree.page(&doc, 300).unwrap();
+        assert_eq!(p300.media_box, Rect::new(0.0, 0.0, 100.0, 200.0));
+        assert_eq!(p300.rotate, Rotate::Deg270);
+        assert!(p300.resources.get(b"Font").is_some());
+        assert!(p300.resources.get(b"XObject").is_none());
+    }
+
+    #[test]
+    fn chain_cycle_falls_back_and_reports_error() {
+        let count = 300usize;
+        let (nodes, pages, resources) = shuffled_chain_numbers(count);
+        let specs = chain_specs(count, &nodes, &pages, resources, |specs| {
+            let last = nodes[count - 1];
+            let target = specs.iter_mut().find(|s| s.num == last).unwrap();
+            target.body = format!(
+                "<< /Type /Pages /Kids [{} 0 R] /Count 1 >>",
+                nodes[count - 1]
+            );
+        });
+        let (doc, tree) = chain_document(specs);
+        assert!(tree.chain.is_none());
+        assert!(matches!(
+            tree.page(&doc, count as u32),
+            Err(Error::Invalid(_))
+        ));
+        let error = check_both_error(&doc, &tree, count as u32);
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
+    }
+
+    #[test]
+    fn chain_false_count_falls_back_and_never_wrong_page() {
+        for wrong in [(300usize - 20 - 1) as u32, 999_999] {
+            let count = 300usize;
+            let (nodes, pages, resources) = shuffled_chain_numbers(count);
+            let specs = chain_specs(count, &nodes, &pages, resources, |specs| {
+                let target_num = nodes[20];
+                let target = specs.iter_mut().find(|s| s.num == target_num).unwrap();
+                let old = format!("/Count {}", count - 20);
+                assert!(target.body.contains(&old));
+                target.body = target.body.replacen(&old, &format!("/Count {wrong}"), 1);
+            });
+            let (doc, tree) = chain_document(specs);
+            assert!(tree.chain.is_none());
+            for number in [1, 20, 21, 22, 100, 300] {
+                let chain = tree.page(&doc, number);
+                let plain = tree.page_plain(&doc, number);
+                assert_same_page(&chain, &plain);
+            }
+        }
+    }
+
+    #[test]
+    fn chain_page_out_of_range_errors() {
+        let count = 300usize;
+        let (nodes, pages, resources) = shuffled_chain_numbers(count);
+        let specs = chain_specs(count, &nodes, &pages, resources, |_| {});
+        let (doc, tree) = chain_document(specs);
+        assert!(tree.chain.is_some());
+        for number in [0, count as u32 + 1, u32::MAX] {
+            let error = tree.page(&doc, number).unwrap_err();
+            assert!(matches!(error, Error::Invalid(_)), "{error}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requiere los PDFs reales de pdf-arena"]
+    fn real_infinito_chain_matches_indexed_and_generator() {
+        let dir = match std::env::var_os("TESEO_ARENA_OUT") {
+            Some(value) => std::path::PathBuf::from(value),
+            None => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join(".arena")
+                .join("out"),
+        };
+        let path = dir.join("singularidad_infinito.pdf");
+        if !path.exists() {
+            return;
+        }
+        let doc = Document::open(&path).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        assert!(
+            tree.chain.is_some(),
+            "infinito debe abrir por el índice de cadena"
+        );
+        let index = PageIndex::build(&doc).expect("índice general");
+        for number in [1u32, 2, 1000, 500_000, 982_335, 999_999, 1_000_000] {
+            let chain = tree.page(&doc, number);
+            let indexed = tree.page_indexed(&doc, number, &index);
+            assert_same_page(&chain, &indexed);
+        }
+        let deep = tree.page(&doc, 999_999).unwrap();
+        assert_eq!(deep.media_box, Rect::new(0.0, 0.0, 595.0, 842.0));
+        assert_eq!(deep.rotate, Rotate::Deg90);
+        assert!(deep.resources.get(b"Font").is_some());
+        assert!(deep.resources.get(b"XObject").is_some());
+        let error = tree.page(&doc, 1_000_001).unwrap_err();
         assert!(matches!(error, Error::Invalid(_)), "{error}");
     }
 }
