@@ -9,6 +9,7 @@
 
 mod area;
 mod compile;
+mod green;
 mod raster;
 #[cfg(test)]
 mod tests;
@@ -199,6 +200,10 @@ pub(super) struct Cell {
     pub compact: Option<Compact>,
     pub children: Vec<ChildRef>,
     pub stacks: Vec<Vec<StackEntry>>,
+    pub flat_colors: Vec<[f32; 3]>,
+    pub flat_prefix: Vec<[f64; 3]>,
+    pub flat_row_total: Vec<[f64; 3]>,
+    pub flat_ok: bool,
     pub mean: [f32; 3],
     pub coverage: f64,
     pub opaque: bool,
@@ -327,7 +332,14 @@ impl Nest {
                 rgb: Vec::new(),
             };
         }
-        if self.simple && self.root.fast && std::env::var_os("TESEO_NO_RASTER").is_none() {
+        if self.simple && self.root.fast {
+            if std::env::var_os("TESEO_NO_RASTER").is_none() {
+                if let Some(period) = self.period {
+                    return self.render_periodic_green(period);
+                }
+                let start = self.start_state();
+                return self.render_full_green(&start);
+            }
             return self.render_raster();
         }
         if let Some(period) = self.period {
@@ -335,6 +347,66 @@ impl Nest {
         }
         let start = self.start_state();
         self.render_full(&start)
+    }
+
+    fn render_full_green(&self, start: &Start) -> Image {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let output = std::sync::Mutex::new(vec![0u8; width * height * 3]);
+        let threads = pool::thread_count();
+        let chunk = height.div_ceil(threads.saturating_mul(8).max(1)).max(1);
+        pool::parallel_chunks(height, chunk, |_worker, rows| {
+            let mut local = Vec::with_capacity((rows.end - rows.start) * width * 3);
+            let mut scratch = green::Scratch::default();
+            for row in rows.clone() {
+                for col in 0..width {
+                    let rgb = self.pixel_area_green(start, col as u32, row as u32, &mut scratch);
+                    local.extend_from_slice(&rgb);
+                }
+            }
+            let start_byte = rows.start * width * 3;
+            output.lock().unwrap()[start_byte..start_byte + local.len()].copy_from_slice(&local);
+        });
+        Image {
+            width: self.width,
+            height: self.height,
+            rgb: output.into_inner().unwrap(),
+        }
+    }
+
+    fn render_periodic_green(&self, period: Period) -> Image {
+        let bx = period.x as usize;
+        let by = period.y as usize;
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let start = self.start_state();
+        let block = std::sync::Mutex::new(vec![0u8; bx * by * 3]);
+        let threads = pool::thread_count();
+        let chunk = by.div_ceil(threads.max(1)).max(1);
+        pool::parallel_chunks(by, chunk, |_worker, rows| {
+            let mut local = Vec::with_capacity((rows.end - rows.start) * bx * 3);
+            let mut scratch = green::Scratch::default();
+            for row in rows.clone() {
+                for col in 0..bx {
+                    let rgb = self.pixel_area_green(&start, col as u32, row as u32, &mut scratch);
+                    local.extend_from_slice(&rgb);
+                }
+            }
+            let offset = rows.start * bx * 3;
+            block.lock().unwrap()[offset..offset + local.len()].copy_from_slice(&local);
+        });
+        let block = block.into_inner().unwrap();
+        let mut rgb = vec![0u8; width * height * 3];
+        for row in 0..height {
+            let src_row = &block[(row % by) * bx * 3..(row % by + 1) * bx * 3];
+            let dst = &mut rgb[row * width * 3..(row + 1) * width * 3];
+            fill_periodic_row(dst, src_row);
+        }
+        Image {
+            width: self.width,
+            height: self.height,
+            rgb,
+        }
     }
 
     fn start_state(&self) -> Start {

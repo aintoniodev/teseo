@@ -22,9 +22,10 @@ struct RawLayer {
 struct Compiler<'a> {
     scene: &'a Scene,
     cells: Vec<Cell>,
-    cache: HashMap<(u32, [u64; 4]), u32>,
+    cache: HashMap<(u32, [u64; 4], bool), u32>,
     active: Vec<u32>,
     max_depth: usize,
+    deep: bool,
 }
 
 pub(super) fn build_nest(scene: &Scene, view: &View) -> Option<Nest> {
@@ -52,8 +53,9 @@ pub(super) fn build_nest(scene: &Scene, view: &View) -> Option<Nest> {
         cache: HashMap::new(),
         active: Vec::new(),
         max_depth: 0,
+        deep: tiling_depth(scene, tiling.cell) > SHALLOW_DEPTH,
     };
-    let cell = compiler.compile_node(tiling.cell, geom, 0)?;
+    let cell = compiler.compile_node(tiling.cell, geom, 0, area_scale)?;
     let max_depth = compiler.max_depth;
     let cells = compiler.cells;
     let view_box = view_box_in_root(&node_map, view)?;
@@ -510,42 +512,44 @@ fn detect_period(nest: &Nest) -> Option<Period> {
         return None;
     }
     let matrix = nest.root.tiling.to_device;
-    let scale = matrix
-        .a
-        .abs()
-        .max(matrix.b.abs())
-        .max(matrix.c.abs())
-        .max(matrix.d.abs());
-    if !scale.is_finite() || scale <= 0.0 {
-        return None;
-    }
-    if matrix.b.abs() > 1e-12 * scale || matrix.c.abs() > 1e-12 * scale {
+    if !matrix.a.is_finite()
+        || !matrix.d.is_finite()
+        || matrix.b != 0.0
+        || matrix.c != 0.0
+        || matrix.a == 0.0
+        || matrix.d == 0.0
+    {
         return None;
     }
     let geom = nest.root.tiling.geom;
     let px = matrix.a.abs() * geom.x_step;
     let py = matrix.d.abs() * geom.y_step;
-    if !px.is_finite() || !py.is_finite() {
+    if !px.is_finite() || !py.is_finite() || px < 1.0 || py < 1.0 {
         return None;
     }
-    let rx = px.round();
-    let ry = py.round();
-    if rx < 1.0 || ry < 1.0 || rx > f64::from(nest.width) || ry > f64::from(nest.height) {
+    if px.fract() != 0.0 || py.fract() != 0.0 {
         return None;
     }
-    if (px - rx).abs() > 1e-9 * px.max(1.0) || (py - ry).abs() > 1e-9 * py.max(1.0) {
+    if px > f64::from(nest.width) || py > f64::from(nest.height) {
         return None;
     }
     Some(Period {
-        x: rx as u32,
-        y: ry as u32,
+        x: px as u32,
+        y: py as u32,
     })
 }
 
 impl Compiler<'_> {
-    fn compile_node(&mut self, node_id: NodeId, geom: TilingGeom, depth: usize) -> Option<u32> {
+    fn compile_node(
+        &mut self,
+        node_id: NodeId,
+        geom: TilingGeom,
+        depth: usize,
+        area_scale: f64,
+    ) -> Option<u32> {
         let key = bbox_bits(&geom.bbox);
-        let cache_key = (node_id.0, key);
+        let full = !self.deep || geom.area() * area_scale > MEAN_CELL_AREA;
+        let cache_key = (node_id.0, key, full);
         if let Some(&id) = self.cache.get(&cache_key) {
             return Some(id);
         }
@@ -562,10 +566,10 @@ impl Compiler<'_> {
             let mut children = Vec::new();
             let mut raw_layers = Vec::with_capacity(node.ops.len());
             for op in &node.ops {
-                let layer = self.parse_layer(*op, depth, &mut children)?;
+                let layer = self.parse_layer(*op, depth, area_scale, &mut children)?;
                 raw_layers.push(layer);
             }
-            let cell = build_cell(&raw_layers, &children, &self.cells, geom)?;
+            let cell = build_cell(&raw_layers, &children, &self.cells, geom, full)?;
             let id = self.cells.len() as u32;
             self.cells.push(cell);
             self.cache.insert(cache_key, id);
@@ -579,6 +583,7 @@ impl Compiler<'_> {
         &mut self,
         op: Op,
         depth: usize,
+        area_scale: f64,
         children: &mut Vec<ChildRef>,
     ) -> Option<RawLayer> {
         match op {
@@ -593,7 +598,7 @@ impl Compiler<'_> {
                     return None;
                 }
                 let coverage = fill_coverage(self.scene, path, to_node, rule)?;
-                self.layer_paint(coverage, paint, depth, children)
+                self.layer_paint(coverage, paint, depth, area_scale, children)
             }
             Op::Stroke {
                 path,
@@ -606,7 +611,7 @@ impl Compiler<'_> {
                     return None;
                 }
                 let coverage = stroke_coverage(self.scene, path, to_node, style)?;
-                self.layer_paint(coverage, paint, depth, children)
+                self.layer_paint(coverage, paint, depth, area_scale, children)
             }
             _ => None,
         }
@@ -617,6 +622,7 @@ impl Compiler<'_> {
         coverage: Coverage,
         paint: PaintId,
         depth: usize,
+        area_scale: f64,
         children: &mut Vec<ChildRef>,
     ) -> Option<RawLayer> {
         let paint_ref = self.scene.paints.get(paint.index())?;
@@ -631,7 +637,7 @@ impl Compiler<'_> {
                 })
             }
             Paint::Tiling(tid) => {
-                let index = self.make_child(*tid, depth + 1, children)?;
+                let index = self.make_child(*tid, depth + 1, area_scale, children)?;
                 let rects = simple_rects(&coverage);
                 Some(RawLayer {
                     coverage,
@@ -647,6 +653,7 @@ impl Compiler<'_> {
         &mut self,
         tid: TilingId,
         depth: usize,
+        area_scale: f64,
         children: &mut Vec<ChildRef>,
     ) -> Option<u32> {
         let tiling = self.scene.tilings.get(tid.index())?;
@@ -656,7 +663,7 @@ impl Compiler<'_> {
         if !det_abs.is_finite() || det_abs <= 0.0 {
             return None;
         }
-        let child_cell = self.compile_node(tiling.cell, geom, depth)?;
+        let child_cell = self.compile_node(tiling.cell, geom, depth, area_scale * det_abs)?;
         children.push(ChildRef {
             cell: child_cell,
             forward: tiling.to_node,
@@ -721,6 +728,7 @@ fn build_cell(
     children: &[ChildRef],
     compiled: &[Cell],
     geom: TilingGeom,
+    full: bool,
 ) -> Option<Cell> {
     let (xs, ys) = cell_cuts(&geom, layers);
     if xs.len() < 2 || ys.len() < 2 {
@@ -763,12 +771,31 @@ fn build_cell(
     } else {
         [0.0; 3]
     };
-    let rects = build_visible_rects(&xs, &ys, &slots);
-    let compact = build_compact(layers, children, compiled, &geom.bbox);
-    let x_lut = super::build_lut(&xs);
-    let y_lut = super::build_lut(&ys);
-    let x_inv_span = super::span_inverse(&xs);
-    let y_inv_span = super::span_inverse(&ys);
+    let (rects, compact) = if full {
+        (
+            build_visible_rects(&xs, &ys, &slots),
+            build_compact(layers, children, compiled, &geom.bbox),
+        )
+    } else {
+        (Vec::new(), None)
+    };
+    let (flat_colors, flat_prefix, flat_row_total, flat_ok) = if full {
+        build_flat(&slots, &xs, &ys, children, compiled)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), false)
+    };
+    let x_lut = if full {
+        super::build_lut(&xs)
+    } else {
+        Vec::new()
+    };
+    let y_lut = if full {
+        super::build_lut(&ys)
+    } else {
+        Vec::new()
+    };
+    let x_inv_span = if full { super::span_inverse(&xs) } else { 0.0 };
+    let y_inv_span = if full { super::span_inverse(&ys) } else { 0.0 };
     Some(Cell {
         xs,
         ys,
@@ -776,16 +803,105 @@ fn build_cell(
         y_lut,
         x_inv_span,
         y_inv_span,
-        slots,
+        slots: if full { slots } else { Vec::new() },
         rects,
         compact,
         children: children.to_vec(),
         stacks,
+        flat_colors,
+        flat_prefix,
+        flat_row_total,
+        flat_ok,
         mean,
         coverage,
         opaque,
         area: total_area,
     })
+}
+
+/// Profundidad máxima de mosaicos anidados de la escena, con tope.
+fn tiling_depth(scene: &Scene, root_cell: NodeId) -> usize {
+    let limit = SHALLOW_DEPTH + 2;
+    let mut stack = vec![(root_cell, 0usize)];
+    let mut seen = HashMap::new();
+    let mut max_depth = 0usize;
+    while let Some((node_id, depth)) = stack.pop() {
+        if depth > max_depth {
+            max_depth = depth;
+        }
+        if depth >= limit {
+            return depth;
+        }
+        if seen
+            .insert(node_id.0, depth)
+            .is_some_and(|old: usize| old >= depth)
+        {
+            continue;
+        }
+        let Some(node) = scene.nodes.get(node_id.index()) else {
+            continue;
+        };
+        for op in &node.ops {
+            let (Op::Fill { paint, .. } | Op::Stroke { paint, .. }) = *op else {
+                continue;
+            };
+            let Some(Paint::Tiling(tid)) = scene.paints.get(paint.index()) else {
+                continue;
+            };
+            if let Some(tiling) = scene.tilings.get(tid.index()) {
+                stack.push((tiling.cell, depth + 1));
+            }
+        }
+    }
+    max_depth
+}
+
+type FlatData = (Vec<[f32; 3]>, Vec<[f64; 3]>, Vec<[f64; 3]>, bool);
+
+fn build_flat(
+    slots: &[Slot],
+    xs: &[f64],
+    ys: &[f64],
+    children: &[ChildRef],
+    compiled: &[Cell],
+) -> FlatData {
+    let nx = xs.len() - 1;
+    let ny = ys.len() - 1;
+    let mut colors = vec![[0.0f32; 3]; nx * ny];
+    let mut ok = true;
+    for (index, slot) in slots.iter().enumerate() {
+        match *slot {
+            Slot::Solid(color) => colors[index] = color,
+            Slot::Child(child) => {
+                if let Some(reference) = children.get(child as usize) {
+                    if let Some(cell) = compiled.get(reference.cell as usize) {
+                        colors[index] = cell.mean;
+                    } else {
+                        ok = false;
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+            Slot::Empty | Slot::Stack(_) => ok = false,
+        }
+    }
+    let mut prefix = vec![[0.0f64; 3]; nx * ny];
+    let mut row_total = vec![[0.0f64; 3]; ny];
+    for (iy, total) in row_total.iter_mut().enumerate() {
+        let mut running = [0.0f64; 3];
+        for ix in 0..nx {
+            let index = iy * nx + ix;
+            prefix[index] = running;
+            let width = xs[ix + 1] - xs[ix];
+            let color = colors[index];
+            for channel in 0..3 {
+                running[channel] += f64::from(color[channel]) * width;
+            }
+        }
+        *total = running;
+    }
+    (colors, prefix, row_total, ok)
 }
 
 fn simple_rects(coverage: &Coverage) -> Option<Vec<Rect>> {

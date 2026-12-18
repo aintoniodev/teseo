@@ -609,7 +609,7 @@ fn recognition_checks_dash_and_period() {
     let view = base_view();
     let mut bad_dash = base_scene();
     bad_dash.strokes[0].dash = vec![0.0004, 0.0003, 0.0002, 0.0001];
-    assert!(recognize(&bad_dash, &view).is_none());
+    assert!(recognize(&bad_dash, &view).is_some());
 
     let mut zero_gap = base_scene();
     zero_gap.strokes[0].dash = vec![0.001, 0.0];
@@ -757,6 +757,223 @@ fn render_single_thread(hatch: &Hatch) -> Image {
     }
 }
 
+fn render_one_thread(hatch: &Hatch) -> Image {
+    if hatch.fast {
+        return super::fast::render_fast_single(hatch);
+    }
+    render_single_thread(hatch)
+}
+
+fn three_family_fixture(
+    rng: &mut Random,
+    width: f64,
+    spacing: f64,
+    dash: &[f64],
+    phase: f64,
+    cap: LineCap,
+) -> Scene {
+    let angles = [
+        0.0f64,
+        -std::f64::consts::FRAC_PI_3,
+        -2.0 * std::f64::consts::FRAC_PI_3,
+    ];
+    let corners = sample_corners(16.0, 16.0);
+    let mut scene = Scene::new();
+    let state = scene.add_state(State::default());
+    let palette = [[0.85, 0.15, 0.2], [0.1, 0.7, 0.25], [0.15, 0.25, 0.85]];
+    for (family, angle) in angles.into_iter().enumerate() {
+        let dir = Point::new(angle.cos(), angle.sin());
+        let normal = Point::new(-dir.y, dir.x);
+        let mut min_n = f64::INFINITY;
+        let mut max_n = f64::NEG_INFINITY;
+        for &corner in &corners {
+            let value = normal.x * corner.x + normal.y * corner.y;
+            min_n = min_n.min(value);
+            max_n = max_n.max(value);
+        }
+        let count = ((max_n - min_n) / spacing).ceil() as usize + 3;
+        let base = min_n - spacing;
+        let paint = scene.add_paint(Paint::Rgb(palette[family]));
+        let mut lines = Vec::with_capacity(count);
+        for index in 0..count {
+            let offset = base + index as f64 * spacing;
+            lines.push(FamilyLine {
+                center: Point::new(normal.x * offset, normal.y * offset),
+                dir,
+                period: dash.iter().sum::<f64>() / (dash.len().max(2) as f64 / 2.0),
+                phase: phase + rng.range(0.0, 1.0),
+                ink: 0.5,
+            });
+        }
+        for line in &lines {
+            let a = line.center - line.dir * 100.0;
+            let b = line.center + line.dir * 100.0;
+            let mut path = PathBuilder::new();
+            path.move_to(a);
+            path.line_to(b);
+            let path_id = scene.add_path(path.finish());
+            let style = scene.add_stroke(StrokeStyle {
+                width,
+                cap,
+                join: LineJoin::Miter,
+                miter_limit: 10.0,
+                dash: dash.to_vec(),
+                dash_phase: line.phase,
+            });
+            scene.nodes[0].ops.push(Op::Stroke {
+                path: path_id,
+                to_node: MatrixId(0),
+                style,
+                paint,
+                state,
+            });
+        }
+    }
+    scene
+}
+
+#[test]
+fn fast_path_handles_phases_caps_and_multi_segment_dashes() {
+    let view = identity_view(12, 12);
+    let mut rng = Random(0x51_71_19_01);
+    let cases: [(&[f64], f64, LineCap); 8] = [
+        (&[0.0006, 0.0004], 0.0, LineCap::Butt),
+        (&[0.0006, 0.0004], 0.37, LineCap::Butt),
+        (&[0.0006, 0.0004], 0.81, LineCap::Round),
+        (&[0.0006, 0.0004], 0.22, LineCap::Square),
+        (&[0.0002, 0.0002, 0.0003, 0.0003], 0.0, LineCap::Butt),
+        (&[0.0002, 0.0002, 0.0003, 0.0003], 0.61, LineCap::Butt),
+        (&[0.0009, 0.0001], 0.5, LineCap::Butt),
+        (&[0.0001, 0.0009], 0.13, LineCap::Butt),
+    ];
+    for (index, (dash, phase, cap)) in cases.into_iter().enumerate() {
+        let scene = three_family_fixture(&mut rng, 2.5, 2.5, dash, phase, cap);
+        let hatch = recognize(&scene, &view).expect("trama reconocida");
+        if dash.len() <= 2 {
+            assert!(hatch.fast, "caso {index} debía usar el camino rápido");
+        } else {
+            assert!(!hatch.fast, "caso {index} usa el camino de varios tramos");
+        }
+        let image = hatch.render();
+        let exact = crate::render::render(
+            &scene,
+            &view,
+            &Options {
+                mode: Mode::Exact {
+                    samples: 16_384,
+                    seed: 17 + index as u32,
+                },
+            },
+        )
+        .unwrap();
+        let (mean, p99, max) = metrics(&image, &exact);
+        assert!(
+            mean <= 1.0 && p99 <= 8,
+            "caso {index}: mean={mean} p99={p99} max={max}"
+        );
+    }
+}
+
+#[test]
+fn dash_periods_and_proportions_average_without_bias() {
+    let view = identity_view(10, 10);
+    let periods = [1e-6, 1e-4, 1.8e-3];
+    let inks = [0.05f64, 0.25, 0.5, 0.75, 0.95];
+    let mut rng = Random(0x9A_11_22_33);
+    for &period in &periods {
+        for &ink in &inks {
+            let dash = [period * ink, period * (1.0 - ink)];
+            let scene = three_family_fixture(&mut rng, 4.5, 4.5, &dash, 0.31, LineCap::Butt);
+            let hatch = recognize(&scene, &view).expect("trama");
+            assert!(hatch.fast);
+            let image = hatch.render();
+            let exact_a = crate::render::render(
+                &scene,
+                &view,
+                &Options {
+                    mode: Mode::Exact {
+                        samples: 32_768,
+                        seed: 3,
+                    },
+                },
+            )
+            .unwrap();
+            let exact_b = crate::render::render(
+                &scene,
+                &view,
+                &Options {
+                    mode: Mode::Exact {
+                        samples: 32_768,
+                        seed: 4,
+                    },
+                },
+            )
+            .unwrap();
+            let mut abs_sum = 0.0f64;
+            let mut signed_sum = 0.0f64;
+            for i in 0..image.rgb.len() {
+                let expected = 0.5 * (f64::from(exact_a.rgb[i]) + f64::from(exact_b.rgb[i]));
+                let diff = f64::from(image.rgb[i]) - expected;
+                abs_sum += diff.abs();
+                signed_sum += diff;
+            }
+            let count = image.rgb.len() as f64;
+            let mean = abs_sum / count;
+            let bias = signed_sum / count;
+            assert!(
+                mean <= 1.0,
+                "period={period} ink={ink}: error medio={mean} sesgo={bias}"
+            );
+            assert!(bias.abs() <= 0.5, "sesgo={bias} period={period} ink={ink}");
+        }
+    }
+}
+
+#[test]
+fn large_dashes_fall_back_to_general_path() {
+    let view = identity_view(10, 10);
+    let mut scene = Scene::new();
+    let state = scene.add_state(State::default());
+    let paint = scene.add_paint(Paint::Rgb([0.8, 0.2, 0.1]));
+    push_line(
+        &mut scene,
+        Point::new(-20.0, 5.0),
+        Point::new(30.0, 5.0),
+        StrokeStyle {
+            width: 2.0,
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            miter_limit: 10.0,
+            dash: vec![1.0, 1.0],
+            dash_phase: 0.0,
+        },
+        paint,
+        state,
+    );
+    let hatch = recognize(&scene, &view);
+    assert!(
+        hatch.is_none(),
+        "un periodo de 2 px no debe entrar en hatch"
+    );
+    let fast = crate::render::fast::render(&scene, &view, &Options { mode: Mode::Fast }).unwrap();
+    let exact = crate::render::render(
+        &scene,
+        &view,
+        &Options {
+            mode: Mode::Exact {
+                samples: 16_384,
+                seed: 5,
+            },
+        },
+    )
+    .unwrap();
+    let (mean, p99, max) = metrics(&fast, &exact);
+    assert!(
+        mean <= 1.0 && p99 <= 8,
+        "general: mean={mean} p99={p99} max={max}"
+    );
+}
+
 #[test]
 fn byte_identical_with_one_thread_and_all() {
     let view = identity_view(32, 32);
@@ -764,9 +981,9 @@ fn byte_identical_with_one_thread_and_all() {
     let scene = product_scene(&mut rng);
     let hatch = recognize(&scene, &view).expect("trama");
     let all = hatch.render();
-    let one = render_single_thread(&hatch);
+    let one = render_one_thread(&hatch);
     assert_eq!(all, one);
     let synthesized = base_scene();
     let hatch = recognize(&synthesized, &base_view()).expect("trama");
-    assert_eq!(hatch.render(), render_single_thread(&hatch));
+    assert_eq!(hatch.render(), render_one_thread(&hatch));
 }
