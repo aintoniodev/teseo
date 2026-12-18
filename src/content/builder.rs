@@ -168,6 +168,7 @@ pub struct Builder<'d> {
     image_refs: HashMap<ObjRef, ImageId>,
     prefetched_streams: HashMap<ObjRef, Vec<u8>>,
     prefetched_headers: HashMap<ObjRef, crate::content::resources::PatternHeader>,
+    prefetched_shadings: HashMap<ObjRef, crate::shading::Shading>,
 }
 
 impl<'d> Builder<'d> {
@@ -206,6 +207,7 @@ impl<'d> Builder<'d> {
             image_refs: HashMap::new(),
             prefetched_streams: HashMap::new(),
             prefetched_headers: HashMap::new(),
+            prefetched_shadings: HashMap::new(),
         }
     }
 
@@ -467,7 +469,13 @@ impl<'d> Builder<'d> {
         {
             return Ok(id);
         }
-        let shading = crate::shading::Shading::parse(self.doc, raw)?;
+        let shading = if let Some(r) = reference
+            && let Some(prefetched) = self.prefetched_shadings.remove(&r)
+        {
+            prefetched
+        } else {
+            crate::shading::Shading::parse(self.doc, raw)?
+        };
         let id = self.scene.add_shading(shading);
         if let Some(r) = reference {
             self.shading_refs.insert(r, id);
@@ -835,8 +843,40 @@ impl<'d> Builder<'d> {
         Some(raws)
     }
 
+    /// Anticipa en paralelo los sombreados referenciados por la página para
+    /// solapar sus flujos grandes; los identificadores se asignan igualmente
+    /// cuando el contenido los usa.
+    fn prefetch_shadings(&mut self) {
+        let Ok(Some(dict)) = self.category_dict(ResourceScopeId::Page, b"Shading") else {
+            return;
+        };
+        let mut items: Vec<(ObjRef, Obj)> = Vec::new();
+        for (_name, value) in dict.iter() {
+            if let Obj::Ref(r) = value
+                && !items.iter().any(|(seen, _)| seen == r)
+            {
+                items.push((*r, value.clone()));
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        let doc = self.doc;
+        let parsed = crate::pool::parallel_map(items.len(), |i| {
+            crate::shading::Shading::parse(doc, &items[i].1)
+        });
+        for ((r, _), result) in items.into_iter().zip(parsed) {
+            if let Ok(shading) = result {
+                self.prefetched_shadings.insert(r, shading);
+            }
+        }
+    }
+
     pub fn build_page_scene(mut self, page: &PageInfo) -> Result<Scene, Error> {
         self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
+        if self.doc.source().len() > 1 << 20 {
+            self.prefetch_shadings();
+        }
         if let Some(raws) = self.raw_flate_contents(page)
             && let Some(scene) =
                 crate::content::parallel::build_scene_streaming(self.doc, page, &raws)?
