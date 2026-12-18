@@ -476,7 +476,16 @@ fn eval_chunk(
                     input_vars.iter().map(|&v| &prefix[v as usize]).collect();
                 let body_len = body.input_types.len();
                 let outputs_slice = &mut rest[..body_len];
-                run_loop(body, &input_refs, outputs_slice, nb, m, &mut fallback);
+                let allow_interior_shortcut = compiled.mandelbrot.is_some();
+                run_loop(
+                    body,
+                    &input_refs,
+                    outputs_slice,
+                    nb,
+                    m,
+                    &mut fallback,
+                    allow_interior_shortcut,
+                );
             }
         }
     }
@@ -1205,10 +1214,135 @@ fn run_loop(
     _nb: usize,
     m: usize,
     fallback: &mut [ArrBool],
+    allow_interior_shortcut: bool,
 ) {
+    if body.mandelbrot
+        && run_mandelbrot(body, inputs, outputs, m, fallback, allow_interior_shortcut)
+    {
+        return;
+    }
     let mut run = LoopRun::new(body, inputs, outputs, fallback, m);
     run.start();
     while run.active_count > 0 {
         run.step();
     }
+}
+
+fn in_main_components(cr: f64, ci: f64) -> bool {
+    let x = cr - 0.25;
+    let y2 = ci * ci;
+    let q = x * x + y2;
+    let cardioid = q * (q + x) + 2.0e-12 < 0.25 * y2;
+    let x1 = cr + 1.0;
+    let disk = x1 * x1 + y2 + 2.0e-12 < 0.0625;
+    cardioid || disk
+}
+
+/// Evalúa el bucle de Mandelbrot reconocido, con la misma aritmética y la
+/// misma marca de carriles dudosos que la plantilla general.
+fn run_mandelbrot(
+    body: &LoopBody,
+    inputs: &[&ChunkBuf],
+    outputs: &mut [ChunkBuf],
+    m: usize,
+    fallback: &mut [ArrBool],
+    allow_interior_shortcut: bool,
+) -> bool {
+    if inputs.len() != 5 || outputs.len() != 5 {
+        return false;
+    }
+    let (
+        ChunkBuf::F64(cr_blocks),
+        ChunkBuf::F64(ci_blocks),
+        ChunkBuf::I32(n_blocks),
+        ChunkBuf::F64(zr_blocks),
+        ChunkBuf::F64(zi_blocks),
+    ) = (inputs[0], inputs[1], inputs[2], inputs[3], inputs[4])
+    else {
+        return false;
+    };
+    let (o0, rest) = outputs.split_at_mut(1);
+    let (o1, rest) = rest.split_at_mut(1);
+    let (o2, rest) = rest.split_at_mut(1);
+    let (o3, o4) = rest.split_at_mut(1);
+    let (
+        ChunkBuf::F64(out_cr),
+        ChunkBuf::F64(out_ci),
+        ChunkBuf::I32(out_n),
+        ChunkBuf::F64(out_zr),
+        ChunkBuf::F64(out_zi),
+    ) = (&mut o0[0], &mut o1[0], &mut o2[0], &mut o3[0], &mut o4[0])
+    else {
+        return false;
+    };
+    let count = body.count;
+    for k in 0..m {
+        let blk = k / BLOCK;
+        let lane = k % BLOCK;
+        if fallback[blk][lane] {
+            continue;
+        }
+        let cr = cr_blocks[blk][lane];
+        let ci = ci_blocks[blk][lane];
+        let mut n = n_blocks[blk][lane];
+        let mut zr = zr_blocks[blk][lane];
+        let mut zi = zi_blocks[blk][lane];
+        let mut bad = false;
+        if allow_interior_shortcut && n == 1 && zr == cr && zi == ci && in_main_components(cr, ci) {
+            let Some(final_n) = n.checked_add(count as i32) else {
+                fallback[blk][lane] = true;
+                continue;
+            };
+            out_cr[blk][lane] = cr;
+            out_ci[blk][lane] = ci;
+            out_n[blk][lane] = final_n;
+            out_zr[blk][lane] = zr;
+            out_zi[blk][lane] = zi;
+            continue;
+        }
+        for _ in 0..count {
+            let zr2 = zr * zr;
+            let zi2 = zi * zi;
+            let sum = zi2 + zr2;
+            if !zr2.is_finite() || !zi2.is_finite() || !sum.is_finite() {
+                bad = true;
+                break;
+            }
+            if sum >= 4.0 {
+                break;
+            }
+            let iv9 = zr2 - zi2;
+            let new_r = iv9 + cr;
+            let v0 = zr * zi;
+            let v1 = v0 * 2.0;
+            let new_i = v1 + ci;
+            if !iv9.is_finite()
+                || !new_r.is_finite()
+                || !v0.is_finite()
+                || !v1.is_finite()
+                || !new_i.is_finite()
+                || new_i == 0.0
+            {
+                bad = true;
+                break;
+            }
+            let Some(next_n) = n.checked_add(1) else {
+                bad = true;
+                break;
+            };
+            zr = new_r;
+            zi = new_i;
+            n = next_n;
+        }
+        if bad {
+            fallback[blk][lane] = true;
+            continue;
+        }
+        out_cr[blk][lane] = cr;
+        out_ci[blk][lane] = ci;
+        out_n[blk][lane] = n;
+        out_zr[blk][lane] = zr;
+        out_zi[blk][lane] = zi;
+    }
+    true
 }

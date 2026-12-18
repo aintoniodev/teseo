@@ -21,6 +21,7 @@ mod clip;
 mod draw;
 mod glyphs;
 mod image;
+mod mandelbrot;
 mod mask;
 mod mesh;
 pub use mesh::{MeshTimings, render_timed as render_mesh_timed};
@@ -92,6 +93,17 @@ pub fn render_timed(
         ));
     }
     let start = Instant::now();
+    if let Some(result) = mandelbrot::try_render(scene, view) {
+        let image = result?;
+        return Ok((
+            image,
+            PhaseTimes {
+                prepare: Duration::ZERO,
+                draw: start.elapsed(),
+            },
+        ));
+    }
+    let start = Instant::now();
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
     let prepare = start.elapsed();
     let start = Instant::now();
@@ -139,6 +151,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     }
     if let Some(hatch) = hatch::recognize(scene, view) {
         return Ok(hatch.render());
+    }
+    if let Some(result) = mandelbrot::try_render(scene, view) {
+        return result;
     }
     if let Some(nest) = nest::recognize(scene, view) {
         return Ok(nest.render());

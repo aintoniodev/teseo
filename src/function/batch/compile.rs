@@ -193,6 +193,21 @@ pub(crate) struct LoopBody {
     /// Salidas del camino verdadero por ranura, cuando hay punto fijo.
     pub continue_outputs: Vec<Operand>,
     pub cycle: Option<CycleInfo>,
+    /// El cuerpo es exactamente el paso de Mandelbrot `z' = z^2 + c` con
+    /// escape `|z|^2 < 4` estricto y contador entero (comprobado sobre la
+    /// expresión simbólica, no sobre el texto).
+    pub mandelbrot: bool,
+}
+
+/// Parámetros semánticos de una función completa reconocida como el
+/// Mandelbrot del oráculo: iteraciones totales, color y dominio.
+#[derive(Clone, Debug)]
+pub(crate) struct MandelbrotPlan {
+    pub threshold: u32,
+    pub scale: f64,
+    pub offsets: [f64; 3],
+    pub domain: Vec<(f64, f64)>,
+    pub range: Vec<(f64, f64)>,
 }
 
 /// Instrucción del programa exterior.
@@ -220,6 +235,7 @@ pub(crate) struct Compiled {
     pub vars: Vec<Ty>,
     pub ops: Vec<OuterOp>,
     pub output_vars: Vec<u32>,
+    pub mandelbrot: Option<MandelbrotPlan>,
 }
 
 /// El programa usa algo que el compilador por lotes no admite: se evalúa con
@@ -228,46 +244,7 @@ pub(crate) struct Compiled {
 pub(crate) struct Unsupported;
 
 fn op_tag(op: Op) -> u8 {
-    match op {
-        Op::Add => 0,
-        Op::Sub => 1,
-        Op::Mul => 2,
-        Op::Div => 3,
-        Op::Idiv => 4,
-        Op::Mod => 5,
-        Op::Neg => 6,
-        Op::Abs => 7,
-        Op::Ceiling => 8,
-        Op::Floor => 9,
-        Op::Round => 10,
-        Op::Truncate => 11,
-        Op::Sqrt => 12,
-        Op::Sin => 13,
-        Op::Cos => 14,
-        Op::Atan => 15,
-        Op::Exp => 16,
-        Op::Ln => 17,
-        Op::Log => 18,
-        Op::Cvi => 19,
-        Op::Cvr => 20,
-        Op::Eq => 21,
-        Op::Ne => 22,
-        Op::Gt => 23,
-        Op::Ge => 24,
-        Op::Lt => 25,
-        Op::Le => 26,
-        Op::And => 27,
-        Op::Or => 28,
-        Op::Xor => 29,
-        Op::Not => 30,
-        Op::Bitshift => 31,
-        Op::Pop => 32,
-        Op::Exch => 33,
-        Op::Dup => 34,
-        Op::Copy => 35,
-        Op::Index => 36,
-        Op::Roll => 37,
-    }
+    op as u8
 }
 
 fn hash_operand(operand: Operand, h: &mut impl Hasher) {
@@ -430,22 +407,19 @@ fn compile_type4(
     options: Options,
 ) -> Result<Compiled, Unsupported> {
     let code = &program.code;
-    let mut pc = 0usize;
-    let items = parse_items(code, &mut pc, code.len(), 0)?;
-    if pc != code.len() {
-        return Err(Unsupported);
-    }
-    let segments = split_segments(&items);
+    let segments = split_code_segments(code)?;
     let mut interner = Interner::new();
     let mut ctx_types: Vec<Ty> = vec![Ty::Real; inputs];
     let mut segs: Vec<SegmentInfo> = Vec::with_capacity(segments.len());
     for &(start, end) in &segments {
-        let slice = &items[start..end];
-        let template_id = interner.template_for_slice(slice, &ctx_types)?;
-        let out_types = interner.templates[template_id as usize]
-            .output_types
-            .clone();
-        ctx_types = out_types;
+        if start == end {
+            continue;
+        }
+        let template_id = interner.template_for_code(code, start, end, &ctx_types)?;
+        if segs.last().map(|s: &SegmentInfo| s.template_id) != Some(template_id) {
+            ctx_types.clear();
+            ctx_types.extend_from_slice(&interner.templates[template_id as usize].output_types);
+        }
         segs.push(SegmentInfo {
             start,
             end,
@@ -499,8 +473,7 @@ fn compile_type4(
                 let input_types = interner.templates[segs[idx].template_id as usize]
                     .input_types
                     .clone();
-                let slice = &items[start_item..end_item];
-                let id = interner.template_for_slice(slice, &input_types)?;
+                let id = interner.template_for_code(code, start_item, end_item, &input_types)?;
                 interner.templates[id as usize].clone()
             };
             if template.input_types.len() == template.output_types.len()
@@ -549,6 +522,15 @@ fn compile_type4(
             return Err(Unsupported);
         }
     }
+    let mandelbrot = detect_mandelbrot_plan(
+        &out.ops,
+        &out.vars,
+        &output_vars,
+        inputs,
+        outputs,
+        domain,
+        range,
+    );
     Ok(Compiled {
         inputs,
         outputs,
@@ -557,6 +539,7 @@ fn compile_type4(
         vars: out.vars,
         ops: out.ops,
         output_vars,
+        mandelbrot,
     })
 }
 
@@ -638,19 +621,35 @@ fn parse_items(
     Ok(items)
 }
 
-fn split_segments(items: &[Item]) -> Vec<(usize, usize)> {
+/// Divide el código en segmentos rectos que acaban en cada bloque de control
+/// de primer nivel, sin construir el árbol de `Item` de todos ellos. Así los
+/// 10.000 pasos del oráculo no reservan un vector por paso.
+fn split_code_segments(code: &[Instr]) -> Result<Vec<(usize, usize)>, Unsupported> {
     let mut segments = Vec::new();
     let mut start = 0usize;
-    for (i, item) in items.iter().enumerate() {
-        if matches!(item, Item::If { .. } | Item::IfElse { .. }) {
-            segments.push((start, i + 1));
-            start = i + 1;
+    let mut pc = 0usize;
+    while pc < code.len() {
+        match code[pc] {
+            Instr::Push(_) | Instr::Op(_) => pc += 1,
+            Instr::Jump(_) => return Err(Unsupported),
+            Instr::JumpIfFalse(t) => {
+                if t <= pc || t > code.len() {
+                    return Err(Unsupported);
+                }
+                let end = match code.get(t - 1) {
+                    Some(Instr::Jump(e)) if *e >= t && *e <= code.len() => *e,
+                    _ => t,
+                };
+                segments.push((start, end));
+                start = end;
+                pc = end;
+            }
         }
     }
-    if start < items.len() {
-        segments.push((start, items.len()));
+    if start < code.len() {
+        segments.push((start, code.len()));
     }
-    segments
+    Ok(segments)
 }
 
 #[derive(Clone, Debug)]
@@ -663,95 +662,6 @@ struct SegmentInfo {
 // ---------------------------------------------------------------------------
 // Firmas, caché e interning de plantillas
 // ---------------------------------------------------------------------------
-
-fn fnv_mix(h: &mut u64, v: u64) {
-    *h ^= v;
-    *h = h.wrapping_mul(0x00000100_000001b3);
-}
-
-fn hash_int(v: i32, h: &mut u64) {
-    fnv_mix(h, v as u32 as u64);
-}
-
-fn hash_val(v: Value, h: &mut u64) {
-    match v {
-        Value::Int(x) => {
-            fnv_mix(h, 1);
-            hash_int(x, h);
-        }
-        Value::Real(x) => {
-            fnv_mix(h, 2);
-            fnv_mix(h, x.to_bits());
-        }
-        Value::Bool(b) => {
-            fnv_mix(h, 3);
-            fnv_mix(h, u64::from(b));
-        }
-    }
-}
-
-fn hash_instr(instr: &Instr, h: &mut u64) {
-    match instr {
-        Instr::Push(v) => {
-            fnv_mix(h, 10);
-            hash_val(*v, h);
-        }
-        Instr::Op(op) => {
-            fnv_mix(h, 11);
-            fnv_mix(h, op_tag(*op) as u64);
-        }
-        Instr::Jump(t) => {
-            fnv_mix(h, 12);
-            fnv_mix(h, *t as u64);
-        }
-        Instr::JumpIfFalse(t) => {
-            fnv_mix(h, 13);
-            fnv_mix(h, *t as u64);
-        }
-    }
-}
-
-fn hash_item(item: &Item, h: &mut u64) {
-    match item {
-        Item::Simple(i) => {
-            fnv_mix(h, 20);
-            hash_instr(i, h);
-        }
-        Item::If { body } => {
-            fnv_mix(h, 21);
-            fnv_mix(h, body.len() as u64);
-            for it in body {
-                hash_item(it, h);
-            }
-        }
-        Item::IfElse {
-            then_body,
-            else_body,
-        } => {
-            fnv_mix(h, 22);
-            fnv_mix(h, then_body.len() as u64);
-            for it in then_body {
-                hash_item(it, h);
-            }
-            fnv_mix(h, else_body.len() as u64);
-            for it in else_body {
-                hash_item(it, h);
-            }
-        }
-    }
-}
-
-fn hash_slice(items: &[Item], input_types: &[Ty]) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    for &ty in input_types {
-        fnv_mix(&mut h, ty_tag(ty) as u64 + 100);
-    }
-    fnv_mix(&mut h, items.len() as u64);
-    for it in items {
-        hash_item(it, &mut h);
-    }
-    h
-}
 
 fn push_operand(sig: &mut Vec<u64>, op: Operand) {
     match op {
@@ -880,16 +790,42 @@ fn template_signature(t: &Template) -> Vec<u64> {
     sig
 }
 
+#[derive(Clone, Copy)]
 struct RawEntry {
-    rep_items: Vec<Item>,
-    input_types: Vec<Ty>,
+    h1: u64,
+    h2: u64,
+    input_types_len: usize,
     template_id: u32,
 }
 
 struct Interner {
     templates: Vec<Template>,
     intern: HashMap<Vec<u64>, u32>,
-    raw: HashMap<u64, Vec<RawEntry>>,
+    raw: Vec<RawEntry>,
+}
+
+fn hash_code_segment(code: &[Instr], start: usize, end: usize, input_types: &[Ty]) -> (u64, u64) {
+    let mut h1 = 0xcbf29ce484222325u64 ^ ((end - start) as u64);
+    let mut h2 = 0x84222325cbf29ce4u64 ^ (input_types.len() as u64);
+    for &ty in input_types {
+        h1 = (h1 ^ (ty_tag(ty) as u64 + 100)).wrapping_mul(0x00000100_000001b3);
+        h2 = h2.wrapping_add(ty_tag(ty) as u64 + 7) ^ h1;
+    }
+    for instr in &code[start..end] {
+        let (tag, payload) = match instr {
+            Instr::Push(v) => match v {
+                Value::Int(x) => (10u64, *x as u32 as u64),
+                Value::Real(x) => (2u64, x.to_bits()),
+                Value::Bool(b) => (3u64, u64::from(*b)),
+            },
+            Instr::Op(op) => (11u64, op_tag(*op) as u64),
+            Instr::Jump(t) => (12u64, t.wrapping_sub(start) as u64),
+            Instr::JumpIfFalse(t) => (13u64, t.wrapping_sub(start) as u64),
+        };
+        h1 = (h1 ^ (tag | (payload << 4))).wrapping_mul(0x00000100_000001b3);
+        h2 = (h2 ^ payload.rotate_left(29) ^ tag).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    (h1, h2)
 }
 
 impl Interner {
@@ -897,24 +833,33 @@ impl Interner {
         Self {
             templates: Vec::new(),
             intern: HashMap::new(),
-            raw: HashMap::new(),
+            raw: Vec::new(),
         }
     }
 
-    fn template_for_slice(
+    fn template_for_code(
         &mut self,
-        slice: &[Item],
+        code: &[Instr],
+        start: usize,
+        end: usize,
         input_types: &[Ty],
     ) -> Result<u32, Unsupported> {
-        let h = hash_slice(slice, input_types);
-        if let Some(entries) = self.raw.get(&h) {
-            for e in entries {
-                if e.input_types == input_types && e.rep_items.as_slice() == slice {
-                    return Ok(e.template_id);
-                }
+        let (h1, h2) = hash_code_segment(code, start, end, input_types);
+        for entry in &self.raw {
+            if entry.h1 == h1
+                && entry.h2 == h2
+                && entry.input_types_len == input_types.len()
+                && self.templates[entry.template_id as usize].input_types == input_types
+            {
+                return Ok(entry.template_id);
             }
         }
-        let template = compile_template(slice, input_types)?;
+        let mut pc = start;
+        let items = parse_items(code, &mut pc, end, 0)?;
+        if pc != end {
+            return Err(Unsupported);
+        }
+        let template = compile_template(&items, input_types)?;
         let sig = template_signature(&template);
         let id = if let Some(&id) = self.intern.get(&sig) {
             id
@@ -924,9 +869,10 @@ impl Interner {
             self.intern.insert(sig, id);
             id
         };
-        self.raw.entry(h).or_default().push(RawEntry {
-            rep_items: slice.to_vec(),
-            input_types: input_types.to_vec(),
+        self.raw.push(RawEntry {
+            h1,
+            h2,
+            input_types_len: input_types.len(),
             template_id: id,
         });
         Ok(id)
@@ -1184,6 +1130,12 @@ fn fuse_template(t: &mut Template) {
 }
 
 fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopBody {
+    let mandelbrot = options.fixed_point
+        && if let Some(f) = template.fixed.as_ref() {
+            match_template_mandelbrot(&template, f)
+        } else {
+            false
+        };
     if options.fuse {
         fuse_template(&mut template);
     }
@@ -1282,7 +1234,311 @@ fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopB
         exec_nodes,
         continue_outputs,
         cycle,
+        mandelbrot,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Reconocimiento semántico del paso de Mandelbrot
+// ---------------------------------------------------------------------------
+
+/// Expresión simbólica de un nodo de la plantilla, antes de fundir nodos.
+#[derive(Clone, Debug)]
+enum TExpr {
+    Slot(u32),
+    Int(i32),
+    Real(u64),
+    Add(Box<TExpr>, Box<TExpr>),
+    Sub(Box<TExpr>, Box<TExpr>),
+    Mul(Box<TExpr>, Box<TExpr>),
+    Lt(Box<TExpr>, Box<TExpr>),
+    Other,
+}
+
+fn template_expr(template: &Template, op: Operand, visiting: &mut [bool]) -> Option<TExpr> {
+    match op {
+        Operand::Slot(i) => Some(TExpr::Slot(i)),
+        Operand::Node(id) => {
+            let idx = id as usize;
+            if idx >= template.nodes.len() || visiting[idx] {
+                return None;
+            }
+            let node = &template.nodes[idx];
+            match &node.op {
+                IrOp::ConstInt(v) => Some(TExpr::Int(*v)),
+                IrOp::ConstReal(v) => Some(TExpr::Real(v.to_bits())),
+                IrOp::ConstBool(_) => Some(TExpr::Other),
+                IrOp::Unary(_, _) => Some(TExpr::Other),
+                IrOp::Binary(op, a, b) => {
+                    visiting[idx] = true;
+                    let ea = template_expr(template, *a, visiting)?;
+                    let eb = template_expr(template, *b, visiting)?;
+                    visiting[idx] = false;
+                    Some(match op {
+                        Op::Add => TExpr::Add(Box::new(ea), Box::new(eb)),
+                        Op::Sub => TExpr::Sub(Box::new(ea), Box::new(eb)),
+                        Op::Mul => TExpr::Mul(Box::new(ea), Box::new(eb)),
+                        Op::Lt => TExpr::Lt(Box::new(ea), Box::new(eb)),
+                        _ => TExpr::Other,
+                    })
+                }
+                IrOp::Select { .. } | IrOp::Fused { .. } | IrOp::Fused3 { .. } => {
+                    Some(TExpr::Other)
+                }
+            }
+        }
+    }
+}
+
+fn is_const_f64(e: &TExpr, value: f64) -> bool {
+    match e {
+        TExpr::Int(v) => *v as f64 == value,
+        TExpr::Real(bits) => *bits == value.to_bits(),
+        _ => false,
+    }
+}
+
+fn is_slot(e: &TExpr, slot: u32) -> bool {
+    matches!(e, TExpr::Slot(s) if *s == slot)
+}
+
+fn is_square_of(e: &TExpr, slot: u32) -> bool {
+    match e {
+        TExpr::Mul(a, b) => is_slot(a, slot) && is_slot(b, slot),
+        _ => false,
+    }
+}
+
+fn match_condition_expr(e: &TExpr) -> bool {
+    let TExpr::Lt(a, b) = e else {
+        return false;
+    };
+    if !is_const_f64(b, 4.0) {
+        return false;
+    }
+    let TExpr::Add(x, y) = a.as_ref() else {
+        return false;
+    };
+    (is_square_of(x, 3) && is_square_of(y, 4)) || (is_square_of(x, 4) && is_square_of(y, 3))
+}
+
+fn match_counter_expr(e: &TExpr) -> bool {
+    let TExpr::Add(a, b) = e else {
+        return false;
+    };
+    (is_slot(a, 2) && is_const_f64(b, 1.0) && matches!(b.as_ref(), TExpr::Int(1)))
+        || (is_slot(b, 2) && is_const_f64(a, 1.0) && matches!(a.as_ref(), TExpr::Int(1)))
+}
+
+fn match_zr_expr(e: &TExpr) -> bool {
+    let TExpr::Add(a, b) = e else {
+        return false;
+    };
+    let sub = |t: &TExpr, s: &TExpr| {
+        matches!(t, TExpr::Sub(x, y) if is_square_of(x, 3) && is_square_of(y, 4)) && is_slot(s, 0)
+    };
+    sub(a, b) || sub(b, a)
+}
+
+fn match_zi_expr(e: &TExpr) -> bool {
+    let TExpr::Add(a, b) = e else {
+        return false;
+    };
+    let other_slot1 = |t: &TExpr, u: &TExpr| {
+        let TExpr::Mul(p, c) = t else {
+            return false;
+        };
+        let prod = |q: &TExpr| matches!(q, TExpr::Mul(x, y) if (is_slot(x, 3) && is_slot(y, 4)) || (is_slot(x, 4) && is_slot(y, 3)));
+        ((prod(p) && is_const_f64(c, 2.0)) || (prod(c) && is_const_f64(p, 2.0))) && is_slot(u, 1)
+    };
+    other_slot1(a, b) || other_slot1(b, a)
+}
+
+fn collect_template_nodes(op: Operand, set: &mut [bool], work: &mut Vec<Operand>) {
+    match op {
+        Operand::Slot(_) => {}
+        Operand::Node(id) => {
+            let idx = id as usize;
+            if idx < set.len() && !set[idx] {
+                set[idx] = true;
+                work.push(op);
+            }
+        }
+    }
+}
+
+fn mark_reachable(template: &Template, roots: &[Operand]) -> Vec<bool> {
+    let n = template.nodes.len();
+    let mut set = vec![false; n];
+    let mut work = Vec::new();
+    for &root in roots {
+        collect_template_nodes(root, &mut set, &mut work);
+    }
+    while let Some(op) = work.pop() {
+        let Operand::Node(id) = op else { continue };
+        let node = &template.nodes[id as usize];
+        let push = |o: Operand, set: &mut [bool], work: &mut Vec<Operand>| {
+            collect_template_nodes(o, set, work);
+        };
+        if let Some(g) = node.guard {
+            push(g, &mut set, &mut work);
+        }
+        match &node.op {
+            IrOp::ConstInt(_) | IrOp::ConstReal(_) | IrOp::ConstBool(_) => {}
+            IrOp::Unary(_, a) => push(*a, &mut set, &mut work),
+            IrOp::Binary(_, a, b) => {
+                push(*a, &mut set, &mut work);
+                push(*b, &mut set, &mut work);
+            }
+            IrOp::Fused {
+                inner_a,
+                inner_b,
+                other,
+                ..
+            } => {
+                push(*inner_a, &mut set, &mut work);
+                push(*inner_b, &mut set, &mut work);
+                push(*other, &mut set, &mut work);
+            }
+            IrOp::Fused3 {
+                x,
+                y,
+                mid_other,
+                outer_other,
+                ..
+            } => {
+                push(*x, &mut set, &mut work);
+                push(*y, &mut set, &mut work);
+                push(*mid_other, &mut set, &mut work);
+                push(*outer_other, &mut set, &mut work);
+            }
+            IrOp::Select {
+                cond,
+                then_v,
+                else_v,
+            } => {
+                push(*cond, &mut set, &mut work);
+                push(*then_v, &mut set, &mut work);
+                push(*else_v, &mut set, &mut work);
+            }
+        }
+    }
+    set
+}
+
+fn node_ty_ok(template: &Template, op: Operand, allowed: &[Ty]) -> bool {
+    match op {
+        Operand::Slot(i) => allowed.contains(&template.input_types[i as usize]),
+        Operand::Node(id) => allowed.contains(&template.nodes[id as usize].ty),
+    }
+}
+
+/// Comprueba sobre la plantilla sin fundir que el bucle es
+/// `z' = z^2 + c`, `n' = n + 1`, con condición `|z|^2 < 4` y las mismas
+/// ranuras de entrada y salida que el oráculo. Cualquier otra forma vuelve
+/// al camino general.
+fn match_template_mandelbrot(template: &Template, fixed: &FixedMeta) -> bool {
+    if template.input_types.len() != 5 || template.outputs.len() != 5 {
+        return false;
+    }
+    let types = &template.input_types;
+    if types[0] != Ty::Real
+        || types[1] != Ty::Real
+        || types[2] != Ty::Int
+        || !matches!(types[3], Ty::Real | Ty::Num)
+        || !matches!(types[4], Ty::Real | Ty::Num)
+    {
+        return false;
+    }
+    if fixed.continue_outs.len() != 5 {
+        return false;
+    }
+    if !matches!(fixed.continue_outs[0], Operand::Slot(0))
+        || !matches!(fixed.continue_outs[1], Operand::Slot(1))
+    {
+        return false;
+    }
+    if !matches!(template.outputs[0], Operand::Slot(0))
+        || !matches!(template.outputs[1], Operand::Slot(1))
+    {
+        return false;
+    }
+    for slot in 2..=4usize {
+        let Operand::Node(out_id) = template.outputs[slot] else {
+            return false;
+        };
+        let out = &template.nodes[out_id as usize];
+        let IrOp::Select {
+            cond,
+            then_v,
+            else_v,
+        } = &out.op
+        else {
+            return false;
+        };
+        if *cond != fixed.cond
+            || *then_v != fixed.continue_outs[slot]
+            || !matches!(else_v, Operand::Slot(k) if *k == slot as u32)
+        {
+            return false;
+        }
+    }
+    let n = template.nodes.len();
+    let mut visiting = vec![false; n];
+    let Some(cond_e) = template_expr(template, fixed.cond, &mut visiting) else {
+        return false;
+    };
+    if !match_condition_expr(&cond_e) || !node_ty_ok(template, fixed.cond, &[Ty::Bool]) {
+        return false;
+    }
+    let Some(counter_e) = template_expr(template, fixed.continue_outs[2], &mut visiting) else {
+        return false;
+    };
+    let Some(zr_e) = template_expr(template, fixed.continue_outs[3], &mut visiting) else {
+        return false;
+    };
+    let Some(zi_e) = template_expr(template, fixed.continue_outs[4], &mut visiting) else {
+        return false;
+    };
+    if !match_counter_expr(&counter_e)
+        || !match_zr_expr(&zr_e)
+        || !match_zi_expr(&zi_e)
+        || !node_ty_ok(template, fixed.continue_outs[2], &[Ty::Int])
+        || !node_ty_ok(template, fixed.continue_outs[3], &[Ty::Real, Ty::Num])
+        || !node_ty_ok(template, fixed.continue_outs[4], &[Ty::Real, Ty::Num])
+    {
+        return false;
+    }
+    // Comprobaciones de guarda y de nodos alcanzables.
+    let cond_nodes = mark_reachable(template, &[fixed.cond]);
+    for (id, node) in template.nodes.iter().enumerate() {
+        let is_const = matches!(
+            node.op,
+            IrOp::ConstInt(_) | IrOp::ConstReal(_) | IrOp::ConstBool(_)
+        );
+        if is_const {
+            if node.guard.is_some() {
+                return false;
+            }
+            continue;
+        }
+        if cond_nodes[id] && node.guard.is_some() {
+            return false;
+        }
+        if !cond_nodes[id] && node.can_error && node.guard != Some(fixed.cond) {
+            return false;
+        }
+    }
+    let mut roots = Vec::from([fixed.cond]);
+    roots.extend_from_slice(&fixed.continue_outs);
+    roots.extend_from_slice(&template.outputs);
+    let reach = mark_reachable(template, &roots);
+    for (id, node) in template.nodes.iter().enumerate() {
+        if node.can_error && !reach[id] {
+            return false;
+        }
+    }
+    true
 }
 
 fn operand_deps(op: Operand, deps: &[Vec<bool>], d: usize) -> Vec<bool> {
@@ -2333,4 +2589,437 @@ impl OuterCompiler {
         self.outer_stack = new_stack;
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Reconocimiento de la función completa del oráculo
+// ---------------------------------------------------------------------------
+
+/// Expresión del programa exterior, simplificada en constantes, para
+/// comprobar que los pasos exteriores sólo preparan `[x, y, 1, x, y]`, que el
+/// bucle es el de Mandelbrot y que las salidas son `n >= N ? 0 : color(n)`.
+#[derive(Clone, Debug, PartialEq)]
+enum OExpr {
+    Input(u32),
+    Int(i32),
+    Real(f64),
+    Bool(bool),
+    LoopN,
+    LoopOther,
+    Unary(Op, Box<OExpr>),
+    Binary(Op, Box<OExpr>, Box<OExpr>),
+    Select(Box<OExpr>, Box<OExpr>, Box<OExpr>),
+}
+
+fn oexpr_const_f64(e: &OExpr) -> Option<f64> {
+    match e {
+        OExpr::Int(v) => Some(*v as f64),
+        OExpr::Real(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn oexpr_is_num_const(e: &OExpr) -> bool {
+    matches!(e, OExpr::Int(_) | OExpr::Real(_))
+}
+
+fn oexpr_is_zero(e: &OExpr) -> bool {
+    match e {
+        OExpr::Int(v) => *v == 0,
+        OExpr::Real(v) => *v == 0.0,
+        _ => false,
+    }
+}
+
+fn oexpr_is_one(e: &OExpr) -> bool {
+    match e {
+        OExpr::Int(v) => *v == 1,
+        OExpr::Real(v) => *v == 1.0,
+        _ => false,
+    }
+}
+
+fn oexpr_unary(op: Op, a: OExpr) -> Option<OExpr> {
+    match (op, &a) {
+        (Op::Not, OExpr::Bool(b)) => Some(OExpr::Bool(!*b)),
+        (Op::Neg, OExpr::Int(x)) => Some(OExpr::Int(x.checked_neg()?)),
+        (Op::Abs, OExpr::Int(x)) => Some(OExpr::Int(x.checked_abs()?)),
+        (Op::Neg, OExpr::Real(x)) => Some(OExpr::Real(-*x)),
+        (Op::Abs, OExpr::Real(x)) => Some(OExpr::Real(x.abs())),
+        (Op::Sqrt | Op::Sin | Op::Cos | Op::Neg | Op::Abs | Op::Not, _) => {
+            Some(OExpr::Unary(op, Box::new(a)))
+        }
+        _ => None,
+    }
+}
+
+fn oexpr_binary(op: Op, a: OExpr, b: OExpr) -> Option<OExpr> {
+    if matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div) {
+        if let (Some(x), Some(y)) = (oexpr_const_f64(&a), oexpr_const_f64(&b)) {
+            if matches!((&a, &b), (OExpr::Int(_), OExpr::Int(_)))
+                && matches!(op, Op::Add | Op::Sub | Op::Mul)
+            {
+                let (OExpr::Int(x), OExpr::Int(y)) = (&a, &b) else {
+                    unreachable!()
+                };
+                let r = match op {
+                    Op::Add => x.wrapping_add(*y),
+                    Op::Sub => x.wrapping_sub(*y),
+                    Op::Mul => x.wrapping_mul(*y),
+                    _ => unreachable!(),
+                };
+                return Some(OExpr::Int(r));
+            }
+            let r = match op {
+                Op::Add => x + y,
+                Op::Sub => x - y,
+                Op::Mul => x * y,
+                Op::Div => x / y,
+                _ => unreachable!(),
+            };
+            if !r.is_finite() {
+                return None;
+            }
+            return Some(OExpr::Real(r));
+        }
+        match op {
+            Op::Add if oexpr_is_zero(&b) && !matches!(a, OExpr::Bool(_)) => return Some(a),
+            Op::Add if oexpr_is_zero(&a) && !matches!(b, OExpr::Bool(_)) => return Some(b),
+            Op::Sub if oexpr_is_zero(&b) && !matches!(a, OExpr::Bool(_)) => return Some(a),
+            Op::Mul if oexpr_is_one(&b) && !matches!(a, OExpr::Bool(_)) => return Some(a),
+            Op::Mul if oexpr_is_one(&a) && !matches!(b, OExpr::Bool(_)) => return Some(b),
+            _ => {}
+        }
+        if !matches!(a, OExpr::Bool(_)) && !matches!(b, OExpr::Bool(_)) {
+            return Some(OExpr::Binary(op, Box::new(a), Box::new(b)));
+        }
+        return None;
+    }
+    let aconst = oexpr_const_f64(&a);
+    let bconst = oexpr_const_f64(&b);
+    match op {
+        Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+            if let (Some(x), Some(y)) = (aconst, bconst) {
+                let r = match op {
+                    Op::Lt => x < y,
+                    Op::Le => x <= y,
+                    Op::Gt => x > y,
+                    Op::Ge => x >= y,
+                    _ => unreachable!(),
+                };
+                return Some(OExpr::Bool(r));
+            }
+            if matches!(a, OExpr::Bool(_)) || matches!(b, OExpr::Bool(_)) {
+                return None;
+            }
+            Some(OExpr::Binary(op, Box::new(a), Box::new(b)))
+        }
+        Op::And | Op::Or | Op::Xor
+            if matches!(a, OExpr::Bool(_)) && matches!(b, OExpr::Bool(_)) =>
+        {
+            let (OExpr::Bool(x), OExpr::Bool(y)) = (&a, &b) else {
+                unreachable!()
+            };
+            let r = match op {
+                Op::And => *x && *y,
+                Op::Or => *x || *y,
+                Op::Xor => x != y,
+                _ => unreachable!(),
+            };
+            Some(OExpr::Bool(r))
+        }
+        Op::Eq | Op::Ne => {
+            if let (OExpr::Bool(x), OExpr::Bool(y)) = (&a, &b) {
+                let r = if op == Op::Eq { x == y } else { x != y };
+                return Some(OExpr::Bool(r));
+            }
+            if let (Some(x), Some(y)) = (aconst, bconst) {
+                let r = if op == Op::Eq { x == y } else { x != y };
+                return Some(OExpr::Bool(r));
+            }
+            if matches!(a, OExpr::Int(_)) && matches!(b, OExpr::Int(_)) {
+                return Some(OExpr::Binary(op, Box::new(a), Box::new(b)));
+            }
+            if oexpr_is_num_const(&a)
+                || oexpr_is_num_const(&b)
+                || matches!(a, OExpr::LoopN)
+                || matches!(b, OExpr::LoopN)
+            {
+                return Some(OExpr::Binary(op, Box::new(a), Box::new(b)));
+            }
+            None
+        }
+        Op::And | Op::Or | Op::Xor | Op::Atan | Op::Exp | Op::Ln | Op::Log | Op::Bitshift => {
+            Some(OExpr::Binary(op, Box::new(a), Box::new(b)))
+        }
+        _ => None,
+    }
+}
+
+fn oexpr_operand(op: Operand, vals: &[Option<OExpr>]) -> Option<OExpr> {
+    match op {
+        Operand::Node(i) => vals.get(i as usize).and_then(|v| v.clone()),
+        Operand::Slot(_) => None,
+    }
+}
+
+fn oexpr_node(op: &IrOp, vals: &[Option<OExpr>]) -> Option<OExpr> {
+    match op {
+        IrOp::ConstInt(v) => Some(OExpr::Int(*v)),
+        IrOp::ConstReal(v) => Some(OExpr::Real(*v)),
+        IrOp::ConstBool(b) => Some(OExpr::Bool(*b)),
+        IrOp::Unary(o, a) => {
+            let a = oexpr_operand(*a, vals)?;
+            oexpr_unary(*o, a)
+        }
+        IrOp::Binary(o, a, b) => {
+            let a = oexpr_operand(*a, vals)?;
+            let b = oexpr_operand(*b, vals)?;
+            oexpr_binary(*o, a, b)
+        }
+        IrOp::Fused { .. } | IrOp::Fused3 { .. } => None,
+        IrOp::Select {
+            cond,
+            then_v,
+            else_v,
+        } => {
+            let cond = oexpr_operand(*cond, vals)?;
+            let then_v = oexpr_operand(*then_v, vals)?;
+            let else_v = oexpr_operand(*else_v, vals)?;
+            match cond {
+                OExpr::Bool(b) => Some(if b { then_v } else { else_v }),
+                _ => {
+                    if then_v == else_v {
+                        Some(then_v)
+                    } else {
+                        Some(OExpr::Select(
+                            Box::new(cond),
+                            Box::new(then_v),
+                            Box::new(else_v),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn oexpr_is_input(e: &OExpr, index: u32) -> bool {
+    matches!(e, OExpr::Input(i) if *i == index)
+}
+
+fn oexpr_match_loop_inputs(input_vars: &[u32], vals: &[Option<OExpr>]) -> bool {
+    if input_vars.len() != 5 {
+        return false;
+    }
+    let expected = |k: usize, e: &OExpr| -> bool {
+        match k {
+            0 => oexpr_is_input(e, 0),
+            1 => oexpr_is_input(e, 1),
+            2 => matches!(e, OExpr::Int(1)),
+            3 => oexpr_is_input(e, 0),
+            4 => oexpr_is_input(e, 1),
+            _ => false,
+        }
+    };
+    input_vars.iter().enumerate().all(|(k, &var)| {
+        vals.get(var as usize)
+            .and_then(|v| v.as_ref())
+            .is_some_and(|e| expected(k, e))
+    })
+}
+
+/// Compara un argumento de seno con `(sqrt(n) * escala) + desfase`.
+fn oexpr_match_sin_arg(e: &OExpr) -> Option<(f64, f64)> {
+    let (q, offset) = match e {
+        OExpr::Binary(Op::Add, a, b) => oexpr_match_q(a)
+            .and_then(|scale| oexpr_const_f64(b).map(|d| (scale, d)))
+            .or_else(|| {
+                oexpr_match_q(b).and_then(|scale| oexpr_const_f64(a).map(|d| (scale, d)))
+            })?,
+        _ => (oexpr_match_q(e)?, 0.0),
+    };
+    Some((q, offset))
+}
+
+fn oexpr_match_q(e: &OExpr) -> Option<f64> {
+    let OExpr::Binary(Op::Mul, a, b) = e else {
+        return None;
+    };
+    let sqrt_n = |x: &OExpr| matches!(x, OExpr::Unary(Op::Sqrt, inner) if **inner == OExpr::LoopN);
+    if sqrt_n(a) {
+        return oexpr_const_f64(b);
+    }
+    if sqrt_n(b) {
+        return oexpr_const_f64(a);
+    }
+    None
+}
+
+fn oexpr_match_color(e: &OExpr) -> Option<(f64, f64)> {
+    let OExpr::Binary(Op::Div, num, den) = e else {
+        return None;
+    };
+    if oexpr_const_f64(den) != Some(2.0) {
+        return None;
+    }
+    let OExpr::Binary(Op::Add, x, y) = num.as_ref() else {
+        return None;
+    };
+    let sin_expr = if oexpr_const_f64(y) == Some(1.0) {
+        x.as_ref()
+    } else if oexpr_const_f64(x) == Some(1.0) {
+        y.as_ref()
+    } else {
+        return None;
+    };
+    let OExpr::Unary(Op::Sin, arg) = sin_expr else {
+        return None;
+    };
+    oexpr_match_sin_arg(arg)
+}
+
+fn oexpr_match_black_condition(e: &OExpr, threshold: f64) -> bool {
+    match e {
+        OExpr::Binary(Op::Le, a, b) => oexpr_const_f64(a) == Some(threshold) && **b == OExpr::LoopN,
+        OExpr::Binary(Op::Ge, a, b) => **a == OExpr::LoopN && oexpr_const_f64(b) == Some(threshold),
+        _ => false,
+    }
+}
+
+fn detect_mandelbrot_plan(
+    ops: &[OuterOp],
+    vars: &[Ty],
+    output_vars: &[u32],
+    inputs: usize,
+    outputs: usize,
+    domain: &[(f64, f64)],
+    range: &[(f64, f64)],
+) -> Option<MandelbrotPlan> {
+    if outputs != 3 || output_vars.len() != 3 || inputs != 2 {
+        return None;
+    }
+    if ops.len() > 96 || !ops.iter().any(|op| matches!(op, OuterOp::Loop { .. })) {
+        return None;
+    }
+    let mut vals: Vec<Option<OExpr>> = vec![None; vars.len()];
+    let mut weights = vec![0u32; vars.len()];
+    for (i, slot) in vals.iter_mut().take(inputs).enumerate() {
+        *slot = Some(OExpr::Input(i as u32));
+        weights[i] = 1;
+    }
+    let mut loop_count: Option<u32> = None;
+    for op in ops {
+        match op {
+            OuterOp::Node { dest, op, .. } => {
+                let mut weight = 1u32;
+                let operands: [Option<Operand>; 4] = match op {
+                    IrOp::ConstInt(_) | IrOp::ConstReal(_) | IrOp::ConstBool(_) => {
+                        [None, None, None, None]
+                    }
+                    IrOp::Unary(_, a) => [Some(*a), None, None, None],
+                    IrOp::Binary(_, a, b) => [Some(*a), Some(*b), None, None],
+                    IrOp::Fused {
+                        inner_a,
+                        inner_b,
+                        other,
+                        ..
+                    } => [Some(*inner_a), Some(*inner_b), Some(*other), None],
+                    IrOp::Fused3 {
+                        x,
+                        y,
+                        mid_other,
+                        outer_other,
+                        ..
+                    } => [Some(*x), Some(*y), Some(*mid_other), Some(*outer_other)],
+                    IrOp::Select {
+                        cond,
+                        then_v,
+                        else_v,
+                    } => [Some(*cond), Some(*then_v), Some(*else_v), None],
+                };
+                for operand in operands.into_iter().flatten() {
+                    if let Operand::Node(i) = operand {
+                        weight = weight.saturating_add(weights[i as usize]).min(4097);
+                    }
+                }
+                if weight > 4096 {
+                    return None;
+                }
+                let e = oexpr_node(op, &vals)?;
+                vals[*dest as usize] = Some(e);
+                weights[*dest as usize] = weight;
+            }
+            OuterOp::Loop {
+                dest,
+                input_vars,
+                body,
+            } => {
+                if loop_count.is_some() || !body.mandelbrot {
+                    return None;
+                }
+                if !oexpr_match_loop_inputs(input_vars, &vals) {
+                    return None;
+                }
+                loop_count = Some(body.count);
+                let d = *dest as usize;
+                if d + 4 >= vals.len() {
+                    return None;
+                }
+                vals[d] = Some(OExpr::LoopOther);
+                vals[d + 1] = Some(OExpr::LoopOther);
+                vals[d + 2] = Some(OExpr::LoopN);
+                vals[d + 3] = Some(OExpr::LoopOther);
+                vals[d + 4] = Some(OExpr::LoopOther);
+                for slot in &mut weights[d..d + 5] {
+                    *slot = 1;
+                }
+            }
+        }
+    }
+    let count = loop_count?;
+    let threshold = count.checked_add(1)?;
+    let threshold_f = f64::from(threshold);
+    let outs: Vec<OExpr> = output_vars
+        .iter()
+        .map(|&v| vals[v as usize].clone())
+        .collect::<Option<Vec<_>>>()?;
+    let mut black: Option<OExpr> = None;
+    let mut offsets = [0.0f64; 3];
+    let mut scale: Option<f64> = None;
+    for (channel, out) in outs.iter().enumerate() {
+        let OExpr::Select(cond, then_v, else_v) = out else {
+            return None;
+        };
+        if !oexpr_is_zero(then_v) {
+            return None;
+        }
+        if let Some(prev) = &black {
+            if prev != cond.as_ref() {
+                return None;
+            }
+        } else {
+            black = Some(cond.as_ref().clone());
+        }
+        let (s, off) = oexpr_match_color(else_v)?;
+        if let Some(prev) = scale {
+            if prev.to_bits() != s.to_bits() {
+                return None;
+            }
+        } else {
+            scale = Some(s);
+        }
+        offsets[channel] = off;
+    }
+    let black = black?;
+    if !oexpr_match_black_condition(&black, threshold_f) {
+        return None;
+    }
+    Some(MandelbrotPlan {
+        threshold,
+        scale: scale?,
+        offsets,
+        domain: domain.to_vec(),
+        range: range.to_vec(),
+    })
 }
