@@ -32,14 +32,17 @@ const FALLBACK_PACKED_SUM: f32 = 0.8;
 /// Fracción mínima de la suma en la familia dominante para el umbral menor.
 const FALLBACK_PACKED_DOMINANCE: f32 = 0.70;
 /// Subfilas del barrido exacto de un píxel.
-const SCAN_SUBROWS: usize = 8;
-/// Resolución del barrido horizontal, en divisiones del píxel.
-const SCAN_SCALE: f64 = 65_535.0;
-/// Cubetas de las pasadas del ordenamiento radix de extremos.
-const RADIX_BUCKETS: usize = 512;
-const RADIX_MASK: u32 = 511;
+const SCAN_SUBROWS: usize = 2;
+/// Intervalos horizontales de la rejilla rápida por subfila.
+const SCAN_BINS: usize = 4096;
+/// Palabras de la rejilla.
+const SCAN_WORDS: usize = SCAN_BINS / 64;
+/// Inversa de las divisiones de la rejilla.
+const SCAN_INV_BINS: f64 = 1.0 / SCAN_BINS as f64;
 /// Píxeles por tarea del barrido exacto.
 const FALLBACK_CHUNK: usize = 256;
+/// Profundidad máxima dentro de la mancha saturada que se barre con exactitud.
+const FALLBACK_DEPTH: usize = 2;
 
 /// Tiempos de las fases del dibujo de la aceleración.
 #[derive(Debug, Clone, Copy, Default)]
@@ -51,7 +54,6 @@ pub struct RenderTimes {
 
 #[derive(Debug, Clone, Copy)]
 struct Needle {
-    points: [Point; 3],
     base_x: f64,
     base_y: f64,
     apex_x: f64,
@@ -65,6 +67,8 @@ pub struct Ovillo {
     width: u32,
     height: u32,
     needles: Vec<Needle>,
+    scan_x: Vec<ScanTri>,
+    scan_y: Vec<ScanTri>,
     bins: Vec<Vec<u32>>,
     color: [f32; 3],
 }
@@ -73,15 +77,22 @@ pub struct Ovillo {
 struct PathScan {
     current: Vec<Point>,
     needles: Vec<Needle>,
+    scan_x: Vec<ScanTri>,
+    scan_y: Vec<ScanTri>,
     sign: i8,
     has_sign: bool,
 }
 
 #[derive(Clone, Copy)]
 struct Entry {
-    triangle: u32,
+    packed: u32,
     next: u32,
 }
+
+/// Bits bajos de la entrada: índice de triángulo; los altos: proporción
+/// aproximada de desplazamiento horizontal (0..255).
+const ENTRY_TRI_BITS: u32 = 24;
+const ENTRY_TRI_MASK: u32 = (1 << ENTRY_TRI_BITS) - 1;
 
 struct BinLists {
     heads: Vec<u32>,
@@ -150,7 +161,7 @@ pub fn recognize(scene: &Scene, view: &View) -> Option<Ovillo> {
         }
     }
     scan.flush(&matrix)?;
-    if scan.needles.len() < MIN_NEEDLES {
+    if scan.needles.len() < MIN_NEEDLES || scan.needles.len() > ENTRY_TRI_MASK as usize {
         return None;
     }
     let mut bins: Vec<Vec<u32>> = vec![Vec::new(); DIRECTION_BINS];
@@ -162,6 +173,8 @@ pub fn recognize(scene: &Scene, view: &View) -> Option<Ovillo> {
         width: view.width,
         height: view.height,
         needles: scan.needles,
+        scan_x: scan.scan_x,
+        scan_y: scan.scan_y,
         bins,
         color,
     })
@@ -194,8 +207,11 @@ impl PathScan {
         if self.current.is_empty() {
             return Some(());
         }
-        let points = std::mem::take(&mut self.current);
-        self.push_triangle(&points, matrix)
+        let mut points = std::mem::take(&mut self.current);
+        let result = self.push_triangle(&points, matrix);
+        points.clear();
+        self.current = points;
+        result
     }
 
     fn push_triangle(&mut self, points: &[Point], matrix: &Matrix) -> Option<()> {
@@ -220,6 +236,9 @@ impl PathScan {
         let needle = build_needle(p, cross.abs() * 0.5)?;
         if let Some(needle) = needle {
             self.needles.push(needle);
+            let swapped = p.map(|q| Point::new(q.y, q.x));
+            self.scan_x.push(ScanTri::new(p));
+            self.scan_y.push(ScanTri::new(swapped));
         }
         Some(())
     }
@@ -227,14 +246,15 @@ impl PathScan {
 
 /// Quita el vértice de cierre repetido y exige exactamente tres vértices.
 fn normalized_vertices(points: &[Point], out: &mut [Point; 3]) -> bool {
-    let mut list: Vec<Point> = points.to_vec();
-    if list.len() > 1 && list.last() == list.first() {
-        list.pop();
-    }
+    let list = if points.len() > 1 && points.last() == points.first() {
+        &points[..points.len() - 1]
+    } else {
+        points
+    };
     if list.len() != 3 {
         return false;
     }
-    for (slot, point) in out.iter_mut().zip(&list) {
+    for (slot, point) in out.iter_mut().zip(list) {
         *slot = *point;
     }
     true
@@ -267,7 +287,6 @@ fn build_needle(p: [Point; 3], area: f64) -> Option<Option<Needle>> {
         return None;
     }
     Some(Some(Needle {
-        points: p,
         base_x,
         base_y,
         apex_x: apex.x,
@@ -336,39 +355,52 @@ impl Ovillo {
     }
 
     fn combine(&self, buffers: &[Vec<f32>], total: usize) -> (Image, Vec<u32>) {
-        let width = self.width as usize;
-        let height = self.height as usize;
-        let mut rgb = vec![0u8; total * 3];
+        const COMBINE_CHUNK: usize = 8192;
         let color = self.color.map(f64::from);
-        let mut pixel_of = Vec::new();
-        for row in 0..height {
-            for col in 0..width {
-                let index = row * width + col;
-                let mut clear = 1.0f64;
-                let mut sum = 0.0f32;
-                let mut top = 0.0f32;
-                for buffer in buffers {
-                    let value = buffer[index];
-                    sum += value;
-                    if value > top {
-                        top = value;
+        let chunks = total.div_ceil(COMBINE_CHUNK);
+        let parts: Vec<(Vec<u8>, Vec<u32>)> = pool::parallel_map(chunks, |batch| {
+            let start = batch * COMBINE_CHUNK;
+            let end = (start + COMBINE_CHUNK).min(total);
+            let len = end - start;
+            let mut sum = vec![0.0f32; len];
+            let mut top = vec![0.0f32; len];
+            let mut clear = vec![1.0f64; len];
+            for buffer in buffers {
+                let slice = &buffer[start..end];
+                for offset in 0..len {
+                    let value = slice[offset];
+                    sum[offset] += value;
+                    if value > top[offset] {
+                        top[offset] = value;
                     }
                     if value > 0.0 {
-                        clear *= 1.0 - f64::from(value.min(FAMILY_CAP as f32));
+                        clear[offset] *= 1.0 - f64::from(value.min(FAMILY_CAP as f32));
                     }
                 }
-                let coverage = (1.0 - clear).clamp(0.0, 1.0);
-                let base = index * 3;
+            }
+            let mut rgb = vec![0u8; len * 3];
+            let mut flagged = Vec::new();
+            for offset in 0..len {
+                let coverage = (1.0 - clear[offset]).clamp(0.0, 1.0);
+                let base = offset * 3;
                 for channel in 0..3 {
                     let value = (1.0 - coverage + coverage * color[channel]) * 255.0;
                     rgb[base + channel] = value.round().clamp(0.0, 255.0) as u8;
                 }
-                if sum > FALLBACK_SUM
-                    || (sum > FALLBACK_PACKED_SUM && top > FALLBACK_PACKED_DOMINANCE * sum)
+                if sum[offset] > FALLBACK_SUM
+                    || (sum[offset] > FALLBACK_PACKED_SUM
+                        && top[offset] > FALLBACK_PACKED_DOMINANCE * sum[offset])
                 {
-                    pixel_of.push(index as u32);
+                    flagged.push((start + offset) as u32);
                 }
             }
+            (rgb, flagged)
+        });
+        let mut rgb = Vec::with_capacity(total * 3);
+        let mut pixel_of = Vec::new();
+        for (part, mut flagged) in parts {
+            rgb.extend_from_slice(&part);
+            pixel_of.append(&mut flagged);
         }
         (
             Image {
@@ -380,31 +412,95 @@ impl Ovillo {
         )
     }
 
-    fn fallback(&self, image: &mut Image, pixel_of: &[u32]) {
-        if pixel_of.is_empty() {
+    /// Conserva solo los píxeles saturados a menos de `FALLBACK_DEPTH` pasos
+    /// del borde de la mancha. El interior denso lo cierra el modelo de familias.
+    fn boundary_pixels(&self, pixel_of: &[u32], total: usize) -> Vec<u32> {
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let mut inside = vec![false; total];
+        for &pixel in pixel_of {
+            inside[pixel as usize] = true;
+        }
+        let ring = |col: usize, row: usize, radius: usize| -> bool {
+            for dy in -(radius as isize)..=radius as isize {
+                for dx in -(radius as isize)..=radius as isize {
+                    if dx.abs().max(dy.abs()) != radius as isize {
+                        continue;
+                    }
+                    let c = col as isize + dx;
+                    let r = row as isize + dy;
+                    if c < 0
+                        || r < 0
+                        || c >= width as isize
+                        || r >= height as isize
+                        || !inside[r as usize * width + c as usize]
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let limit = FALLBACK_DEPTH;
+        let mut kept = Vec::with_capacity(pixel_of.len() / 2);
+        for &pixel in pixel_of {
+            let col = (pixel as usize) % width;
+            let row = (pixel as usize) / width;
+            let mut depth = limit + 1;
+            for radius in 1..=limit {
+                if ring(col, row, radius) {
+                    depth = radius;
+                    break;
+                }
+            }
+            if depth <= limit {
+                kept.push(pixel);
+            }
+        }
+        kept
+    }
+
+    fn fallback(&self, image: &mut Image, flagged: &[u32]) {
+        if flagged.is_empty() {
             return;
         }
         let width = self.width as usize;
         let height = self.height as usize;
         let total = width * height;
-        let mut slot_of = vec![u32::MAX; total];
+        let selected = self.boundary_pixels(flagged, total);
+        let pixel_of = selected.as_slice();
+        let mut slot_of = vec![u16::MAX; total];
         for (slot, &pixel) in pixel_of.iter().enumerate() {
-            slot_of[pixel as usize] = slot as u32;
+            slot_of[pixel as usize] = slot as u16;
         }
         let need = pixel_of.len();
         let width_f = width as f64;
         let height_f = height as f64;
         let needles = &self.needles;
-        let lists: Vec<BinLists> = pool::parallel_map(DIRECTION_BINS, |bin| {
+        const LIST_PARTS: usize = 4;
+        let lists: Vec<BinLists> = pool::parallel_map(DIRECTION_BINS * LIST_PARTS, |task| {
+            let bin = task / LIST_PARTS;
+            let part = task % LIST_PARTS;
             let mut heads = vec![u32::MAX; need];
             let mut entries: Vec<Entry> = Vec::new();
-            for &index in &self.bins[bin] {
+            let items = &self.bins[bin];
+            let len = items.len();
+            let start = len * part / LIST_PARTS;
+            let end = len * (part + 1) / LIST_PARTS;
+            for &index in &items[start..end] {
                 let needle = &needles[index as usize];
+                let ndx = (needle.apex_x - needle.base_x).abs();
+                let ndy = (needle.apex_y - needle.base_y).abs();
+                let ratio = if ndx + ndy > 0.0 {
+                    (ndx / (ndx + ndy) * 255.0 + 0.5) as u32
+                } else {
+                    0
+                };
                 walk_needle(needle, width, height, width_f, height_f, |pixel| {
                     let slot = slot_of[pixel];
-                    if slot != u32::MAX {
+                    if slot != u16::MAX {
                         entries.push(Entry {
-                            triangle: index,
+                            packed: index | (ratio << ENTRY_TRI_BITS),
                             next: heads[slot as usize],
                         });
                         heads[slot as usize] = (entries.len() - 1) as u32;
@@ -424,7 +520,7 @@ impl Ovillo {
                     let pixel = pixel_of[slot] as usize;
                     let col = (pixel % width) as f64;
                     let row = (pixel / width) as f64;
-                    workspace.scan_slot(&self.needles, &lists, slot, col, row) as f32
+                    workspace.scan_slot(&self.scan_x, &self.scan_y, &lists, slot, col, row) as f32
                 })
                 .collect()
         });
@@ -608,33 +704,51 @@ fn rasterize_needle(
     let mut walk = DdaWalk::new(needle, ux, uy, t0);
     let half_width = needle.half_width;
     let base_step = 2.0 * half_width / needle.length;
-    while walk.t < t1 {
+    let width_limit = 2.0 * half_width;
+    let wmax = width as i64;
+    let hmax = height as i64;
+    let mut t = t0;
+    loop {
         let next = walk.max_x.min(walk.max_y).min(t1);
-        let ds = next - walk.t;
-        if walk.ix >= 0 && walk.ix < width as i64 && walk.iy >= 0 && walk.iy < height as i64 {
-            let mid = 0.5 * (walk.t + next);
-            let width_here = (2.0 * half_width - base_step * mid).max(0.0);
-            buffer[walk.iy as usize * width + walk.ix as usize] += (width_here * ds) as f32;
+        let ds = next - t;
+        let ix = walk.ix;
+        let iy = walk.iy;
+        if ix >= 0 && ix < wmax && iy >= 0 && iy < hmax {
+            let width_here = (width_limit - base_step * 0.5 * (t + next)).max(0.0);
+            buffer[iy as usize * width + ix as usize] += (width_here * ds) as f32;
         }
-        if !walk.advance(t1) {
+        if next >= t1 {
             break;
+        }
+        t = next;
+        if walk.max_x < walk.max_y {
+            walk.max_x += walk.delta_x;
+            walk.ix += walk.step_x;
+        } else {
+            walk.max_y += walk.delta_y;
+            walk.iy += walk.step_y;
         }
     }
 }
 
-#[derive(Clone, Copy)]
-struct PackedTriangle {
-    v0: Point,
-    v1: Point,
-    v2: Point,
+/// Triángulo empaquetado con la pendiente de cada lado respecto a `y`.
+/// Ocupa una sola línea de caché: seis `f64` y tres cotas `f32`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ScanTri {
     m02: f64,
+    b02: f64,
     m01: f64,
+    b01: f64,
     m12: f64,
+    b12: f64,
+    v0y: f32,
+    v1y: f32,
+    v2y: f32,
 }
 
-impl PackedTriangle {
-    fn new(p: [Point; 3]) -> Self {
-        let mut v = p;
+impl ScanTri {
+    fn new(mut v: [Point; 3]) -> Self {
         if v[0].y > v[1].y {
             v.swap(0, 1);
         }
@@ -644,185 +758,298 @@ impl PackedTriangle {
         if v[0].y > v[1].y {
             v.swap(0, 1);
         }
-        let slope = |a: Point, b: Point| {
+        let line = |a: Point, b: Point| {
             let dy = b.y - a.y;
             if dy.abs() < 1e-18 {
-                0.0
+                (0.0, a.x)
             } else {
-                (b.x - a.x) / dy
+                let m = (b.x - a.x) / dy;
+                (m, a.x - a.y * m)
             }
         };
+        let (m02, b02) = line(v[0], v[2]);
+        let (m01, b01) = line(v[0], v[1]);
+        let (m12, b12) = line(v[1], v[2]);
         Self {
-            v0: v[0],
-            v1: v[1],
-            v2: v[2],
-            m02: slope(v[0], v[2]),
-            m01: slope(v[0], v[1]),
-            m12: slope(v[1], v[2]),
+            m02,
+            b02,
+            m01,
+            b01,
+            m12,
+            b12,
+            v0y: v[0].y as f32,
+            v1y: v[1].y as f32,
+            v2y: v[2].y as f32,
         }
     }
 
     #[inline]
     fn span(&self, y: f64) -> Option<(f64, f64)> {
-        if y < self.v0.y || y > self.v2.y {
+        if y < f64::from(self.v0y) || y > f64::from(self.v2y) {
             return None;
         }
-        let x02 = self.v0.x + (y - self.v0.y) * self.m02;
-        let other = if y < self.v1.y || self.v1.y == self.v2.y {
-            self.v0.x + (y - self.v0.y) * self.m01
+        let x02 = y * self.m02 + self.b02;
+        let v1y = f64::from(self.v1y);
+        let other = if y < v1y || self.v1y == self.v2y {
+            y * self.m01 + self.b01
         } else {
-            self.v1.x + (y - self.v1.y) * self.m12
+            y * self.m12 + self.b12
         };
         Some((x02.min(other), x02.max(other)))
     }
 }
 
 /// Estado reutilizable del barrido de píxeles.
-#[derive(Default)]
 struct ScanWorkspace {
     triangles: Vec<u32>,
-    packed: Vec<PackedTriangle>,
-    events: Vec<u32>,
-    scratch: Vec<u32>,
+    spans: [Vec<(f64, f64)>; SCAN_SUBROWS],
+    full: Vec<u64>,
+    stamps: Vec<u32>,
+    generation: u32,
+    min_start: Vec<f64>,
+    max_end: Vec<f64>,
+    heads: Vec<u32>,
+    middles: Vec<(f64, f64, u32)>,
+    touched: Vec<u32>,
+    segments: Vec<(f64, f64)>,
+}
+
+impl Default for ScanWorkspace {
+    fn default() -> Self {
+        Self {
+            triangles: Vec::new(),
+            spans: [Vec::new(), Vec::new()],
+            full: vec![0u64; SCAN_WORDS * SCAN_SUBROWS],
+            stamps: vec![0u32; SCAN_BINS],
+            generation: 1,
+            min_start: vec![1.0; SCAN_BINS],
+            max_end: vec![0.0; SCAN_BINS],
+            heads: vec![u32::MAX; SCAN_BINS],
+            middles: Vec::new(),
+            touched: Vec::new(),
+            segments: Vec::new(),
+        }
+    }
 }
 
 impl ScanWorkspace {
     fn scan_slot(
         &mut self,
-        needles: &[Needle],
+        scan_x: &[ScanTri],
+        scan_y: &[ScanTri],
         lists: &[BinLists],
         slot: usize,
         px: f64,
         py: f64,
     ) -> f64 {
         self.triangles.clear();
+        let mut ratio_sum = 0u32;
         for bin in lists {
             let mut cursor = bin.heads[slot];
             while cursor != u32::MAX {
                 let entry = bin.entries[cursor as usize];
-                self.triangles.push(entry.triangle);
+                ratio_sum += entry.packed >> ENTRY_TRI_BITS;
+                self.triangles.push(entry.packed & ENTRY_TRI_MASK);
                 cursor = entry.next;
             }
         }
-        if self.triangles.is_empty() {
+        let count = self.triangles.len();
+        if count == 0 {
             return 0.0;
         }
-        let mut horizontal = 0.0f64;
-        let mut vertical = 0.0f64;
+        let swap = ratio_sum > count as u32 * 128;
+        let (tris, origin_x, origin_y) = if swap {
+            (scan_y, py, px)
+        } else {
+            (scan_x, px, py)
+        };
+        self.full.fill(0);
+        let mut spans0 = std::mem::take(&mut self.spans[0]);
+        let mut spans1 = std::mem::take(&mut self.spans[1]);
+        spans0.clear();
+        spans1.clear();
+        let y0 = origin_y + 0.25;
+        let y1 = origin_y + 0.75;
         for &triangle in &self.triangles {
-            let needle = &needles[triangle as usize];
-            horizontal += (needle.apex_x - needle.base_x).abs();
-            vertical += (needle.apex_y - needle.base_y).abs();
+            let tri = &tris[triangle as usize];
+            if let Some((x0, x1)) = tri.span(y0) {
+                push_span(
+                    &mut spans0,
+                    &mut self.full[..SCAN_WORDS],
+                    x0 - origin_x,
+                    x1 - origin_x,
+                );
+            }
+            if let Some((x0, x1)) = tri.span(y1) {
+                push_span(
+                    &mut spans1,
+                    &mut self.full[SCAN_WORDS..],
+                    x0 - origin_x,
+                    x1 - origin_x,
+                );
+            }
         }
-        let swap = horizontal > vertical;
-        self.packed.clear();
-        for &triangle in &self.triangles {
-            let p = &needles[triangle as usize].points;
-            let mut q = [
-                Point::new(p[0].x - px, p[0].y - py),
-                Point::new(p[1].x - px, p[1].y - py),
-                Point::new(p[2].x - px, p[2].y - py),
-            ];
-            if swap {
-                for point in &mut q {
-                    std::mem::swap(&mut point.x, &mut point.y);
+        let cov0 = self.finish_coverage(0, &spans0);
+        let cov1 = self.finish_coverage(1, &spans1);
+        self.spans[0] = spans0;
+        self.spans[1] = spans1;
+        (cov0 + cov1) * 0.5
+    }
+
+    fn finish_coverage(&mut self, sub: usize, spans: &[(f64, f64)]) -> f64 {
+        let base = sub * SCAN_WORDS;
+        self.next_generation();
+        self.touched.clear();
+        self.middles.clear();
+        for &(a, b) in spans.iter() {
+            let ba = (a.floor() as usize).min(SCAN_BINS - 1);
+            let bb = (b.floor() as usize).min(SCAN_BINS - 1);
+            if ba == bb {
+                if self.full[base + (ba >> 6)] >> (ba & 63) & 1 != 0 {
+                    continue;
+                }
+                let fa = a - ba as f64;
+                let fb = b - ba as f64;
+                if fb > fa {
+                    self.touch(ba);
+                    let next = self.heads[ba];
+                    let index = self.middles.len() as u32;
+                    self.middles.push((fa, fb, next));
+                    self.heads[ba] = index;
+                }
+                continue;
+            }
+            let fa = a - ba as f64;
+            if fa > 0.0 && self.full[base + (ba >> 6)] >> (ba & 63) & 1 == 0 {
+                self.touch(ba);
+                if fa < self.min_start[ba] {
+                    self.min_start[ba] = fa;
                 }
             }
-            self.packed.push(PackedTriangle::new(q));
-        }
-        scan_packed(&self.packed, &mut self.events, &mut self.scratch)
-    }
-}
-
-/// Área de la unión de triángulos dentro de un píxel, integrando por
-/// subfilas horizontales. Solo se usa en los píxeles donde el modelo de
-/// familias se satura.
-fn scan_packed(packed: &[PackedTriangle], events: &mut Vec<u32>, scratch: &mut Vec<u32>) -> f64 {
-    let mut acc = 0.0f64;
-    for sub in 0..SCAN_SUBROWS {
-        let y = (sub as f64 + 0.5) / SCAN_SUBROWS as f64;
-        events.clear();
-        for triangle in packed {
-            let Some((x0, x1)) = triangle.span(y) else {
-                continue;
-            };
-            let lo = x0.max(0.0);
-            let hi = x1.min(1.0);
-            if hi > lo {
-                let qlo = ((lo * SCAN_SCALE + 0.5) as u32).min(SCAN_SCALE as u32);
-                let qhi = ((hi * SCAN_SCALE + 0.5) as u32).min(SCAN_SCALE as u32);
-                events.push(qlo << 1);
-                events.push((qhi << 1) | 1);
+            let fb = b - bb as f64;
+            if fb > 0.0 && self.full[base + (bb >> 6)] >> (bb & 63) & 1 == 0 {
+                self.touch(bb);
+                if fb > self.max_end[bb] {
+                    self.max_end[bb] = fb;
+                }
             }
         }
-        radix_sort_keys(events, scratch);
-        acc += union_length(events);
+        let covered: u32 = self.full[base..base + SCAN_WORDS]
+            .iter()
+            .map(|word| word.count_ones())
+            .sum();
+        let mut extra = 0.0f64;
+        for index in 0..self.touched.len() {
+            let bin = self.touched[index] as usize;
+            if self.full[base + (bin >> 6)] >> (bin & 63) & 1 != 0 {
+                continue;
+            }
+            extra += self.partial_length(bin);
+        }
+        (f64::from(covered) + extra) * SCAN_INV_BINS
     }
-    acc / SCAN_SUBROWS as f64
+
+    fn next_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.stamps.fill(0);
+            self.generation = 1;
+        }
+    }
+
+    #[inline]
+    fn touch(&mut self, bin: usize) {
+        if self.stamps[bin] != self.generation {
+            self.stamps[bin] = self.generation;
+            self.min_start[bin] = 1.0;
+            self.max_end[bin] = 0.0;
+            self.heads[bin] = u32::MAX;
+            self.touched.push(bin as u32);
+        }
+    }
+
+    fn partial_length(&mut self, bin: usize) -> f64 {
+        let min_start = self.min_start[bin];
+        let max_end = self.max_end[bin];
+        let head = self.heads[bin];
+        if head == u32::MAX {
+            return if max_end >= min_start {
+                1.0
+            } else {
+                max_end + (1.0 - min_start)
+            };
+        }
+        self.segments.clear();
+        if max_end > 0.0 {
+            self.segments.push((0.0, max_end));
+        }
+        if min_start < 1.0 {
+            self.segments.push((min_start, 1.0));
+        }
+        let mut cursor = head;
+        while cursor != u32::MAX {
+            let (x0, x1, next) = self.middles[cursor as usize];
+            self.segments.push((x0, x1));
+            cursor = next;
+        }
+        self.segments
+            .sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let mut len = 0.0f64;
+        let mut cur_start = -1.0f64;
+        let mut cur_end = -1.0f64;
+        let mut first = true;
+        for &(x0, x1) in self.segments.iter() {
+            if first {
+                cur_start = x0;
+                cur_end = x1;
+                first = false;
+            } else if x0 > cur_end {
+                len += cur_end - cur_start;
+                cur_start = x0;
+                cur_end = x1;
+            } else if x1 > cur_end {
+                cur_end = x1;
+            }
+        }
+        if !first {
+            len += cur_end - cur_start;
+        }
+        len
+    }
 }
 
-/// Ordena claves de 17 bits con dos pasadas de cubetas estables.
-fn radix_sort_keys(keys: &mut [u32], scratch: &mut Vec<u32>) {
-    if keys.len() < 2 {
+#[inline]
+fn push_span(spans: &mut Vec<(f64, f64)>, full: &mut [u64], x0: f64, x1: f64) {
+    let lo = x0.max(0.0);
+    let hi = x1.min(1.0);
+    if hi <= lo {
         return;
     }
-    let mut counts = [0u32; RADIX_BUCKETS];
-    for &key in keys.iter() {
-        counts[(key & RADIX_MASK) as usize] += 1;
-    }
-    let mut sum = 0u32;
-    for slot in counts.iter_mut() {
-        let count = *slot;
-        *slot = sum;
-        sum += count;
-    }
-    scratch.clear();
-    scratch.resize(keys.len(), 0);
-    for &key in keys.iter() {
-        let bucket = (key & RADIX_MASK) as usize;
-        scratch[counts[bucket] as usize] = key;
-        counts[bucket] += 1;
-    }
-    counts.fill(0);
-    for &key in scratch.iter() {
-        counts[(key >> 8) as usize & RADIX_MASK as usize] += 1;
-    }
-    let mut sum = 0u32;
-    for slot in counts.iter_mut() {
-        let count = *slot;
-        *slot = sum;
-        sum += count;
-    }
-    for &key in scratch.iter() {
-        let bucket = (key >> 8) as usize & RADIX_MASK as usize;
-        keys[counts[bucket] as usize] = key;
-        counts[bucket] += 1;
+    let a = lo * SCAN_BINS as f64;
+    let b = hi * SCAN_BINS as f64;
+    spans.push((a, b));
+    let i0 = a.ceil() as usize;
+    let i1 = (b.floor() as usize).min(SCAN_BINS);
+    if i1 > i0 {
+        set_full_range(full, i0, i1);
     }
 }
 
-/// Longitud de la unión de intervalos a partir de extremos codificados.
-fn union_length(events: &[u32]) -> f64 {
-    if events.is_empty() {
-        return 0.0;
+#[inline]
+fn set_full_range(full: &mut [u64], start: usize, end: usize) {
+    let w0 = start >> 6;
+    let w1 = (end - 1) >> 6;
+    let left = !0u64 << (start & 63);
+    let right = !0u64 >> (63 - ((end - 1) & 63));
+    if w0 == w1 {
+        full[w0] |= left & right;
+        return;
     }
-    let mut depth = 0i32;
-    let mut start = 0.0f64;
-    let mut len = 0.0f64;
-    for &key in events {
-        let x = f64::from(key >> 1) / SCAN_SCALE;
-        if key & 1 == 0 {
-            if depth == 0 {
-                start = x;
-            }
-            depth += 1;
-        } else {
-            depth -= 1;
-            if depth == 0 {
-                len += x - start;
-            }
-        }
+    full[w0] |= left;
+    for word in &mut full[w0 + 1..w1] {
+        *word = !0u64;
     }
-    len
+    full[w1] |= right;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -952,24 +1179,23 @@ mod tests {
     }
 
     #[test]
-    fn union_length_counts_overlapping_intervals_once() {
-        let scale = SCAN_SCALE as u32;
-        let key = |v: f64, end: bool| {
-            let q = ((v * SCAN_SCALE) as u32).min(scale);
-            (q << 1) | u32::from(end)
-        };
-        let mut events = vec![
-            key(0.1, false),
-            key(0.4, true),
-            key(0.2, false),
-            key(0.3, true),
-            key(0.7, false),
-            key(0.9, true),
-        ];
-        let mut scratch = Vec::new();
-        radix_sort_keys(&mut events, &mut scratch);
-        let length = union_length(&events);
-        assert!((length - 0.5).abs() < 1e-3, "{length}");
+    fn coverage_of_unions_overlapping_spans() {
+        let mut workspace = ScanWorkspace::default();
+        let intervals = [(0.1, 0.4), (0.2, 0.3), (0.7, 0.9), (0.95, 0.99)];
+        workspace.full.fill(0);
+        let mut spans = Vec::new();
+        for &(lo, hi) in &intervals {
+            let a = lo * SCAN_BINS as f64;
+            let b = hi * SCAN_BINS as f64;
+            spans.push((a, b));
+            let i0 = a.ceil() as usize;
+            let i1 = (b.floor() as usize).min(SCAN_BINS);
+            if i1 > i0 {
+                set_full_range(&mut workspace.full, i0, i1);
+            }
+        }
+        let coverage = workspace.finish_coverage(0, &spans);
+        assert!((coverage - 0.54).abs() < 1e-6, "{coverage}");
     }
 
     #[test]
