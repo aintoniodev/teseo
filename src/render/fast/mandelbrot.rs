@@ -3,27 +3,21 @@
 //! La función se reconoce por la semántica de su bucle compilado y de sus
 //! salidas (ver `function::batch::compile`). El interior de la cardioide
 //! principal y del disco de periodo 2 se pinta directamente en negro; el
-//! resto se evalúa en carriles anchos por filas, y los puntos que aguantan
-//! 64 iteraciones pasan a una segunda fase con detección de periodicidad
-//! (tipo Brent, con igualdad exacta: si `z` se repite, el bucle no escapa
-//! nunca, porque cada paso es determinista). Cada píxel se calcula de forma
-//! independiente, así que la imagen es idéntica byte a byte con uno o con todos los hilos.
+//! resto del negro se rellena por Mariani–Silver (`tiles`) y cada punto que
+//! hay que calcular se itera en carriles anchos con detección de periodicidad
+//! (`lanes`, tipo Brent con igualdad exacta: si `z` se repite, el bucle no
+//! escapa nunca, porque cada paso es determinista). La imagen es idéntica
+//! byte a byte con uno o con todos los hilos.
+
+mod lanes;
+mod tiles;
 
 use crate::error::Error;
 use crate::geom::Matrix;
 use crate::image::Image;
-use crate::pool;
 use crate::scene::{Blend, Op, Scene};
 use crate::shading::ShadingKind;
 use crate::view::View;
-use std::sync::atomic::Ordering;
-
-/// Carriles de la primera fase (bloques de 8 sobre la fila).
-const PHASE1_W: usize = 8;
-/// Carriles de la segunda fase (pila activa de 16 carriles).
-const PHASE2_W: usize = 16;
-/// Iteraciones de la primera fase antes de pasar a la fase con periodicidad.
-const CAP: u32 = 64;
 
 #[derive(Clone, Copy)]
 struct RenderParams {
@@ -36,15 +30,6 @@ struct RenderParams {
     threshold: u32,
     width: usize,
     height: usize,
-}
-
-#[derive(Clone, Copy)]
-struct Pending {
-    pos: u32,
-    cx: f64,
-    cy: f64,
-    zr: f64,
-    zi: f64,
 }
 
 /// Si la escena es un único sombreado de función con la función reconocida,
@@ -130,368 +115,9 @@ fn render(params: &RenderParams) -> Result<Image, Error> {
         .checked_mul(params.height)
         .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| Error::Invalid("imagen demasiado grande".into()))?;
-    let rows = pool::parallel_map(params.height, |row| render_row(params, row));
-    let mut rgb = Vec::with_capacity(total);
-    let mut pending = Vec::new();
-    for (row_bytes, row_pending) in rows {
-        rgb.extend_from_slice(&row_bytes);
-        pending.extend_from_slice(&row_pending);
-    }
-    fill_pending(params, &pending, &mut rgb);
+    let mut rgb = vec![0u8; total];
+    tiles::render(params, &mut rgb);
     Image::new(params.width as u32, params.height as u32, rgb)
-}
-
-fn render_row(params: &RenderParams, row: usize) -> (Vec<u8>, Vec<Pending>) {
-    let width = params.width;
-    let m = params.to_domain;
-    let y = row as f64 + 0.5;
-    let mut cx = vec![0.0f64; width];
-    let mut cy = vec![0.0f64; width];
-    let mut kind = vec![0u8; width];
-    for col in 0..width {
-        let x = col as f64 + 0.5;
-        let px = m.a * x + m.c * y + m.e;
-        let py = m.b * x + m.d * y + m.f;
-        cx[col] = px;
-        cy[col] = py;
-        let inside_domain = px >= params.domain[0]
-            && px <= params.domain[1]
-            && py >= params.domain[2]
-            && py <= params.domain[3];
-        kind[col] = if !inside_domain {
-            0
-        } else if in_main_components(px, py) {
-            1
-        } else {
-            3
-        };
-    }
-    let mut counts = vec![0u32; width];
-    let mut pending = Vec::new();
-    let mut start = 0usize;
-    while start < width {
-        let lanes = (width - start).min(PHASE1_W);
-        let mut alive = [0u32; PHASE1_W];
-        let mut lane_cx = [0.0f64; PHASE1_W];
-        let mut lane_cy = [0.0f64; PHASE1_W];
-        let mut zr = [0.0f64; PHASE1_W];
-        let mut zi = [0.0f64; PHASE1_W];
-        let mut n = [0u32; PHASE1_W];
-        let mut done = [0u32; PHASE1_W];
-        let mut result_n = [0u32; PHASE1_W];
-        for lane in 0..lanes {
-            if kind[start + lane] == 3 {
-                alive[lane] = 1;
-                lane_cx[lane] = cx[start + lane];
-                lane_cy[lane] = cy[start + lane];
-            }
-        }
-        if alive.iter().any(|&a| a != 0) {
-            let mut iter = 0u32;
-            while iter < CAP {
-                for lane in 0..PHASE1_W {
-                    let active = alive[lane];
-                    let zr_v = zr[lane];
-                    let zi_v = zi[lane];
-                    let zr2 = zr_v * zr_v;
-                    let zi2 = zi_v * zi_v;
-                    let cond = u32::from(zi2 + zr2 < 4.0);
-                    let go = active & cond;
-                    let stop = active & (1 - cond);
-                    let nzr = (zr2 - zi2) + lane_cx[lane];
-                    let nzi = (zr_v * zi_v) * 2.0 + lane_cy[lane];
-                    zr[lane] = if go != 0 { nzr } else { zr_v };
-                    zi[lane] = if go != 0 { nzi } else { zi_v };
-                    n[lane] += go;
-                    done[lane] |= stop;
-                    let keep = 1 - stop;
-                    result_n[lane] = result_n[lane] * keep + n[lane] * stop;
-                    alive[lane] = go;
-                }
-                iter += 1;
-                if !alive.iter().any(|&a| a != 0) {
-                    break;
-                }
-            }
-        }
-        for lane in 0..PHASE1_W {
-            if lane >= lanes {
-                continue;
-            }
-            let col = start + lane;
-            if done[lane] != 0 {
-                kind[col] = 2;
-                counts[col] = result_n[lane];
-            } else if alive[lane] != 0 {
-                pending.push(Pending {
-                    pos: (row * width + col) as u32,
-                    cx: lane_cx[lane],
-                    cy: lane_cy[lane],
-                    zr: zr[lane],
-                    zi: zi[lane],
-                });
-            }
-        }
-        start += PHASE1_W;
-    }
-    let mut bytes = vec![0u8; width * 3];
-    let mut red = vec![0u8; width];
-    let mut green = vec![0u8; width];
-    let mut blue = vec![0u8; width];
-    color_row(&counts, params, &mut red, &mut green, &mut blue);
-    for col in 0..width {
-        match kind[col] {
-            0 => {
-                bytes[col * 3] = 255;
-                bytes[col * 3 + 1] = 255;
-                bytes[col * 3 + 2] = 255;
-            }
-            1 | 3 => {}
-            _ => {
-                bytes[col * 3] = red[col];
-                bytes[col * 3 + 1] = green[col];
-                bytes[col * 3 + 2] = blue[col];
-            }
-        }
-    }
-    (bytes, pending)
-}
-
-fn color_row(
-    counts: &[u32],
-    params: &RenderParams,
-    red: &mut [u8],
-    green: &mut [u8],
-    blue: &mut [u8],
-) {
-    for col in 0..counts.len() {
-        let q = (counts[col] as f64).sqrt() * params.scale;
-        let x = q.to_radians();
-        let (s, c) = sin_cos_full(x);
-        let raw = [
-            (s * params.cos_d[0] + c * params.sin_d[0] + 1.0) * 0.5,
-            (s * params.cos_d[1] + c * params.sin_d[1] + 1.0) * 0.5,
-            (s * params.cos_d[2] + c * params.sin_d[2] + 1.0) * 0.5,
-        ];
-        let mut out = [0u8; 3];
-        for ch in 0..3 {
-            let (lo, hi) = (params.range[ch][0], params.range[ch][1]);
-            let clamped = raw[ch].max(lo).min(hi);
-            let value = (clamped as f32).clamp(0.0, 1.0);
-            out[ch] = (value * 255.0 + 0.5).floor() as u8;
-        }
-        red[col] = out[0];
-        green[col] = out[1];
-        blue[col] = out[2];
-    }
-}
-
-fn fill_pending(params: &RenderParams, pending: &[Pending], rgb: &mut [u8]) {
-    if pending.is_empty() {
-        return;
-    }
-    let threads = pool::thread_count().min(pending.len()).max(1);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let work = || run_pending_worker(params, pending, &next);
-    let results: Vec<Vec<(u32, [u8; 3])>> = if threads == 1 {
-        vec![work()]
-    } else {
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for _ in 0..threads {
-                let work = &work;
-                handles.push(scope.spawn(work));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("hilo de la fase 2"))
-                .collect()
-        })
-    };
-    for part in results {
-        for (pos, color) in part {
-            let offset = pos as usize * 3;
-            rgb[offset..offset + 3].copy_from_slice(&color);
-        }
-    }
-}
-
-struct Phase2Lanes {
-    cx: [f64; PHASE2_W],
-    cy: [f64; PHASE2_W],
-    zr: [f64; PHASE2_W],
-    zi: [f64; PHASE2_W],
-    snap_r: [f64; PHASE2_W],
-    snap_i: [f64; PHASE2_W],
-    n: [u32; PHASE2_W],
-    pos: [u32; PHASE2_W],
-    power: [u32; PHASE2_W],
-    lam: [u32; PHASE2_W],
-    active: [u32; PHASE2_W],
-    finished: [u32; PHASE2_W],
-    escaped: [u32; PHASE2_W],
-    threshold: u32,
-}
-
-impl Phase2Lanes {
-    fn new(threshold: u32) -> Self {
-        Self {
-            cx: [0.0; PHASE2_W],
-            cy: [0.0; PHASE2_W],
-            zr: [0.0; PHASE2_W],
-            zi: [0.0; PHASE2_W],
-            snap_r: [0.0; PHASE2_W],
-            snap_i: [0.0; PHASE2_W],
-            n: [CAP; PHASE2_W],
-            pos: [0u32; PHASE2_W],
-            power: [1; PHASE2_W],
-            lam: [0; PHASE2_W],
-            active: [0; PHASE2_W],
-            finished: [0; PHASE2_W],
-            escaped: [0; PHASE2_W],
-            threshold,
-        }
-    }
-
-    fn load(&mut self, lane: usize, p: Pending) {
-        self.cx[lane] = p.cx;
-        self.cy[lane] = p.cy;
-        self.zr[lane] = p.zr;
-        self.zi[lane] = p.zi;
-        self.snap_r[lane] = p.zr;
-        self.snap_i[lane] = p.zi;
-        self.n[lane] = CAP;
-        self.pos[lane] = p.pos;
-        self.power[lane] = 1;
-        self.lam[lane] = 0;
-        self.active[lane] = 1;
-    }
-}
-
-/// Un paso de los 16 carriles activos: avance de `z`/`n`, detección de
-/// periodicidad de Brent con igualdad exacta y decisión de fin. Sin ramas por
-/// carril para que el compilador lo vectorice con NEON.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn phase2_step(
-    cx: &[f64; PHASE2_W],
-    cy: &[f64; PHASE2_W],
-    zr: &mut [f64; PHASE2_W],
-    zi: &mut [f64; PHASE2_W],
-    snap_r: &mut [f64; PHASE2_W],
-    snap_i: &mut [f64; PHASE2_W],
-    n: &mut [u32; PHASE2_W],
-    power: &mut [u32; PHASE2_W],
-    lam: &mut [u32; PHASE2_W],
-    active: &[u32; PHASE2_W],
-    finished: &mut [u32; PHASE2_W],
-    escaped: &mut [u32; PHASE2_W],
-    threshold: u32,
-) -> u32 {
-    for lane in 0..PHASE2_W {
-        let a = active[lane];
-        let zr_v = zr[lane];
-        let zi_v = zi[lane];
-        let zr2 = zr_v * zr_v;
-        let zi2 = zi_v * zi_v;
-        let cond = u32::from(zi2 + zr2 < 4.0);
-        let go = a & cond;
-        let stop = a & (1 - cond);
-        let nzr = (zr2 - zi2) + cx[lane];
-        let nzi = (zr_v * zi_v) * 2.0 + cy[lane];
-        let new_zr = if go != 0 { nzr } else { zr_v };
-        let new_zi = if go != 0 { nzi } else { zi_v };
-        zr[lane] = new_zr;
-        zi[lane] = new_zi;
-        let new_n = n[lane] + go;
-        n[lane] = new_n;
-        let lam1 = lam[lane] + 1;
-        let reset = go & u32::from(lam1 == power[lane]);
-        let keep = 1 - reset;
-        let reset_f = reset as f64;
-        let keep_f = 1.0 - reset_f;
-        lam[lane] = lam[lane] * (1 - go) + go * keep * lam1;
-        let doubled = power[lane] << 1;
-        power[lane] = power[lane] * keep + doubled * reset;
-        let sr = snap_r[lane] * keep_f + new_zr * reset_f;
-        let si = snap_i[lane] * keep_f + new_zi * reset_f;
-        snap_r[lane] = sr;
-        snap_i[lane] = si;
-        let diff_r = new_zr - sr;
-        let diff_i = new_zi - si;
-        let det = go
-            & keep
-            & u32::from(new_n > CAP + 4)
-            & u32::from(diff_r == 0.0)
-            & u32::from(diff_i == 0.0);
-        let black = det | (go & u32::from(new_n >= threshold));
-        finished[lane] = stop | black;
-        escaped[lane] = stop;
-    }
-    let mut any = 0u32;
-    for &flag in finished.iter() {
-        any |= flag;
-    }
-    any
-}
-
-fn run_pending_worker(
-    params: &RenderParams,
-    items: &[Pending],
-    next_item: &std::sync::atomic::AtomicUsize,
-) -> Vec<(u32, [u8; 3])> {
-    let mut lanes = Phase2Lanes::new(params.threshold);
-    let mut active_count = 0usize;
-    for lane in 0..PHASE2_W {
-        let index = next_item.fetch_add(1, Ordering::Relaxed);
-        if index < items.len() {
-            lanes.load(lane, items[index]);
-            active_count += 1;
-        }
-    }
-    let mut out = Vec::new();
-    let threshold = lanes.threshold;
-    while active_count > 0 {
-        let any = {
-            let l = &mut lanes;
-            phase2_step(
-                &l.cx,
-                &l.cy,
-                &mut l.zr,
-                &mut l.zi,
-                &mut l.snap_r,
-                &mut l.snap_i,
-                &mut l.n,
-                &mut l.power,
-                &mut l.lam,
-                &l.active,
-                &mut l.finished,
-                &mut l.escaped,
-                threshold,
-            )
-        };
-        if any == 0 {
-            continue;
-        }
-        for lane in 0..PHASE2_W {
-            if lanes.finished[lane] == 0 {
-                continue;
-            }
-            if lanes.escaped[lane] != 0 {
-                let mut color = [0u8; 3];
-                color_from_count_into(lanes.n[lane], params, &mut color);
-                out.push((lanes.pos[lane], color));
-            }
-            lanes.active[lane] = 0;
-            active_count -= 1;
-            let index = next_item.fetch_add(1, Ordering::Relaxed);
-            if index < items.len() {
-                lanes.load(lane, items[index]);
-                active_count += 1;
-            }
-        }
-    }
-    out
 }
 
 fn in_main_components(cr: f64, ci: f64) -> bool {
@@ -612,52 +238,19 @@ mod tests {
     }
 
     fn fast_iterations(cx: f64, cy: f64) -> (u32, bool) {
-        let mut zr = 0.0f64;
-        let mut zi = 0.0f64;
-        for completed in 0..CAP {
-            let zr2 = zr * zr;
-            let zi2 = zi * zi;
-            if zi2 + zr2 >= 4.0 {
-                return (completed, true);
-            }
-            let next_zr = (zr2 - zi2) + cx;
-            let next_zi = (zr * zi) * 2.0 + cy;
-            zr = next_zr;
-            zi = next_zi;
-        }
-        let mut lanes = Phase2Lanes::new(THRESHOLD);
-        lanes.load(
-            0,
-            Pending {
-                pos: 0,
-                cx,
-                cy,
-                zr,
-                zi,
+        let mut lanes = lanes::Lanes::new(THRESHOLD);
+        let mut point = Some(lanes::Point::new(0, cx, cy));
+        let mut result = (0, false);
+        lanes.run(
+            || point.take(),
+            |_, outcome| {
+                result = match outcome {
+                    lanes::Outcome::Escaped(n) => (n, true),
+                    lanes::Outcome::Black => (THRESHOLD, false),
+                }
             },
         );
-        loop {
-            let l = &mut lanes;
-            let any = phase2_step(
-                &l.cx,
-                &l.cy,
-                &mut l.zr,
-                &mut l.zi,
-                &mut l.snap_r,
-                &mut l.snap_i,
-                &mut l.n,
-                &mut l.power,
-                &mut l.lam,
-                &l.active,
-                &mut l.finished,
-                &mut l.escaped,
-                THRESHOLD,
-            );
-            if any != 0 {
-                break;
-            }
-        }
-        (lanes.n[0], lanes.escaped[0] != 0)
+        result
     }
 
     fn assert_fast_matches_reference(cx: f64, cy: f64) {
@@ -677,6 +270,87 @@ mod tests {
                 fast.0 <= THRESHOLD,
                 "c = ({cx:?}, {cy:?}) debe terminar como máximo en {THRESHOLD} iteraciones"
             );
+        }
+    }
+
+    /// Parámetros que llevan una imagen de `width` × `height` al rectángulo
+    /// `domain` del plano de `c`, con la paleta del oráculo.
+    fn params_for(domain: [f64; 4], width: usize, height: usize, threshold: u32) -> RenderParams {
+        let sx = (domain[1] - domain[0]) / width as f64;
+        let sy = (domain[3] - domain[2]) / height as f64;
+        let mut cos_d = [0.0; 3];
+        let mut sin_d = [0.0; 3];
+        for (i, offset) in [0.0f64, 50.0, 110.0].into_iter().enumerate() {
+            cos_d[i] = offset.to_radians().cos();
+            sin_d[i] = offset.to_radians().sin();
+        }
+        RenderParams {
+            to_domain: Matrix::new(sx, 0.0, 0.0, -sy, domain[0], domain[3]),
+            domain: [-2.1, 0.7, -1.4, 1.4],
+            range: [[0.0, 1.0]; 3],
+            scale: 40.0,
+            cos_d,
+            sin_d,
+            threshold,
+            width,
+            height,
+        }
+    }
+
+    /// Color de un píxel por el bucle escalar, sin atajos.
+    fn scalar_pixel(params: &RenderParams, x: usize, y: usize) -> [u8; 3] {
+        let m = params.to_domain;
+        let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
+        let cx = m.a * fx + m.c * fy + m.e;
+        let cy = m.b * fx + m.d * fy + m.f;
+        let d = params.domain;
+        if !(cx >= d[0] && cx <= d[1] && cy >= d[2] && cy <= d[3]) {
+            return [255; 3];
+        }
+        let (mut zr, mut zi, mut n) = (0.0f64, 0.0f64, 0u32);
+        while n < params.threshold {
+            let (zr2, zi2) = (zr * zr, zi * zi);
+            if zi2 + zr2 >= 4.0 {
+                let mut color = [0u8; 3];
+                color_from_count_into(n, params, &mut color);
+                return color;
+            }
+            let next_zr = (zr2 - zi2) + cx;
+            zi = (zr * zi) * 2.0 + cy;
+            zr = next_zr;
+            n += 1;
+        }
+        [0; 3]
+    }
+
+    #[test]
+    fn render_matches_scalar_loop_on_every_kind_of_domain() {
+        let cases = [
+            // Solo exterior, solo interior (cardioide), el borde y todo el
+            // dominio (con píxeles fuera de él).
+            ([0.45, 0.7, 0.8, 1.05], 61, 47),
+            ([-0.3, 0.1, -0.2, 0.2], 50, 50),
+            ([-0.80, -0.70, 0.05, 0.15], 73, 67),
+            ([-0.16, -0.10, 1.00, 1.06], 64, 64),
+            ([-2.3, 0.9, -1.5, 1.5], 97, 83),
+        ];
+        for (domain, width, height) in cases {
+            let params = params_for(domain, width, height, 3000);
+            let mut one = vec![0u8; width * height * 3];
+            let mut many = vec![0u8; width * height * 3];
+            tiles::render_with_threads(&params, &mut one, 1);
+            tiles::render_with_threads(&params, &mut many, 7);
+            assert_eq!(one, many, "{domain:?}: 1 y 7 hilos deben dar lo mismo");
+            for y in 0..height {
+                for x in 0..width {
+                    let at = (y * width + x) * 3;
+                    assert_eq!(
+                        one[at..at + 3],
+                        scalar_pixel(&params, x, y),
+                        "{domain:?}: píxel ({x}, {y})"
+                    );
+                }
+            }
         }
     }
 
