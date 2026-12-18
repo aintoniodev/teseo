@@ -463,9 +463,49 @@ fn decode_flate_stream(
     }
     let raw = doc.raw_stream(stream)?;
     let estimate = raw.len().saturating_mul(13) / 10;
-    let bytes = crate::flate::inflate_parallel(raw, Some(estimate))?;
+    let vpr = params.vertices_per_row as usize;
+    let cap_vertices = estimate / 7 + 1;
+    let sink = DecodeSink {
+        out: crate::sys::ScatterVec::with_capacity(cap_vertices),
+        tables: FastTables::new(&params.decode),
+        overflow: std::sync::atomic::AtomicBool::new(false),
+        pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+    };
+    let total = crate::flate::inflate_chunks(raw, |pos, bytes| {
+        sink.feed(pos, bytes);
+    })?;
     let source = doc.source();
     let _ = source.advise(crate::sys::Advice::DontNeed, 0..source.len());
+    if sink.overflow.load(std::sync::atomic::Ordering::Relaxed) {
+        return decode_flate_slow(raw, params);
+    }
+    let total = total as usize;
+    if total == 0 {
+        return Err(Error::Invalid("malla tipo 5 vacía".into()));
+    }
+    let total_vertices = total / 7;
+    if !total_vertices.is_multiple_of(vpr) {
+        return Err(Error::Invalid("filas incompletas en malla tipo 5".into()));
+    }
+    let rows = total_vertices / vpr;
+    if rows > u32::MAX as usize {
+        return Err(Error::Invalid("demasiadas filas en malla tipo 5".into()));
+    }
+    if total_vertices > sink.out.capacity() {
+        return decode_flate_slow(raw, params);
+    }
+    let integrated = sink.out.finish(total_vertices);
+    Ok(Some(LatticeMesh {
+        columns: params.vertices_per_row,
+        rows: rows as u32,
+        vertices: integrated,
+    }))
+}
+
+/// Camino de reserva cuando la estimación de salida se queda corta.
+fn decode_flate_slow(raw: &[u8], params: &MeshParams) -> Result<Option<LatticeMesh>, Error> {
+    let estimate = raw.len().saturating_mul(13) / 10;
+    let bytes = crate::flate::inflate_parallel(raw, Some(estimate))?;
     let total = bytes.len();
     if total == 0 {
         return Err(Error::Invalid("malla tipo 5 vacía".into()));
@@ -486,6 +526,85 @@ fn decode_flate_stream(
         rows: rows as u32,
         vertices,
     }))
+}
+
+/// Convierte cada trozo del inflado y lo escribe en su posición final del
+/// vector de vértices; los vértices partidos entre dos trozos esperan en
+/// `pending` hasta completar los siete bytes.
+struct DecodeSink {
+    out: crate::sys::ScatterVec<MeshVertex>,
+    tables: FastTables,
+    overflow: std::sync::atomic::AtomicBool,
+    pending: std::sync::Mutex<std::collections::HashMap<usize, ([u8; 7], u8)>>,
+}
+
+impl DecodeSink {
+    fn write(&self, index: usize, vertex: MeshVertex) {
+        if index < self.out.capacity() {
+            self.out.write(index, vertex);
+        } else {
+            self.overflow
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn feed(&self, pos: u64, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let pos = pos as usize;
+        let end_byte = pos + bytes.len();
+        let v0 = pos.div_ceil(7);
+        let v1 = end_byte / 7;
+        if v0 < v1 {
+            let byte_start = v0 * 7 - pos;
+            let full = &bytes[byte_start..byte_start + (v1 - v0) * 7];
+            for (k, chunk) in full.as_chunks::<7>().0.iter().enumerate() {
+                self.write(v0 + k, decode_table_vertex(chunk, &self.tables));
+            }
+        }
+        if pos.is_multiple_of(7) && end_byte.is_multiple_of(7) {
+            return;
+        }
+        let mut partial = [usize::MAX; 2];
+        let mut count = 0usize;
+        if !pos.is_multiple_of(7) {
+            partial[count] = pos / 7;
+            count += 1;
+        }
+        if !end_byte.is_multiple_of(7) {
+            let last = end_byte / 7;
+            if count == 0 || partial[0] != last {
+                partial[count] = last;
+                count += 1;
+            }
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for &vi in &partial[..count] {
+            let vb = vi * 7;
+            let lo = pos.max(vb);
+            let hi = end_byte.min(vb + 7);
+            if lo >= hi {
+                continue;
+            }
+            let entry = pending.entry(vi).or_insert(([0u8; 7], 0u8));
+            let n = hi - lo;
+            entry.0[(lo - vb)..(hi - vb)].copy_from_slice(&bytes[(lo - pos)..(hi - pos)]);
+            let bits = if n >= 8 {
+                0xffu8
+            } else {
+                ((1u8 << n) - 1) << (lo - vb)
+            };
+            entry.1 |= bits;
+            if entry.1 == 0x7f {
+                let slot = entry.0;
+                pending.remove(&vi);
+                drop(pending);
+                self.write(vi, decode_table_vertex(&slot, &self.tables));
+                pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
 }
 
 fn decode_fast_parallel(

@@ -4,7 +4,9 @@
 //! cada malla con un búfer de visibilidad y después se compone el color en el
 //! punto. Los píxeles junto a pliegues se refinan con varias muestras.
 
-use super::geometry::{GeomSpec, rasterize_corners, rasterize_refined, transform_into};
+use super::geometry::{
+    GeomSpec, MeshBlocks, rasterize_refined_tiles, rasterize_tiles, transform_into,
+};
 use super::program::{
     CGroup, CMask, CNode, COp, CShade, CompiledProgram, GeometrySource, RectClip, SampleScratch,
 };
@@ -57,7 +59,7 @@ pub(super) fn recognize(scene: &Scene, view: &View) -> Result<Option<MeshAccel>,
     if !compiler.has_shade {
         return Ok(None);
     }
-    let flat = if root.bbox.is_none()
+    let flat: Option<Vec<CShade>> = if root.bbox.is_none()
         && root.ops.iter().all(|op| match op {
             COp::Shade(shade) => {
                 shade.clips.is_empty()
@@ -436,22 +438,30 @@ impl MeshAccel {
         let width = view.width as usize;
         let height = view.height as usize;
         let mut times = MeshTimings::default();
-        let frame = Frame::new(width, height);
-        let max_vertices = self.max_vertices(scene)?;
-        let mut device = vec![[0.0f32; 2]; max_vertices];
-        let (base_vis, touched) =
-            self.base_visibility(scene, width, height, &mut device, &mut times)?;
+        let frame = Frame::new(width);
+        let (base_vis, prepared) = self.base_visibility(scene, width, height, &mut times)?;
         let t0 = std::time::Instant::now();
-        let refined = detect_refined(&base_vis, &touched, &self.geoms, width, height);
-        drop(touched);
+        let packed_geoms = pack_geoms(&base_vis, &self.geoms, width, height);
         times.refine += t0.elapsed().as_secs_f64();
         let source = SceneGeoms {
             scene,
             geoms: &self.geoms,
         };
-        let flags = Mutex::new(refined);
+        let flags = Mutex::new(vec![0u8; width * height]);
+        let fold = FoldContext {
+            packed: &packed_geoms,
+            prepared: &prepared,
+        };
         let t = std::time::Instant::now();
-        let mut rgb = compose_base(&self.program, &base_vis, &source, width, height, &flags);
+        let mut rgb = compose_base(
+            &self.program,
+            &base_vis,
+            &source,
+            width,
+            height,
+            &flags,
+            &fold,
+        );
         times.compose += t.elapsed().as_secs_f64();
         let flags = flags.into_inner().unwrap();
         let t0 = std::time::Instant::now();
@@ -462,14 +472,8 @@ impl MeshAccel {
         times.refine += t0.elapsed().as_secs_f64();
         drop(base_vis);
         if !refined_samples.pixels.is_empty() {
-            let refined_vis = self.refined_visibility(
-                scene,
-                &refined_samples,
-                &offsets,
-                &mut device,
-                &mut times,
-            )?;
-            drop(device);
+            let refined_vis =
+                self.refined_visibility(&refined_samples, &offsets, &prepared, &mut times)?;
             let t = std::time::Instant::now();
             let locked = Mutex::new(&mut rgb[..]);
             compose_refined(
@@ -492,72 +496,47 @@ impl MeshAccel {
         ))
     }
 
-    fn max_vertices(&self, scene: &Scene) -> Result<usize, Error> {
-        let mut max = 0usize;
-        for spec in &self.geoms {
-            max = max.max(mesh_vertices(scene, spec)?.len());
-        }
-        Ok(max)
-    }
-
-    fn transform_device(
-        &self,
-        scene: &Scene,
-        spec: &GeomSpec,
-        device: &mut [[f32; 2]],
-        times: &mut MeshTimings,
-    ) -> Result<(), Error> {
-        let vertices = mesh_vertices(scene, spec)?;
-        let t0 = std::time::Instant::now();
-        transform_into(vertices, spec.cols, spec.rows, &spec.device, device);
-        times.transform += t0.elapsed().as_secs_f64();
-        Ok(())
-    }
-
     fn base_visibility(
         &self,
         scene: &Scene,
         width: usize,
         height: usize,
-        device: &mut [[f32; 2]],
         times: &mut MeshTimings,
-    ) -> Result<(Vec<Vec<u32>>, Vec<u64>), Error> {
+    ) -> Result<(Vec<Vec<u32>>, Vec<PreparedGeom>), Error> {
         let mut out = Vec::with_capacity(self.geoms.len());
-        let mut touched_all = vec![0u64; (width * height).div_ceil(64)];
+        let mut prepared = Vec::with_capacity(self.geoms.len());
         for spec in &self.geoms {
-            self.transform_device(scene, spec, device, times)?;
-            let t1 = std::time::Instant::now();
+            let vertices = mesh_vertices(scene, spec)?;
             let count = spec.cols * spec.rows;
-            let (vis, touched) =
-                rasterize_corners(&device[..count], spec.cols, spec.rows, width, height);
-            for (dst, &src) in touched_all.iter_mut().zip(touched.iter()) {
-                *dst |= src;
-            }
-            out.push(vis);
+            let mut device = vec![[0.0f32; 2]; count];
+            let t0 = std::time::Instant::now();
+            transform_into(vertices, spec.cols, spec.rows, &spec.device, &mut device);
+            times.transform += t0.elapsed().as_secs_f64();
+            let t1 = std::time::Instant::now();
+            let hierarchy = MeshBlocks::build(&device, spec.cols, spec.rows);
+            let vis = rasterize_tiles(&hierarchy, &device, width, height);
             times.visibility += t1.elapsed().as_secs_f64();
+            out.push(vis);
+            prepared.push(PreparedGeom { device, hierarchy });
         }
-        Ok((out, touched_all))
+        Ok((out, prepared))
     }
 
     fn refined_visibility(
         &self,
-        scene: &Scene,
         samples: &RefinedSamples,
         offsets: &[[f32; 2]],
-        device: &mut [[f32; 2]],
+        prepared: &[PreparedGeom],
         times: &mut MeshTimings,
     ) -> Result<Vec<Vec<u32>>, Error> {
         let mut out = Vec::with_capacity(self.geoms.len());
-        for spec in &self.geoms {
-            self.transform_device(scene, spec, device, times)?;
-            let t1 = std::time::Instant::now();
+        for (spec, geom) in self.geoms.iter().zip(prepared.iter()) {
             let count = spec.cols * spec.rows;
-            out.push(rasterize_refined(
-                &device[..count],
-                spec.cols,
-                spec.rows,
+            let t1 = std::time::Instant::now();
+            out.push(rasterize_refined_tiles(
+                &geom.hierarchy,
+                &geom.device[..count],
                 samples.width,
-                samples.height,
                 &samples.pixels,
                 offsets,
             ));
@@ -567,14 +546,19 @@ impl MeshAccel {
     }
 }
 
+/// Vértices en dispositivo y jerarquía ya construidos para una malla.
+struct PreparedGeom {
+    device: Vec<[f32; 2]>,
+    hierarchy: MeshBlocks,
+}
+
 struct Frame {
     width: usize,
-    height: usize,
 }
 
 impl Frame {
-    fn new(width: usize, height: usize) -> Self {
-        Self { width, height }
+    fn new(width: usize) -> Self {
+        Self { width }
     }
 
     fn build_refined(&self, flags: &[u8]) -> RefinedSamples {
@@ -586,7 +570,6 @@ impl Frame {
         }
         RefinedSamples {
             width: self.width,
-            height: self.height,
             pixels,
         }
     }
@@ -594,7 +577,6 @@ impl Frame {
 
 struct RefinedSamples {
     width: usize,
-    height: usize,
     pixels: Vec<u32>,
 }
 
@@ -660,39 +642,73 @@ fn refine_offsets(scene: &Scene, geoms: &[GeomSpec], refined_pixels: usize) -> V
         .collect()
 }
 
-fn detect_refined(
+enum PackedCells {
+    U32(Vec<u32>),
+    U64(Vec<u64>),
+}
+
+fn pack_geoms(
     base_vis: &[Vec<u32>],
-    touched: &[u64],
     geoms: &[GeomSpec],
     width: usize,
     height: usize,
-) -> Vec<u8> {
-    let jump = FOLD_CELL_JUMP;
+) -> Vec<PackedCells> {
     let sample_w = width + 1;
     let sample_h = height + 1;
-    let packed_geoms: Vec<Vec<u64>> = geoms
+    geoms
         .iter()
         .enumerate()
-        .map(|(g, spec)| pack_cells(&base_vis[g], spec.cells_x(), sample_w, sample_h))
-        .collect();
-    let out = Mutex::new(vec![0u8; width * height]);
-    let chunk = height.div_ceil(pool::thread_count() * 4).max(1);
-    pool::parallel_chunks(height, chunk, |_worker, rows| {
-        let mut local = vec![0u8; (rows.end - rows.start) * width];
-        for row in rows.clone() {
-            for col in 0..width {
-                if pixel_is_fold(&packed_geoms, sample_w, touched, width, col, row, jump) {
-                    local[(row - rows.start) * width + col] = 1;
-                }
-            }
-        }
-        let start = rows.start * width;
-        out.lock().unwrap()[start..start + local.len()].copy_from_slice(&local);
-    });
-    out.into_inner().unwrap()
+        .map(|(g, spec)| {
+            pack_cells(
+                &base_vis[g],
+                spec.cols - 1,
+                spec.rows - 1,
+                sample_w,
+                sample_h,
+            )
+        })
+        .collect()
 }
 
-fn pack_cells(vis: &[u32], cells_x: usize, width: usize, height: usize) -> Vec<u64> {
+/// Contexto para detectar pliegues al mismo tiempo que se compone la base.
+struct FoldContext<'a> {
+    packed: &'a [PackedCells],
+    prepared: &'a [PreparedGeom],
+}
+
+fn pack_cells(
+    vis: &[u32],
+    cells_x: usize,
+    cells_y: usize,
+    width: usize,
+    height: usize,
+) -> PackedCells {
+    let narrow = cells_x < 0x10000 && cells_y < 0x10000;
+    if narrow {
+        let out = vec![0u32; width * height];
+        let chunk = height.div_ceil(pool::thread_count() * 4).max(1);
+        let out = Mutex::new(out);
+        pool::parallel_chunks(height, chunk, |_worker, rows| {
+            let mut local = Vec::with_capacity((rows.end - rows.start) * width);
+            for row in rows.clone() {
+                let base = row * width;
+                for col in 0..width {
+                    let key = vis[base + col];
+                    if key == 0 {
+                        local.push(u32::MAX);
+                    } else {
+                        let cell = ((key - 1) / 2) as usize;
+                        let cx = (cell % cells_x) as u32;
+                        let cy = (cell / cells_x) as u32;
+                        local.push((cy << 16) | cx);
+                    }
+                }
+            }
+            let start = rows.start * width;
+            out.lock().unwrap()[start..start + local.len()].copy_from_slice(&local);
+        });
+        return PackedCells::U32(out.into_inner().unwrap());
+    }
     let out = vec![0u64; width * height];
     let chunk = height.div_ceil(pool::thread_count() * 4).max(1);
     let out = Mutex::new(out);
@@ -715,49 +731,135 @@ fn pack_cells(vis: &[u32], cells_x: usize, width: usize, height: usize) -> Vec<u
         let start = rows.start * width;
         out.lock().unwrap()[start..start + local.len()].copy_from_slice(&local);
     });
-    out.into_inner().unwrap()
+    PackedCells::U64(out.into_inner().unwrap())
 }
 
+/// Marca de cuatro píxeles seguidos que necesitan la comprobación completa.
+fn fold4_mask(packed: &[PackedCells], sample_w: usize, col: usize, row: usize, jump: u64) -> u32 {
+    let mut mask = 0u32;
+    for cells in packed {
+        match cells {
+            PackedCells::U32(data) => {
+                let i00 = row * sample_w + col;
+                let i10 = i00 + 1;
+                let i01 = i00 + sample_w;
+                let i11 = i01 + 1;
+                let a = [data[i00], data[i00 + 1], data[i00 + 2], data[i00 + 3]];
+                let b = [data[i10], data[i10 + 1], data[i10 + 2], data[i10 + 3]];
+                let c = [data[i01], data[i01 + 1], data[i01 + 2], data[i01 + 3]];
+                let d = [data[i11], data[i11 + 1], data[i11 + 2], data[i11 + 3]];
+                mask |= crate::sys::fold4_u32(a, b, c, d, jump as u32);
+            }
+            PackedCells::U64(data) => {
+                for k in 0..4 {
+                    let col = col + k;
+                    let i00 = row * sample_w + col;
+                    let i10 = i00 + 1;
+                    let i01 = i00 + sample_w;
+                    let i11 = i01 + 1;
+                    let corners = [data[i00], data[i10], data[i01], data[i11]];
+                    if corners.contains(&u64::MAX) {
+                        mask |= 1 << k;
+                        continue;
+                    }
+                    let mut min_x = u64::MAX;
+                    let mut max_x = 0u64;
+                    let mut min_y = u64::MAX;
+                    let mut max_y = 0u64;
+                    for &corner in &corners {
+                        let x = corner & 0xffff_ffff;
+                        let y = corner >> 32;
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                    if max_x - min_x > jump || max_y - min_y > jump {
+                        mask |= 1 << k;
+                    }
+                }
+            }
+        }
+    }
+    mask
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pixel_is_fold(
-    packed_geoms: &[Vec<u64>],
+    packed_geoms: &[PackedCells],
     sample_w: usize,
-    touched: &[u64],
-    width: usize,
     col: usize,
     row: usize,
     jump: u64,
+    prepared: &[PreparedGeom],
+    stack: &mut Vec<(u8, u32)>,
 ) -> bool {
     let i00 = row * sample_w + col;
     let i10 = i00 + 1;
     let i01 = i00 + sample_w;
     let i11 = i01 + 1;
+    let mut needs_touch = false;
     for packed in packed_geoms {
-        let corners = [packed[i00], packed[i10], packed[i01], packed[i11]];
-        let background = corners.iter().filter(|&&v| v == u64::MAX).count();
-        if background > 0 && background < 4 {
-            return true;
+        match packed {
+            PackedCells::U32(data) => {
+                let corners = [data[i00], data[i10], data[i01], data[i11]];
+                let bg = corners.iter().filter(|&&v| v == u32::MAX).count();
+                if bg > 0 {
+                    if bg < 4 {
+                        return true;
+                    }
+                    needs_touch = true;
+                    continue;
+                }
+                let mut min_x = u32::MAX;
+                let mut max_x = 0u32;
+                let mut min_y = u32::MAX;
+                let mut max_y = 0u32;
+                for &corner in &corners {
+                    let x = corner & 0xffff;
+                    let y = corner >> 16;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                if u64::from(max_x - min_x) > jump || u64::from(max_y - min_y) > jump {
+                    return true;
+                }
+            }
+            PackedCells::U64(data) => {
+                let corners = [data[i00], data[i10], data[i01], data[i11]];
+                let bg = corners.iter().filter(|&&v| v == u64::MAX).count();
+                if bg > 0 {
+                    if bg < 4 {
+                        return true;
+                    }
+                    needs_touch = true;
+                    continue;
+                }
+                let mut min_x = u64::MAX;
+                let mut max_x = 0u64;
+                let mut min_y = u64::MAX;
+                let mut max_y = 0u64;
+                for &corner in &corners {
+                    let x = corner & 0xffff_ffff;
+                    let y = corner >> 32;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                if max_x - min_x > jump || max_y - min_y > jump {
+                    return true;
+                }
+            }
         }
-        if background == 4 {
-            let index = row * width + col;
-            if (touched[index >> 6] >> (index & 63)) & 1 != 0 {
+    }
+    if needs_touch {
+        for geom in prepared {
+            if geom.hierarchy.touches_pixel(&geom.device, col, row, stack) {
                 return true;
             }
-            continue;
-        }
-        let mut min_x = u64::MAX;
-        let mut max_x = 0u64;
-        let mut min_y = u64::MAX;
-        let mut max_y = 0u64;
-        for &corner in &corners {
-            let x = corner & 0xffff_ffff;
-            let y = corner >> 32;
-            min_x = min_x.min(x);
-            max_x = max_x.max(x);
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
-        }
-        if max_x - min_x > jump || max_y - min_y > jump {
-            return true;
         }
     }
     false
@@ -769,56 +871,79 @@ struct SceneGeoms<'a> {
 }
 
 impl GeometrySource for SceneGeoms<'_> {
-    fn color(&self, geom: usize, tri_key: u32, p_dev: Point) -> Option<[f32; 3]> {
-        let spec = &self.geoms[geom];
-        let shade = &self.scene.shadings[spec.shading.index()];
-        let ShadingKind::LatticeMesh {
-            columns, vertices, ..
-        } = &shade.kind
-        else {
-            return None;
-        };
-        let cols = *columns as usize;
-        let cells_x = cols - 1;
-        let tri = (tri_key - 1) as usize;
-        let cell = tri / 2;
-        let second = tri & 1 != 0;
-        let cy = cell / cells_x;
-        let cx = cell % cells_x;
-        let row0 = cy * cols;
-        let row1 = row0 + cols;
-        let i00 = row0 + cx;
-        let i10 = i00 + 1;
-        let i01 = row1 + cx;
-        let i11 = i01 + 1;
-        let (a, b, c) = if second {
-            (vertices[i01], vertices[i10], vertices[i11])
-        } else {
-            (vertices[i00], vertices[i01], vertices[i10])
-        };
-        let p = spec.inv_device.apply(p_dev);
-        let (ax, ay) = (f64::from(a.x), f64::from(a.y));
-        let (bx, by) = (f64::from(b.x), f64::from(b.y));
-        let (cx_, cy_) = (f64::from(c.x), f64::from(c.y));
-        let d = (bx - ax) * (cy_ - ay) - (by - ay) * (cx_ - ax);
-        if d == 0.0 {
-            return None;
+    fn color(
+        &self,
+        geom: usize,
+        tri_key: u32,
+        p_dev: Point,
+        scratch: &mut SampleScratch,
+    ) -> Option<[f32; 3]> {
+        let cache = &mut scratch.tri_cache[geom];
+        if cache.key != tri_key {
+            let spec = &self.geoms[geom];
+            let shade = &self.scene.shadings[spec.shading.index()];
+            let ShadingKind::LatticeMesh {
+                columns, vertices, ..
+            } = &shade.kind
+            else {
+                return None;
+            };
+            let cols = *columns as usize;
+            let cells_x = cols - 1;
+            let tri = (tri_key - 1) as usize;
+            let cell = tri / 2;
+            let second = tri & 1 != 0;
+            let cy = cell / cells_x;
+            let cx = cell % cells_x;
+            let row0 = cy * cols;
+            let row1 = row0 + cols;
+            let i00 = row0 + cx;
+            let i10 = i00 + 1;
+            let i01 = row1 + cx;
+            let i11 = i01 + 1;
+            let (a, b, c) = if second {
+                (vertices[i01], vertices[i10], vertices[i11])
+            } else {
+                (vertices[i00], vertices[i01], vertices[i10])
+            };
+            let (ax, ay) = (f64::from(a.x), f64::from(a.y));
+            let (bx, by) = (f64::from(b.x), f64::from(b.y));
+            let (cx_, cy_) = (f64::from(c.x), f64::from(c.y));
+            let d = (bx - ax) * (cy_ - ay) - (by - ay) * (cx_ - ax);
+            cache.key = tri_key;
+            if d == 0.0 {
+                return None;
+            }
+            let inv = &spec.inv_device;
+            let kx = [by - cy_, cy_ - ay, ay - by];
+            let ky = [cx_ - bx, ax - cx_, bx - ax];
+            let k0 = [bx * cy_ - by * cx_, cx_ * ay - cy_ * ax, ax * by - ay * bx];
+            for ch in 0..3 {
+                let ca = f32::from(a.color[ch]) / 255.0;
+                let cb = f32::from(b.color[ch]) / 255.0;
+                let cc = f32::from(c.color[ch]) / 255.0;
+                let c0 = f64::from(ca);
+                let c1 = f64::from(cb);
+                let c2 = f64::from(cc);
+                let const_u = (k0[0] * c0 + k0[1] * c1 + k0[2] * c2) / d;
+                let px = (kx[0] * c0 + kx[1] * c1 + kx[2] * c2) / d;
+                let py = (ky[0] * c0 + ky[1] * c1 + ky[2] * c2) / d;
+                cache.coef[ch][0] = px * inv.a + py * inv.b;
+                cache.coef[ch][1] = px * inv.c + py * inv.d;
+                cache.coef[ch][2] = const_u + px * inv.e + py * inv.f;
+            }
         }
-        let n0 = (bx - p.x) * (cy_ - p.y) - (by - p.y) * (cx_ - p.x);
-        let n1 = (cx_ - p.x) * (ay - p.y) - (cy_ - p.y) * (ax - p.x);
-        let n2 = (ax - p.x) * (by - p.y) - (ay - p.y) * (bx - p.x);
-        let w0 = n0 / d;
-        let w1 = n1 / d;
-        let w2 = n2 / d;
-        let mut rgb = [0.0f32; 3];
-        for ch in 0..3 {
-            let c0 = f32::from(a.color[ch]) / 255.0;
-            let c1 = f32::from(b.color[ch]) / 255.0;
-            let c2 = f32::from(c.color[ch]) / 255.0;
-            let value = w0 * f64::from(c0) + w1 * f64::from(c1) + w2 * f64::from(c2);
-            rgb[ch] = (value as f32).clamp(0.0, 1.0);
-        }
-        Some(rgb)
+        let c0 = cache.coef[0];
+        let c1 = cache.coef[1];
+        let c2 = cache.coef[2];
+        let v0 = c0[0] * p_dev.x + c0[1] * p_dev.y + c0[2];
+        let v1 = c1[0] * p_dev.x + c1[1] * p_dev.y + c1[2];
+        let v2 = c2[0] * p_dev.x + c2[1] * p_dev.y + c2[2];
+        Some([
+            (v0 as f32).clamp(0.0, 1.0),
+            (v1 as f32).clamp(0.0, 1.0),
+            (v2 as f32).clamp(0.0, 1.0),
+        ])
     }
 }
 
@@ -844,6 +969,7 @@ fn compose_base<G: GeometrySource>(
     width: usize,
     height: usize,
     flags: &Mutex<Vec<u8>>,
+    fold: &FoldContext,
 ) -> Vec<u8> {
     let sample_w = width + 1;
     let out = Mutex::new(vec![0u8; width * height * 3]);
@@ -863,6 +989,8 @@ fn compose_base<G: GeometrySource>(
         );
         let mut local = Vec::with_capacity((rows.end - rows.start) * width * 3);
         let mut local_flags = vec![0u8; (rows.end - rows.start) * width];
+        let mut stack = Vec::new();
+        let mut fold_row = vec![0u8; width];
         for row in rows.clone() {
             evaluate_corner_row(
                 program,
@@ -873,6 +1001,31 @@ fn compose_base<G: GeometrySource>(
                 &mut scratch,
                 &mut lower,
             );
+            let mut fold_col = 0usize;
+            while fold_col < width {
+                let take = 4.min(width - fold_col);
+                let mask = if take == 4 {
+                    fold4_mask(fold.packed, sample_w, fold_col, row, FOLD_CELL_JUMP)
+                } else {
+                    (1u32 << 4) - 1
+                };
+                for k in 0..take {
+                    fold_row[fold_col + k] = if (mask >> k) & 1 != 0 {
+                        u8::from(pixel_is_fold(
+                            fold.packed,
+                            sample_w,
+                            fold_col + k,
+                            row,
+                            FOLD_CELL_JUMP,
+                            fold.prepared,
+                            &mut stack,
+                        ))
+                    } else {
+                        0
+                    };
+                }
+                fold_col += take;
+            }
             for col in 0..width {
                 let mut range = 0.0f32;
                 let mut sum = [0.0f32; 3];
@@ -886,7 +1039,7 @@ fn compose_base<G: GeometrySource>(
                     range = range.max(hi - lo);
                     sum[ch] = v0 + v1 + v2 + v3;
                 }
-                if range * 255.0 > CORNER_COLOR_JUMP {
+                if range * 255.0 > CORNER_COLOR_JUMP || fold_row[col] != 0 {
                     local_flags[(row - rows.start) * width + col] = 1;
                 }
                 for value in sum {
