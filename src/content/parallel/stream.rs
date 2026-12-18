@@ -354,8 +354,13 @@ fn produce_blocks_slice(data: &[u8], pipeline: &Pipeline) {
     let mut pos = 0usize;
     while data.len() - pos > SLICE_BLOCK {
         let Some(cut) = find_cut(data, pos + SLICE_BLOCK) else {
-            pipeline.fail();
-            return;
+            // Sin operador seguro hasta el final: el resto va en un bloque,
+            // con el mismo tope que el camino en streaming.
+            if data.len() - pos >= MAX_BLOCK {
+                pipeline.fail();
+                return;
+            }
+            break;
         };
         if cut <= pos || cut > data.len() {
             pipeline.fail();
