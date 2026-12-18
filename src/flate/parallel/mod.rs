@@ -22,6 +22,8 @@ use crate::error::Error;
 use std::sync::{Mutex, OnceLock};
 
 mod chain;
+#[cfg(test)]
+mod difftests;
 mod marker;
 mod search;
 #[cfg(test)]
