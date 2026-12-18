@@ -221,7 +221,17 @@ pub(super) fn render_general_subset(
     let root_idx = scene.root.index();
     sub.nodes[root_idx].ops = ops.to_vec();
     let plan = super::super::plan::prepare(&sub, view, super::super::plan::BAND_HEIGHT)?;
-    super::super::band::render_bands_with_background(&sub, &plan, view, background)
+    let base: Option<Vec<f32>> = background.map(|rgb| {
+        let mut layer = Vec::with_capacity(rgb.len() / 3 * 4);
+        for pixel in rgb.chunks_exact(3) {
+            layer.push(f32::from(pixel[0]) / 255.0);
+            layer.push(f32::from(pixel[1]) / 255.0);
+            layer.push(f32::from(pixel[2]) / 255.0);
+            layer.push(1.0);
+        }
+        layer
+    });
+    super::super::band::render_bands(&sub, &plan, view, base.as_deref())
 }
 
 /// Entrada del dibujo memorizado.

@@ -191,52 +191,29 @@ pub enum ParsedPattern {
 
 pub fn parse_pattern_header(doc: &Document, raw: &Obj) -> Result<ParsedPattern, Error> {
     let resolved = doc.deref(raw)?;
-    let dict = resolved
-        .as_dict()
-        .ok_or_else(|| Error::Invalid("patrón sin diccionario".into()))?;
-    let pattern_type = required(doc, dict, b"PatternType", "PatternType")?;
-    let pattern_type = as_integer(&pattern_type, "PatternType")?;
+    let pattern_type = {
+        let dict = resolved
+            .as_dict()
+            .ok_or_else(|| Error::Invalid("patrón sin diccionario".into()))?;
+        let value = required(doc, dict, b"PatternType", "PatternType")?;
+        as_integer(&value, "PatternType")?
+    };
     match pattern_type {
         1 => {
             let reference = raw.as_ref().ok_or_else(|| {
                 Error::Invalid("patrón de mosaico sin referencia indirecta".into())
             })?;
-            let stream = resolved
-                .as_stream()
-                .cloned()
-                .map(Arc::new)
-                .ok_or_else(|| Error::Invalid("patrón de mosaico sin flujo".into()))?;
-            let paint = required(doc, dict, b"PaintType", "PaintType")?;
-            let paint = as_integer(&paint, "PaintType")?;
-            let paint_type = match paint {
-                1 => PaintType::Colored,
-                2 => PaintType::Uncolored,
-                other => {
-                    return Err(Error::Unsupported(format!("PaintType {other}")));
-                }
+            let stream = match resolved {
+                Obj::Stream(stream) => stream,
+                _ => return Err(Error::Invalid("patrón de mosaico sin flujo".into())),
             };
-            let bbox_obj = required(doc, dict, b"BBox", "BBox")?;
-            let bbox_vals = parse_number_array(doc, &bbox_obj, "BBox")?;
-            let bbox = parse_rect_array(&bbox_vals, "BBox")?;
-            let x_step = as_number(&required(doc, dict, b"XStep", "XStep")?, "XStep")?;
-            let y_step = as_number(&required(doc, dict, b"YStep", "YStep")?, "YStep")?;
-            if x_step == 0.0 || y_step == 0.0 {
-                return Err(Error::Invalid("XStep o YStep es cero".into()));
-            }
-            let matrix = parse_optional_matrix(doc, dict, b"Matrix")?;
-            let resources = parse_own_resources(doc, dict, reference)?;
-            Ok(ParsedPattern::Tiling(PatternHeader {
-                object: reference,
-                stream,
-                stream_bbox: bbox,
-                x_step,
-                y_step,
-                matrix,
-                paint_type,
-                resources,
-            }))
+            let header = parse_tiling_pattern_header(doc, reference, stream)?;
+            Ok(ParsedPattern::Tiling(header))
         }
         2 => {
+            let dict = resolved
+                .as_dict()
+                .ok_or_else(|| Error::Invalid("patrón sin diccionario".into()))?;
             let raw_shading = dict.get(b"Shading").ok_or(Error::Missing("Shading"))?;
             let resolved_shading = doc.deref(raw_shading)?;
             if matches!(resolved_shading, Obj::Null) {
@@ -255,6 +232,44 @@ pub fn parse_pattern_header(doc: &Document, raw: &Obj) -> Result<ParsedPattern, 
         }
         other => Err(Error::Unsupported(format!("PatternType {other}"))),
     }
+}
+
+/// Lee la cabecera de un patrón de mosaico cuyo flujo ya está resuelto.
+pub fn parse_tiling_pattern_header(
+    doc: &Document,
+    reference: ObjRef,
+    stream: Arc<Stream>,
+) -> Result<PatternHeader, Error> {
+    let dict = &stream.dict;
+    let paint = required(doc, dict, b"PaintType", "PaintType")?;
+    let paint = as_integer(&paint, "PaintType")?;
+    let paint_type = match paint {
+        1 => PaintType::Colored,
+        2 => PaintType::Uncolored,
+        other => {
+            return Err(Error::Unsupported(format!("PaintType {other}")));
+        }
+    };
+    let bbox_obj = required(doc, dict, b"BBox", "BBox")?;
+    let bbox_vals = parse_number_array(doc, &bbox_obj, "BBox")?;
+    let bbox = parse_rect_array(&bbox_vals, "BBox")?;
+    let x_step = as_number(&required(doc, dict, b"XStep", "XStep")?, "XStep")?;
+    let y_step = as_number(&required(doc, dict, b"YStep", "YStep")?, "YStep")?;
+    if x_step == 0.0 || y_step == 0.0 {
+        return Err(Error::Invalid("XStep o YStep es cero".into()));
+    }
+    let matrix = parse_optional_matrix(doc, dict, b"Matrix")?;
+    let resources = parse_own_resources(doc, dict, reference)?;
+    Ok(PatternHeader {
+        object: reference,
+        stream,
+        stream_bbox: bbox,
+        x_step,
+        y_step,
+        matrix,
+        paint_type,
+        resources,
+    })
 }
 
 #[derive(Debug, Clone)]

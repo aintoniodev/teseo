@@ -73,6 +73,8 @@ fn render_internal(
         let total = (view.width as usize) * (view.height as usize) * 3;
         return Image::new(view.width, view.height, vec![255u8; total]);
     };
+    let materialized = crate::render::fast::stream_image::materialize_exact(scene)?;
+    let scene = materialized.as_ref().unwrap_or(scene);
     let prepared = prepare(scene)?;
     let settings = RowSettings {
         page_to_pixel_inv,
@@ -3878,7 +3880,7 @@ mod tests {
             state,
         });
         let err = render(&flate, &identity_view(1, 1), &exact_options(1, 0)).unwrap_err();
-        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        assert!(matches!(err, Error::Invalid(_)), "{err}");
     }
 
     #[test]
