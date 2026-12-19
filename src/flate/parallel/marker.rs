@@ -7,10 +7,10 @@
 //! bloque lo permite.
 
 use super::super::{
-    BitReader, COMBINED_SIZE, DIST_EXTRA_SHIFT, DIST_PRIMARY_BITS, DIST_PRIMARY_SIZE,
-    DIST_SUB_BITS, DIST_SUB_SIZE, DecodeTables, ENTRY_SHIFT, EOB, INVALID, LENGTH,
-    LENGTH_EXTRA_SHIFT, LITERAL_ENTRY, LITLEN_PRIMARY_BITS, LITLEN_PRIMARY_SIZE, LITLEN_SUB_BITS,
-    LITLEN_SUB_SIZE, PAIR_ENTRY, SUBTABLE, adler32_update, refill,
+    BitReader, COMBINED_LEN_SHIFT, COMBINED_LIT_SHIFT, COMBINED_SIZE, DIST_EXTRA_SHIFT,
+    DIST_PRIMARY_BITS, DIST_PRIMARY_SIZE, DIST_SUB_BITS, DIST_SUB_SIZE, DecodeTables, ENTRY_SHIFT,
+    EOB, INVALID, LENGTH, LENGTH_EXTRA_SHIFT, LITLEN_PRIMARY_BITS, LITLEN_PRIMARY_SIZE,
+    LITLEN_SUB_BITS, LITLEN_SUB_SIZE, SUBTABLE, adler32_update, length_only_dist, refill,
 };
 use super::invalid;
 use crate::error::Error;
@@ -327,21 +327,56 @@ fn copy_long_u16(values: &mut [u16], start: usize, dist: usize, length: usize) {
 }
 
 #[inline(always)]
-fn copy_combined_match(values: &mut [u16], start: usize, dist: usize, length: usize) {
-    // Las copias cortas sin solape son casi todas; copiar siempre 16 valores
-    // evita una rama por longitud que fallaba a menudo.
+fn copy_combined_match(
+    values: &mut [u16],
+    start: usize,
+    dist: usize,
+    length: usize,
+    literals: u64,
+) {
+    // Literales (distancia cero) y copias cortas sin solape son casi todo y
+    // van juntos, sin una rama entre ambos que fallaba a menudo.
     if dist > start {
         copy_markers_u16(values, start, dist, length);
-    } else if length <= 16 && dist >= length {
-        let src = start - dist;
-        let chunk: [u16; 16] = values[src..src + 16].try_into().unwrap();
-        values[start..start + 16].copy_from_slice(&chunk);
+    } else if dist.wrapping_sub(1) >= literals as usize && length <= U16_SHORT_COPY {
+        copy_short_or_literal_u16(values, start, dist, literals);
     } else if length <= 16 {
         copy_overlap_u16(values, start, dist, length);
     } else {
         copy_long_u16(values, start, dist, length);
     }
 }
+
+/// Escribe un literal (`dist == 0`) o copia hasta `U16_SHORT_COPY` valores
+/// sin solape, siempre todos: lo que pasa de la longitud cae en la
+/// holgura y lo pisa el símbolo siguiente.
+#[inline(always)]
+fn copy_short_or_literal_u16(values: &mut [u16], start: usize, dist: usize, literals: u64) {
+    // Origen y destino en un solo tramo de `dist + U16_SHORT_COPY` valores: así
+    // el compilador ve que ambos caben sin más comprobaciones.
+    let region = &mut values[start - dist..start + U16_SHORT_COPY];
+    let Some(&src) = region.first_chunk::<U16_SHORT_COPY>() else {
+        return;
+    };
+    let head = u64::from(src[0])
+        | u64::from(src[1]) << 16
+        | u64::from(src[2]) << 32
+        | u64::from(src[3]) << 48;
+    // El literal ocupa el primer valor; los siguientes los pisa el próximo
+    // símbolo.
+    let head = if dist == 0 { literals & 0xFF } else { head };
+    let Some(dst) = region[dist..].first_chunk_mut::<U16_SHORT_COPY>() else {
+        return;
+    };
+    *dst = src;
+    dst[0] = head as u16;
+    dst[1] = (head >> 16) as u16;
+    dst[2] = (head >> 32) as u16;
+    dst[3] = (head >> 48) as u16;
+}
+
+/// Valores que copia la vía corta en `u16`.
+const U16_SHORT_COPY: usize = 16;
 
 /// Bucle con la tabla combinada. Como el de bytes: recarga sin ramas en cada
 /// vuelta y consulta el símbolo siguiente antes de hacer la copia. El búfer se
@@ -450,31 +485,31 @@ fn marker_batch(
         }
         refill(input, &mut in_pos, &mut bitbuf, &mut bitcount);
         if (entry as i64) < 0 {
-            if entry & LITERAL_ENTRY == 0 {
+            let Some((length, dist, used)) = length_only_dist(tables, bitbuf, entry) else {
                 break BatchEnd::Fallback;
-            }
-            let nb = (entry & 0x3F) as u32;
-            bitbuf >>= nb;
-            bitcount -= nb;
-            // Siempre dos valores: el segundo solo cuenta si hay pareja.
-            values[len] = ((entry >> 10) & 0xFF) as u16;
-            values[len + 1] = ((entry >> 18) & 0xFF) as u16;
-            len += 1 + ((entry & PAIR_ENTRY) >> 26) as usize;
+            };
+            bitbuf >>= used;
+            bitcount -= used;
             entry = table[(bitbuf & MASK) as usize];
+            // La tabla primaria de distancias solo da de 1 a 32768.
+            debug_assert!(dist != 0 && dist <= HISTORY);
+            write_match(values, len, dist, length);
+            len += length;
             continue;
         }
         let total = (entry & 0x3F) as u32;
         let prefix = ((entry >> 6) & 0xF) as u32;
         let mask = (entry >> 10) & 0x1FFF;
         let dbase = ((entry >> 23) & 0x7FFF) as usize;
-        let length = ((entry >> 38) & 0x1FF) as usize;
+        let length = ((entry >> COMBINED_LEN_SHIFT) & 0x1FF) as usize;
         let dist = dbase + (((bitbuf >> prefix) & mask) as usize);
+        let literals = entry >> COMBINED_LIT_SHIFT;
         bitbuf >>= total;
         bitcount -= total;
         entry = table[(bitbuf & MASK) as usize];
-        // La tabla combinada solo guarda distancias de 1 a 32768.
-        debug_assert!(dist != 0 && dist <= HISTORY);
-        copy_combined_match(values, len, dist, length);
+        // La tabla combinada solo guarda distancias de 0 (literales) a 32768.
+        debug_assert!(dist <= HISTORY);
+        copy_combined_match(values, len, dist, length, literals);
         len += length;
     };
     state.in_pos = in_pos;
