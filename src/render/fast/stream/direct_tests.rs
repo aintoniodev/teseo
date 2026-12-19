@@ -73,6 +73,9 @@ struct Profile {
     stateful: bool,
     /// Operadores que el directo no conoce.
     unknown: bool,
+    /// Comentarios y cadenas con operadores, saltos de línea, `%` y
+    /// paréntesis: donde un corte descuidado dibuja mal.
+    syntax: bool,
 }
 
 struct Gen {
@@ -244,10 +247,26 @@ impl Gen {
         self.op(&op);
     }
 
+    /// Comentario con operadores que dibujarían algo si se leyeran.
+    fn comment(&mut self) {
+        let text = self.rng.pick(&[
+            "% 1 0 0 rg 0 0 200 150 re f ",
+            "% ( sin cerrar 0 g 10 10 90 90 re f ",
+            "%q 3 w 0 0 m 200 150 l S Q ) ",
+            "% <AB 0 0 200 150 re f ",
+        ]);
+        self.out.push_str(text);
+        self.out.push(if self.rng.chance(50) { '\r' } else { '\n' });
+        self.splits.push(self.out.len());
+    }
+
     fn string(&mut self) -> String {
-        match self.rng.below(5) {
-            // Sin palabras como `d` o `f`: el corte de bloques no mira
-            // dentro de las cadenas y partiría esta.
+        let variants = if self.profile.syntax { 9 } else { 5 };
+        match self.rng.below(variants) {
+            5 => "(0 0 200 150 re f\n0 g S % f )".to_string(),
+            6 => "(a (b (0 0 m f) c) re f \\) n \\( h % (x) S )".to_string(),
+            7 => "(% 1 0 0 rg\r\n0 0 9 9 re f)".to_string(),
+            8 => "( l f S n re h \\\n f g G w )".to_string(),
             0 => "(a\\(b\\)c\\101 x)".to_string(),
             1 => "<48 656C6c6F2>".to_string(),
             2 => "(line\nbreak)".to_string(),
@@ -343,6 +362,9 @@ impl Gen {
             68..=73 => self.style(),
             74..=95 => self.text(),
             _ => self.marked(),
+        }
+        if self.profile.syntax && self.rng.chance(4) {
+            self.comment();
         }
         if self.rng.below(100) < state {
             match self.rng.below(5) {
@@ -645,6 +667,7 @@ fn direct_matches_general_on_random_content() {
     let profile = Profile {
         stateful: false,
         unknown: false,
+        syntax: false,
     };
     let tally = run_cases(0..60, profile, intact);
     assert!(
@@ -658,6 +681,7 @@ fn direct_matches_general_with_state_across_blocks() {
     let profile = Profile {
         stateful: true,
         unknown: false,
+        syntax: false,
     };
     let tally = run_cases(1000..1060, profile, intact);
     assert!(
@@ -672,8 +696,20 @@ fn direct_falls_back_on_unknown_operators() {
     let profile = Profile {
         stateful: true,
         unknown: true,
+        syntax: false,
     };
     run_cases(2000..2050, profile, intact);
+}
+
+#[test]
+fn direct_matches_general_with_strings_and_comments() {
+    let profile = Profile {
+        stateful: true,
+        unknown: false,
+        syntax: true,
+    };
+    let tally = run_cases(4000..4120, profile, intact);
+    assert!(tally.direct > 0, "el directo no se usó: {tally:?}");
 }
 
 /// Recorta el contenido, mete basura o estropea el flujo comprimido.
@@ -703,6 +739,7 @@ fn direct_matches_general_on_malformed_content() {
     let profile = Profile {
         stateful: true,
         unknown: false,
+        syntax: false,
     };
     run_cases(3000..3060, profile, malform);
 }
@@ -740,6 +777,11 @@ const FIELD_CASES: [&str; 18] = [
 
 /// Comprueba un contenido escrito a mano con bloques de muchos tamaños.
 fn check_content(label: &str, content: &str) {
+    check_blocks(label, content, true);
+}
+
+/// Con `needs_direct`, exige además que dibuje el directo.
+fn check_blocks(label: &str, content: &str, needs_direct: bool) {
     let mut rng = Rng::new(7);
     let pdf = page_pdf(content.as_bytes(), &[], &mut rng, false);
     let doc = Document::from_bytes(pdf).unwrap();
@@ -763,8 +805,8 @@ fn check_content(label: &str, content: &str) {
             };
             let (got, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
             assert!(
-                got.is_some() && direct,
-                "{label}: no se dibuja con el directo"
+                got.is_some() && (direct || !needs_direct),
+                "{label}: no se dibuja en flujo"
             );
             let label = format!("{label}, {threads} hilos, bloques de {block}");
             check_streamed(&label, got.as_ref(), &expected);
@@ -780,5 +822,72 @@ fn direct_checks_each_inherited_field() {
             .replace("{l}", LINE_FILLER)
             .replace("{r}", RECT_FILLER);
         check_content(&format!("caso {index}: {case}"), &content);
+    }
+}
+
+/// Cadenas y comentarios con operadores, saltos de línea, `%` y paréntesis.
+const SYNTAX_CASES: [&str; 5] = [
+    "1 0 0 rg 10 10 20 20 re f % 0 0 1 rg 0 0 200 150 re f 0 g n\n60 60 20 20 re f",
+    "0 g 5 5 9 9 re f % ( 0 0 200 150 re f (\r 0 0 1 rg 60 60 20 20 re f",
+    "BT /F1 10 Tf 20 50 Td (x 0 0 200 150 re f\n0 g S % f l n) Tj ET 9 9 9 9 re f",
+    "BT /F1 10 Tf 20 50 Td (a (b (0 0 m f) c) re f \\) n \\( h % f) Tj ET 9 9 9 9 re f",
+    "BT /F1 10 Tf 20 50 Td [(% re f\n) -20 (\\\\) 5 (f \\( f)] TJ ET 9 9 9 9 re f",
+];
+
+/// Más largos que lo que mira atrás el corte rápido: solo el fin de bloque
+/// delata que cayó dentro.
+#[test]
+fn direct_rejects_cuts_the_look_back_cannot_see() {
+    let filler = "0 0 200 150 re f ".repeat(40);
+    let comment = format!("1 0 0 rg 9 9 20 20 re f % {filler}\n60 60 20 20 re f");
+    check_blocks("comentario largo", &comment, false);
+    let string = format!("BT /F1 10 Tf 20 50 Td ({filler}) Tj ET 9 9 9 9 re f");
+    check_blocks("cadena larga", &string, false);
+}
+
+#[test]
+fn direct_never_cuts_inside_strings_or_comments() {
+    for (index, case) in SYNTAX_CASES.iter().enumerate() {
+        check_blocks(&format!("sintaxis {index}: {case}"), case, false);
+    }
+}
+
+/// Un comentario que acaba un flujo no se traga el principio del siguiente.
+#[test]
+fn stream_boundary_ends_a_comment() {
+    check_boundary("1 0 0 rg % nota", "10 10 90 90 re f");
+}
+
+/// Una cadena abierta no cruza de un flujo a otro: el lector general la
+/// rechaza y el flujo no debe dibujarla.
+#[test]
+fn stream_boundary_rejects_an_open_string() {
+    check_boundary("10 10 90 90 re f BT /F1 9 Tf (ab", "c) Tj ET");
+}
+
+/// Dibuja `head` y `tail` en dos flujos (o en uno, según la semilla).
+fn check_boundary(head: &str, tail: &str) {
+    let content = format!("{head}{tail}");
+    for seed in 0..12 {
+        let mut rng = Rng::new(seed);
+        let pdf = page_pdf(content.as_bytes(), &[head.len()], &mut rng, false);
+        let doc = Document::from_bytes(pdf).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        let page = tree.page(&doc, 1).unwrap();
+        let view = View::new(&page, SIDE);
+        let raws = raw_contents(&doc, &page);
+        let expected = reference_image(&doc, &page, &view);
+        for (direct, threads) in [(false, 1), (false, 4), (true, 1), (true, 4)] {
+            let tuning = StreamTuning {
+                threads,
+                direct,
+                block: 1 << 20,
+                min_ops: 0,
+                early_min_ops: 0,
+            };
+            let (got, _) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
+            let label = format!("semilla {seed}, directo {direct}, {threads} hilos");
+            check_streamed(&label, got.as_ref(), &expected);
+        }
     }
 }

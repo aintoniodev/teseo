@@ -55,11 +55,17 @@ pub(super) struct Unreadable;
 pub(super) struct Scanner<'a> {
     data: &'a [u8],
     pos: usize,
+    /// El último comentario llegó al final del bloque sin salto de línea.
+    pub(super) open_comment: bool,
 }
 
 impl<'a> Scanner<'a> {
     pub(super) fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            open_comment: false,
+        }
     }
 
     #[inline(always)]
@@ -74,6 +80,7 @@ impl<'a> Scanner<'a> {
                 while pos < data.len() && !matches!(data[pos], b'\r' | b'\n') {
                     pos += 1;
                 }
+                self.open_comment = pos >= data.len();
             } else {
                 break;
             }

@@ -110,6 +110,7 @@ pub(super) const STREAM_LIMITS: PipelineLimits = PipelineLimits {
     target_block: STREAM_BLOCK,
     max_queue_bytes: 3 << 20,
     max_ahead: 8,
+    checked_cuts: true,
 };
 
 /// Escenas vacías reutilizables entre bloques. Se conservan las capacidades
@@ -319,6 +320,6 @@ pub(crate) fn stream_accepted_serial(
     });
     match preloaded.as_deref() {
         Some(data) => slice_blocks(data, sink),
-        None => inflate_blocks(doc.source(), raws, STREAM_LIMITS.target_block, sink),
+        None => inflate_blocks(doc.source(), raws, STREAM_LIMITS.target_block, true, sink),
     }
 }
