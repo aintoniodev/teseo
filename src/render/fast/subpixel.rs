@@ -1293,7 +1293,7 @@ impl StreamBands {
             let hint = boxes[op_index];
             match *ops
                 .get(op_index)
-                .ok_or(Error::Invalid("índice fuera de rango".into()))?
+                .ok_or_else(|| Error::Invalid("índice fuera de rango".into()))?
             {
                 Op::Fill {
                     path,
