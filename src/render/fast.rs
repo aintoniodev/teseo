@@ -4,6 +4,7 @@
 //! horizontales, y cada banda los recorre en orden sobre su región.
 
 pub mod coverage;
+pub mod density;
 pub mod flatten;
 pub mod hatch;
 pub mod memo;
@@ -77,6 +78,19 @@ pub fn render_timed(
         return Ok((
             Image::new(view.width, view.height, vec![255u8; total])?,
             PhaseTimes::default(),
+        ));
+    }
+    let start = Instant::now();
+    if let Some(density) = density::recognize(scene, view) {
+        let prepare = start.elapsed();
+        let start = Instant::now();
+        let image = density.render();
+        return Ok((
+            image,
+            PhaseTimes {
+                prepare,
+                draw: start.elapsed(),
+            },
         ));
     }
     if let Some(ovillo) = ovillo::recognize(scene, view) {
@@ -170,6 +184,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     }
     let materialized = stream_image::materialize(scene, view)?;
     let scene = materialized.as_ref().unwrap_or(scene);
+    if let Some(density) = density::recognize(scene, view) {
+        return Ok(density.render());
+    }
     if let Some(ovillo) = ovillo::recognize(scene, view) {
         return Ok(ovillo.render());
     }
