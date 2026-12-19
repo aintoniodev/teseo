@@ -201,8 +201,8 @@ impl PathStore {
 /// Vista prestada de un trazado dentro de `PathStore`.
 #[derive(Debug, Clone, Copy)]
 pub struct PathRef<'a> {
-    verbs: &'a [u8],
-    points: &'a [Point],
+    pub(crate) verbs: &'a [u8],
+    pub(crate) points: &'a [Point],
 }
 
 impl<'a> PathRef<'a> {
