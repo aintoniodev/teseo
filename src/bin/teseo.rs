@@ -239,6 +239,8 @@ fn run() -> i32 {
         },
     };
 
+    // Solo lo que no lee el documento va antes del reloj (ADR 0010).
+    teseo::warm_up(args.side);
     let start = Instant::now();
     let doc = match Document::open(&args.file) {
         Ok(d) => d,

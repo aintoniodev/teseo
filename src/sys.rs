@@ -1,4 +1,4 @@
-//! Mapeo de archivos en memoria de solo lectura y consejos al sistema.
+//! Mapeo de archivos en memoria, consejos al sistema, NEON y pool de hilos.
 //!
 //! Es el único módulo con `unsafe` (ADR 0004). Los campos son privados para
 //! sostener el invariante: el puntero y la longitud describen un mapeo vivo.
@@ -971,6 +971,180 @@ pub fn adler32(adler: u32, data: &[u8]) -> u32 {
         s2 += s1;
     }
     ((s2 % BASE) << 16 | (s1 % BASE)) as u32
+}
+
+/// Pool de hilos persistente con ámbito. Los hilos esperan dormidos en vez de
+/// lanzarse en cada región paralela. Cada tarea ocupa un hilo libre (se crean
+/// los que falten), así que las tareas de una región pueden esperarse entre sí
+/// y las regiones pueden anidarse sin bloquearse.
+pub(crate) mod threads {
+    use std::any::Any;
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::thread::Builder;
+
+    type Job = dyn Fn(usize) + Sync;
+    type Panic = Box<dyn Any + Send>;
+
+    /// Pila de cada hilo. El modo exacto admite hasta 300 niveles de nodos
+    /// anidados, con marcos grandes; 64 MiB dejan más de 200 KiB por nivel. La
+    /// reserva es virtual y solo se toca lo que se usa.
+    const STACK_SIZE: usize = 64 * 1024 * 1024;
+
+    static IDLE: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
+
+    struct Task {
+        job: &'static Job,
+        index: usize,
+        region: Arc<Region>,
+    }
+
+    #[derive(Default)]
+    struct Slot {
+        task: Mutex<Option<Task>>,
+        wake: Condvar,
+    }
+
+    /// Tareas pendientes de una región y el primer pánico.
+    struct Region {
+        state: Mutex<(usize, Option<Panic>)>,
+        done: Condvar,
+    }
+
+    /// Espera a todas las tareas de la región, también si quien las lanzó
+    /// entra en pánico: hasta entonces su préstamo sigue en uso.
+    struct Wait<'a>(&'a Region);
+
+    impl Drop for Wait<'_> {
+        fn drop(&mut self) {
+            let mut state = lock(&self.0.state);
+            while state.0 > 0 {
+                state = self
+                    .0
+                    .done
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn work(slot: Arc<Slot>) {
+        loop {
+            let task = {
+                let mut task = lock(&slot.task);
+                loop {
+                    match task.take() {
+                        Some(task) => break task,
+                        None => {
+                            task = slot.wake.wait(task).unwrap_or_else(PoisonError::into_inner);
+                        }
+                    }
+                }
+            };
+            let Task { job, index, region } = task;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(index)));
+            // Libre antes de avisar: la región siguiente ya lo encuentra.
+            lock(&IDLE).push(Arc::clone(&slot));
+            let mut state = lock(&region.state);
+            state.0 -= 1;
+            if let Err(payload) = result {
+                state.1.get_or_insert(payload);
+            }
+            if state.0 == 0 {
+                region.done.notify_one();
+            }
+        }
+    }
+
+    fn spawn() -> Arc<Slot> {
+        let slot = Arc::new(Slot::default());
+        let own = Arc::clone(&slot);
+        Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn(move || work(own))
+            .expect("no se pudo crear un hilo del pool");
+        slot
+    }
+
+    /// Crea hilos hasta tener `count` libres.
+    pub(crate) fn reserve(count: usize) {
+        let mut idle = lock(&IDLE);
+        while idle.len() < count {
+            idle.push(spawn());
+        }
+    }
+
+    /// Retira las tareas que ningún hilo ha empezado todavía.
+    fn revoke(workers: &[Arc<Slot>], region: &Arc<Region>) {
+        for slot in workers {
+            let taken = lock(&slot.task).take_if(|task| Arc::ptr_eq(&task.region, region));
+            if taken.is_some() {
+                lock(&IDLE).push(Arc::clone(slot));
+                lock(&region.state).0 -= 1;
+            }
+        }
+    }
+
+    /// Qué pasa con las tareas sin empezar cuando `caller` termina.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Latecomers {
+        /// Se esperan: las tareas se necesitan entre sí o hacen cada una lo suyo.
+        Run,
+        /// Se retiran: todas sacan trabajo de la misma cola y `caller` solo
+        /// termina cuando ya no queda nada por repartir.
+        Revoke,
+    }
+
+    /// Corre `job(i)` para cada `i` en `0..count` en hilos del pool y, a la
+    /// vez, `caller` en este hilo. Vuelve cuando todo ha terminado y propaga el
+    /// primer pánico.
+    pub(crate) fn scoped<R>(
+        count: usize,
+        latecomers: Latecomers,
+        job: &(dyn Fn(usize) + Sync),
+        caller: impl FnOnce() -> R,
+    ) -> R {
+        // SAFETY: solo se alarga el tiempo de vida del préstamo. Los hilos
+        // usan `job` hasta descontar su tarea de la región, y `Wait` no deja
+        // salir de esta función, ni con pánico, antes de que no quede ninguna.
+        let job = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static Job>(job) };
+        let region = Arc::new(Region {
+            state: Mutex::new((count, None)),
+            done: Condvar::new(),
+        });
+        let workers: Vec<_> = {
+            let mut idle = lock(&IDLE);
+            while idle.len() < count {
+                idle.push(spawn());
+            }
+            let keep = idle.len() - count;
+            idle.split_off(keep)
+        };
+        let result = {
+            let _wait = Wait(&region);
+            for (index, slot) in workers.iter().enumerate() {
+                *lock(&slot.task) = Some(Task {
+                    job,
+                    index,
+                    region: Arc::clone(&region),
+                });
+                slot.wake.notify_one();
+            }
+            let result = caller();
+            if latecomers == Latecomers::Revoke {
+                revoke(&workers, &region);
+            }
+            result
+        };
+        let payload = lock(&region.state).1.take();
+        if let Some(payload) = payload {
+            std::panic::resume_unwind(payload);
+        }
+        result
+    }
 }
 
 #[cfg(test)]

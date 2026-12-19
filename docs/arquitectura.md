@@ -18,7 +18,7 @@ archivo ─ Source ─> Document ─> PageTree ─> PageInfo
 
 | Módulo | Dueño de | No puede |
 | --- | --- | --- |
-| `sys` | `mmap` y NEON. Es el único con `unsafe` (ADR 0004) | Saber nada de PDF |
+| `sys` | `mmap`, NEON y el pool de hilos. Es el único con `unsafe` (ADR 0004) | Saber nada de PDF |
 | `source` | Los bytes inmutables del archivo, mapeados o en memoria, baratos de clonar | Copiar el archivo |
 | `pool` | Los hilos, sobre `std::thread::scope` | Tener hilos vivos entre páginas |
 | `geom` | `Point`, `Matrix`, `Rect`, en `f64` | |

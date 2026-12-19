@@ -49,6 +49,11 @@ pub struct PhaseTimes {
     pub draw: Duration,
 }
 
+/// Prepara las tablas de la fuente incluida.
+pub(crate) fn warm_up() {
+    glyphs::warm_up();
+}
+
 /// Intenta dibujar una página en flujo sin construir la escena entera.
 pub(crate) fn render_streaming(
     doc: &crate::document::Document,
