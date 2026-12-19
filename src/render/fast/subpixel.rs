@@ -373,17 +373,34 @@ fn over(cell: u32, inv: f32, a_c: [f32; 3], dither: [f32; 3]) -> u32 {
 }
 
 /// Compone de golpe las subceldas de un píxel con la cobertura de cada una,
-/// como `composite_sub_index` una a una pero sin ramas: se vectoriza.
+/// en punto fijo de 14 bits: sin conversiones de coma flotante por canal.
 #[inline]
-fn blend_pixel(cells: &mut [u32; SUB], cov: &[f32; SUB], color: [f32; 3]) {
-    for ((cell, &cov), dither) in cells.iter_mut().zip(cov).zip(&DITHER) {
-        let a = cov.clamp(0.0, 1.0);
-        let scaled = a * UNIT;
-        let a_c = color.map(|c| scaled * c);
-        let blended = over(*cell, 1.0 - a, a_c, *dither);
-        *cell = if a > 0.0 { blended } else { *cell };
+fn blend_pixel(cells: &mut [u32; SUB], cov: &[f32; SUB], color: [u32; 3]) {
+    const ONE: u32 = 1 << 14;
+    for (i, (cell, &cov)) in cells.iter_mut().zip(cov).enumerate() {
+        let a = (cov.clamp(0.0, 1.0) * ONE as f32) as u32;
+        let inv = ONE - a;
+        let channel = |shift: u32, k: usize| {
+            ((((*cell >> shift) & 0x3FF) * inv + a * color[k] + DITHER_FIXED[i][k]) >> 14) << shift
+        };
+        *cell = channel(0, 0) | channel(10, 1) | channel(20, 2);
     }
 }
+
+/// `DITHER` en el punto fijo de `blend_pixel`.
+const DITHER_FIXED: [[u32; 3]; SUB] = {
+    let mut table = [[0u32; 3]; SUB];
+    let mut sub = 0;
+    while sub < SUB {
+        let mut k = 0;
+        while k < 3 {
+            table[sub][k] = (DITHER[sub][k] * (1 << 14) as f32) as u32;
+            k += 1;
+        }
+        sub += 1;
+    }
+    table
+};
 
 /// Acumulador persistente de una banda: rejilla fina de color premultiplicado
 /// sobre blanco opaco.
@@ -591,8 +608,9 @@ impl Worker {
         };
         let cov = self.batch_cov.as_chunks_mut::<SUB>().0;
         let cells = self.band.rgb.as_chunks_mut::<SUB>().0;
+        let fixed = color.map(|c| (c * UNIT + 0.5) as u32);
         for &pixel in &self.batch_touched {
-            blend_pixel(&mut cells[pixel], &cov[pixel], color);
+            blend_pixel(&mut cells[pixel], &cov[pixel], fixed);
             cov[pixel] = [0.0; SUB];
             self.batch_marked[pixel] = false;
         }
@@ -643,17 +661,14 @@ impl Worker {
             oy[i] = (y1.min(ay + 0.25) - y0.max(ay)).max(0.0);
         }
         self.ensure_batch_color(color);
-        for (iy, &oyv) in oy.iter().enumerate() {
+        let slots = self.batch_pixel(px, py);
+        for (line, &oyv) in slots.as_chunks_mut::<4>().0.iter_mut().zip(&oy) {
             if oyv <= 0.0 {
                 continue;
             }
-            for (ix, &oxv) in ox.iter().enumerate() {
-                if oxv <= 0.0 {
-                    continue;
-                }
-                let cov = (oxv * oyv * density * 16.0).clamp(0.0, 1.0) as f32;
-                if cov > 0.0 {
-                    self.add_batch_ready(px, py, iy * 4 + ix, cov);
+            for (slot, &oxv) in line.iter_mut().zip(&ox) {
+                if oxv > 0.0 {
+                    *slot += (oxv * oyv * density * 16.0).clamp(0.0, 1.0) as f32;
                 }
             }
         }
@@ -787,27 +802,39 @@ fn draw_fill(
     worker.coverage = coverage;
 }
 
+/// Coloca la rejilla en los cuatro píxeles que puede tocar y deposita cada
+/// uno de golpe.
 fn draw_small_grid(worker: &mut Worker, grid: &SmallGrid, color: [f32; 3]) {
-    worker.ensure_batch_color(color);
-    for row in 0..grid.height {
-        let sy = grid.oy + row as i32;
-        let py = sy.div_euclid(4);
+    worker.flush_batch();
+    let fixed = color.map(|c| (c * UNIT + 0.5) as u32);
+    let (sx, sy) = (
+        grid.ox.rem_euclid(4) as usize,
+        grid.oy.rem_euclid(4) as usize,
+    );
+    let (px, py) = (grid.ox.div_euclid(4), grid.oy.div_euclid(4));
+    let mut placed = [[0.0f32; 8]; 8];
+    for (line, cells) in placed[sy..sy + 4].iter_mut().zip(&grid.cells) {
+        line[sx..sx + 4].copy_from_slice(cells);
+    }
+    for dy in 0..=usize::from(sy + grid.height > 4) {
+        let py = py + dy as i32;
         if !worker.row_ok(py) {
             continue;
         }
-        let sub_y = sy.rem_euclid(4) as usize;
-        for col in 0..grid.width {
-            let cov = grid.cells[row][col];
-            if cov <= 0.0 {
-                continue;
-            }
-            let sx = grid.ox + col as i32;
-            let px = sx.div_euclid(4);
+        for dx in 0..=usize::from(sx + grid.width > 4) {
+            let px = px + dx as i32;
             if px < 0 || px >= worker.band.width as i32 {
                 continue;
             }
-            let sub = sub_y * 4 + sx.rem_euclid(4) as usize;
-            worker.add_batch_ready(px, py, sub, cov);
+            let lines = &placed[dy * 4..dy * 4 + 4];
+            let cells = std::array::from_fn(|i| lines[i / 4][dx * 4 + i % 4]);
+            let row = (py - worker.band.band_top) as usize;
+            let pixel = row * worker.band.width + px as usize;
+            blend_pixel(
+                &mut worker.band.rgb.as_chunks_mut::<SUB>().0[pixel],
+                &cells,
+                fixed,
+            );
         }
     }
 }
@@ -862,8 +889,30 @@ fn draw_rect_stroke(worker: &mut Worker, fast: &RectStroke, band: usize, color: 
         let Some(span) = RingSpan::new(rect, fast.half_width, &region) else {
             continue;
         };
+        let r = fast.half_width;
+        let cut = fast.corner != Corner::Miter && r >= 0.08;
+        if !cut && span.px1 - span.px0 < 3 && span.py1 - span.py0 < 3 {
+            draw_tiny_ring(worker, rect, r, &span);
+            continue;
+        }
         for py in span.py0..=span.py1 {
             draw_ring_row(worker, fast, rect, &span, py);
+        }
+    }
+}
+
+/// Anillo sin recorte de esquinas de como mucho 3×3 píxeles: los solapes de
+/// cada columna se calculan una sola vez.
+#[inline]
+fn draw_tiny_ring(worker: &mut Worker, rect: &RectF, r: f64, span: &RingSpan) {
+    let columns: [_; 3] = std::array::from_fn(|i| {
+        let px = span.px0 + i as i32;
+        (px <= span.px1).then(|| ring_axis(rect.x0, rect.x1, r, px))
+    });
+    for py in span.py0..=span.py1 {
+        let row = ring_axis(rect.y0, rect.y1, r, py);
+        for (px, column) in (span.px0..).zip(columns.iter().flatten()) {
+            worker.add_batch_cells(px, py, &ring_cells(column, &row));
         }
     }
 }
@@ -1355,9 +1404,10 @@ impl StreamBands {
 mod tests {
     use super::*;
 
-    /// La mezcla por píxel entero es la de subcelda a subcelda.
+    /// La mezcla en punto fijo se aparta como mucho dos niveles de 1023 de la
+    /// de subcelda en `f32`, y sin cobertura no toca la subcelda.
     #[test]
-    fn blend_pixel_matches_each_subcell() {
+    fn blend_pixel_stays_close_to_each_subcell() {
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         let mut unit = || {
             seed ^= seed << 13;
@@ -1372,11 +1422,16 @@ mod tests {
             let cov: [f32; SUB] = std::array::from_fn(|_| (unit() * 3.0 - 1.0).max(-0.5));
             let mut cells = [0u32; SUB];
             cells.copy_from_slice(&band.rgb[..SUB]);
-            blend_pixel(&mut cells, &cov, color);
-            for (cell, &alpha) in cov.iter().enumerate() {
-                band.composite_sub_index(cell, color, alpha);
+            let before = cells;
+            blend_pixel(&mut cells, &cov, color.map(|c| (c * UNIT + 0.5) as u32));
+            for (i, &alpha) in cov.iter().enumerate() {
+                band.composite_sub_index(i, color, alpha);
+                for (got, want) in unpack(cells[i]).iter().zip(unpack(band.rgb[i])) {
+                    assert!((got - want).abs() <= 2.0, "{got} frente a {want}");
+                }
+                assert!(alpha > 0.0 || cells[i] == before[i]);
             }
-            assert_eq!(cells[..], band.rgb[..SUB]);
+            band.rgb[..SUB].copy_from_slice(&cells);
         }
     }
 }

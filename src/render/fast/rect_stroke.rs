@@ -675,14 +675,10 @@ pub(super) fn ring_axis(lo: f32, hi: f32, r: f64, p: i32) -> ([f64; 4], [f64; 4]
 /// Cobertura de los dieciséis subpíxeles a partir de los solapes por eje.
 #[inline]
 pub(super) fn ring_cells(x: &([f64; 4], [f64; 4]), y: &([f64; 4], [f64; 4])) -> [f32; 16] {
-    let mut out = [0.0f32; 16];
-    for iy in 0..4 {
-        for ix in 0..4 {
-            let value = (x.0[ix] * y.0[iy] - x.1[ix] * y.1[iy]) * 16.0;
-            out[iy * 4 + ix] = value.max(0.0) as f32;
-        }
-    }
-    out
+    let narrow = |v: &[f64; 4]| v.map(|a| a as f32);
+    let (xo, xi) = (narrow(&x.0), narrow(&x.1));
+    let (yo, yi) = (narrow(&y.0), narrow(&y.1));
+    std::array::from_fn(|i| ((xo[i % 4] * yo[i / 4] - xi[i % 4] * yi[i / 4]) * 16.0).max(0.0))
 }
 
 #[inline]

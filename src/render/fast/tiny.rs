@@ -289,19 +289,16 @@ pub(super) fn polygon_small_grid(
     if width <= 0 || height <= 0 || width > 4 || height > 4 {
         return None;
     }
-    let mut grid = TinyPoly::<4>::new(width as usize, height as usize);
-    for i in 0..count {
-        let a = points[i];
-        let b = points[(i + 1) % count];
-        let ax = a.x - ox as f64;
-        let ay = a.y - oy as f64;
-        let bx = b.x - ox as f64;
-        let by = b.y - oy as f64;
-        if ax != bx || ay != by {
-            grid.add_edge(ax, ay, bx, by);
-        }
+    let (bx, by) = (f64::from(ox), f64::from(oy));
+    let local = |p: Point| ((p.x - bx) as f32, (p.y - by) as f32);
+    let mut cells = [[0.0f32; 4]; 4];
+    let mut previous = local(points[count - 1]);
+    for &point in &points[..count] {
+        let next = local(point);
+        add_small_edge(&mut cells, previous, next);
+        previous = next;
     }
-    let cells = grid.finish()?;
+    finish_small(&mut cells)?;
     Some(SmallGrid {
         ox,
         oy,
@@ -309,6 +306,55 @@ pub(super) fn polygon_small_grid(
         height: height as usize,
         cells,
     })
+}
+
+/// `TinyPoly::add_edge` en `f32` y con las cuatro columnas a la vez. Las
+/// coordenadas son locales a la rejilla, así que no hay nada a su izquierda.
+#[inline]
+fn add_small_edge(cells: &mut [[f32; 4]; 4], (x0, y0): (f32, f32), (x1, y1): (f32, f32)) {
+    if y0 == y1 {
+        return;
+    }
+    let orient = if y1 < y0 { 1.0f32 } else { -1.0 };
+    let (ymin, ymax) = (y0.min(y1), y0.max(y1));
+    let slope = (x1 - x0) / (y1 - y0);
+    for (row, line) in cells.iter_mut().enumerate() {
+        let ya = ymin.max(row as f32);
+        let yb = ymax.min(row as f32 + 1.0);
+        if yb <= ya {
+            continue;
+        }
+        let xa = x0 + (ya - y0) * slope;
+        let xb = x0 + (yb - y0) * slope;
+        let lo = xa.min(xb);
+        let span = xa.max(xb) - lo;
+        let half = if span > 0.0 { 0.5 / span } else { 0.0 };
+        let dy = (yb - ya) * orient;
+        let area: [f32; 4] = std::array::from_fn(|c| {
+            let x = (c + 1) as f32 - lo;
+            let d = x.max(0.0).min(span);
+            dy * (d * d * half + (x - span).max(0.0))
+        });
+        let left = [0.0, area[0], area[1], area[2]];
+        for ((cell, right), left) in line.iter_mut().zip(area).zip(left) {
+            *cell += right - left;
+        }
+    }
+}
+
+/// `TinyPoly::finish` sobre la rejilla en `f32`, con la holgura de su redondeo.
+#[inline]
+fn finish_small(cells: &mut [[f32; 4]; 4]) -> Option<()> {
+    let flat = cells.as_flattened_mut();
+    let total: f32 = flat.iter().sum();
+    let sign = if total < 0.0 { -1.0 } else { 1.0 };
+    let mut sound = total.is_finite();
+    for value in flat {
+        let v = *value * sign;
+        sound &= (-1e-4..=1.0 + 1e-4).contains(&v);
+        *value = v.clamp(0.0, 1.0);
+    }
+    sound.then_some(())
 }
 
 /// Rejilla de cobertura de un polígono para subpíxeles de cuarto de píxel.
@@ -1003,5 +1049,39 @@ mod tests {
 
         let even = polygon_coverage(path, &Matrix::identity(), FillRule::EvenOdd, region);
         assert!(even.is_none());
+    }
+}
+
+#[cfg(test)]
+mod small_grid_tests {
+    use super::*;
+
+    /// La rejilla en `f32` da la misma área que `TinyPoly` en `f64`.
+    #[test]
+    fn small_edges_match_double_precision() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut unit = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 4001) as f32 / 1000.0
+        };
+        for _ in 0..5_000 {
+            let points: [(f32, f32); 5] = std::array::from_fn(|_| (unit(), unit()));
+            let mut small = [[0.0f32; 4]; 4];
+            let mut wide = TinyPoly::<4>::new(4, 4);
+            let mut a = points[4];
+            for b in points {
+                add_small_edge(&mut small, a, b);
+                wide.add_edge(a.0.into(), a.1.into(), b.0.into(), b.1.into());
+                a = b;
+            }
+            for (got, want) in small.iter().flatten().zip(wide.cells.iter().flatten()) {
+                assert!(
+                    (f64::from(*got) - want).abs() < 1e-4,
+                    "{got} frente a {want}"
+                );
+            }
+        }
     }
 }
