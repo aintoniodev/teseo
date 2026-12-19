@@ -124,16 +124,15 @@ fn is_special(b: u8) -> bool {
 /// Primer byte especial de `bytes`.
 fn next_special(bytes: &[u8]) -> Option<usize> {
     const WIDTH: usize = 32;
-    let mut chunks = bytes.chunks_exact(WIDTH);
+    let (chunks, rest) = bytes.as_chunks::<WIDTH>();
     let mut at = 0;
-    for chunk in &mut chunks {
+    for chunk in chunks {
         // Sin salida temprana dentro del trozo, para que se vectorice.
         if chunk.iter().fold(false, |any, &b| any | is_special(b)) {
             return chunk.iter().position(|&b| is_special(b)).map(|i| at + i);
         }
         at += WIDTH;
     }
-    let rest = chunks.remainder();
     rest.iter().position(|&b| is_special(b)).map(|i| at + i)
 }
 
