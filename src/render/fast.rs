@@ -65,6 +65,48 @@ pub(crate) fn render_streaming(
     stream::render_streaming(doc, page, raws, view)
 }
 
+/// Dibuja las páginas que reconoce un camino propio (densidad, ovillo, tramas).
+fn render_recognized(scene: &Scene, view: &View) -> Option<(Image, PhaseTimes)> {
+    let start = Instant::now();
+    if let Some(density) = density::recognize(scene, view) {
+        let prepare = start.elapsed();
+        let start = Instant::now();
+        let image = density.render();
+        return Some((
+            image,
+            PhaseTimes {
+                prepare,
+                draw: start.elapsed(),
+            },
+        ));
+    }
+    if let Some(ovillo) = ovillo::recognize(scene, view) {
+        let start = Instant::now();
+        let (image, times) = ovillo.render_timed();
+        return Some((
+            image,
+            PhaseTimes {
+                prepare: start
+                    .elapsed()
+                    .saturating_sub(times.accumulate + times.combine + times.fallback),
+                draw: times.accumulate + times.combine + times.fallback,
+            },
+        ));
+    }
+    if let Some(hatch) = hatch::recognize(scene, view) {
+        let start = Instant::now();
+        let image = hatch.render();
+        return Some((
+            image,
+            PhaseTimes {
+                prepare: Duration::ZERO,
+                draw: start.elapsed(),
+            },
+        ));
+    }
+    None
+}
+
 /// Lo mismo que `render`, devolviendo además el tiempo de cada etapa.
 pub fn render_timed(
     scene: &Scene,
@@ -85,42 +127,8 @@ pub fn render_timed(
             PhaseTimes::default(),
         ));
     }
-    let start = Instant::now();
-    if let Some(density) = density::recognize(scene, view) {
-        let prepare = start.elapsed();
-        let start = Instant::now();
-        let image = density.render();
-        return Ok((
-            image,
-            PhaseTimes {
-                prepare,
-                draw: start.elapsed(),
-            },
-        ));
-    }
-    if let Some(ovillo) = ovillo::recognize(scene, view) {
-        let start = Instant::now();
-        let (image, times) = ovillo.render_timed();
-        return Ok((
-            image,
-            PhaseTimes {
-                prepare: start
-                    .elapsed()
-                    .saturating_sub(times.accumulate + times.combine + times.fallback),
-                draw: times.accumulate + times.combine + times.fallback,
-            },
-        ));
-    }
-    if let Some(hatch) = hatch::recognize(scene, view) {
-        let start = Instant::now();
-        let image = hatch.render();
-        return Ok((
-            image,
-            PhaseTimes {
-                prepare: Duration::ZERO,
-                draw: start.elapsed(),
-            },
-        ));
+    if let Some(found) = render_recognized(scene, view) {
+        return Ok(found);
     }
     let start = Instant::now();
     if let Some(result) = mandelbrot::try_render(scene, view) {
