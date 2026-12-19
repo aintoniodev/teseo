@@ -18,8 +18,8 @@ pub(super) fn invertible(m: &Matrix) -> bool {
 pub(super) struct TinyPoly<const N: usize> {
     pub width: usize,
     pub height: usize,
-    partial: [[f64; N]; N],
-    delta: [[f64; N]; N],
+    /// Área con signo acumulada de cada celda.
+    cells: [[f64; N]; N],
 }
 
 impl<const N: usize> TinyPoly<N> {
@@ -27,8 +27,7 @@ impl<const N: usize> TinyPoly<N> {
         Self {
             width,
             height,
-            partial: [[0.0; N]; N],
-            delta: [[0.0; N]; N],
+            cells: [[0.0; N]; N],
         }
     }
 
@@ -48,36 +47,33 @@ impl<const N: usize> TinyPoly<N> {
         if row_start > row_end {
             return;
         }
-        let dy_total = y1 - y0;
+        let slope = (x1 - x0) / (y1 - y0);
         for row in row_start..=row_end {
             let ya = ymin.max(row as f64);
             let yb = ymax.min(row as f64 + 1.0);
             if yb <= ya {
                 continue;
             }
-            let t0 = (ya - y0) / dy_total;
-            let t1 = (yb - y0) / dy_total;
-            let xa = x0 + (x1 - x0) * t0;
-            let xb = x0 + (x1 - x0) * t1;
+            let xa = x0 + (ya - y0) * slope;
+            let xb = x0 + (yb - y0) * slope;
             let dy = yb - ya;
             let lo = xa.min(xb);
             let hi = xa.max(xb);
-            let right_start = hi.ceil() as i32;
-            if right_start < self.width as i32 {
-                let col = right_start.max(0) as usize;
-                self.delta[row as usize][col] += orient * dy;
-            }
-            let c0 = (lo.floor() as i32).max(0);
-            let c1 = (right_start - 1).min(self.width as i32 - 1);
-            if c0 > c1 {
-                continue;
-            }
-            // El borde derecho de una columna es el izquierdo de la siguiente:
-            // la integral se calcula una vez por borde.
-            let mut left = integral_at(c0 as f64, xa, xb, dy);
-            for cx in c0..=c1 {
-                let right = integral_at(cx as f64 + 1.0, xa, xb, dy);
-                self.partial[row as usize][cx as usize] += orient * (right - left);
+            // La misma integral que `integral_at`, sin ramas: la parte
+            // inclinada se satura en el ancho del tramo y el resto es recto.
+            // Todas las columnas pasan por ella: a la izquierda del tramo da
+            // cero y a su derecha, la altura entera.
+            let span = hi - lo;
+            let half = if span > 0.0 { 0.5 / span } else { 0.0 };
+            let area = |x: f64| {
+                let d = (x - lo).max(0.0).min(span);
+                dy * (d * d * half + (x - hi).max(0.0))
+            };
+            let mut left = area(0.0);
+            let used = if N > 4 { self.width } else { N };
+            for (cx, cell) in self.cells[row as usize].iter_mut().take(used).enumerate() {
+                let right = area((cx + 1) as f64);
+                *cell += orient * (right - left);
                 left = right;
             }
         }
@@ -88,24 +84,19 @@ impl<const N: usize> TinyPoly<N> {
     /// Devuelve `None` si la orientación se mezcla o alguna celda supera el
     /// píxel: en ese caso el llamador vuelve al camino general.
     pub fn finish(&self) -> Option<[[f32; N]; N]> {
-        let mut cells = [[0.0f64; N]; N];
         let mut total = 0.0;
-        for row in 0..self.height {
-            let mut carry = 0.0;
-            for col in 0..self.width {
-                carry += self.delta[row][col];
-                let value = self.partial[row][col] + carry;
+        for row in &self.cells[..self.height] {
+            for &value in &row[..self.width] {
                 if !value.is_finite() || value.abs() > 1.0 + 1e-6 {
                     return None;
                 }
-                cells[row][col] = value;
                 total += value;
             }
         }
         let sign = if total < 0.0 { -1.0 } else { 1.0 };
         let mut out = [[0.0f32; N]; N];
-        for (out_row, cell_row) in out.iter_mut().zip(cells.iter()) {
-            for (slot, &value) in out_row.iter_mut().zip(cell_row.iter()) {
+        for (out_row, cell_row) in out.iter_mut().zip(&self.cells).take(self.height) {
+            for (slot, &value) in out_row.iter_mut().zip(cell_row).take(self.width) {
                 let v = value * sign;
                 if v < -1e-9 {
                     return None;
@@ -605,17 +596,15 @@ impl AreaGrid {
         if row_start > row_end {
             return;
         }
-        let dy_total = y1 - y0;
+        let slope = (x1 - x0) / (y1 - y0);
         for row in row_start..=row_end {
             let ya = ymin.max(row as f64);
             let yb = ymax.min(row as f64 + 1.0);
             if yb <= ya {
                 continue;
             }
-            let t0 = (ya - y0) / dy_total;
-            let t1 = (yb - y0) / dy_total;
-            let xa = x0 + (x1 - x0) * t0;
-            let xb = x0 + (x1 - x0) * t1;
+            let xa = x0 + (ya - y0) * slope;
+            let xb = x0 + (yb - y0) * slope;
             let dy = yb - ya;
             let lo = xa.min(xb);
             let hi = xa.max(xb);
@@ -679,7 +668,7 @@ pub(super) fn composite_normal(rgba: &mut [f32], idx: usize, cs: [f32; 3], alpha
 
 #[cfg(test)]
 mod tests {
-    use super::{bevel_cut_rect, polygon_coverage, quarter_disk_rect};
+    use super::{TinyPoly, bevel_cut_rect, integral_at, polygon_coverage, quarter_disk_rect};
     use crate::font::{advance, glyph_for_code};
     use crate::geom::{Matrix, Point, Rect};
     use crate::render::{Mode, Options, render};
@@ -956,6 +945,40 @@ mod tests {
         assert!(half > 0.0 && half < disk);
         let none = quarter_disk_rect(r, r, r * 2.0, 0.0, r);
         assert_eq!(none, 0.0);
+    }
+
+    /// Las celdas sin ramas dan el área de `integral_at`, también con aristas
+    /// verticales, fuera de la rejilla o que cruzan varias filas.
+    #[test]
+    fn edge_cells_match_integral() {
+        let mut rng = Rng(7);
+        for case in 0..20_000 {
+            let x0 = rng.range(-2.0, 6.0);
+            let x1 = if case % 7 == 0 {
+                x0
+            } else {
+                rng.range(-2.0, 6.0)
+            };
+            let (y0, y1) = (rng.range(-2.0, 6.0), rng.range(-2.0, 6.0));
+            let mut grid = TinyPoly::<4>::new(4, 4);
+            grid.add_edge(x0, y0, x1, y1);
+            let orient = if y1 < y0 { 1.0 } else { -1.0 };
+            for (row, cells) in grid.cells.iter().enumerate() {
+                let ya = y0.min(y1).max(row as f64);
+                let yb = y0.max(y1).min(row as f64 + 1.0);
+                for (col, &cell) in cells.iter().enumerate() {
+                    let expected = if yb > ya {
+                        let at = |y: f64| x0 + (x1 - x0) * ((y - y0) / (y1 - y0));
+                        let (xa, xb, dy) = (at(ya), at(yb), yb - ya);
+                        let area = |x: usize| integral_at(x as f64, xa, xb, dy);
+                        orient * (area(col + 1) - area(col))
+                    } else {
+                        0.0
+                    };
+                    assert!((cell - expected).abs() < 1e-9, "{case}: {cell} {expected}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -372,6 +372,19 @@ fn over(cell: u32, inv: f32, a_c: [f32; 3], dither: [f32; 3]) -> u32 {
     )
 }
 
+/// Compone de golpe las subceldas de un píxel con la cobertura de cada una,
+/// como `composite_sub_index` una a una pero sin ramas: se vectoriza.
+#[inline]
+fn blend_pixel(cells: &mut [u32; SUB], cov: &[f32; SUB], color: [f32; 3]) {
+    for ((cell, &cov), dither) in cells.iter_mut().zip(cov).zip(&DITHER) {
+        let a = cov.clamp(0.0, 1.0);
+        let scaled = a * UNIT;
+        let a_c = color.map(|c| scaled * c);
+        let blended = over(*cell, 1.0 - a, a_c, *dither);
+        *cell = if a > 0.0 { blended } else { *cell };
+    }
+}
+
 /// Acumulador persistente de una banda: rejilla fina de color premultiplicado
 /// sobre blanco opaco.
 #[derive(Default)]
@@ -506,7 +519,9 @@ struct Worker {
     glyph_cache: GlyphCache,
     batch_cov: Vec<f32>,
     batch_color: Option<[f32; 3]>,
+    /// Píxeles con cobertura en el lote y, por píxel, si ya está apuntado.
     batch_touched: Vec<usize>,
+    batch_marked: Vec<bool>,
 }
 
 impl Worker {
@@ -523,6 +538,7 @@ impl Worker {
         let cells = width * band_h * SUB;
         if self.batch_cov.len() < cells {
             self.batch_cov.resize(cells, 0.0);
+            self.batch_marked.resize(cells / SUB, false);
         }
         self.batch_color = None;
         self.batch_touched.clear();
@@ -541,30 +557,45 @@ impl Worker {
         }
     }
 
+    /// Cobertura del lote en un píxel de la banda, que queda apuntado.
+    #[inline]
+    fn batch_pixel(&mut self, px: i32, py: i32) -> &mut [f32; SUB] {
+        let row = (py - self.band.band_top) as usize;
+        let pixel = (row * self.band.width) + px as usize;
+        if !self.batch_marked[pixel] {
+            self.batch_marked[pixel] = true;
+            self.batch_touched.push(pixel);
+        }
+        &mut self.batch_cov.as_chunks_mut::<SUB>().0[pixel]
+    }
+
     #[inline]
     fn add_batch_ready(&mut self, px: i32, py: i32, sub: usize, alpha: f32) {
         if alpha <= 0.0 {
             return;
         }
-        let row = (py - self.band.band_top) as usize;
-        let cell = ((row * self.band.width) + px as usize) * SUB + sub;
-        if self.batch_cov[cell] == 0.0 {
-            self.batch_touched.push(cell);
+        self.batch_pixel(px, py)[sub] += alpha.clamp(0.0, 1.0);
+    }
+
+    /// `add_batch_ready` para las subceldas de un píxel a la vez.
+    #[inline]
+    fn add_batch_cells(&mut self, px: i32, py: i32, alpha: &[f32; SUB]) {
+        for (slot, &alpha) in self.batch_pixel(px, py).iter_mut().zip(alpha) {
+            *slot += if alpha > 0.0 { alpha.min(1.0) } else { 0.0 };
         }
-        self.batch_cov[cell] += alpha.clamp(0.0, 1.0);
     }
 
     fn flush_batch(&mut self) {
         let Some(color) = self.batch_color.take() else {
             return;
         };
-        let touched = std::mem::take(&mut self.batch_touched);
-        for &cell in &touched {
-            let a = self.batch_cov[cell].clamp(0.0, 1.0);
-            self.batch_cov[cell] = 0.0;
-            self.band.composite_sub_index(cell, color, a);
+        let cov = self.batch_cov.as_chunks_mut::<SUB>().0;
+        let cells = self.band.rgb.as_chunks_mut::<SUB>().0;
+        for &pixel in &self.batch_touched {
+            blend_pixel(&mut cells[pixel], &cov[pixel], color);
+            cov[pixel] = [0.0; SUB];
+            self.batch_marked[pixel] = false;
         }
-        self.batch_touched = touched;
         self.batch_touched.clear();
     }
 
@@ -896,11 +927,7 @@ fn draw_ring_row(worker: &mut Worker, fast: &RectStroke, rect: &RectF, span: &Ri
         } else {
             ring_cells(&ring_axis(rect.x0, rect.x1, r, px), &row)
         };
-        for (index, &cov) in sub.iter().enumerate() {
-            if cov > 0.0 {
-                worker.add_batch_ready(px, py, index, cov);
-            }
-        }
+        worker.add_batch_cells(px, py, &sub);
     }
 }
 
@@ -1173,6 +1200,7 @@ impl StreamBands {
         let width = view.width as usize;
         let scratch = Worker {
             batch_cov: vec![0.0; width * band_height * SUB],
+            batch_marked: vec![false; width * band_height],
             ..Worker::default()
         };
         let stride = stride.max(1);
@@ -1320,5 +1348,35 @@ impl StreamBands {
             out.push((band, buffer.finish(self.width)));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La mezcla por píxel entero es la de subcelda a subcelda.
+    #[test]
+    fn blend_pixel_matches_each_subcell() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut unit = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 1001) as f32 / 1000.0
+        };
+        let mut band = BandBuffer::new(1, 0, 1);
+        for _ in 0..5_000 {
+            let color = [unit(), unit(), unit()];
+            // Fuera de [0, 1] y ceros: lo que puede acumular el lote.
+            let cov: [f32; SUB] = std::array::from_fn(|_| (unit() * 3.0 - 1.0).max(-0.5));
+            let mut cells = [0u32; SUB];
+            cells.copy_from_slice(&band.rgb[..SUB]);
+            blend_pixel(&mut cells, &cov, color);
+            for (cell, &alpha) in cov.iter().enumerate() {
+                band.composite_sub_index(cell, color, alpha);
+            }
+            assert_eq!(cells[..], band.rgb[..SUB]);
+        }
     }
 }
