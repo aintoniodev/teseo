@@ -734,6 +734,7 @@ fn config(threads: usize, chunk_bytes: usize) -> Config {
         chunk_bytes,
         threads,
         max_output: default_max_output(threads),
+        expansion_percent: 300,
     }
 }
 
@@ -1021,6 +1022,7 @@ fn config_with_cap(threads: usize, chunk_bytes: usize, max_output: usize) -> Con
         chunk_bytes,
         threads,
         max_output,
+        expansion_percent: 300,
     }
 }
 
