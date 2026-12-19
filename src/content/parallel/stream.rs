@@ -5,7 +5,7 @@
 //! Si algún bloque no se acepta a la primera, el llamador vuelve al camino
 //! general con el contenido completo: aquí no se rehace nada.
 
-use super::cut::{Cutter, Uncuttable, find_operator};
+use super::cut::{Cutter, Uncuttable, find_likely_operator};
 use super::merge::IncrementalMerge;
 use super::{
     ChunkKind, OutputChunk, ParallelStats, Predicted, Session, SpecTry, TableCounts, predict_state,
@@ -309,7 +309,7 @@ impl<S: BlockSink> Chunker<S> {
         if self.checked {
             self.cutter.cut(&self.current, self.target)
         } else {
-            Ok(find_operator(&self.current, self.target))
+            Ok(find_likely_operator(&self.current, self.target))
         }
     }
 
@@ -393,8 +393,13 @@ pub(super) fn inflate_blocks(
 /// Productor de la tubería: infla, corta y avisa del final o del fallo.
 pub(super) fn produce_blocks<R>(source: &Source, raws: &[&[u8]], pipeline: &Pipeline<R>) {
     let limits = pipeline.limits;
-    if inflate_blocks(source, raws, limits.target_block, limits.checked_cuts, pipeline)
-        && !pipeline.aborted()
+    if inflate_blocks(
+        source,
+        raws,
+        limits.target_block,
+        limits.checked_cuts,
+        pipeline,
+    ) && !pipeline.aborted()
     {
         pipeline.finish();
     } else {

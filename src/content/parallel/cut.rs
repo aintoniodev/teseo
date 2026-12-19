@@ -58,7 +58,7 @@ fn safe_operator(token: &[u8]) -> bool {
 /// Busca el final de un operador seguro a partir de `start`, sin mirar si cae
 /// dentro de una cadena. Los tokens se leen completos; si el último queda
 /// cortado por el fin del búfer se espera a más bytes.
-pub(super) fn find_operator(bytes: &[u8], start: usize) -> Option<usize> {
+fn find_operator(bytes: &[u8], start: usize) -> Option<usize> {
     let len = bytes.len();
     let mut i = start.min(len);
     while i < len && !BREAK[bytes[i] as usize] {
@@ -83,6 +83,36 @@ pub(super) fn find_operator(bytes: &[u8], start: usize) -> Option<usize> {
         }
     }
 }
+
+/// Cuánto mira hacia atrás el corte rápido.
+const LOOK_BACK: usize = 256;
+
+/// Lo anterior a `end` deja abierta una cadena o un comentario, a juzgar por
+/// lo más cercano. Puede equivocarse en los dos sentidos.
+fn looks_inside(bytes: &[u8], end: usize) -> bool {
+    let near = &bytes[end.saturating_sub(LOOK_BACK)..end];
+    let open = |start: u8, stop: &[u8]| {
+        near.iter()
+            .rev()
+            .find(|&&b| b == start || stop.contains(&b))
+            == Some(&start)
+    };
+    open(b'(', b")") || open(b'%', b"\r\n") || open(b'<', b">")
+}
+
+/// Corte sin seguir la sintaxis, para quien rechaza el bloque que acaba
+/// dentro de algo: evita los candidatos sospechosos para que pase poco.
+pub(super) fn find_likely_operator(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut cut = find_operator(bytes, start)?;
+    // Si todo parece sospechoso, se corta igual.
+    while looks_inside(bytes, cut) && cut - start < PATIENCE {
+        cut = find_operator(bytes, cut)?;
+    }
+    Some(cut)
+}
+
+/// Bytes tras los que el corte rápido deja de buscar uno mejor.
+const PATIENCE: usize = 4 << 10;
 
 /// Bytes que abren algo dentro de lo cual no se puede cortar; `I` por los
 /// operadores `BI`/`ID` de las imágenes en línea.
@@ -129,7 +159,8 @@ fn opened_at(bytes: &[u8], at: usize) -> Opened {
         b'<' if rest.first() == Some(&b'<') => Opened::Until(at + 2),
         b'<' => ending(rest.iter().position(|&b| b == b'>'), 1),
         _ => {
-            let begins = at >= 1 && bytes[at - 1] == b'B' && (at < 2 || BREAK[bytes[at - 2] as usize]);
+            let begins =
+                at >= 1 && bytes[at - 1] == b'B' && (at < 2 || BREAK[bytes[at - 2] as usize]);
             if begins && rest.first().is_none_or(|&b| BREAK[b as usize]) {
                 Opened::InlineImage
             } else {
@@ -173,11 +204,7 @@ pub(super) struct Uncuttable;
 impl Cutter {
     /// Corte seguro de `bytes`, que empieza fuera de toda cadena, a partir de
     /// `target`. `Ok(None)` si hacen falta más bytes.
-    pub(super) fn cut(
-        &mut self,
-        bytes: &[u8],
-        target: usize,
-    ) -> Result<Option<usize>, Uncuttable> {
+    pub(super) fn cut(&mut self, bytes: &[u8], target: usize) -> Result<Option<usize>, Uncuttable> {
         let mut from = target.max(self.plain);
         loop {
             let Some(cut) = find_operator(bytes, from) else {
@@ -236,7 +263,10 @@ mod tests {
     use super::*;
 
     fn cut(text: &str, target: usize) -> Option<usize> {
-        Cutter::default().cut(text.as_bytes(), target).ok().flatten()
+        Cutter::default()
+            .cut(text.as_bytes(), target)
+            .ok()
+            .flatten()
     }
 
     #[test]
@@ -253,5 +283,50 @@ mod tests {
     fn open_string_at_end_of_stream() {
         assert!(Cutter::default().closes(b"0 g % abierto ("));
         assert!(!Cutter::default().closes(b"0 g (abierta"));
+    }
+
+    fn words(chunk: &[u8]) -> Vec<String> {
+        let chunks = vec![chunk.to_vec()];
+        let mut lexer = crate::content::lexer::Lexer::new(&chunks);
+        let mut out = Vec::new();
+        while let Some(token) = lexer.next().expect("bloque mal cortado") {
+            out.push(format!("{:?}", token.kind));
+        }
+        out
+    }
+
+    /// Cortado en bloques diminutos, el contenido se lee igual que entero.
+    #[test]
+    fn blocks_lex_like_the_whole_content() {
+        const PIECES: [&str; 8] = [
+            "1 2 m 3 4 l S ",
+            "% 0 0 9 9 re f ( <\n",
+            "%x f n\r",
+            "(a f b % (n) \\) re f\n) Tj ",
+            "<41 f 2> Tj ",
+            "/T << /K (f g) >> BDC ",
+            "0 0 9 9 re f ",
+            "[(f f) -2 (\\\\)] TJ ",
+        ];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..200 {
+            let mut text = String::new();
+            for _ in 0..40 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                text.push_str(PIECES[(seed % PIECES.len() as u64) as usize]);
+            }
+            let target = 1 + (seed >> 8) as usize % 60;
+            let mut rest = text.as_bytes();
+            let mut cutter = Cutter::default();
+            let mut got = Vec::new();
+            while let Ok(Some(at)) = cutter.cut(rest, target) {
+                got.extend(words(&rest[..at]));
+                rest = &rest[at..];
+            }
+            got.extend(words(rest));
+            assert_eq!(got, words(text.as_bytes()), "objetivo {target}: {text}");
+        }
     }
 }

@@ -73,6 +73,9 @@ struct Profile {
     stateful: bool,
     /// Operadores que el directo no conoce.
     unknown: bool,
+    /// Comentarios y cadenas con operadores, saltos de línea, `%` y
+    /// paréntesis: donde un corte descuidado dibuja mal.
+    syntax: bool,
 }
 
 struct Gen {
@@ -258,7 +261,8 @@ impl Gen {
     }
 
     fn string(&mut self) -> String {
-        match self.rng.below(9) {
+        let variants = if self.profile.syntax { 9 } else { 5 };
+        match self.rng.below(variants) {
             5 => "(0 0 200 150 re f\n0 g S % f )".to_string(),
             6 => "(a (b (0 0 m f) c) re f \\) n \\( h % (x) S )".to_string(),
             7 => "(% 1 0 0 rg\r\n0 0 9 9 re f)".to_string(),
@@ -359,7 +363,7 @@ impl Gen {
             74..=95 => self.text(),
             _ => self.marked(),
         }
-        if self.rng.chance(4) {
+        if self.profile.syntax && self.rng.chance(4) {
             self.comment();
         }
         if self.rng.below(100) < state {
@@ -663,6 +667,7 @@ fn direct_matches_general_on_random_content() {
     let profile = Profile {
         stateful: false,
         unknown: false,
+        syntax: false,
     };
     let tally = run_cases(0..60, profile, intact);
     assert!(
@@ -676,6 +681,7 @@ fn direct_matches_general_with_state_across_blocks() {
     let profile = Profile {
         stateful: true,
         unknown: false,
+        syntax: false,
     };
     let tally = run_cases(1000..1060, profile, intact);
     assert!(
@@ -690,8 +696,20 @@ fn direct_falls_back_on_unknown_operators() {
     let profile = Profile {
         stateful: true,
         unknown: true,
+        syntax: false,
     };
     run_cases(2000..2050, profile, intact);
+}
+
+#[test]
+fn direct_matches_general_with_strings_and_comments() {
+    let profile = Profile {
+        stateful: true,
+        unknown: false,
+        syntax: true,
+    };
+    let tally = run_cases(4000..4120, profile, intact);
+    assert!(tally.direct > 0, "el directo no se usó: {tally:?}");
 }
 
 /// Recorta el contenido, mete basura o estropea el flujo comprimido.
@@ -721,6 +739,7 @@ fn direct_matches_general_on_malformed_content() {
     let profile = Profile {
         stateful: true,
         unknown: false,
+        syntax: false,
     };
     run_cases(3000..3060, profile, malform);
 }
@@ -815,6 +834,17 @@ const SYNTAX_CASES: [&str; 5] = [
     "BT /F1 10 Tf 20 50 Td [(% re f\n) -20 (\\\\) 5 (f \\( f)] TJ ET 9 9 9 9 re f",
 ];
 
+/// Más largos que lo que mira atrás el corte rápido: solo el fin de bloque
+/// delata que cayó dentro.
+#[test]
+fn direct_rejects_cuts_the_look_back_cannot_see() {
+    let filler = "0 0 200 150 re f ".repeat(40);
+    let comment = format!("1 0 0 rg 9 9 20 20 re f % {filler}\n60 60 20 20 re f");
+    check_blocks("comentario largo", &comment, false);
+    let string = format!("BT /F1 10 Tf 20 50 Td ({filler}) Tj ET 9 9 9 9 re f");
+    check_blocks("cadena larga", &string, false);
+}
+
 #[test]
 fn direct_never_cuts_inside_strings_or_comments() {
     for (index, case) in SYNTAX_CASES.iter().enumerate() {
@@ -825,7 +855,18 @@ fn direct_never_cuts_inside_strings_or_comments() {
 /// Un comentario que acaba un flujo no se traga el principio del siguiente.
 #[test]
 fn stream_boundary_ends_a_comment() {
-    let (head, tail) = ("1 0 0 rg % nota", "10 10 90 90 re f");
+    check_boundary("1 0 0 rg % nota", "10 10 90 90 re f");
+}
+
+/// Una cadena abierta no cruza de un flujo a otro: el lector general la
+/// rechaza y el flujo no debe dibujarla.
+#[test]
+fn stream_boundary_rejects_an_open_string() {
+    check_boundary("10 10 90 90 re f BT /F1 9 Tf (ab", "c) Tj ET");
+}
+
+/// Dibuja `head` y `tail` en dos flujos (o en uno, según la semilla).
+fn check_boundary(head: &str, tail: &str) {
     let content = format!("{head}{tail}");
     for seed in 0..12 {
         let mut rng = Rng::new(seed);
