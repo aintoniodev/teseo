@@ -654,31 +654,31 @@ pub(super) fn ring_subcov(rect: &RectF, r: f64, px: i32, py: i32) -> [f32; 4] {
     ]
 }
 
-/// Cobertura de los dieciséis subpíxeles (4×4) de un píxel, sin recortes de
-/// esquina. Devuelve fracciones de cada subpíxel en orden de filas.
+/// Solapes de los cuatro subpíxeles de la columna (o fila) `p` con el borde
+/// exterior y con el hueco del anillo, a lo largo de un eje: `lo`/`hi` son
+/// los lados del rectángulo en ese eje.
 #[inline]
-pub(super) fn ring_subcov16(rect: &RectF, r: f64, px: i32, py: i32) -> [f32; 16] {
-    let x = px as f64;
-    let y = py as f64;
+pub(super) fn ring_axis(lo: f32, hi: f32, r: f64, p: i32) -> ([f64; 4], [f64; 4]) {
+    let x = p as f64;
     let step = 0.25;
-    let mut outer_x = [0.0; 4];
-    let mut inner_x = [0.0; 4];
-    let mut outer_y = [0.0; 4];
-    let mut inner_y = [0.0; 4];
+    let mut outer = [0.0; 4];
+    let mut inner = [0.0; 4];
     for i in 0..4 {
         let a = x + i as f64 * step;
         let b = a + step;
-        outer_x[i] = overlap_range(a, b, f64::from(rect.x0) - r, f64::from(rect.x1) + r);
-        inner_x[i] = overlap_range(a, b, f64::from(rect.x0) + r, f64::from(rect.x1) - r);
-        let c = y + i as f64 * step;
-        let d = c + step;
-        outer_y[i] = overlap_range(c, d, f64::from(rect.y0) - r, f64::from(rect.y1) + r);
-        inner_y[i] = overlap_range(c, d, f64::from(rect.y0) + r, f64::from(rect.y1) - r);
+        outer[i] = overlap_range(a, b, f64::from(lo) - r, f64::from(hi) + r);
+        inner[i] = overlap_range(a, b, f64::from(lo) + r, f64::from(hi) - r);
     }
+    (outer, inner)
+}
+
+/// Cobertura de los dieciséis subpíxeles a partir de los solapes por eje.
+#[inline]
+pub(super) fn ring_cells(x: &([f64; 4], [f64; 4]), y: &([f64; 4], [f64; 4])) -> [f32; 16] {
     let mut out = [0.0f32; 16];
     for iy in 0..4 {
         for ix in 0..4 {
-            let value = (outer_x[ix] * outer_y[iy] - inner_x[ix] * inner_y[iy]) * 16.0;
+            let value = (x.0[ix] * y.0[iy] - x.1[ix] * y.1[iy]) * 16.0;
             out[iy * 4 + ix] = value.max(0.0) as f32;
         }
     }

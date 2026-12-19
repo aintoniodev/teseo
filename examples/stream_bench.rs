@@ -71,7 +71,8 @@ fn main() {
     summary("preparar", pick(|p| p.prepare));
     summary("dibujar", pick(|p| p.draw));
     summary("terminar", pick(|p| p.finish));
+    summary("repetir", pick(|p| p.redo));
     if let Some(p) = phases.first() {
-        println!("bloques: {}", p.blocks);
+        println!("bloques: {}  repetidos: {}", p.blocks, p.redone);
     }
 }

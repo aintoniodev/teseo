@@ -26,7 +26,10 @@ pub struct StreamPhases {
     pub prepare: Duration,
     pub draw: Duration,
     pub finish: Duration,
+    /// Bloques del intérprete directo repetidos con el estado real, y su CPU.
+    pub redo: Duration,
     pub blocks: u64,
+    pub redone: u64,
 }
 
 /// Fase del camino en flujo a la que se suma un tiempo.
@@ -38,10 +41,12 @@ pub(crate) enum Phase {
     Prepare,
     Draw,
     Finish,
+    Redo,
 }
 
-const PHASE_COUNT: usize = 6;
+const PHASE_COUNT: usize = 7;
 static PHASE_NANOS: [AtomicU64; PHASE_COUNT] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -50,12 +55,14 @@ static PHASE_NANOS: [AtomicU64; PHASE_COUNT] = [
     AtomicU64::new(0),
 ];
 static BLOCKS: AtomicU64 = AtomicU64::new(0);
+static REDONE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn reset_phases() {
     for slot in &PHASE_NANOS {
         slot.store(0, Ordering::Relaxed);
     }
     BLOCKS.store(0, Ordering::Relaxed);
+    REDONE.store(0, Ordering::Relaxed);
 }
 
 /// Suma a `phase` el tiempo pasado desde `start`. Se llama una vez por
@@ -63,6 +70,16 @@ pub(crate) fn reset_phases() {
 pub(crate) fn add_phase(phase: Phase, start: Instant) {
     let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
     PHASE_NANOS[phase as usize].fetch_add(nanos, Ordering::Relaxed);
+}
+
+/// Cuenta un bloque interpretado.
+pub(crate) fn count_block() {
+    BLOCKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Cuenta un bloque repetido con el estado real.
+pub(crate) fn count_redo() {
+    REDONE.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Tiempos del último recorrido en flujo. Si se dibujan varias páginas a la
@@ -77,15 +94,20 @@ pub fn last_stream_phases() -> StreamPhases {
         prepare: get(Phase::Prepare),
         draw: get(Phase::Draw),
         finish: get(Phase::Finish),
+        redo: get(Phase::Redo),
         blocks: BLOCKS.load(Ordering::Relaxed),
+        redone: REDONE.load(Ordering::Relaxed),
     }
 }
+
+/// Tamaño de bloque objetivo al dibujar en flujo.
+pub(crate) const STREAM_BLOCK: usize = 512 << 10;
 
 /// Límites para dibujar en flujo: bloques medianos y cola acotada, para que
 /// la memoria viva no dependa del tamaño del contenido. Con menos cola, un
 /// hilo retrasado por otros procesos frena toda la tubería.
-const STREAM_LIMITS: PipelineLimits = PipelineLimits {
-    target_block: 512 << 10,
+pub(super) const STREAM_LIMITS: PipelineLimits = PipelineLimits {
+    target_block: STREAM_BLOCK,
     max_queue_bytes: 3 << 20,
     max_ahead: 8,
 };
