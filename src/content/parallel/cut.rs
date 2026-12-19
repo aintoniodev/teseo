@@ -118,7 +118,8 @@ const PATIENCE: usize = 4 << 10;
 /// operadores `BI`/`ID` de las imágenes en línea.
 #[inline(always)]
 fn is_special(b: u8) -> bool {
-    matches!(b, b'(' | b'%' | b'<' | b'I')
+    // Sin cortocircuito: con `matches!` el recorrido no se vectoriza.
+    (b == b'(') | (b == b'%') | (b == b'<') | (b == b'I')
 }
 
 /// Primer byte especial de `bytes`.
@@ -127,8 +128,12 @@ fn next_special(bytes: &[u8]) -> Option<usize> {
     let (chunks, rest) = bytes.as_chunks::<WIDTH>();
     let mut at = 0;
     for chunk in chunks {
-        // Sin salida temprana dentro del trozo, para que se vectorice.
-        if chunk.iter().fold(false, |any, &b| any | is_special(b)) {
+        // Sin salida temprana ni `bool` en el acumulado, para que se vectorice.
+        if chunk
+            .iter()
+            .fold(0u8, |any, &b| any | u8::from(is_special(b)))
+            != 0
+        {
             return chunk.iter().position(|&b| is_special(b)).map(|i| at + i);
         }
         at += WIDTH;

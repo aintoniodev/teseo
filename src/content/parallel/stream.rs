@@ -418,7 +418,9 @@ pub(super) fn inflate_raws(raws: &[&[u8]]) -> Option<Vec<u8>> {
         let raw = raws[i];
         crate::flate::inflate_parallel(raw, Some(raw.len().saturating_mul(4)))
     });
-    let mut data = Vec::new();
+    let parts = parts.into_iter().collect::<Result<Vec<_>, _>>().ok()?;
+    // Con los separadores contados: crecer sobre la marcha copiaría de más.
+    let mut data = Vec::with_capacity(parts.iter().map(|part| part.len() + 1).sum());
     for (i, part) in parts.into_iter().enumerate() {
         // Como `Chunker::end_stream`.
         if i > 0 {
@@ -427,7 +429,7 @@ pub(super) fn inflate_raws(raws: &[&[u8]]) -> Option<Vec<u8>> {
             }
             data.push(b'\n');
         }
-        data.extend_from_slice(&part.ok()?);
+        data.extend_from_slice(&part);
     }
     Some(data)
 }
