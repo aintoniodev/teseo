@@ -28,6 +28,7 @@ mod marker;
 mod search;
 #[cfg(test)]
 mod tests;
+mod window;
 
 pub use chain::{inflate_chunks, inflate_parallel};
 
@@ -39,8 +40,6 @@ const MIN_CHUNK: usize = 64;
 const MAX_CHUNK: usize = 2 << 20;
 /// Flujos comprimidos mayores que esto usan trozos y topes propios.
 pub(super) const HUGE_STREAM: usize = 208 << 20;
-/// Tamaño máximo de trozo en los flujos enormes.
-const HUGE_MAX_CHUNK: usize = 4 << 20;
 /// Estimación inicial de expansión al reservar la salida de un trozo.
 const EXPANSION_ESTIMATE: usize = 3;
 /// Tope de la reserva inicial por trozo para no inflar la memoria con datos basura.
@@ -56,6 +55,8 @@ const MIN_CHUNK_OUTPUT_CAP: usize = 1 << 20;
 /// bytes. Deja margen para las decodificaciones en curso y los grupos de
 /// búferes dentro de los 400 MB de memoria propia.
 pub(super) const IN_FLIGHT_BUDGET: usize = 192 << 20;
+/// El mismo tope en los flujos enormes, donde manda la memoria máxima.
+pub(super) const HUGE_IN_FLIGHT_BUDGET: usize = 96 << 20;
 /// Reserva mínima de memoria por decodificación en curso.
 const MIN_DECODE_RESERVE: usize = 4 << 20;
 /// Memoria que conservan los grupos de búferes reutilizables entre llamadas
@@ -124,16 +125,9 @@ fn choose_chunk_bytes(payload_len: usize, threads: usize) -> usize {
     let target = payload_len.div_ceil(threads.saturating_mul(8).max(1));
     // Con un solo hilo no hay reparto que equilibrar y trozos algo mayores
     // ahorran búsquedas; con más hilos se prioriza que quepan en caché. En
-    // los flujos enormes los trozos de 4 MiB bajan la CPU un 10 %: cada
-    // comienzo especulativo empieza con todo marcas, que luego hay que
-    // resolver, y cada trozo paga su búsqueda de comienzo.
-    let max_chunk = if threads == 1 {
-        3 << 20
-    } else if payload_len > HUGE_STREAM {
-        HUGE_MAX_CHUNK
-    } else {
-        MAX_CHUNK
-    };
+    // los flujos enormes los trozos mayores ahorran algo de CPU, pero cada
+    // hilo retiene una ventana y una salida más grandes.
+    let max_chunk = if threads == 1 { 3 << 20 } else { MAX_CHUNK };
     target.clamp(MIN_CHUNK, max_chunk)
 }
 
@@ -146,14 +140,15 @@ pub(super) fn default_max_output(threads: usize) -> usize {
 
 pub(super) fn default_config(payload_len: usize) -> Config {
     let threads = crate::pool::thread_count();
-    // Los flujos enormes usan el presupuesto de memoria más estrecho (128 MB):
-    // trozos de 2 MiB de salida con 10 hilos dejan reserva para que todos
-    // decodifiquen a la vez y no parten en exceso la cadena, cuyo avance va
-    // con el cerrojo tomado. En flujos menores el tope es 192 MB y compensan
+    // Los flujos enormes usan el presupuesto de memoria más estrecho (96 MiB):
+    // trozos de unos 2,7 MiB de salida con 10 hilos dejan reserva para que
+    // todos decodifiquen a la vez y no parten en exceso la cadena, cuyo avance
+    // va con el cerrojo tomado. Con menos bytes en vuelo los hilos esperan a
+    // la cadena. En flujos menores el tope es 192 MiB y compensan
     // trozos mayores, que ahorran cabeceras y entregas en flujos muy
     // comprimidos.
     let max_output = if payload_len > HUGE_STREAM {
-        (MEMORY_BUDGET / threads.max(1).saturating_mul(15).max(1))
+        (MEMORY_BUDGET / threads.max(1).saturating_mul(11).max(1))
             .clamp(MIN_CHUNK_OUTPUT_CAP, MAX_CHUNK_OUTPUT_CAP)
     } else {
         default_max_output(threads)

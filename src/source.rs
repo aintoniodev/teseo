@@ -6,7 +6,10 @@ use std::fs::File;
 use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+/// Archivos abiertos, para saber de cuál sale un trozo de mapeo.
+static OPEN_FILES: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
 
 /// Contenido de un PDF, mapeado o en memoria, barato de clonar.
 #[derive(Clone)]
@@ -25,8 +28,21 @@ impl Source {
     pub fn open(path: &Path) -> Result<Self, Error> {
         let map = Mmap::open(path)?;
         let file = File::open(path)?;
-        Ok(Self {
-            inner: Arc::new(Inner::Mapped(map, file)),
+        let inner = Arc::new(Inner::Mapped(map, file));
+        let mut open = OPEN_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+        open.retain(|weak| weak.strong_count() > 0);
+        open.push(Arc::downgrade(&inner));
+        Ok(Self { inner })
+    }
+
+    /// Archivo abierto cuyo mapeo contiene `slice`, y la posición en él. Sirve
+    /// a quien solo recibe los bytes y quiere leerlos sin hacerlos residentes.
+    pub(crate) fn backing_of(slice: &[u8]) -> Option<(Self, usize)> {
+        let open = OPEN_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+        open.iter().filter_map(Weak::upgrade).find_map(|inner| {
+            let source = Self { inner };
+            let offset = source.offset_of(slice)?;
+            Some((source, offset))
         })
     }
 
@@ -122,6 +138,18 @@ mod tests {
         assert!(source.advise(Advice::DontNeed, 100..200).is_ok());
         let clone = source.clone();
         assert_eq!(&*clone, &data[..]);
+    }
+
+    #[test]
+    fn backing_of_finds_only_mapped_slices() {
+        let path = path("backing");
+        std::fs::write(&path, vec![7u8; 5000]).unwrap();
+        let source = Source::open(&path).unwrap();
+        let (found, offset) = Source::backing_of(&source[100..200]).unwrap();
+        assert_eq!(offset, 100);
+        assert_eq!(found.len(), source.len());
+        assert!(Source::backing_of(&[7u8; 100]).is_none());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
