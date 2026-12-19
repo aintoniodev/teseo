@@ -596,7 +596,7 @@ fn mesh_scene(vertices: Vec<MeshVertex>, columns: u32, rows: u32) -> Scene {
         kind: ShadingKind::LatticeMesh {
             columns,
             rows,
-            vertices,
+            vertices: vertices.into(),
         },
         background: None,
         bbox: None,

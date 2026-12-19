@@ -431,7 +431,7 @@ fn handmade_3x3_mesh() {
     assert_eq!(mesh.rows, 3);
     assert_eq!(mesh.vertices.len(), 9);
     for i in 0..9 {
-        let v = mesh.vertices[i];
+        let v = mesh.vertices.get(i);
         let ex = (x_raw[i] as f64 * 10.0 / 255.0) as f32;
         let ey = (y_raw[i] as f64 * 20.0 / 255.0) as f32;
         assert_eq!(v.x, ex);
@@ -523,7 +523,7 @@ fn random_general_and_fast_mesh() {
     let mesh = LatticeMesh::decode(&bytes, &params).unwrap();
     assert_eq!((mesh.columns, mesh.rows, mesh.vertices.len()), (7, 5, 35));
     for (i, &(x, y, r, g, b)) in raw.iter().enumerate() {
-        let v = mesh.vertices[i];
+        let v = mesh.vertices.get(i);
         let ex = (-2.0 + x as f64 * 5.0 / 4095.0) as f32;
         let ey = (y as f64 * 100.0 / 4095.0) as f32;
         assert_eq!(v.x, ex);
@@ -534,8 +534,11 @@ fn random_general_and_fast_mesh() {
         assert_eq!(v.color[2], ((b as f64 / max) * 255.0 + 0.5).floor() as u8);
     }
     assert_eq!(
-        mesh.vertices,
-        decode_mesh(&bytes, &params, true).unwrap().vertices
+        mesh.vertices.to_vec(),
+        decode_mesh(&bytes, &params, true)
+            .unwrap()
+            .vertices
+            .to_vec()
     );
 
     // Camino rápido: 16/8/RGB y el general dan exactamente lo mismo.
@@ -556,7 +559,8 @@ fn random_general_and_fast_mesh() {
     let general = decode_mesh(&bytes, &params, true).unwrap();
     assert_eq!(fast.columns, 11);
     assert_eq!(fast.rows, 7);
-    assert_eq!(fast.vertices, general.vertices);
+    assert!(matches!(fast.vertices, MeshVertices::Packed(_)));
+    assert_eq!(fast.vertices.to_vec(), general.vertices.to_vec());
     assert_eq!(fast.vertices.len(), 77);
 }
 
@@ -578,7 +582,10 @@ fn gray_mesh_and_invalid_params() {
     let mesh = LatticeMesh::decode(&bytes, &params).unwrap();
     assert_eq!((mesh.columns, mesh.rows, mesh.vertices.len()), (4, 2, 8));
     for i in 0..8u8 {
-        assert_eq!(mesh.vertices[i as usize].color, [i * 30, i * 30, i * 30]);
+        assert_eq!(
+            mesh.vertices.get(i as usize).color,
+            [i * 30, i * 30, i * 30]
+        );
     }
 
     let bad = |bits_c: u32, bits_k: u32, comp: usize, dec: usize, vpr: u32| {
@@ -818,7 +825,7 @@ fn parse_type5_mesh_16_8_rgb() {
     assert_eq!((*columns, *rows), (3, 2));
     assert_eq!(vertices.len(), 6);
     assert_eq!(
-        vertices[0],
+        vertices.get(0),
         MeshVertex {
             x: 0.0,
             y: 0.0,
@@ -826,7 +833,7 @@ fn parse_type5_mesh_16_8_rgb() {
         }
     );
     assert_eq!(
-        vertices[1],
+        vertices.get(1),
         MeshVertex {
             x: 10.0,
             y: 20.0,
@@ -835,11 +842,11 @@ fn parse_type5_mesh_16_8_rgb() {
     );
     let decode =
         |raw: u16, lo: f64, hi: f64| -> f32 { (lo + raw as f64 * (hi - lo) / 65535.0) as f32 };
-    assert_eq!(vertices[2].color, [255, 255, 255]);
-    assert_eq!(vertices[2].x, decode(0x8000, 0.0, 10.0));
-    assert_eq!(vertices[2].y, decode(0x4000, 0.0, 20.0));
+    assert_eq!(vertices.get(2).color, [255, 255, 255]);
+    assert_eq!(vertices.get(2).x, decode(0x8000, 0.0, 10.0));
+    assert_eq!(vertices.get(2).y, decode(0x4000, 0.0, 20.0));
     assert_eq!(
-        vertices[3],
+        vertices.get(3),
         MeshVertex {
             x: decode(0x4000, 0.0, 10.0),
             y: decode(0xc000, 0.0, 20.0),

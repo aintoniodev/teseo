@@ -3,7 +3,9 @@
 //! Uso: `cargo run --release --example mesh_bench [PDF]`
 //! Repite cada medida en un proceso nuevo y da el mínimo y la mediana de cada
 //! fase. Con `TESEO_THREADS=1` mide el mismo trabajo con un solo hilo.
-//! La memoria máxima se mide desde fuera con `/usr/bin/time -l`.
+//! La memoria máxima se mide desde fuera con `/usr/bin/time -l`. Visibilidad,
+//! refinado y composición son partes de un mismo pase por teselas; ver
+//! `MeshTimings`.
 
 use std::hint::black_box;
 use std::path::{Path, PathBuf};

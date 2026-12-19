@@ -1062,7 +1062,7 @@ mod tests {
             kind: crate::shading::ShadingKind::LatticeMesh {
                 columns: 1,
                 rows: 1,
-                vertices: Vec::new(),
+                vertices: Vec::new().into(),
             },
             background: None,
             bbox: None,

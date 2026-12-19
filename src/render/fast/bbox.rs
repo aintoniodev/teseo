@@ -22,23 +22,6 @@ fn empty() -> Region {
     }
 }
 
-fn vertices_bbox(vertices: &[crate::shading::MeshVertex]) -> Option<Rect> {
-    let first = vertices.first()?;
-    let mut min_x = f64::from(first.x);
-    let mut max_x = min_x;
-    let mut min_y = f64::from(first.y);
-    let mut max_y = min_y;
-    for v in &vertices[1..] {
-        let x = f64::from(v.x);
-        let y = f64::from(v.y);
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-    }
-    Some(Rect::new(min_x, min_y, max_x, max_y))
-}
-
 fn clip_bounds(plan: &Plan, clip_id: u32) -> Result<Option<Rect>, ()> {
     if clip_id == CLIP_EMPTY {
         return Err(());
@@ -145,7 +128,7 @@ fn op_box(
             let local = if let Some(bbox) = shade.bbox {
                 Some(bbox)
             } else if let ShadingKind::LatticeMesh { vertices, .. } = &shade.kind {
-                vertices_bbox(vertices)
+                vertices.bounds()
             } else {
                 None
             };

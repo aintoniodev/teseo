@@ -3,7 +3,7 @@
 use super::{Run, Scratch};
 use crate::error::Error;
 use crate::geom::Point;
-use crate::shading::MeshVertex;
+use crate::shading::{MeshVertex, VertexSource};
 
 /// Celdas por lado de un bloque base de la jerarquía implícita.
 const BASE_BLOCK: usize = 2;
@@ -87,7 +87,11 @@ pub struct MeshShape {
 
 impl MeshShape {
     /// Construye la jerarquía implícita de cajas sobre la retícula de vértices.
-    pub fn new(columns: u32, rows: u32, vertices: &[MeshVertex]) -> Result<Self, Error> {
+    pub fn new<V: VertexSource + ?Sized>(
+        columns: u32,
+        rows: u32,
+        vertices: &V,
+    ) -> Result<Self, Error> {
         if columns < 2 || rows < 2 {
             return Err(Error::Invalid(
                 "la malla necesita al menos dos filas y dos columnas".into(),
@@ -98,7 +102,7 @@ impl MeshShape {
         let expected = cols
             .checked_mul(row_count)
             .ok_or_else(|| Error::Invalid("dimensiones de malla desbordadas".into()))?;
-        if vertices.len() != expected {
+        if vertices.vertex_count() != expected {
             return Err(Error::Invalid(
                 "el número de vértices no coincide con columns × rows".into(),
             ));
@@ -119,7 +123,7 @@ impl MeshShape {
                 for vy in cell_y0..=cell_y1 {
                     let row = vy * cols;
                     for vx in cell_x0..=cell_x1 {
-                        let vertex = vertices[row + vx];
+                        let vertex = vertices.vertex(row + vx);
                         bbox.include(vertex.x, vertex.y);
                     }
                 }
@@ -170,9 +174,9 @@ impl MeshShape {
     }
 
     /// `out.len() == run.t.len()`. `None` donde ningún triángulo cubre la muestra.
-    pub fn color(
+    pub fn color<V: VertexSource + ?Sized>(
         &self,
-        vertices: &[MeshVertex],
+        vertices: &V,
         run: &Run<'_>,
         scratch: &mut Scratch,
         out: &mut [Option<[f32; 3]>],
@@ -208,9 +212,9 @@ impl MeshShape {
         }
     }
 
-    fn find_triangle(
+    fn find_triangle<V: VertexSource + ?Sized>(
         &self,
-        vertices: &[MeshVertex],
+        vertices: &V,
         p: Point,
         heap: &mut Vec<(u32, u32, u32, u32)>,
     ) -> Option<u32> {
@@ -254,10 +258,10 @@ impl MeshShape {
                         if tri_b <= best.unwrap_or(0) {
                             break 'leaf;
                         }
-                        let v00 = vertices[idx00];
-                        let v10 = vertices[idx10];
-                        let v01 = vertices[idx01];
-                        let v11 = vertices[idx11];
+                        let v00 = vertices.vertex(idx00);
+                        let v10 = vertices.vertex(idx10);
+                        let v01 = vertices.vertex(idx01);
+                        let v11 = vertices.vertex(idx11);
                         let min_x = v00.x.min(v10.x).min(v01.x).min(v11.x);
                         let max_x = v00.x.max(v10.x).max(v01.x).max(v11.x);
                         let min_y = v00.y.min(v10.y).min(v01.y).min(v11.y);
@@ -308,9 +312,9 @@ impl MeshShape {
         best
     }
 
-    fn triangle_color(
+    fn triangle_color<V: VertexSource + ?Sized>(
         &self,
-        vertices: &[MeshVertex],
+        vertices: &V,
         cells_x: usize,
         triangle: u32,
         p: Point,
@@ -327,9 +331,17 @@ impl MeshShape {
         let idx01 = row1 + cell_x;
         let idx11 = idx01 + 1;
         let (a, b, c) = if second {
-            (vertices[idx01], vertices[idx10], vertices[idx11])
+            (
+                vertices.vertex(idx01),
+                vertices.vertex(idx10),
+                vertices.vertex(idx11),
+            )
         } else {
-            (vertices[idx00], vertices[idx01], vertices[idx10])
+            (
+                vertices.vertex(idx00),
+                vertices.vertex(idx01),
+                vertices.vertex(idx10),
+            )
         };
         let ax = a.x as f64;
         let ay = a.y as f64;
