@@ -88,6 +88,38 @@ impl<'a> Scanner<'a> {
         self.pos = pos;
     }
 
+    /// Si tras un único blanco viene un número, lo lee sin pasar por el
+    /// reparto general: es el caso de casi todos los operandos.
+    #[inline(always)]
+    pub(super) fn next_number(&mut self) -> Option<f64> {
+        let data = self.data;
+        let &[blank, first] = data.get(self.pos..)?.first_chunk::<2>()?;
+        if CLASS[blank as usize] != WHITE || !first.is_ascii_digit() {
+            return None;
+        }
+        let (end, value) = scan_number(data, self.pos + 1);
+        let value = value?;
+        self.pos = end;
+        Some(value)
+    }
+
+    /// Lee `x y l` entero si es lo que sigue; si no, no avanza.
+    #[inline(always)]
+    pub(super) fn next_line_to(&mut self) -> Option<(f64, f64)> {
+        let mark = self.pos;
+        if let Some(x) = self.next_number()
+            && let Some(y) = self.next_number()
+            && let Some(&[blank, b'l']) = self.data.get(self.pos..).and_then(|d| d.first_chunk())
+            && CLASS[blank as usize] == WHITE
+            && self.data.get(self.pos + 2).is_none_or(|&c| breaks(c))
+        {
+            self.pos += 2;
+            return Some((x, y));
+        }
+        self.pos = mark;
+        None
+    }
+
     /// Siguiente pieza, o `Tok::End` al acabar el bloque.
     #[inline(always)]
     pub(super) fn next(&mut self) -> Result<Tok<'a>, Unreadable> {
@@ -304,6 +336,95 @@ mod tests {
         }
         let got: Vec<u64> = numbers(text).iter().map(|v| v.to_bits()).collect();
         assert_eq!(got, expected);
+    }
+
+    /// Los atajos leen lo mismo que `next`, o no avanzan.
+    #[test]
+    fn shortcuts_match_next() {
+        const PIECES: [&str; 22] = [
+            "1",
+            "23.5",
+            "-4",
+            ".5",
+            "7.",
+            "123456789.1234567",
+            "1.2.3",
+            "5x",
+            "l",
+            "ll",
+            "m",
+            "h",
+            " ",
+            " ",
+            " ",
+            "\n",
+            "\r\n",
+            "%l 1 2 l\n",
+            "/N",
+            "[",
+            "]",
+            "(s)",
+        ];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..below(40) {
+                text.push_str(PIECES[below(PIECES.len())]);
+                if below(2) == 0 {
+                    text.push(' ');
+                }
+            }
+            let mut plain = Scanner::new(text.as_bytes());
+            let mut quick = Scanner::new(text.as_bytes());
+            loop {
+                if below(2) == 0
+                    && let Some((x, y)) = quick.next_line_to()
+                {
+                    assert!(
+                        matches!(plain.next(), Ok(Tok::Num(v)) if v == x),
+                        "{text:?}"
+                    );
+                    assert!(
+                        matches!(plain.next(), Ok(Tok::Num(v)) if v == y),
+                        "{text:?}"
+                    );
+                    assert!(matches!(plain.next(), Ok(Tok::Word(b"l"))), "{text:?}");
+                } else if below(2) == 0
+                    && let Some(x) = quick.next_number()
+                {
+                    assert!(
+                        matches!(plain.next(), Ok(Tok::Num(v)) if v == x),
+                        "{text:?}"
+                    );
+                } else {
+                    let (a, b) = (quick.next(), plain.next());
+                    assert_eq!(describe(&a), describe(&b), "{text:?}");
+                    if matches!(a, Ok(Tok::End) | Err(_)) {
+                        break;
+                    }
+                }
+                assert!(quick.pos >= plain.pos, "{text:?}");
+            }
+        }
+    }
+
+    fn describe(tok: &Result<Tok<'_>, Unreadable>) -> String {
+        match tok {
+            Ok(Tok::Num(v)) => format!("n{}", v.to_bits()),
+            Ok(Tok::Name(s)) => format!("/{s:?}"),
+            Ok(Tok::Str(s, _)) => format!("s{s:?}"),
+            Ok(Tok::Word(s)) => format!("w{s:?}"),
+            Ok(Tok::ArrayStart) => "[".into(),
+            Ok(Tok::ArrayEnd) => "]".into(),
+            Ok(Tok::End) => "fin".into(),
+            Err(_) => "ilegible".into(),
+        }
     }
 
     #[test]

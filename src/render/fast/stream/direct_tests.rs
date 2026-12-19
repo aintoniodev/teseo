@@ -146,6 +146,15 @@ impl Gen {
             2 => format!("{} {} v", self.point(), self.point()),
             3..=4 => format!("{} {} y", self.point(), self.point()),
             5..=6 => "h".to_string(),
+            // Racha de `l`, con los separadores que prueba el atajo del léxico.
+            7..=14 => {
+                let mut run = format!("{} l", self.point());
+                for _ in 0..=self.rng.below(6) {
+                    let gap = self.rng.pick(&[" ", "\n", "\r\n", "  ", " %l\n", "\t"]);
+                    run = format!("{run}{gap}{} l", self.point());
+                }
+                run
+            }
             _ => format!("{} l", self.point()),
         };
         self.op(&op);

@@ -151,7 +151,12 @@ pub(super) fn run_block(
     let mut scanner = Scanner::new(data);
     loop {
         match scanner.next()? {
-            Tok::Num(v) => exec.operands.push(Opd::Num(v)),
+            Tok::Num(v) => {
+                exec.operands.push(Opd::Num(v));
+                while let Some(v) = scanner.next_number() {
+                    exec.operands.push(Opd::Num(v));
+                }
+            }
             Tok::Name(n) => exec.operands.push(Opd::Name(n)),
             Tok::Str(s, kind) => exec.operands.push(Opd::Str(s, kind)),
             Tok::ArrayStart => exec.read_array(&mut scanner)?,
@@ -162,6 +167,9 @@ pub(super) fn run_block(
                     exec.operator(w)?;
                     exec.operands.clear();
                     exec.arena.clear();
+                    if matches!(w, b"m" | b"l") {
+                        exec.line_run(&mut scanner);
+                    }
                 }
             },
             Tok::End => break,
@@ -625,6 +633,17 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
         path.builder.line_to(p);
         path.current = Some(p);
         Ok(())
+    }
+
+    /// Tramos `l` seguidos, sin pasar por la pila de operandos. Solo tras un
+    /// `m` o un `l`: el trazado ya está empezado y la matriz no cambia.
+    #[inline]
+    fn line_run(&mut self, scanner: &mut Scanner<'a>) {
+        while let Some((x, y)) = scanner.next_line_to() {
+            let p = Point::new(x, y);
+            self.path.builder.line_to(p);
+            self.path.current = Some(p);
+        }
     }
 
     fn curve(&mut self, word: &[u8]) -> Result<(), Fail> {
