@@ -103,7 +103,9 @@ pub(super) struct Config {
 /// Tope de trozo al escribir en un destino ya reservado. Lo que cada hilo tiene
 /// a medio entregar crece con el trozo y se suma al destino en la memoria
 /// máxima; `inflate_chunks` no reserva la salida y conserva trozos grandes.
-const FIXED_OUTPUT_MAX_CHUNK: usize = 320 << 10;
+/// Por debajo de 512 KiB hay más comienzos especulativos, con sus búsquedas y
+/// marcas que resolver, y en la malla suben la CPU y el tiempo de página.
+const FIXED_OUTPUT_MAX_CHUNK: usize = 512 << 10;
 
 impl Config {
     pub(super) fn for_fixed_output(mut self, payload_len: usize, size_hint: Option<usize>) -> Self {

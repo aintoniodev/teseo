@@ -671,7 +671,7 @@ fn switching_chunks_with_dirty_pools_and_wrong_hints() {
 #[test]
 fn fixed_output_config_bounds_chunk_and_estimate() {
     let cfg = config(10, 2 << 20, 1 << 20).for_fixed_output(1000, Some(1140));
-    assert_eq!((cfg.chunk_bytes, cfg.expansion_percent), (320 << 10, 114));
+    assert_eq!((cfg.chunk_bytes, cfg.expansion_percent), (512 << 10, 114));
     let low = config(10, 64, 1 << 20).for_fixed_output(1000, Some(10));
     assert_eq!((low.chunk_bytes, low.expansion_percent), (64, 100));
     let high = config(10, 64, 1 << 20).for_fixed_output(1000, Some(1 << 30));
