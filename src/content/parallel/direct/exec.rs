@@ -167,6 +167,10 @@ pub(super) fn run_block(
             Tok::End => break,
         }
     }
+    // El corte cayó en un comentario: el bloque siguiente empezaría dentro.
+    if scanner.open_comment {
+        return Err(Fail::Unsupported);
+    }
     exec.finish()
 }
 

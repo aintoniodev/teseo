@@ -2,8 +2,10 @@
 //!
 //! Un bloque solo puede acabar tras un operador que esté fuera de cadenas,
 //! comentarios y datos en línea: cortado dentro, el bloque siguiente se leería
-//! como operadores sueltos. Por eso se sigue la sintaxis desde el principio
-//! de cada bloque, saltando solo de un byte especial al siguiente.
+//! como operadores sueltos. Para el lector general se sigue la sintaxis desde
+//! el principio de cada bloque, saltando de un byte especial al siguiente. El
+//! intérprete directo se ahorra ese recorrido en el hilo que infla: ya lee
+//! cada bloque entero y abandona el que acaba dentro de algo.
 
 const fn break_table() -> [bool; 256] {
     let mut table = [false; 256];
@@ -56,7 +58,7 @@ fn safe_operator(token: &[u8]) -> bool {
 /// Busca el final de un operador seguro a partir de `start`, sin mirar si cae
 /// dentro de una cadena. Los tokens se leen completos; si el último queda
 /// cortado por el fin del búfer se espera a más bytes.
-fn find_operator(bytes: &[u8], start: usize) -> Option<usize> {
+pub(super) fn find_operator(bytes: &[u8], start: usize) -> Option<usize> {
     let len = bytes.len();
     let mut i = start.min(len);
     while i < len && !BREAK[bytes[i] as usize] {

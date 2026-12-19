@@ -5,7 +5,7 @@
 //! Si algún bloque no se acepta a la primera, el llamador vuelve al camino
 //! general con el contenido completo: aquí no se rehace nada.
 
-use super::cut::{Cutter, Uncuttable};
+use super::cut::{Cutter, Uncuttable, find_operator};
 use super::merge::IncrementalMerge;
 use super::{
     ChunkKind, OutputChunk, ParallelStats, Predicted, Session, SpecTry, TableCounts, predict_state,
@@ -39,6 +39,9 @@ pub(super) struct PipelineLimits {
     pub(super) max_queue_bytes: usize,
     /// Máximo de bloques por delante del que consume resultados.
     pub(super) max_ahead: usize,
+    /// Cortar solo fuera de cadenas y comentarios. Quien no lo pide debe
+    /// rechazar el bloque que acabe dentro de uno.
+    pub(super) checked_cuts: bool,
 }
 
 /// Límites para construir la escena entera: bloques grandes y mucha cola.
@@ -46,6 +49,7 @@ const SCENE_LIMITS: PipelineLimits = PipelineLimits {
     target_block: 2 << 20,
     max_queue_bytes: 8 << 20,
     max_ahead: 12,
+    checked_cuts: true,
 };
 
 struct QueueState<R> {
@@ -261,15 +265,17 @@ struct Chunker<S> {
     target: usize,
     current: Vec<u8>,
     cutter: Cutter,
+    checked: bool,
 }
 
 impl<S: BlockSink> Chunker<S> {
-    fn new(sink: S, target: usize) -> Self {
+    fn new(sink: S, target: usize, checked: bool) -> Self {
         Self {
             sink,
             target,
             current: Vec::with_capacity(target + 2 * PIECE),
             cutter: Cutter::default(),
+            checked,
         }
     }
 
@@ -279,7 +285,7 @@ impl<S: BlockSink> Chunker<S> {
         self.current.extend_from_slice(piece);
         // Con bloques más pequeños que una pieza, salen varios por pieza.
         while self.current.len() >= self.target {
-            let cut = match self.cutter.cut(&self.current, self.target) {
+            let cut = match self.find_cut() {
                 Ok(Some(cut)) => cut,
                 Ok(None) => return self.current.len() < MAX_BLOCK,
                 Err(Uncuttable) => return false,
@@ -297,6 +303,16 @@ impl<S: BlockSink> Chunker<S> {
         true
     }
 
+    /// Aparte para que no estorbe al inflado al integrarse.
+    #[inline(never)]
+    fn find_cut(&mut self) -> Result<Option<usize>, Uncuttable> {
+        if self.checked {
+            self.cutter.cut(&self.current, self.target)
+        } else {
+            Ok(find_operator(&self.current, self.target))
+        }
+    }
+
     /// Separa un flujo del siguiente como el lector general, para el que la
     /// frontera acaba cualquier pieza y cualquier comentario; `false` si
     /// quedaba una cadena abierta, que él rechaza.
@@ -312,7 +328,9 @@ impl<S: BlockSink> Chunker<S> {
         if self.current.is_empty() {
             return true;
         }
-        let block = std::mem::take(&mut self.current);
+        let mut block = std::mem::take(&mut self.current);
+        // Un comentario que llega al final del contenido no es un mal corte.
+        block.push(b'\n');
         self.sink.push(block)
     }
 }
@@ -343,9 +361,10 @@ pub(super) fn inflate_blocks(
     source: &Source,
     raws: &[&[u8]],
     target: usize,
+    checked: bool,
     sink: impl BlockSink,
 ) -> bool {
-    let mut chunker = Chunker::new(sink, target);
+    let mut chunker = Chunker::new(sink, target, checked);
     let mut buf = vec![0u8; PIECE];
     for (i, raw) in raws.iter().enumerate() {
         if i > 0 && !chunker.end_stream() {
@@ -373,7 +392,10 @@ pub(super) fn inflate_blocks(
 
 /// Productor de la tubería: infla, corta y avisa del final o del fallo.
 pub(super) fn produce_blocks<R>(source: &Source, raws: &[&[u8]], pipeline: &Pipeline<R>) {
-    if inflate_blocks(source, raws, pipeline.limits.target_block, pipeline) && !pipeline.aborted() {
+    let limits = pipeline.limits;
+    if inflate_blocks(source, raws, limits.target_block, limits.checked_cuts, pipeline)
+        && !pipeline.aborted()
+    {
         pipeline.finish();
     } else {
         pipeline.fail();

@@ -129,6 +129,7 @@ pub(crate) fn stream_direct(
     let res = Resources::new(doc, page);
     let pipeline: Pipeline<Tried> = Pipeline::new(PipelineLimits {
         target_block: block,
+        checked_cuts: false,
         ..STREAM_LIMITS
     });
     thread::scope(|scope| {
@@ -197,7 +198,7 @@ pub(crate) fn stream_direct_serial(
         end = deliver(&res, &mut session, &tried, result, pool, &mut on_chunk);
         (end == DirectEnd::Completed).then_some(tried.block)
     });
-    let completed = inflate_blocks(doc.source(), raws, block, sink);
+    let completed = inflate_blocks(doc.source(), raws, block, false, sink);
     match end {
         DirectEnd::Completed if !completed => DirectEnd::Stopped,
         other => other,

@@ -758,6 +758,11 @@ const FIELD_CASES: [&str; 18] = [
 
 /// Comprueba un contenido escrito a mano con bloques de muchos tamaños.
 fn check_content(label: &str, content: &str) {
+    check_blocks(label, content, true);
+}
+
+/// Con `needs_direct`, exige además que dibuje el directo.
+fn check_blocks(label: &str, content: &str, needs_direct: bool) {
     let mut rng = Rng::new(7);
     let pdf = page_pdf(content.as_bytes(), &[], &mut rng, false);
     let doc = Document::from_bytes(pdf).unwrap();
@@ -781,8 +786,8 @@ fn check_content(label: &str, content: &str) {
             };
             let (got, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
             assert!(
-                got.is_some() && direct,
-                "{label}: no se dibuja con el directo"
+                got.is_some() && (direct || !needs_direct),
+                "{label}: no se dibuja en flujo"
             );
             let label = format!("{label}, {threads} hilos, bloques de {block}");
             check_streamed(&label, got.as_ref(), &expected);
@@ -813,7 +818,7 @@ const SYNTAX_CASES: [&str; 5] = [
 #[test]
 fn direct_never_cuts_inside_strings_or_comments() {
     for (index, case) in SYNTAX_CASES.iter().enumerate() {
-        check_content(&format!("sintaxis {index}: {case}"), case);
+        check_blocks(&format!("sintaxis {index}: {case}"), case, false);
     }
 }
 
