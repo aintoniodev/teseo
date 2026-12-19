@@ -25,7 +25,6 @@ pub(super) struct Session {
 fn same_field(bit: u32, real: &GraphicsState, guess: &GraphicsState) -> bool {
     let eq = |a: f64, b: f64| a.to_bits() == b.to_bits();
     match bit {
-        INH_LINE_WIDTH => eq(real.line_width, guess.line_width),
         INH_LINE_CAP => real.line_cap == guess.line_cap,
         INH_LINE_JOIN => real.line_join == guess.line_join,
         INH_MITER_LIMIT => eq(real.miter_limit, guess.miter_limit),
@@ -40,14 +39,16 @@ fn same_field(bit: u32, real: &GraphicsState, guess: &GraphicsState) -> bool {
         INH_WORD_SPACING => eq(real.word_spacing, guess.word_spacing),
         INH_HORIZONTAL_SCALE => eq(real.horizontal_scale, guess.horizontal_scale),
         INH_LEADING => eq(real.leading, guess.leading),
-        INH_FONT => real.font == guess.font,
-        INH_FONT_SIZE => eq(real.font_size, guess.font_size),
         INH_RENDER_MODE => real.render_mode == guess.render_mode,
         INH_RISE => eq(real.rise, guess.rise),
         INH_TEXT_MATRIX => matrix_bits(real.text_matrix) == matrix_bits(guess.text_matrix),
         INH_TEXT_LINE_MATRIX => {
             matrix_bits(real.text_line_matrix) == matrix_bits(guess.text_line_matrix)
         }
+        // Grosor, fuente y tamaño nunca llegan aquí: el estilo de trazo usa
+        // un hueco o repite el bloque sin anotar la lectura, y mostrar texto
+        // sin un `Tf` propio repite el bloque antes de comparar. Si algún día
+        // se anotaran, `false` lo repite.
         _ => false,
     }
 }

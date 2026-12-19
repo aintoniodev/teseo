@@ -244,10 +244,25 @@ impl Gen {
         self.op(&op);
     }
 
+    /// Comentario con operadores que dibujarían algo si se leyeran.
+    fn comment(&mut self) {
+        let text = self.rng.pick(&[
+            "% 1 0 0 rg 0 0 200 150 re f ",
+            "% ( sin cerrar 0 g 10 10 90 90 re f ",
+            "%q 3 w 0 0 m 200 150 l S Q ) ",
+            "% <AB 0 0 200 150 re f ",
+        ]);
+        self.out.push_str(text);
+        self.out.push(if self.rng.chance(50) { '\r' } else { '\n' });
+        self.splits.push(self.out.len());
+    }
+
     fn string(&mut self) -> String {
-        match self.rng.below(5) {
-            // Sin palabras como `d` o `f`: el corte de bloques no mira
-            // dentro de las cadenas y partiría esta.
+        match self.rng.below(9) {
+            5 => "(0 0 200 150 re f\n0 g S % f )".to_string(),
+            6 => "(a (b (0 0 m f) c) re f \\) n \\( h % (x) S )".to_string(),
+            7 => "(% 1 0 0 rg\r\n0 0 9 9 re f)".to_string(),
+            8 => "( l f S n re h \\\n f g G w )".to_string(),
             0 => "(a\\(b\\)c\\101 x)".to_string(),
             1 => "<48 656C6c6F2>".to_string(),
             2 => "(line\nbreak)".to_string(),
@@ -343,6 +358,9 @@ impl Gen {
             68..=73 => self.style(),
             74..=95 => self.text(),
             _ => self.marked(),
+        }
+        if self.rng.chance(4) {
+            self.comment();
         }
         if self.rng.below(100) < state {
             match self.rng.below(5) {
@@ -780,5 +798,50 @@ fn direct_checks_each_inherited_field() {
             .replace("{l}", LINE_FILLER)
             .replace("{r}", RECT_FILLER);
         check_content(&format!("caso {index}: {case}"), &content);
+    }
+}
+
+/// Cadenas y comentarios con operadores, saltos de línea, `%` y paréntesis.
+const SYNTAX_CASES: [&str; 5] = [
+    "1 0 0 rg 10 10 20 20 re f % 0 0 1 rg 0 0 200 150 re f 0 g n\n60 60 20 20 re f",
+    "0 g 5 5 9 9 re f % ( 0 0 200 150 re f (\r 0 0 1 rg 60 60 20 20 re f",
+    "BT /F1 10 Tf 20 50 Td (x 0 0 200 150 re f\n0 g S % f l n) Tj ET 9 9 9 9 re f",
+    "BT /F1 10 Tf 20 50 Td (a (b (0 0 m f) c) re f \\) n \\( h % f) Tj ET 9 9 9 9 re f",
+    "BT /F1 10 Tf 20 50 Td [(% re f\n) -20 (\\\\) 5 (f \\( f)] TJ ET 9 9 9 9 re f",
+];
+
+#[test]
+fn direct_never_cuts_inside_strings_or_comments() {
+    for (index, case) in SYNTAX_CASES.iter().enumerate() {
+        check_content(&format!("sintaxis {index}: {case}"), case);
+    }
+}
+
+/// Un comentario que acaba un flujo no se traga el principio del siguiente.
+#[test]
+fn stream_boundary_ends_a_comment() {
+    let (head, tail) = ("1 0 0 rg % nota", "10 10 90 90 re f");
+    let content = format!("{head}{tail}");
+    for seed in 0..12 {
+        let mut rng = Rng::new(seed);
+        let pdf = page_pdf(content.as_bytes(), &[head.len()], &mut rng, false);
+        let doc = Document::from_bytes(pdf).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        let page = tree.page(&doc, 1).unwrap();
+        let view = View::new(&page, SIDE);
+        let raws = raw_contents(&doc, &page);
+        let expected = reference_image(&doc, &page, &view);
+        for (direct, threads) in [(false, 1), (false, 4), (true, 1), (true, 4)] {
+            let tuning = StreamTuning {
+                threads,
+                direct,
+                block: 1 << 20,
+                min_ops: 0,
+                early_min_ops: 0,
+            };
+            let (got, _) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
+            let label = format!("semilla {seed}, directo {direct}, {threads} hilos");
+            check_streamed(&label, got.as_ref(), &expected);
+        }
     }
 }

@@ -7,6 +7,7 @@
 //! trozos seguidos que no se pudieron preparar, en una sola ejecución con el
 //! estado real ya conocido. Las tablas se unen después en paralelo.
 
+mod cut;
 mod direct;
 mod index;
 mod merge;
