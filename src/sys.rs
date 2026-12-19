@@ -907,6 +907,72 @@ f4_operator!(Add, add, vaddq_f32, +);
 f4_operator!(Sub, sub, vsubq_f32, -);
 f4_operator!(Mul, mul, vmulq_f32, *);
 
+/// Adler-32 de `data` partiendo de `adler`, con NEON. Cada tanda de bloques
+/// de 64 bytes acumula por carril la suma de bytes, la suma de las sumas
+/// previas y la suma por posición; al cerrar la tanda se pesan las
+/// posiciones (64 - i) y se reduce módulo 65521.
+#[cfg(target_arch = "aarch64")]
+pub fn adler32(adler: u32, data: &[u8]) -> u32 {
+    use std::arch::aarch64::*;
+    const BASE: u64 = 65521;
+    // 80 bloques por tanda: las sumas por posición (255 · 80) caben en u16 y
+    // los carriles de 32 bits no desbordan.
+    const BATCH: usize = 80;
+    const WEIGHTS: [u16; 64] = {
+        let mut w = [0u16; 64];
+        let mut i = 0;
+        while i < 64 {
+            w[i] = 64 - i as u16;
+            i += 1;
+        }
+        w
+    };
+    let mut s1 = u64::from(adler & 0xFFFF);
+    let mut s2 = u64::from(adler >> 16);
+    let (blocks, rest) = data.as_chunks::<64>();
+    for batch in blocks.chunks(BATCH) {
+        let n = batch.len() as u64;
+        // SAFETY: cada bloque tiene 64 bytes y se lee con cuatro cargas de
+        // 16; `WEIGHTS` tiene 64 `u16` y se lee con ocho cargas de 8. NEON
+        // forma parte de la base de aarch64.
+        let (sum, prefix, weighted) = unsafe {
+            let mut v_s1 = vdupq_n_u32(0);
+            let mut v_s2 = vdupq_n_u32(0);
+            let mut cols = [vdupq_n_u16(0); 8];
+            for block in batch {
+                let ptr = block.as_ptr();
+                let b0 = vld1q_u8(ptr);
+                let b1 = vld1q_u8(ptr.add(16));
+                let b2 = vld1q_u8(ptr.add(32));
+                let b3 = vld1q_u8(ptr.add(48));
+                v_s2 = vaddq_u32(v_s2, v_s1);
+                let pairs = vpadalq_u8(vpadalq_u8(vpadalq_u8(vpaddlq_u8(b0), b1), b2), b3);
+                v_s1 = vpadalq_u16(v_s1, pairs);
+                for (k, b) in [b0, b1, b2, b3].into_iter().enumerate() {
+                    cols[2 * k] = vaddw_u8(cols[2 * k], vget_low_u8(b));
+                    cols[2 * k + 1] = vaddw_u8(cols[2 * k + 1], vget_high_u8(b));
+                }
+            }
+            let mut acc = vdupq_n_u32(0);
+            for (k, col) in cols.into_iter().enumerate() {
+                let w = vld1q_u16(WEIGHTS.as_ptr().add(8 * k));
+                acc = vmlal_u16(acc, vget_low_u16(col), vget_low_u16(w));
+                acc = vmlal_high_u16(acc, col, w);
+            }
+            (vaddvq_u32(v_s1), vaddvq_u32(v_s2), vaddvq_u32(acc))
+        };
+        s2 += 64 * n * s1 + 64 * u64::from(prefix) + u64::from(weighted);
+        s1 += u64::from(sum);
+        s1 %= BASE;
+        s2 %= BASE;
+    }
+    for &byte in rest {
+        s1 += u64::from(byte);
+        s2 += s1;
+    }
+    ((s2 % BASE) << 16 | (s1 % BASE)) as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Advice, Mmap, ScatterVec, cos_block, grid_cells2, sin_block};
