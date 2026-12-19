@@ -1,6 +1,7 @@
 //! Árbol de páginas y herencia de atributos de página.
 
 mod index;
+mod table;
 
 use crate::document::Document;
 use crate::error::Error;
@@ -8,25 +9,17 @@ use crate::geom::Rect;
 use crate::scene::Group;
 use crate::syntax::{Dict, Obj, ObjRef};
 pub use index::ChainProfile;
-use index::{ChainIndex, Indexed, PageIndex, Probe};
-use std::sync::{Arc, OnceLock};
+use index::{ChainIndex, Indexed, NodeAttrs, PageIndex, Probe};
+use std::sync::Arc;
+use table::PageTable;
 
-/// Secuencias de objetos distintas que el recorrido sin índice puede tocar antes
-/// de construir el índice estructural. En `infinito`, leer 128 secuencias cuesta
-/// unos 31 ms y construir el índice unos 200 ms.
+/// Secuencias de objetos distintas que `open` resuelve una a una antes de
+/// construir un índice en paralelo. En `infinito`, leer 128 cuesta unos 31 ms.
 const INDEX_STREAM_THRESHOLD: usize = 128;
 
-/// Coste medido del recorrido seguro por nodo de la cadena en `infinito`
-/// (con la carga de su caché de object streams): página 1000, 154 µs por nodo;
-/// página 100, 424 µs por nodo. Se usa la menor (154 µs = 154 000 ns), la
-/// estimación más prudente de las dos: subestima el ahorro.
-const SAFE_WALK_NS_PER_NODE: u64 = 154_000;
-/// Coste medido de construir el índice de cadena con todos los hilos en
-/// `infinito` (10 núcleos, carga 7-10): mínimo 52 ms, mediana 53 ms. Se usa
-/// algo más que la mediana, 55 ms, la estimación más prudente.
-const CHAIN_BUILD_NS: u64 = 55_000_000;
-/// Margen: el índice debe costar al menos la mitad que el recorrido seguro.
-const CHAIN_BUILD_MARGIN: u64 = 2;
+/// Páginas a partir de las que `open` construye el índice en paralelo sin
+/// intentar antes el recorrido de una en una.
+const SERIAL_WALK_PAGES: u32 = 4096;
 
 /// Giro de la página en sentido horario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -65,8 +58,32 @@ pub struct PageInfo {
 pub struct PageTree {
     root: ObjRef,
     count: u32,
-    index: OnceLock<Option<Arc<PageIndex>>>,
-    chain: OnceLock<Option<Arc<ChainIndex>>>,
+    lookup: Lookup,
+}
+
+/// Lo que `open` deja listo para llegar a una página sin bajar por el árbol.
+enum Lookup {
+    Chain(Box<ChainIndex>),
+    Table(PageTable),
+}
+
+impl Lookup {
+    fn build(doc: &Document, root: ObjRef, count: u32) -> Self {
+        if count <= SERIAL_WALK_PAGES
+            && let Ok(table) =
+                PageTable::build(doc, root, count, None, Some(INDEX_STREAM_THRESHOLD))
+        {
+            return Self::Table(table);
+        }
+        if let Some(chain) = ChainIndex::build(doc, root, count) {
+            return Self::Chain(Box::new(chain));
+        }
+        let index = PageIndex::build(doc);
+        match PageTable::build(doc, root, count, index.as_ref(), None) {
+            Ok(table) => Self::Table(table),
+            Err(table::NeedIndex) => unreachable!("sin límite no se pide el índice"),
+        }
+    }
 }
 
 fn parse_rect(doc: &Document, value: &Obj) -> Result<Rect, Error> {
@@ -220,7 +237,7 @@ fn parse_contents(doc: &Document, dict: &Dict) -> Result<Vec<ObjRef>, Error> {
 }
 
 impl PageTree {
-    /// Recorre el documento y construye el árbol de páginas.
+    /// Abre el árbol de páginas y deja listo el índice de todas ellas.
     pub fn open(doc: &Document) -> Result<Self, Error> {
         let trailer = doc.trailer()?;
         let root_ref = trailer
@@ -250,8 +267,7 @@ impl PageTree {
         Ok(Self {
             root,
             count,
-            index: OnceLock::new(),
-            chain: OnceLock::new(),
+            lookup: Lookup::build(doc, root, count),
         })
     }
 
@@ -273,41 +289,18 @@ impl PageTree {
                 self.count
             )));
         }
-        if let Some(slot) = self.chain.get() {
-            if let Some(chain) = slot {
-                return chain.page_info(doc, number);
-            }
-        } else if self.chain_pays_off(number) {
-            let slot = self
-                .chain
-                .get_or_init(|| ChainIndex::build(doc, self.root, self.count).map(Arc::new));
-            if let Some(chain) = slot {
-                return chain.page_info(doc, number);
-            }
-        }
-        if let Some(slot) = self.index.get() {
-            return match slot {
-                Some(index) => self.page_indexed(doc, number, index),
+        match &self.lookup {
+            Lookup::Chain(chain) => chain.page_info(doc, number),
+            Lookup::Table(table) => match table.get(number) {
+                Some((page, inherited)) => table_page(doc, page, inherited.clone()),
                 None => self.page_plain(doc, number),
-            };
-        }
-        let mut tracker = StreamTracker::new(INDEX_STREAM_THRESHOLD);
-        match self.page_normal(doc, number, Some(&mut tracker))? {
-            WalkResult::Page(page) => Ok(page),
-            WalkResult::Build => {
-                let built = PageIndex::build(doc).map(Arc::new);
-                let slot = self.index.get_or_init(|| built);
-                match slot {
-                    Some(index) => self.page_indexed(doc, number, index),
-                    None => self.page_plain(doc, number),
-                }
-            }
+            },
         }
     }
 
     /// Construye de nuevo el índice de cadena, sin guardarlo, y devuelve el
     /// reparto de su tiempo; `None` si el árbol no es una cadena. Solo para
-    /// medir: `page` construye el índice cuando le compensa.
+    /// medir: `open` ya lo construye cuando hace falta.
     #[doc(hidden)]
     pub fn chain_profile(&self, doc: &Document) -> Option<ChainProfile> {
         let probe = Probe::new();
@@ -315,272 +308,135 @@ impl PageTree {
         Some(probe.finish())
     }
 
-    fn chain_pays_off(&self, number: u32) -> bool {
-        // En una cadena el camino seguro visita `number` nodos; en cualquier
-        // árbol no pasa de `count`. La menor de las dos cotas es la prudente.
-        let nodes = u64::from(number.min(self.count));
-        let safe_walk_ns = nodes.saturating_mul(SAFE_WALK_NS_PER_NODE);
-        let build_ns = CHAIN_BUILD_NS.saturating_mul(CHAIN_BUILD_MARGIN);
-        safe_walk_ns > build_ns && self.count > 1
-    }
-
+    /// Baja desde la raíz hasta la página `number` sin ningún índice.
     fn page_plain(&self, doc: &Document, number: u32) -> Result<PageInfo, Error> {
-        match self.page_normal(doc, number, None)? {
-            WalkResult::Page(page) => Ok(page),
-            WalkResult::Build => unreachable!("sin rastreador no se construye el índice"),
-        }
-    }
-
-    fn page_normal(
-        &self,
-        doc: &Document,
-        number: u32,
-        mut tracker: Option<&mut StreamTracker>,
-    ) -> Result<WalkResult, Error> {
         let limit = doc.object_count().max(1);
         let mut steps = 0usize;
         let mut current_ref = self.root;
         let mut current_obj: Option<Obj> = None;
         let mut remaining = number;
-        let mut inherited_media: Option<Rect> = None;
-        let mut inherited_rotate: Option<Rotate> = None;
-        let mut inherited_resources: Option<Arc<Dict>> = None;
-
+        let mut inherited = NodeAttrs::default();
         loop {
             steps += 1;
             if steps > limit {
                 return Err(Error::Invalid("ciclo en el árbol de páginas".into()));
             }
-            let node_obj = match current_obj.take() {
-                Some(obj) => obj,
-                None => {
-                    if let Some(active) = tracker.as_deref_mut()
-                        && active.touch(doc, current_ref)
-                    {
-                        return Ok(WalkResult::Build);
-                    }
-                    doc.resolve(current_ref)?
-                }
-            };
-            let node_dict = node_obj.as_dict().ok_or_else(|| {
-                Error::Invalid("nodo del árbol de páginas no es diccionario".into())
-            })?;
-            if let Some(v) = node_dict.get(b"MediaBox")
-                && !matches!(doc.deref(v)?, Obj::Null)
-            {
-                inherited_media = Some(parse_rect(doc, v)?);
-            }
-            if let Some(v) = node_dict.get(b"Rotate")
-                && !matches!(doc.deref(v)?, Obj::Null)
-            {
-                inherited_rotate = Some(parse_rotate(doc, v)?);
-            }
-            if let Some(v) = node_dict.get(b"Resources")
-                && !matches!(doc.deref(v)?, Obj::Null)
-            {
-                inherited_resources = Some(parse_resources(doc, v)?);
-            }
-
-            let kids_value = match node_dict.get(b"Kids") {
-                Some(v) if !matches!(doc.deref(v)?, Obj::Null) => Some(v),
-                _ => None,
-            };
-            let Some(kids_value) = kids_value else {
-                if remaining != 1 {
-                    return Err(Error::Invalid("Count no coincide con el árbol".into()));
-                }
-                let media_box = inherited_media.ok_or(Error::Missing("MediaBox"))?;
-                let rotate = inherited_rotate.unwrap_or(Rotate::Deg0);
-                let resources = inherited_resources
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(Dict::new()));
-                let user_unit = parse_user_unit(doc, node_dict)?;
-                let contents = parse_contents(doc, node_dict)?;
-                let group = parse_group_value(doc, node_dict.get(b"Group"))?;
-                return Ok(WalkResult::Page(PageInfo {
-                    media_box,
-                    rotate,
-                    user_unit,
-                    resources,
-                    contents,
-                    group,
-                }));
-            };
-
-            let kids_obj = doc.deref(kids_value)?;
-            let kids = kids_obj
-                .as_array()
-                .ok_or_else(|| Error::Invalid("Kids no es array".into()))?;
-            let mut chosen: Option<Chosen> = None;
-            for kid in kids.iter() {
-                let kid_ref = kid
-                    .as_ref()
-                    .ok_or_else(|| Error::Invalid("kid no es referencia".into()))?;
-                if let Some(active) = tracker.as_deref_mut()
-                    && active.touch(doc, kid_ref)
-                {
-                    return Ok(WalkResult::Build);
-                }
-                let kid_obj = doc.resolve(kid_ref)?;
-                let kid_count = kid_count_normal(doc, &kid_obj)?;
-                if remaining > kid_count {
-                    remaining -= kid_count;
-                    continue;
-                }
-                chosen = Some((kid_ref, Some(kid_obj)));
-                break;
-            }
-            let Some((next_ref, next_obj)) = chosen else {
-                return Err(Error::Invalid("Count no coincide con el árbol".into()));
-            };
-            current_ref = next_ref;
-            current_obj = next_obj;
-        }
-    }
-
-    fn page_indexed(
-        &self,
-        doc: &Document,
-        number: u32,
-        index: &PageIndex,
-    ) -> Result<PageInfo, Error> {
-        let limit = doc.object_count().max(1);
-        let mut steps = 0usize;
-        let mut current_ref = self.root;
-        let mut current_obj: Option<Obj> = None;
-        let mut remaining = number;
-        let mut inherited_media: Option<Rect> = None;
-        let mut inherited_rotate: Option<Rotate> = None;
-        let mut inherited_resources: Option<Arc<Dict>> = None;
-
-        loop {
-            steps += 1;
-            if steps > limit {
-                return Err(Error::Invalid("ciclo en el árbol de páginas".into()));
-            }
-            if current_obj.is_none()
-                && let Some(Indexed::Node(node)) = indexed_lookup(index, current_ref)
-            {
-                if let Some(attrs) = node.attrs {
-                    if let Some(media) = attrs.media {
-                        inherited_media = Some(media);
-                    }
-                    if let Some(rotate) = attrs.rotate {
-                        inherited_rotate = Some(rotate);
-                    }
-                    if let Some(resources) = &attrs.resources {
-                        inherited_resources = Some(Arc::clone(resources));
-                    }
-                }
-                let Some((next_ref, next_obj)) =
-                    choose_kids_record(index, doc, node.kids, &mut remaining)?
-                else {
-                    return Err(Error::Invalid("Count no coincide con el árbol".into()));
-                };
-                current_ref = next_ref;
-                current_obj = next_obj;
-                continue;
-            }
-
             let node_obj = match current_obj.take() {
                 Some(obj) => obj,
                 None => doc.resolve(current_ref)?,
             };
-            let node_dict = node_obj.as_dict().ok_or_else(|| {
-                Error::Invalid("nodo del árbol de páginas no es diccionario".into())
-            })?;
-            if let Some(v) = node_dict.get(b"MediaBox")
-                && !matches!(doc.deref(v)?, Obj::Null)
-            {
-                inherited_media = Some(parse_rect(doc, v)?);
-            }
-            if let Some(v) = node_dict.get(b"Rotate")
-                && !matches!(doc.deref(v)?, Obj::Null)
-            {
-                inherited_rotate = Some(parse_rotate(doc, v)?);
-            }
-            if let Some(v) = node_dict.get(b"Resources")
-                && !matches!(doc.deref(v)?, Obj::Null)
-            {
-                inherited_resources = Some(parse_resources(doc, v)?);
-            }
-
-            let kids_value = match node_dict.get(b"Kids") {
-                Some(v) if !matches!(doc.deref(v)?, Obj::Null) => Some(v),
-                _ => None,
-            };
-            let Some(kids_value) = kids_value else {
+            let node_dict = node_dict(&node_obj)?;
+            inherited.apply(doc, node_dict)?;
+            let Some(kids) = kids_of(doc, node_dict)? else {
                 if remaining != 1 {
                     return Err(Error::Invalid("Count no coincide con el árbol".into()));
                 }
-                let media_box = inherited_media.ok_or(Error::Missing("MediaBox"))?;
-                let rotate = inherited_rotate.unwrap_or(Rotate::Deg0);
-                let resources = inherited_resources
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(Dict::new()));
-                let user_unit = parse_user_unit(doc, node_dict)?;
-                let contents = parse_contents(doc, node_dict)?;
-                let group = parse_group_value(doc, node_dict.get(b"Group"))?;
-                return Ok(PageInfo {
-                    media_box,
-                    rotate,
-                    user_unit,
-                    resources,
-                    contents,
-                    group,
-                });
+                return leaf_page(doc, node_dict, inherited);
             };
-
-            let kids_obj = doc.deref(kids_value)?;
-            let kids = kids_obj
-                .as_array()
-                .ok_or_else(|| Error::Invalid("Kids no es array".into()))?;
-            let Some((next_ref, next_obj)) =
-                choose_kids_obj(Some(index), doc, kids, &mut remaining)?
-            else {
-                return Err(Error::Invalid("Count no coincide con el árbol".into()));
-            };
+            let (next_ref, next_obj) = choose_kid(doc, &kids, &mut remaining)?;
             current_ref = next_ref;
-            current_obj = next_obj;
+            current_obj = Some(next_obj);
         }
     }
 }
 
-struct StreamTracker {
-    seen: Vec<u32>,
-    limit: usize,
-}
-
-impl StreamTracker {
-    fn new(limit: usize) -> Self {
-        Self {
-            seen: Vec::new(),
-            limit,
+impl NodeAttrs {
+    /// Sustituye lo heredado por lo que defina `own`.
+    fn overlay(&mut self, own: &NodeAttrs) {
+        self.media = own.media.or(self.media);
+        self.rotate = own.rotate.or(self.rotate);
+        if let Some(resources) = &own.resources {
+            self.resources = Some(Arc::clone(resources));
         }
     }
 
-    /// Anota la secuencia de objetos que resolvería `reference`; devuelve
-    /// `true` cuando se supera el límite y conviene construir el índice.
-    fn touch(&mut self, doc: &Document, reference: ObjRef) -> bool {
-        let Some(stream) = doc.compressed_stream_of(reference) else {
-            return false;
-        };
-        if self.seen.contains(&stream) {
-            return false;
+    /// Aplica los atributos heredables de `dict` y dice si define alguno.
+    fn apply(&mut self, doc: &Document, dict: &Dict) -> Result<bool, Error> {
+        let mut own = NodeAttrs::default();
+        if let Some(v) = dict.get(b"MediaBox")
+            && !matches!(doc.deref(v)?, Obj::Null)
+        {
+            own.media = Some(parse_rect(doc, v)?);
         }
-        self.seen.push(stream);
-        self.seen.len() > self.limit
+        if let Some(v) = dict.get(b"Rotate")
+            && !matches!(doc.deref(v)?, Obj::Null)
+        {
+            own.rotate = Some(parse_rotate(doc, v)?);
+        }
+        if let Some(v) = dict.get(b"Resources")
+            && !matches!(doc.deref(v)?, Obj::Null)
+        {
+            own.resources = Some(parse_resources(doc, v)?);
+        }
+        let any = own.media.is_some() || own.rotate.is_some() || own.resources.is_some();
+        self.overlay(&own);
+        Ok(any)
     }
 }
 
-enum WalkResult {
-    Page(PageInfo),
-    Build,
+fn node_dict(obj: &Obj) -> Result<&Dict, Error> {
+    obj.as_dict()
+        .ok_or_else(|| Error::Invalid("nodo del árbol de páginas no es diccionario".into()))
 }
 
-type Chosen = (ObjRef, Option<Obj>);
+/// `/Kids` del nodo; `None` si es una hoja.
+fn kids_of(doc: &Document, dict: &Dict) -> Result<Option<Vec<Obj>>, Error> {
+    let Some(value) = dict.get(b"Kids") else {
+        return Ok(None);
+    };
+    match doc.deref(value)? {
+        Obj::Null => Ok(None),
+        obj => obj
+            .as_array()
+            .map(|kids| Some(kids.to_vec()))
+            .ok_or_else(|| Error::Invalid("Kids no es array".into())),
+    }
+}
 
-fn indexed_lookup<'a>(index: &'a PageIndex, reference: ObjRef) -> Option<Indexed<'a>> {
+/// El hijo que contiene la página `remaining` de las de su padre.
+fn choose_kid(doc: &Document, kids: &[Obj], remaining: &mut u32) -> Result<(ObjRef, Obj), Error> {
+    for kid in kids {
+        let kid_ref = kid
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("kid no es referencia".into()))?;
+        let kid_obj = doc.resolve(kid_ref)?;
+        let kid_count = kid_count_normal(doc, &kid_obj)?;
+        if *remaining > kid_count {
+            *remaining -= kid_count;
+            continue;
+        }
+        return Ok((kid_ref, kid_obj));
+    }
+    Err(Error::Invalid("Count no coincide con el árbol".into()))
+}
+
+/// Completa la página de `dict` con lo que hereda, ya aplicado lo suyo.
+fn leaf_page(doc: &Document, dict: &Dict, inherited: NodeAttrs) -> Result<PageInfo, Error> {
+    let media_box = inherited.media.ok_or(Error::Missing("MediaBox"))?;
+    let rotate = inherited.rotate.unwrap_or(Rotate::Deg0);
+    let resources = inherited.resources.unwrap_or_else(|| Arc::new(Dict::new()));
+    let user_unit = parse_user_unit(doc, dict)?;
+    let contents = parse_contents(doc, dict)?;
+    let group = parse_group_value(doc, dict.get(b"Group"))?;
+    Ok(PageInfo {
+        media_box,
+        rotate,
+        user_unit,
+        resources,
+        contents,
+        group,
+    })
+}
+
+/// La hoja `page` de la tabla, con lo que hereda de sus nodos.
+fn table_page(doc: &Document, page: ObjRef, mut inherited: NodeAttrs) -> Result<PageInfo, Error> {
+    let obj = doc.resolve(page)?;
+    let dict = node_dict(&obj)?;
+    inherited.apply(doc, dict)?;
+    leaf_page(doc, dict, inherited)
+}
+
+fn indexed_lookup(index: &PageIndex, reference: ObjRef) -> Option<Indexed<'_>> {
     if reference.r#gen != 0 {
         return None;
     }
@@ -605,78 +461,16 @@ fn kid_count_normal(doc: &Document, kid_obj: &Obj) -> Result<u32, Error> {
     }
 }
 
-fn choose_kids_record(
-    index: &PageIndex,
-    doc: &Document,
-    kids: &[ObjRef],
-    remaining: &mut u32,
-) -> Result<Option<Chosen>, Error> {
-    for &kid_ref in kids {
-        if let Some(indexed) = indexed_lookup(index, kid_ref) {
-            let kid_count = match indexed {
-                Indexed::Leaf => 1,
-                Indexed::Node(node) => node.count,
-            };
-            if *remaining > kid_count {
-                *remaining -= kid_count;
-                continue;
-            }
-            return Ok(Some((kid_ref, None)));
-        }
-        let kid_obj = doc.resolve(kid_ref)?;
-        let kid_count = kid_count_normal(doc, &kid_obj)?;
-        if *remaining > kid_count {
-            *remaining -= kid_count;
-            continue;
-        }
-        return Ok(Some((kid_ref, Some(kid_obj))));
-    }
-    Ok(None)
-}
-
-fn choose_kids_obj(
-    index: Option<&PageIndex>,
-    doc: &Document,
-    kids: &[Obj],
-    remaining: &mut u32,
-) -> Result<Option<Chosen>, Error> {
-    for kid in kids {
-        let kid_ref = kid
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("kid no es referencia".into()))?;
-        if let Some(index) = index
-            && let Some(indexed) = indexed_lookup(index, kid_ref)
-        {
-            let kid_count = match indexed {
-                Indexed::Leaf => 1,
-                Indexed::Node(node) => node.count,
-            };
-            if *remaining > kid_count {
-                *remaining -= kid_count;
-                continue;
-            }
-            return Ok(Some((kid_ref, None)));
-        }
-        let kid_obj = doc.resolve(kid_ref)?;
-        let kid_count = kid_count_normal(doc, &kid_obj)?;
-        if *remaining > kid_count {
-            *remaining -= kid_count;
-            continue;
-        }
-        return Ok(Some((kid_ref, Some(kid_obj))));
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::index::{ChainIndex, Indexed, PageIndex};
-    use super::{PageInfo, PageTree, Rotate};
+    use super::table::PageTable;
+    use super::{Lookup, PageInfo, PageTree, Rotate};
     use crate::document::Document;
     use crate::error::Error;
     use crate::geom::Rect;
     use crate::syntax::{Dict, ObjRef};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
 
     #[derive(Clone, Copy)]
     enum Place {
@@ -900,23 +694,39 @@ mod tests {
         }
     }
 
+    fn table_over(doc: &Document, tree: &PageTree, index: Option<&PageIndex>) -> PageTable {
+        PageTable::build(doc, tree.root, tree.count, index, None)
+            .unwrap_or_else(|_| panic!("sin límite no se pide el índice"))
+    }
+
+    /// Resuelve `number` con `table`, como `page`.
+    fn page_tabled(
+        doc: &Document,
+        tree: &PageTree,
+        number: u32,
+        table: &PageTable,
+    ) -> Result<PageInfo, Error> {
+        match table.get(number) {
+            Some((page, inherited)) => super::table_page(doc, page, inherited.clone()),
+            None => tree.page_plain(doc, number),
+        }
+    }
+
     fn check_both_paths(doc: &Document, tree: &PageTree, number: u32) -> Result<PageInfo, Error> {
         let plain = tree.page_plain(doc, number);
         let index = PageIndex::build(doc).expect("índice construido");
-        let indexed = tree.page_indexed(doc, number, &index);
-        assert_same_page(&plain, &indexed);
+        for index in [Some(&index), None] {
+            let table = table_over(doc, tree, index);
+            assert_same_page(&plain, &page_tabled(doc, tree, number, &table));
+        }
+        if number >= 1 && number <= tree.len() {
+            assert_same_page(&plain, &tree.page(doc, number));
+        }
         plain
     }
 
     fn check_both_error(doc: &Document, tree: &PageTree, number: u32) -> Error {
-        let plain = tree.page_plain(doc, number);
-        let index = PageIndex::build(doc).expect("índice construido");
-        let indexed = tree.page_indexed(doc, number, &index);
-        assert_same_page(&plain, &indexed);
-        match (plain, indexed) {
-            (Err(a), Err(_)) => a,
-            _ => panic!("se esperaba error en los dos caminos"),
-        }
+        check_both_paths(doc, tree, number).expect_err("se esperaba error")
     }
 
     fn build_classic(objects: &[Vec<u8>], trailer_extra: &str) -> Vec<u8> {
@@ -1259,6 +1069,7 @@ mod tests {
         let tree = PageTree::open(&doc).unwrap();
         assert_eq!(tree.len(), 1_000_000);
         let index = PageIndex::build(&doc).expect("índice de infinito");
+        let table = table_over(&doc, &tree, Some(&index));
         let mut state = 0x1234_5678_9abc_def0u64;
         for _ in 0..200 {
             state ^= state << 13;
@@ -1266,7 +1077,7 @@ mod tests {
             state ^= state << 17;
             let number = 1 + (state % 3000) as u32;
             let plain = tree.page_plain(&doc, number);
-            let indexed = tree.page_indexed(&doc, number, &index);
+            let indexed = page_tabled(&doc, &tree, number, &table);
             assert_same_page(&plain, &indexed);
         }
         for (number, expected_box, expected_rotate) in [
@@ -1274,7 +1085,7 @@ mod tests {
             (999_999, Rect::new(0.0, 0.0, 595.0, 842.0), Rotate::Deg90),
         ] {
             let plain = tree.page_plain(&doc, number);
-            let indexed = tree.page_indexed(&doc, number, &index);
+            let indexed = page_tabled(&doc, &tree, number, &table);
             assert_same_page(&plain, &indexed);
             let page = plain.unwrap();
             assert_eq!(page.media_box, expected_box, "MediaBox de {number}");
@@ -1671,11 +1482,12 @@ mod tests {
         (doc, tree)
     }
 
-    fn force_chain(doc: &Document, tree: &PageTree) -> bool {
-        let built = tree
-            .chain
-            .get_or_init(|| ChainIndex::build(doc, tree.root, tree.count).map(Arc::new))
-            .is_some();
+    fn force_chain(doc: &Document, tree: &mut PageTree) -> bool {
+        let chain = ChainIndex::build(doc, tree.root, tree.count);
+        let built = chain.is_some();
+        if let Some(chain) = chain {
+            tree.lookup = Lookup::Chain(Box::new(chain));
+        }
         // La construcción medida debe decidir lo mismo y contar cada nodo una vez.
         let profile = tree.chain_profile(doc);
         assert_eq!(profile.is_some(), built, "medir cambia el resultado");
@@ -1691,13 +1503,9 @@ mod tests {
         let count = 300usize;
         let (nodes, pages, resources) = shuffled_chain_numbers(count);
         let specs = chain_specs(count, &nodes, &pages, resources, |_| {});
-        let (doc, tree) = chain_document(specs);
+        let (doc, mut tree) = chain_document(specs);
         assert!(
-            tree.chain.get().is_none(),
-            "abrir no construye el índice perezoso"
-        );
-        assert!(
-            force_chain(&doc, &tree),
+            force_chain(&doc, &mut tree),
             "el árbol en cadena debe usar el índice de cadena"
         );
         for number in 1..=count as u32 {
@@ -1735,47 +1543,6 @@ mod tests {
     }
 
     #[test]
-    fn lazy_chain_is_not_built_at_open_or_shallow_page() {
-        let count = 300usize;
-        let (nodes, pages, resources) = shuffled_chain_numbers(count);
-        let specs = chain_specs(count, &nodes, &pages, resources, |_| {});
-        let (doc, tree) = chain_document(specs);
-        assert!(tree.chain.get().is_none(), "abrir no construye el índice");
-        let shallow = tree.page(&doc, 1).unwrap();
-        assert!(
-            tree.chain.get().is_none(),
-            "una página cerca de la raíz sigue por el recorrido normal"
-        );
-        assert_same_page(&Ok(shallow), &tree.page_plain(&doc, 1));
-        let second = tree.page(&doc, 2).unwrap();
-        assert!(tree.chain.get().is_none());
-        assert_same_page(&Ok(second), &tree.page_plain(&doc, 2));
-    }
-
-    #[test]
-    fn chain_rule_depends_on_page_and_tree_count() {
-        let tree = PageTree {
-            root: crate::syntax::ObjRef { num: 2, r#gen: 0 },
-            count: 1_000_000,
-            index: OnceLock::new(),
-            chain: OnceLock::new(),
-        };
-        assert!(!tree.chain_pays_off(1));
-        assert!(!tree.chain_pays_off(500));
-        assert!(tree.chain_pays_off(1000));
-        assert!(tree.chain_pays_off(500_000));
-        assert!(tree.chain_pays_off(1_000_000));
-        let small = PageTree {
-            root: crate::syntax::ObjRef { num: 2, r#gen: 0 },
-            count: 100,
-            index: OnceLock::new(),
-            chain: OnceLock::new(),
-        };
-        assert!(!small.chain_pays_off(100));
-        assert!(!small.chain_pays_off(101));
-    }
-
-    #[test]
     fn chain_cycle_falls_back_and_reports_error() {
         let count = 300usize;
         let (nodes, pages, resources) = shuffled_chain_numbers(count);
@@ -1787,8 +1554,8 @@ mod tests {
                 nodes[count - 1]
             );
         });
-        let (doc, tree) = chain_document(specs);
-        assert!(!force_chain(&doc, &tree));
+        let (doc, mut tree) = chain_document(specs);
+        assert!(!force_chain(&doc, &mut tree));
         assert!(matches!(
             tree.page(&doc, count as u32),
             Err(Error::Invalid(_))
@@ -1809,8 +1576,8 @@ mod tests {
                 assert!(target.body.contains(&old));
                 target.body = target.body.replacen(&old, &format!("/Count {wrong}"), 1);
             });
-            let (doc, tree) = chain_document(specs);
-            assert!(!force_chain(&doc, &tree));
+            let (doc, mut tree) = chain_document(specs);
+            assert!(!force_chain(&doc, &mut tree));
             for number in [1, 20, 21, 22, 100, 300] {
                 let chain = tree.page(&doc, number);
                 let plain = tree.page_plain(&doc, number);
@@ -1851,9 +1618,9 @@ mod tests {
                 target.body = body;
             }
         });
-        let (doc, tree) = chain_document(specs);
+        let (doc, mut tree) = chain_document(specs);
         assert!(
-            force_chain(&doc, &tree),
+            force_chain(&doc, &mut tree),
             "los nodos raros pasan por el analizador general"
         );
         assert_chain_matches_plain(&doc, &tree, count);
@@ -1876,8 +1643,8 @@ mod tests {
                     }
                 }
             });
-            let (doc, tree) = chain_document(specs);
-            assert!(force_chain(&doc, &tree), "división {split}");
+            let (doc, mut tree) = chain_document(specs);
+            assert!(force_chain(&doc, &mut tree), "división {split}");
             assert_chain_matches_plain(&doc, &tree, count);
         }
     }
@@ -1922,8 +1689,8 @@ mod tests {
         // primer object stream con el mismo `/Count` y no debe contar dos veces.
         let doc = update_nodes(&base, &[(nodes[100], node_body(100, " /Rotate 180", 200))]);
         assert!(doc.is_incremental());
-        let tree = PageTree::open(&doc).unwrap();
-        assert!(force_chain(&doc, &tree), "la copia vieja se ignora");
+        let mut tree = PageTree::open(&doc).unwrap();
+        assert!(force_chain(&doc, &mut tree), "la copia vieja se ignora");
         assert_chain_matches_plain(&doc, &tree, count);
         assert_eq!(tree.page(&doc, 101).unwrap().rotate, Rotate::Deg180);
         assert_eq!(tree.page(&doc, 200).unwrap().rotate, Rotate::Deg180);
@@ -1931,8 +1698,8 @@ mod tests {
 
         // Si la copia nueva rompe la cadena, se cae al recorrido seguro.
         let broken = update_nodes(&base, &[(nodes[100], node_body(100, "", 7))]);
-        let tree = PageTree::open(&broken).unwrap();
-        assert!(!force_chain(&broken, &tree));
+        let mut tree = PageTree::open(&broken).unwrap();
+        assert!(!force_chain(&broken, &mut tree));
         for number in [1, 100, 101, 102, 300] {
             let chain = tree.page(&broken, number);
             let plain = tree.page_plain(&broken, number);
@@ -1945,8 +1712,8 @@ mod tests {
         let count = 300usize;
         let (nodes, pages, resources) = shuffled_chain_numbers(count);
         let specs = chain_specs(count, &nodes, &pages, resources, |_| {});
-        let (doc, tree) = chain_document(specs);
-        assert!(force_chain(&doc, &tree));
+        let (doc, mut tree) = chain_document(specs);
+        assert!(force_chain(&doc, &mut tree));
         for number in [0, count as u32 + 1, u32::MAX] {
             let error = tree.page(&doc, number).unwrap_err();
             assert!(matches!(error, Error::Invalid(_)), "{error}");
@@ -1967,25 +1734,16 @@ mod tests {
             return;
         }
         let doc = Document::open(&path).unwrap();
-        let lazy = PageTree::open(&doc).unwrap();
-        assert!(lazy.chain.get().is_none());
-        let shallow = lazy.page(&doc, 1).unwrap();
-        assert!(shallow.resources.get(b"Font").is_some());
-        assert!(
-            lazy.chain.get().is_none(),
-            "la página 1 no debe construir el índice de cadena"
-        );
         let tree = PageTree::open(&doc).unwrap();
-        let index = PageIndex::build(&doc).expect("índice general");
-        let first = tree.page(&doc, 999_999);
         assert!(
-            matches!(tree.chain.get(), Some(Some(_))),
-            "la página 999.999 debe construir el índice de cadena"
+            matches!(tree.lookup, Lookup::Chain(_)),
+            "abrir debe dejar construido el índice de cadena"
         );
-        assert_same_page(&first, &tree.page_indexed(&doc, 999_999, &index));
-        for number in [1u32, 2, 1000, 500_000, 982_335, 1_000_000] {
+        let index = PageIndex::build(&doc).expect("índice general");
+        let table = table_over(&doc, &tree, Some(&index));
+        for number in [1u32, 2, 1000, 500_000, 982_335, 999_999, 1_000_000] {
             let chain = tree.page(&doc, number);
-            let indexed = tree.page_indexed(&doc, number, &index);
+            let indexed = page_tabled(&doc, &tree, number, &table);
             assert_same_page(&chain, &indexed);
         }
         let deep = tree.page(&doc, 999_999).unwrap();
@@ -1995,5 +1753,96 @@ mod tests {
         assert!(deep.resources.get(b"XObject").is_some());
         let error = tree.page(&doc, 1_000_001).unwrap_err();
         assert!(matches!(error, Error::Invalid(_)), "{error}");
+    }
+
+    /// Árbol con los nodos dados a partir del objeto 2, la raíz.
+    fn hand_tree(nodes: &[&str]) -> (Document, PageTree) {
+        let mut objects = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()];
+        objects.extend(nodes.iter().map(|node| node.as_bytes().to_vec()));
+        let doc = Document::from_bytes(build_classic(&objects, "")).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        (doc, tree)
+    }
+
+    /// Todas las páginas de `open` coinciden con el recorrido desde la raíz.
+    fn assert_all_match(doc: &Document, tree: &PageTree) {
+        for number in 1..=tree.len() {
+            assert_same_page(&tree.page(doc, number), &tree.page_plain(doc, number));
+        }
+    }
+
+    #[test]
+    fn table_of_degenerate_tree_matches_walk() {
+        // El nodo va antes que la hoja: la forma contraria a la de la arena.
+        let (doc, tree) = hand_tree(&[
+            "<< /Kids [3 0 R 4 0 R] /Count 4 /MediaBox [0 0 10 10] >>",
+            "<< /Kids [5 0 R 6 0 R] /Count 3 /Rotate 90 >>",
+            "<< /MediaBox [0 0 44 44] >>",
+            "<< /Kids [7 0 R 8 0 R] /Count 2 /MediaBox [0 0 20 20] >>",
+            "<< /Rotate 180 >>",
+            "<< >>",
+            "<< /Rotate 270 >>",
+        ]);
+        assert_all_match(&doc, &tree);
+        assert_eq!(tree.page(&doc, 1).unwrap().media_box.x1(), 20.0);
+        assert_eq!(tree.page(&doc, 4).unwrap().media_box.x1(), 44.0);
+        assert_eq!(tree.page(&doc, 3).unwrap().rotate, Rotate::Deg180);
+    }
+
+    #[test]
+    fn table_of_balanced_tree_matches_walk() {
+        let (doc, tree) = hand_tree(&[
+            "<< /Kids [3 0 R 4 0 R] /Count 4 /MediaBox [0 0 10 10] /Resources << /Font << >> >> >>",
+            "<< /Kids [5 0 R 6 0 R] /Count 2 /Rotate 90 >>",
+            "<< /Kids [7 0 R 8 0 R] /Count 2 /MediaBox [0 0 30 30] /Resources << >> >>",
+            "<< >>",
+            "<< /Rotate 0 >>",
+            "<< >>",
+            "<< /MediaBox [0 0 50 50] >>",
+        ]);
+        assert_all_match(&doc, &tree);
+        assert_eq!(tree.page(&doc, 1).unwrap().rotate, Rotate::Deg90);
+        assert_eq!(tree.page(&doc, 2).unwrap().rotate, Rotate::Deg0);
+        assert!(tree.page(&doc, 3).unwrap().resources.get(b"Font").is_none());
+    }
+
+    #[test]
+    fn table_with_wrong_counts_matches_walk() {
+        let leaf = "<< >>";
+        // Un `/Count` de más, de menos, cero y ausente en un hijo.
+        for child in ["/Count 9", "/Count 1", "/Count 0", ""] {
+            let child = format!("<< /Kids [6 0 R 7 0 R] {child} >>");
+            let (doc, tree) = hand_tree(&[
+                "<< /Kids [3 0 R 4 0 R 5 0 R] /Count 4 /MediaBox [0 0 10 10] >>",
+                leaf,
+                &child,
+                "<< /Rotate 90 >>",
+                leaf,
+                "<< /Rotate 180 >>",
+            ]);
+            assert_all_match(&doc, &tree);
+        }
+        // Y la raíz promete más páginas de las que hay, o menos.
+        for count in [1, 2, 7, 4_000_000_000u32] {
+            let root = format!("<< /Kids [3 0 R 4 0 R] /Count {count} /MediaBox [0 0 1 1] >>");
+            let (doc, tree) = hand_tree(&[&root, leaf, leaf]);
+            for number in [1, 2, 3, count] {
+                if number <= count {
+                    assert_same_page(&tree.page(&doc, number), &tree.page_plain(&doc, number));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_builds_chain_index_for_long_chains() {
+        let count = 5000usize;
+        let (nodes, pages, resources) = shuffled_chain_numbers(count);
+        let specs = chain_specs(count, &nodes, &pages, resources, |_| {});
+        let (doc, tree) = chain_document(specs);
+        assert!(matches!(tree.lookup, Lookup::Chain(_)));
+        for number in [1, 2, 151, 201, 2500, 5000] {
+            assert_same_page(&tree.page(&doc, number), &tree.page_plain(&doc, number));
+        }
     }
 }

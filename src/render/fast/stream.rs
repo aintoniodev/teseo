@@ -597,7 +597,7 @@ pub(crate) fn render_streaming_tuned(
     if !fits_streaming(page, view) {
         return (None, false);
     }
-    let Ok(glyph_bbox) = GlyphBBoxes::all_winansi(true) else {
+    let Some(glyph_bbox) = GlyphBBoxes::winansi() else {
         return (None, false);
     };
     let height = SIMPLE_BAND_HEIGHT;
@@ -615,7 +615,7 @@ pub(crate) fn render_streaming_tuned(
             reader,
             tuning,
             layout,
-            glyph_bbox: &glyph_bbox,
+            glyph_bbox,
         };
         let attempt = if tuning.threads < 2 {
             render_serial(doc, page, raws, view, &run)

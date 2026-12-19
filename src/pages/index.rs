@@ -7,10 +7,7 @@
 use crate::document::Document;
 use crate::error::Error;
 use crate::geom::Rect;
-use crate::pages::{
-    PageInfo, Rotate, parse_contents, parse_group_value, parse_rect, parse_resources, parse_rotate,
-    parse_user_unit,
-};
+use crate::pages::{PageInfo, Rotate, leaf_page, parse_resources};
 use crate::pool;
 use crate::syntax::{Dict, Lexer, Obj, ObjRef};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -1262,9 +1259,11 @@ impl ChainIndex {
             .chain
             .page(depth as usize)
             .ok_or_else(|| Error::Invalid(format!("página {number} fuera de rango")))?;
-        let mut inherited_media = latest(&self.media, depth).map(|(_, rect)| *rect);
-        let mut inherited_rotate = latest(&self.rotates, depth).map(|(_, rotate)| *rotate);
-        let mut inherited_resources = self.nearest_resources(doc, depth)?;
+        let mut inherited = NodeAttrs {
+            media: latest(&self.media, depth).map(|(_, rect)| *rect),
+            rotate: latest(&self.rotates, depth).map(|(_, rotate)| *rotate),
+            resources: self.nearest_resources(doc, depth)?,
+        };
         let page_obj = doc.resolve(page_ref)?;
         let dict = page_obj
             .as_dict()
@@ -1276,27 +1275,8 @@ impl ChainIndex {
                 "la página de la cadena tiene Kids no nulo".into(),
             ));
         }
-        apply_page_attrs(
-            doc,
-            dict,
-            &mut inherited_media,
-            &mut inherited_rotate,
-            &mut inherited_resources,
-        )?;
-        let media_box = inherited_media.ok_or(Error::Missing("MediaBox"))?;
-        let rotate = inherited_rotate.unwrap_or(Rotate::Deg0);
-        let resources = inherited_resources.unwrap_or_else(|| Arc::new(Dict::new()));
-        let user_unit = parse_user_unit(doc, dict)?;
-        let contents = parse_contents(doc, dict)?;
-        let group = parse_group_value(doc, dict.get(b"Group"))?;
-        Ok(PageInfo {
-            media_box,
-            rotate,
-            user_unit,
-            resources,
-            contents,
-            group,
-        })
+        inherited.apply(doc, dict)?;
+        leaf_page(doc, dict, inherited)
     }
 
     fn nearest_resources(&self, doc: &Document, depth: u32) -> Result<Option<Arc<Dict>>, Error> {
@@ -1314,31 +1294,6 @@ impl ChainIndex {
 fn latest<T>(defs: &[(u32, T)], depth: u32) -> Option<&(u32, T)> {
     let end = defs.partition_point(|(d, _)| *d <= depth);
     defs[..end].last()
-}
-
-fn apply_page_attrs(
-    doc: &Document,
-    dict: &Dict,
-    media: &mut Option<Rect>,
-    rotate: &mut Option<Rotate>,
-    resources: &mut Option<Arc<Dict>>,
-) -> Result<(), Error> {
-    if let Some(v) = dict.get(b"MediaBox")
-        && !matches!(doc.deref(v)?, Obj::Null)
-    {
-        *media = Some(parse_rect(doc, v)?);
-    }
-    if let Some(v) = dict.get(b"Rotate")
-        && !matches!(doc.deref(v)?, Obj::Null)
-    {
-        *rotate = Some(parse_rotate(doc, v)?);
-    }
-    if let Some(v) = dict.get(b"Resources")
-        && !matches!(doc.deref(v)?, Obj::Null)
-    {
-        *resources = Some(parse_resources(doc, v)?);
-    }
-    Ok(())
 }
 
 const KIND_KIDS: u8 = 0;

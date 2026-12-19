@@ -36,9 +36,11 @@ pub(super) fn transform_into<V: VertexSource + ?Sized>(
         transform_chunk(out, 0, vertices, matrix);
         return;
     }
-    std::thread::scope(|scope| {
-        for (k, dst) in out.chunks_mut(chunk_vertices).enumerate() {
-            scope.spawn(move || transform_chunk(dst, k * chunk_vertices, vertices, matrix));
+    let chunks: Vec<_> = out.chunks_mut(chunk_vertices).map(Mutex::new).collect();
+    crate::pool::parallel_chunks(chunks.len(), 1, |_, range| {
+        for k in range {
+            let mut dst = chunks[k].lock().unwrap();
+            transform_chunk(&mut dst, k * chunk_vertices, vertices, matrix);
         }
     });
 }

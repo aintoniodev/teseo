@@ -147,12 +147,7 @@ fn render_fast_with(hatch: &Hatch, force_threads: Option<usize>) -> Image {
         return image_of(hatch, rgb);
     }
     let bands = Bands::new(&mut rgb, width, height, threads);
-    std::thread::scope(|scope| {
-        for _ in 1..bands.workers(threads) {
-            scope.spawn(|| bands.render(&data));
-        }
-        bands.render(&data);
-    });
+    pool::run_workers(bands.workers(threads), &|| bands.render(&data));
     image_of(hatch, rgb)
 }
 
@@ -173,9 +168,8 @@ fn render_rows_single(data: &FastData, height: usize, rgb: &mut [u8]) {
 }
 
 /// Reconoce la trama con `recognize` y la dibuja. Mientras el hilo que llama
-/// reconoce, otro arranca los hilos del dibujo, que esperan los datos: así el
-/// arranque, que cuesta tanto como reconocer, no se suma al tiempo. Devuelve
-/// `None` si no hay trama.
+/// reconoce, los hilos del dibujo ya esperan los datos. Devuelve `None` si no
+/// hay trama.
 pub(super) fn render_recognizing(
     view: &crate::view::View,
     recognize: impl FnOnce() -> Option<Hatch>,
@@ -190,18 +184,13 @@ pub(super) fn render_recognizing(
     let bands = Bands::new(&mut rgb, width, height, threads);
     let gate = Gate::default();
     let workers = bands.workers(threads);
-    let outcome = std::thread::scope(|scope| {
-        let wait_and_render = || {
-            if let Some(data) = gate.wait() {
-                bands.render(&data);
-            }
-        };
-        scope.spawn(move || {
-            for _ in 2..workers {
-                scope.spawn(wait_and_render);
-            }
-            wait_and_render();
-        });
+    let wait_and_render = |_| {
+        if let Some(data) = gate.wait() {
+            bands.render(&data);
+        }
+    };
+    let late = pool::Latecomers::Revoke;
+    let outcome = pool::scoped(workers - 1, late, &wait_and_render, || {
         // Si algo falla antes de abrir la puerta, los hilos no deben esperar
         // para siempre: el guardián la cierra al salir.
         let guard = GateGuard(&gate);
