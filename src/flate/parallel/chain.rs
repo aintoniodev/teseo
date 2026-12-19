@@ -21,8 +21,8 @@ use super::marker::{
 };
 use super::search::find_candidate;
 use super::{
-    Config, EXPANSION_ESTIMATE, HUGE_STREAM, IN_FLIGHT_BUDGET, MAX_INITIAL_CHUNK_OUTPUT, Pools,
-    SERIAL_THRESHOLD, U8_POOL_BUDGET, U16_POOL_BUDGET, decode_reserve, default_config, invalid,
+    Config, HUGE_STREAM, IN_FLIGHT_BUDGET, MAX_INITIAL_CHUNK_OUTPUT, Pools, SERIAL_THRESHOLD,
+    U8_POOL_BUDGET, U16_POOL_BUDGET, decode_reserve, default_config, invalid,
 };
 use crate::error::Error;
 
@@ -130,6 +130,8 @@ struct ByteContext {
     output_offset: usize,
     max_output: usize,
     limit: Option<u64>,
+    /// Bytes nuevos que se reservan de entrada.
+    estimate: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -141,11 +143,10 @@ fn run_byte_mode(
     mut out_pos: usize,
     mut state: ByteState,
     ctx: &ByteContext,
-    initial_new: usize,
 ) -> Result<ByteFinish, Error> {
     let base_bits = ctx.base_byte as u64 * 8;
     let initial_target = out_pos
-        .saturating_add(initial_new)
+        .saturating_add(ctx.estimate)
         .saturating_add(HUFFMAN_SLACK);
     prepare_tail(
         buf,
@@ -244,15 +245,14 @@ fn run_byte_mode(
     }
 }
 
-fn span_estimate(payload_len: usize, start_bit: u64, limit: Option<u64>) -> usize {
+fn span_estimate(payload_len: usize, start_bit: u64, limit: Option<u64>, cfg: Config) -> usize {
     let start_byte = (start_bit >> 3) as usize;
     let end_byte = match limit {
         Some(l) => ((l >> 3) as usize).min(payload_len),
         None => payload_len,
     };
     let span = end_byte.saturating_sub(start_byte);
-    span.saturating_mul(EXPANSION_ESTIMATE)
-        .clamp(64 << 10, MAX_INITIAL_CHUNK_OUTPUT)
+    (span.saturating_mul(cfg.expansion_percent) / 100).clamp(64 << 10, MAX_INITIAL_CHUNK_OUTPUT)
 }
 
 // ---------------------------------------------------------------------------
@@ -321,15 +321,16 @@ fn decode_speculative_from(
     payload: &[u8],
     start_bit: u64,
     limit: Option<u64>,
-    max_output: usize,
+    cfg: Config,
     scratch: &mut Vec<u16>,
     history: Option<&[u16]>,
 ) -> Result<DecodedChunk, Error> {
     let (mut bits, base_byte) = reader_at(payload, start_bit)?;
     let base_bits = base_byte as u64 * 8;
     let mut tables = Box::new(DecodeTables::default());
-    let est_entries =
-        span_estimate(payload.len(), start_bit, limit).min(max_output.saturating_add(64 << 10));
+    let max_output = cfg.max_output;
+    let est_entries = span_estimate(payload.len(), start_bit, limit, cfg)
+        .min(max_output.saturating_add(64 << 10));
     // Cuando la estimación por expansión pide varios MiB por hilo en `u16`,
     // se empieza por 512 KiB y se crece solo si de verdad hacen falta. Así
     // baja la memoria con 10 hilos en los flujos que más reservan.
@@ -376,6 +377,8 @@ fn decode_speculative_from(
                 output_offset: (out.len - hist).saturating_sub(HISTORY),
                 max_output,
                 limit,
+                estimate: span_estimate(payload.len(), start_bit, limit, cfg)
+                    .min(max_output.saturating_add(64 << 10)),
             };
             return switch_to_bytes(payload, &mut bits, &mut tables, &out, hist, start_bit, &ctx);
         }
@@ -395,18 +398,23 @@ fn switch_to_bytes(
 ) -> Result<DecodedChunk, Error> {
     let slice = out.as_slice();
     let window_start = slice.len() - HISTORY;
-    let mut tail: Vec<u8> = slice[window_start..]
-        .iter()
-        .map(|&v| {
-            debug_assert!(v < super::marker::MARKER_BASE);
-            v as u8
-        })
-        .collect();
+    // La cola y el prefijo salen de los grupos: reservarlos de nuevo en cada
+    // trozo deja en el asignador decenas de MB ya libres que siguen residentes.
+    let mut tail: Vec<u8> = lock(&super::global_pools().u8_pool)
+        .pop()
+        .unwrap_or_default();
+    tail.clear();
+    tail.extend(slice[window_start..].iter().map(|&v| {
+        debug_assert!(v < super::marker::MARKER_BASE);
+        v as u8
+    }));
     // Con historia heredada, parte de la ventana puede ser de otro trozo.
-    let old: Vec<u16> = slice[hist.min(window_start)..window_start].to_vec();
+    let mut old: Vec<u16> = lock(&super::global_pools().u16_pool)
+        .pop()
+        .unwrap_or_default();
+    old.clear();
+    old.extend_from_slice(&slice[hist.min(window_start)..window_start]);
     let skip = hist.saturating_sub(window_start);
-    let est = span_estimate(payload.len(), start_bit, ctx.limit)
-        .min(ctx.max_output.saturating_add(64 << 10));
     let finish = run_byte_mode(
         payload,
         bits,
@@ -415,7 +423,6 @@ fn switch_to_bytes(
         HISTORY,
         ByteState::Header,
         ctx,
-        est,
     )?;
     tail.truncate(finish.out_pos);
     let history = DecodedChunk::capped(finish.finished, finish.end_bit, ctx.limit)
@@ -442,7 +449,7 @@ fn decode_speculative(
     search_start_bit: u64,
     search_end_bit: u64,
     limit: Option<u64>,
-    max_output: usize,
+    cfg: Config,
     pools: &Pools,
 ) -> Result<Option<DecodedChunk>, Error> {
     let mut cursor = search_start_bit;
@@ -466,7 +473,7 @@ fn decode_speculative(
                 }
             },
         };
-        match decode_speculative_from(payload, candidate, limit, max_output, &mut scratch, None) {
+        match decode_speculative_from(payload, candidate, limit, cfg, &mut scratch, None) {
             Ok(chunk) => {
                 if !scratch.is_empty() {
                     return_u16(pools, std::mem::take(&mut scratch));
@@ -493,13 +500,13 @@ fn decode_continuation(
     payload: &[u8],
     start_bit: u64,
     limit: Option<u64>,
-    max_output: usize,
+    cfg: Config,
     pools: &Pools,
     history: History,
 ) -> Option<DecodedChunk> {
     match history {
         History::Bytes(window) => {
-            decode_exact_chunk(payload, start_bit, limit, &window, max_output, pools).ok()
+            decode_exact_chunk(payload, start_bit, limit, &window, cfg, pools).ok()
         }
         History::Values(values) => {
             let mut scratch = lock(&pools.u16_pool).pop().unwrap_or_default();
@@ -507,7 +514,7 @@ fn decode_continuation(
                 payload,
                 start_bit,
                 limit,
-                max_output,
+                cfg,
                 &mut scratch,
                 Some(&values),
             );
@@ -526,7 +533,7 @@ fn decode_exact_chunk(
     start_bit: u64,
     limit: Option<u64>,
     window: &[u8],
-    max_output: usize,
+    cfg: Config,
     pools: &Pools,
 ) -> Result<DecodedChunk, Error> {
     let (mut bits, base_byte) = reader_at(payload, start_bit)?;
@@ -547,14 +554,15 @@ fn decode_exact_chunk(
         buf.resize(hist_len, 0);
     }
     buf[..hist_len].copy_from_slice(window);
-    let est =
-        span_estimate(payload.len(), start_bit, limit).min(max_output.saturating_add(64 << 10));
+    let max_output = cfg.max_output;
     let ctx = ByteContext {
         base_byte,
         history_len: hist_len,
         output_offset: 0,
         max_output,
         limit,
+        estimate: span_estimate(payload.len(), start_bit, limit, cfg)
+            .min(max_output.saturating_add(64 << 10)),
     };
     let finish = run_byte_mode(
         payload,
@@ -564,7 +572,6 @@ fn decode_exact_chunk(
         hist_len,
         ByteState::Header,
         &ctx,
-        est,
     )?;
     let out_len = finish.out_pos - hist_len;
     let history = DecodedChunk::capped(finish.finished, finish.end_bit, limit).then(|| {
@@ -1519,27 +1526,13 @@ fn decode_plan(
     history: Option<History>,
     pools: &Pools,
 ) -> Outcome {
-    let max_output = cfg.max_output;
     if let Some(history) = history {
-        let chunk = decode_continuation(
-            payload,
-            plan.search_start,
-            plan.limit,
-            max_output,
-            pools,
-            history,
-        );
+        let chunk =
+            decode_continuation(payload, plan.search_start, plan.limit, cfg, pools, history);
         return Outcome::Spec(Ok(chunk));
     }
     if plan.exact {
-        return Outcome::Exact(decode_exact_chunk(
-            payload,
-            0,
-            plan.limit,
-            &[],
-            max_output,
-            pools,
-        ));
+        return Outcome::Exact(decode_exact_chunk(payload, 0, plan.limit, &[], cfg, pools));
     }
     Outcome::Spec(decode_speculative(
         payload,
@@ -1547,7 +1540,7 @@ fn decode_plan(
         plan.search_start,
         plan.search_end,
         plan.limit,
-        max_output,
+        cfg,
         pools,
     ))
 }
@@ -1595,14 +1588,8 @@ fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools
                     }
                     (state.payload, state.cfg)
                 };
-                let result = decode_exact_chunk(
-                    payload,
-                    req.start_bit,
-                    req.limit,
-                    &req.window,
-                    cfg.max_output,
-                    pools,
-                );
+                let result =
+                    decode_exact_chunk(payload, req.start_bit, req.limit, &req.window, cfg, pools);
                 store_redo(shared, cv, plan_id, result);
                 preferred = Some(plan_id);
             }
@@ -1885,6 +1872,6 @@ pub fn inflate_parallel(input: &[u8], size_hint: Option<usize>) -> Result<Vec<u8
     if payload.len() < SERIAL_THRESHOLD {
         return crate::flate::inflate(input, size_hint);
     }
-    let cfg = default_config(payload.len());
+    let cfg = default_config(payload.len()).for_fixed_output(payload.len(), size_hint);
     inflate_parallel_with_config(input, size_hint, cfg)
 }
