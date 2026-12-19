@@ -7,7 +7,7 @@
 //! trozo si su ventana ya está lista; si no, toma otra tarea, y una entrega
 //! lista tiene prioridad sobre decodificar un trozo nuevo.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -26,6 +26,12 @@ use super::{
     SERIAL_THRESHOLD, U8_POOL_BUDGET, U16_POOL_BUDGET, decode_reserve, default_config, invalid,
 };
 use crate::error::Error;
+
+mod ordered;
+#[cfg(test)]
+mod ordered_tests;
+
+pub use ordered::{OrderedReader, inflate_ordered};
 
 /// Resultado de decodificar un trozo.
 struct DecodedChunk {
@@ -789,6 +795,10 @@ struct Shared<'a> {
     direct_storage: Option<&'a mut [u8]>,
     pools: &'static Pools,
     stats: Stats,
+    /// La salida la lee en orden un consumidor: las entregas dejan el trozo
+    /// resuelto en `ready` y siguen contando en los bytes en vuelo.
+    ordered: bool,
+    ready: BTreeMap<usize, ordered::Piece>,
 }
 
 enum Work<'a> {
@@ -810,7 +820,7 @@ impl<'a> Shared<'a> {
     }
 
     fn reserve_dest(&mut self, len: usize) -> Option<&'a mut [u8]> {
-        if self.callback.is_some() {
+        if self.callback.is_some() || self.ordered {
             return None;
         }
         let Some(rem) = self.direct_storage.take() else {
@@ -1233,13 +1243,19 @@ impl<'a> Shared<'a> {
         // y su sucesora: recorrer la cola entera con el cerrojo tomado costaba
         // más que la propia elección. El plan se queda en la cola y el bucle de
         // abajo lo salta por estar ya emitido.
-        if let Some(plan_id) = self.chain_needed_plan() {
-            return Some(self.issue_decode(plan_id));
-        }
         let projected = self
             .in_flight_bytes
             .saturating_add(self.active_decodes.saturating_mul(self.decode_reserve));
-        if projected.saturating_add(self.decode_reserve) > self.in_flight_limit {
+        let fits = projected.saturating_add(self.decode_reserve) <= self.in_flight_limit;
+        // Con consumidor en orden la cadena no espera a las entregas: solo se
+        // salta el tope si él no tiene nada que leer ni en camino.
+        let starved = !self.ordered || (self.ready.is_empty() && self.deliveries_pending == 0);
+        if (fits || starved)
+            && let Some(plan_id) = self.chain_needed_plan()
+        {
+            return Some(self.issue_decode(plan_id));
+        }
+        if !fits {
             return None;
         }
         if self.recovering {
@@ -1662,6 +1678,9 @@ fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools:
                 store_redo(shared, cv, plan_id, result);
                 preferred = Some(plan_id);
             }
+            Work::Deliver(delivery, None) if delivery.dest.is_none() => {
+                ordered::deliver(shared, cv, delivery, pools);
+            }
             Work::Deliver(delivery, callback) => {
                 let order = delivery.order;
                 let mem_bytes = delivery.mem_bytes;
@@ -1681,6 +1700,21 @@ fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools:
                 cv.notify_all();
             }
         }
+    }
+}
+
+/// `worker_loop` que, si entra en pánico, lo guarda y para a los demás.
+fn guarded_worker(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools: &Pools) {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        worker_loop(feed, shared, cv, pools);
+    }));
+    if let Err(payload) = result {
+        let mut state = lock(shared);
+        if state.panic.is_none() {
+            state.panic = Some(payload);
+        }
+        state.abort = true;
+        cv.notify_all();
     }
 }
 
@@ -1766,6 +1800,8 @@ fn build_shared<'a>(
         direct_storage: storage,
         pools: super::global_pools(),
         stats: Stats::default(),
+        ordered: false,
+        ready: BTreeMap::new(),
     }
 }
 
@@ -1779,19 +1815,7 @@ fn run_pipeline<'a>(
     let cv = Condvar::new();
     let pools = super::global_pools();
     let feed = Feed::new(payload);
-    let work = || {
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            worker_loop(&feed, &shared, &cv, pools);
-        }));
-        if let Err(payload) = result {
-            let mut state = lock(&shared);
-            if state.panic.is_none() {
-                state.panic = Some(payload);
-            }
-            state.abort = true;
-            cv.notify_all();
-        }
-    };
+    let work = || guarded_worker(&feed, &shared, &cv, pools);
     let workers = cfg.threads.max(1);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers.saturating_sub(1));

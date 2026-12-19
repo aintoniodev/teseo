@@ -30,7 +30,7 @@ mod search;
 mod tests;
 mod window;
 
-pub use chain::{inflate_chunks, inflate_parallel};
+pub use chain::{OrderedReader, inflate_chunks, inflate_ordered, inflate_parallel};
 
 /// Flujos menores que esto van por el camino en serie.
 pub(super) const SERIAL_THRESHOLD: usize = 1 << 10;

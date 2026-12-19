@@ -353,6 +353,38 @@ fn pump<S: BlockSink>(reader: &mut impl Read, chunker: &mut Chunker<S>, buf: &mu
     }
 }
 
+/// Comprimido a partir del que un flujo se infla en paralelo: por debajo no
+/// compensa la CPU de la decodificación en dos pasadas.
+const PARALLEL_STREAM: usize = 16 << 20;
+/// Hilos a partir de los que el inflado en paralelo gana tiempo.
+const PARALLEL_THREADS: usize = 4;
+
+fn inflates_in_parallel(raw: &[u8]) -> bool {
+    raw.len() >= PARALLEL_STREAM && crate::pool::thread_count() >= PARALLEL_THREADS
+}
+
+/// Como `pump`, sin copia intermedia: el lector en orden presta sus trozos.
+/// La fase de inflado mide aquí solo la espera.
+fn pump_ordered<S: BlockSink>(
+    reader: &mut crate::flate::OrderedReader<'_, '_>,
+    chunker: &mut Chunker<S>,
+) -> bool {
+    loop {
+        let start = std::time::Instant::now();
+        let step = reader.next_slice(PIECE);
+        super::render::add_phase(super::render::Phase::Inflate, start);
+        match step {
+            Ok([]) => return true,
+            Ok(piece) => {
+                if !chunker.feed(piece) {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Infla los flujos y los corta en bloques seguros de unos `target` bytes.
 /// Si un flujo sale del archivo, se lee por ventanas con `read_at` en vez de
 /// por el mapeo, para que el contenido comprimido no quede en memoria
@@ -371,6 +403,9 @@ pub(super) fn inflate_blocks(
             return false;
         }
         let ok = match source.offset_of(raw) {
+            _ if inflates_in_parallel(raw) => {
+                crate::flate::inflate_ordered(raw, |reader| pump_ordered(reader, &mut chunker))
+            }
             Some(offset) => {
                 let fetch = |at: usize, out: &mut [u8]| source.read_at(offset + at, out);
                 match crate::flate::WindowDecoder::new(raw.len(), fetch) {
