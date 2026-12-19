@@ -65,22 +65,41 @@ pub(crate) const DIST_EXTRA_SHIFT: u32 = 23;
 /// Entrada combinada que remite al camino general (códigos largos, distancias
 /// cuya longitud no cabe en los 12 bits de índice o tablas incompletas).
 pub(crate) const FALLBACK_ENTRY: u64 = 1 << 63;
-/// Marca de literal en la entrada combinada; los literales llevan también el
-/// bit de `FALLBACK_ENTRY` para compartir la rama lenta del bucle rápido.
-pub(crate) const LITERAL_ENTRY: u64 = 1 << 62;
-const LITERAL_MARK: u64 = FALLBACK_ENTRY | LITERAL_ENTRY;
-/// En una entrada de literal: lleva un segundo literal en los bits 18..25.
-pub(crate) const PAIR_ENTRY: u64 = 1 << 26;
-// Entrada combinada de copia, con el bit 63 a cero:
+/// Reserva que ya trae la longitud: solo falta la distancia.
+pub(crate) const LENGTH_ONLY_ENTRY: u64 = FALLBACK_ENTRY | 1 << 62;
+/// Desplazamiento de la longitud en la entrada combinada.
+pub(crate) const COMBINED_LEN_SHIFT: u32 = 38;
+/// Desplazamiento de los literales en la entrada combinada.
+pub(crate) const COMBINED_LIT_SHIFT: u32 = 47;
+/// Copias de hasta este tamaño sin solape van por la vía corta.
+pub(crate) const SHORT_COPY: usize = 32;
+/// Límite de la vía corta de una copia de `length` bytes: la vía vale si
+/// `dist - 1 >= límite`. Las copias largas llevan uno que ninguna distancia
+/// alcanza, y en los literales `dist - 1` desborda y siempre vale.
+const fn short_copy_limit(length: usize) -> u64 {
+    if length <= SHORT_COPY {
+        length as u64 - 1
+    } else {
+        0x8000
+    }
+}
+// Entrada combinada, con el bit 63 a cero:
 // - bits 0..5: bits totales a consumir (longitud y distancia con sus extras);
 // - bits 6..9: bits hasta el inicio de los extras de distancia;
 // - bits 10..22: máscara de los extras de distancia;
-// - bits 23..37: base de distancia;
-// - bits 38..46: longitud ya resuelta (incluidos sus bits extra).
-// Así la longitud y la base de distancia salen de la misma consulta a tabla y
-// el índice basta para casi todas las copias de los flujos de imagen. Con 12
-// bits en vez de 11 caben más copias de texto (códigos de distancia largos) y
-// los object streams van un 6 % más rápido.
+// - bits 23..37: base de distancia, cero en los literales;
+// - bits 38..46: bytes que escribe: la longitud de la copia, o 1 en un literal;
+// - bits 47..62: el literal; en las copias, `short_copy_limit`, para decidir
+//   la vía corta con una sola comparación.
+// Con el bit 63 puesto es reserva; si además lleva `LENGTH_ONLY_ENTRY`, trae
+// la longitud (bits 0..5 los que gasta, 38..46 su valor) y la distancia se
+// lee de la tabla de distancias sin salir del bucle rápido.
+// Un literal es una copia de distancia cero que trae su byte en la entrada:
+// el bucle rápido trata igual literales y copias cortas, sin la rama entre
+// ambos que fallaba en cada cambio de literal a copia. La longitud y la base de
+// distancia salen de la misma consulta a tabla y el índice basta para casi
+// todas las copias de los flujos de imagen. Con 12 bits en vez de 11 caben más
+// copias de texto (códigos de distancia largos).
 
 const LEN_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -504,30 +523,9 @@ impl DecodeTables {
         }
     }
 
-    /// Junta en una entrada dos literales seguidos cuyos códigos caben a la
-    /// vez en los 12 bits de índice. Se recorre de mayor a menor índice: los
-    /// bits que siguen al primer código dan un índice menor, que aún guarda
-    /// su entrada de un solo literal.
-    fn pair_literals(&mut self) {
-        for idx in (0..COMBINED_SIZE).rev() {
-            let first = self.combined[idx];
-            if first & LITERAL_MARK != LITERAL_MARK {
-                continue;
-            }
-            let clen1 = (first & 0x3F) as u32;
-            let second = self.combined[idx >> clen1];
-            let clen2 = (second & 0x3F) as u32;
-            if second & LITERAL_MARK != LITERAL_MARK || clen1 + clen2 > COMBINED_BITS {
-                continue;
-            }
-            let lit2 = (second >> 10) & 0xFF;
-            self.combined[idx] =
-                (first & !0x3F) | u64::from(clen1 + clen2) | (lit2 << 18) | PAIR_ENTRY;
-        }
-    }
-
     fn fill_literal_entries(&mut self, sym: usize, clen: u32, rev: u32) {
-        let entry = LITERAL_MARK | (clen as u64) | ((sym as u64) << 10);
+        let entry =
+            (clen as u64) | (1 << COMBINED_LEN_SHIFT) | ((sym as u64) << COMBINED_LIT_SHIFT);
         let step = 1usize << clen;
         let mut idx = rev as usize;
         while idx < COMBINED_SIZE {
@@ -549,6 +547,14 @@ impl DecodeTables {
         for v in 0..(1usize << extra_l) {
             let length = base_l + v;
             let lit_bits = rev | ((v as u32) << clen);
+            // Primero la longitud sola en todos sus huecos; las distancias que
+            // caben la pisan después con la entrada completa.
+            let only = LENGTH_ONLY_ENTRY | total_l as u64 | ((length as u64) << COMBINED_LEN_SHIFT);
+            let mut idx = lit_bits as usize;
+            while idx < COMBINED_SIZE {
+                self.combined[idx] = only;
+                idx += 1 << total_l;
+            }
             for &(dsym, dlen, drev) in fitting {
                 let (dsym, dlen) = (dsym as usize, dlen as u32);
                 let extra_d = DIST_EXTRA[dsym] as u32;
@@ -558,7 +564,8 @@ impl DecodeTables {
                     | ((prefix as u64) << 6)
                     | (((1u64 << extra_d) - 1) << 10)
                     | ((DIST_BASE[dsym] as u64) << 23)
-                    | ((length as u64) << 38);
+                    | ((length as u64) << COMBINED_LEN_SHIFT)
+                    | (short_copy_limit(length) << COMBINED_LIT_SHIFT);
                 let step = 1usize << prefix;
                 let mut idx = (lit_bits | (drev << total_l)) as usize;
                 while idx < COMBINED_SIZE {
@@ -679,11 +686,6 @@ impl DecodeTables {
         let copy_weight = short_weight + long_weight;
         if copy_weight > literal_weight && short_weight > long_weight && !reference_path() {
             self.build_combined(&lens[..hlit], &lens[hlit..total]);
-            // Emparejar literales cuesta una pasada por la tabla: compensa
-            // cuando los literales pesan, no en bloques casi todo copias.
-            if literal_weight * 4 >= copy_weight {
-                self.pair_literals();
-            }
             self.use_combined = true;
         } else {
             self.use_combined = false;
@@ -695,7 +697,7 @@ impl DecodeTables {
 #[cfg(test)]
 thread_local! {
     /// En pruebas, obliga a este hilo a usar el camino de referencia (sin
-    /// tabla combinada ni parejas de literales) para compararlo con el rápido.
+    /// tabla combinada) para compararlo con el rápido.
     pub(crate) static REFERENCE_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1021,6 +1023,33 @@ fn decode_fast_fallback(
     Ok((out_pos, bitbuf, bitcount, None))
 }
 
+/// Longitud, distancia y bits gastados de una entrada `LENGTH_ONLY_ENTRY`,
+/// con la distancia de la tabla primaria; `None` si la entrada es otra
+/// reserva o la distancia necesita subtabla o no es válida. Con los 56 bits de
+/// una recarga caben los 12 de la longitud y los 21 de la distancia.
+#[inline(always)]
+pub(crate) fn length_only_dist(
+    tables: &DecodeTables,
+    bitbuf: u64,
+    entry: u64,
+) -> Option<(usize, usize, u32)> {
+    if entry & LENGTH_ONLY_ENTRY != LENGTH_ONLY_ENTRY {
+        return None;
+    }
+    let total_l = (entry & 0x3F) as u32;
+    let length = ((entry >> COMBINED_LEN_SHIFT) & 0x1FF) as usize;
+    let rest = bitbuf >> total_l;
+    let d_entry = tables.dist[(rest & (DIST_PRIMARY_SIZE as u64 - 1)) as usize];
+    if d_entry & (SUBTABLE | INVALID) != 0 {
+        return None;
+    }
+    let total_d = d_entry as u8 as u32;
+    let extra_d = (d_entry >> DIST_EXTRA_SHIFT) & 0xF;
+    let base_d = ((d_entry >> ENTRY_SHIFT) & 0x7FFF) as usize;
+    let dist = base_d + ((rest >> (total_d - extra_d)) & ((1u64 << extra_d) - 1)) as usize;
+    Some((length, dist, total_l + total_d))
+}
+
 /// Recarga sin ramas: con 8 bytes de entrada deja al menos 56 bits válidos.
 /// Los bits por encima de `bitcount` son los siguientes del flujo, así que
 /// volver a cargarlos no cambia nada.
@@ -1063,15 +1092,15 @@ fn decode_fast(
     while in_pos + 8 <= input.len() && out_pos <= out_limit {
         refill(input, &mut in_pos, &mut bitbuf, &mut bitcount);
         if (entry as i64) < 0 {
-            if entry & LITERAL_ENTRY != 0 {
-                let nb = (entry & 0x3F) as u32;
-                bitbuf >>= nb;
-                bitcount -= nb;
-                // Siempre dos bytes: el segundo solo cuenta si hay pareja.
-                let pair = (entry >> 10) as u16;
-                buf[out_pos..out_pos + 2].copy_from_slice(&pair.to_le_bytes());
-                out_pos += 1 + ((entry & PAIR_ENTRY) >> 26) as usize;
+            if let Some((length, dist, used)) = length_only_dist(tables, bitbuf, entry) {
+                bitbuf >>= used;
+                bitcount -= used;
                 entry = table[(bitbuf & MASK) as usize];
+                if dist > out_pos {
+                    return Err(invalid("flate: distancia mayor que lo escrito"));
+                }
+                copy_match(buf, out_pos, dist, length);
+                out_pos += length;
                 continue;
             }
             let (new_out, new_buf, new_count, eob) =
@@ -1094,20 +1123,19 @@ fn decode_fast(
         let prefix = ((entry >> 6) & 0xF) as u32;
         let mask = (entry >> 10) & 0x1FFF;
         let dbase = ((entry >> 23) & 0x7FFF) as usize;
-        let length = ((entry >> 38) & 0x1FF) as usize;
+        let length = ((entry >> COMBINED_LEN_SHIFT) & 0x1FF) as usize;
         let dist = dbase + (((bitbuf >> prefix) & mask) as usize);
+        let literals = entry >> COMBINED_LIT_SHIFT;
         bitbuf >>= total;
         bitcount -= total;
         entry = table[(bitbuf & MASK) as usize];
         if dist > out_pos {
             return Err(invalid("flate: distancia mayor que lo escrito"));
         }
-        if length <= 16 {
-            if dist < length {
-                copy_match_pattern(buf, out_pos, dist, length);
-            } else {
-                copy_16(buf, out_pos - dist, out_pos);
-            }
+        // Literales (distancia cero) y copias de hasta 32 bytes que no se
+        // solapan con su destino van por el mismo camino sin ramas.
+        if dist.wrapping_sub(1) >= literals as usize {
+            copy_short_or_literal(buf, out_pos, dist, literals);
         } else if dist >= 16 {
             // Cada bloque de 16 lee bytes ya escritos: la distancia los separa.
             let mut done = 0;
@@ -1122,6 +1150,34 @@ fn decode_fast(
     }
     let clean = (1u64 << bitcount) - 1;
     Ok((out_pos, in_pos, bitbuf & clean, bitcount, None))
+}
+
+/// Escribe un literal (`dist == 0`, con sus bytes en `literals`) o copia hasta
+/// 32 bytes desde `dist` atrás. Lee los 32 bytes de origen antes de escribir,
+/// así que vale si la copia no se solapa con su destino; lo que pasa de la
+/// longitud cae en la holgura y lo pisa el símbolo siguiente.
+#[inline(always)]
+fn copy_short_or_literal(buf: &mut [u8], out_pos: usize, dist: usize, literals: u64) {
+    // Un solo tramo con origen y destino: su longitud, `dist + 32`, deja ver
+    // al compilador que ambos caben sin más comprobaciones.
+    let region = &mut buf[out_pos - dist..out_pos + SHORT_COPY];
+    let Some(&src) = region.first_chunk::<SHORT_COPY>() else {
+        return;
+    };
+    let (words, _) = src.as_chunks::<8>();
+    let first = if dist == 0 {
+        literals
+    } else {
+        u64::from_le_bytes(words[0])
+    };
+    let Some(dst) = region[dist..].first_chunk_mut::<SHORT_COPY>() else {
+        return;
+    };
+    let (out, _) = dst.as_chunks_mut::<8>();
+    out[0] = first.to_le_bytes();
+    out[1] = words[1];
+    out[2] = words[2];
+    out[3] = words[3];
 }
 
 fn copy_match_generic(buf: &mut [u8], out_pos: usize, dist: usize, length: usize) {
@@ -1251,6 +1307,20 @@ pub(crate) fn decode_huffman_block(
 }
 
 pub(crate) fn adler32_update(adler: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::sys::adler32(adler, data)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        adler32_portable(adler, data)
+    }
+}
+
+/// Adler-32 sin instrucciones vectoriales explícitas: referencia en pruebas y
+/// camino de las arquitecturas sin NEON.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+pub(crate) fn adler32_portable(adler: u32, data: &[u8]) -> u32 {
     const BASE: u32 = 65521;
     // 32 carriles y 22 vueltas: con bytes 255, w[j] cabe en u16 (64515).
     const LANES: usize = 32;
@@ -2333,12 +2403,24 @@ mod tests {
             }
             (s2 << 16) | s1
         }
-        let data: Vec<u8> = (0..10_000).map(|i| ((i * 37 + 11) % 256) as u8).collect();
-        for len in [0usize, 1, 31, 32, 33, 703, 704, 705, 9_999, 10_000] {
-            assert_eq!(adler32_update(1, &data[..len]), reference(1, &data[..len]));
+        let data: Vec<u8> = (0..20_000).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+        let lens = [
+            0usize, 1, 31, 32, 33, 63, 64, 65, 703, 704, 705, 5_119, 5_120, 5_121, 5_184, 9_999,
+            10_000, 20_000,
+        ];
+        for len in lens {
+            for start in [1u32, 0xFFF0_FFF0, 0x1234_5678] {
+                let want = reference(start, &data[..len]);
+                assert_eq!(adler32_update(start, &data[..len]), want, "len={len}");
+                assert_eq!(adler32_portable(start, &data[..len]), want, "len={len}");
+            }
         }
-        let worst = vec![0xFFu8; 10_000];
+        let worst = vec![0xFFu8; 20_000];
         assert_eq!(adler32_update(1, &worst), reference(1, &worst));
+        assert_eq!(
+            adler32_update(0xFFF0_FFF0, &worst),
+            reference(0xFFF0_FFF0, &worst)
+        );
         assert_eq!(adler32_update(1, b"Wikipedia"), 0x11E6_0398);
         assert_eq!(
             adler32_update(0x1234_5678, b"Wikipedia"),

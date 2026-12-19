@@ -513,7 +513,7 @@ fn corrupt_streams_fail_alike_in_every_path() {
 }
 
 /// Inflado en serie por el camino de referencia (el decodificador general,
-/// sin tabla combinada ni parejas de literales) en este hilo.
+/// sin tabla combinada) en este hilo.
 fn reference(input: &[u8]) -> Result<Vec<u8>, String> {
     super::super::REFERENCE_PATH.with(|flag| flag.set(true));
     let out = serial(input);
@@ -521,7 +521,7 @@ fn reference(input: &[u8]) -> Result<Vec<u8>, String> {
     out
 }
 
-/// El camino rápido (tabla combinada, parejas de literales, tablas sin
+/// El camino rápido (tabla combinada con literales y copias juntos, tablas sin
 /// vaciar) frente al de referencia: la misma salida con flujos buenos y el
 /// mismo error con flujos cortados o estropeados.
 #[test]
@@ -533,5 +533,103 @@ fn fast_path_matches_reference_path() {
         assert_eq!(serial(&input).as_deref(), Ok(&text[..]), "caso {case}");
         mutate(&mut rng, &mut input);
         assert_eq!(serial(&input), reference(&input), "caso {case} estropeado");
+    }
+}
+
+/// Símbolos de un bloque casi todo copias cortas, como los de una imagen: de
+/// 3 a 40 bytes (a los dos lados de `SHORT_COPY`), con solape o sin él, y a
+/// distancias lejanas cuyos códigos no caben con la longitud en la tabla
+/// combinada (entradas de solo longitud).
+fn copy_heavy_symbols(rng: &mut Rng, text: &mut Vec<u8>, count: usize) -> Vec<Symbol> {
+    let mut symbols = Vec::with_capacity(count);
+    for _ in 0..count {
+        if text.len() < 64 || rng.below(100) < 5 {
+            let byte = rng.below(4) as u8;
+            text.push(byte);
+            symbols.push(Symbol::Literal(byte));
+            continue;
+        }
+        let length = match rng.below(10) {
+            0..=6 => 3 + rng.below(8),
+            7..=8 => 11 + rng.below(22),
+            _ => 33 + rng.below(8),
+        };
+        let reach = text.len().min(HISTORY);
+        let dist = match rng.below(5) {
+            0 => 1 + rng.below(length.min(reach)),
+            1 => length.min(reach),
+            _ => 1 + rng.below(reach),
+        };
+        for _ in 0..length {
+            text.push(text[text.len() - dist]);
+        }
+        symbols.push(Symbol::Match { length, dist });
+    }
+    symbols
+}
+
+fn write_dynamic_block(w: &mut BitWriter, rng: &mut Rng, symbols: &[Symbol], last: bool) {
+    w.bits(last as u32, 1);
+    w.bits(2, 2);
+    let (lit, dist) = dynamic_lengths(rng, symbols);
+    write_dynamic_header(w, rng, &lit, &dist);
+    let (lit_codes, dist_codes) = (canonical(&lit), canonical(&dist));
+    write_symbols(w, symbols, (&lit_codes, &lit), (&dist_codes, &dist));
+}
+
+fn finish_stream(mut w: BitWriter, text: &[u8]) -> Vec<u8> {
+    w.align();
+    w.out
+        .extend_from_slice(&super::super::adler32_update(1, text).to_be_bytes());
+    w.out
+}
+
+/// Las copias cortas sin solape, los literales y las entradas de solo
+/// longitud de la tabla combinada dan lo mismo que el camino de referencia y
+/// que el texto, en serie y en paralelo; estropeados, el mismo error.
+#[test]
+fn copy_heavy_streams_match_in_every_path() {
+    let mut rng = Rng(0x6A09_E667_F3BC_C908);
+    for case in 0..400 {
+        let mut w = BitWriter::default();
+        w.out.extend_from_slice(&[0x78, 0x9c]);
+        let mut text = Vec::new();
+        let blocks = 1 + rng.below(4);
+        for b in 0..blocks {
+            let count = 200 + rng.below(4000);
+            let symbols = copy_heavy_symbols(&mut rng, &mut text, count);
+            write_dynamic_block(&mut w, &mut rng, &symbols, b + 1 == blocks);
+        }
+        let mut input = finish_stream(w, &text);
+        assert_eq!(reference(&input).as_deref(), Ok(&text[..]), "caso {case}");
+        check_valid(&mut rng, case, &input, &text);
+        mutate(&mut rng, &mut input);
+        assert_eq!(serial(&input), reference(&input), "caso {case} estropeado");
+    }
+}
+
+/// Una copia que mira antes del principio de la salida es un error igual en
+/// el camino rápido que en el de referencia, también si cae en una entrada de
+/// solo longitud.
+#[test]
+fn copy_before_start_fails_like_reference() {
+    let mut rng = Rng(0xBB67_AE85_84CA_A73B);
+    for case in 0..200 {
+        let mut text = vec![0u8; 64];
+        let mut symbols = vec![Symbol::Literal(0)];
+        symbols.push(Symbol::Match {
+            length: 3 + rng.below(30),
+            dist: 2 + rng.below(HISTORY - 1),
+        });
+        symbols.extend(copy_heavy_symbols(&mut rng, &mut text, 500));
+        let mut w = BitWriter::default();
+        w.out.extend_from_slice(&[0x78, 0x9c]);
+        write_dynamic_block(&mut w, &mut rng, &symbols, true);
+        let input = finish_stream(w, &text);
+        let expected = reference(&input);
+        assert!(expected.is_err(), "caso {case}");
+        assert_eq!(serial(&input), expected, "caso {case}");
+        let got = inflate_parallel_with_config(&input, None, config(3, 64, 1 << 20));
+        assert!(got.is_err(), "caso {case}: paralelo");
     }
 }
