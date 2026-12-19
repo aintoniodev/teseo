@@ -10,6 +10,7 @@ use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{GlyphId, PathStore, Scene};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 /// Reparto del área de tinta de un glifo en una rejilla de 8×8 celdas sobre
 /// su caja, en unidades de em, y sus agregados 4×4 y 2×2.
@@ -23,6 +24,11 @@ pub(super) struct GlyphAreaInfo {
 
 /// Caja y área de cada glifo usado en la escena.
 pub(super) const TINY_GLYPH_MAX: f64 = 1.2;
+
+/// Calcula las tablas de la fuente incluida.
+pub(super) fn warm_up() {
+    GlyphBBoxes::winansi();
+}
 
 pub(super) struct GlyphBBoxes {
     dense: Vec<Option<Rect>>,
@@ -44,6 +50,12 @@ impl GlyphBBoxes {
 
     /// Tablas de todos los glifos WinAnsi de la fuente incluida, para el
     /// camino en flujo, que no conserva la escena para saber cuáles se usaron.
+    /// Se calculan una vez.
+    pub(super) fn winansi() -> Option<&'static Self> {
+        static TABLES: OnceLock<Option<GlyphBBoxes>> = OnceLock::new();
+        TABLES.get_or_init(|| Self::all_winansi(true).ok()).as_ref()
+    }
+
     pub(super) fn all_winansi(want_areas: bool) -> Result<Self, Error> {
         let table = font::code_to_glyph_table();
         let mut bits = vec![0u64; 1024];

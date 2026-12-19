@@ -1,8 +1,9 @@
-//! Reparto de trabajo entre hilos con `std::thread::scope`.
+//! Reparto de trabajo entre los hilos persistentes del pool.
 
+use crate::sys;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread::{self, Builder};
+use std::thread;
 
 pub(crate) fn thread_count() -> usize {
     if let Ok(text) = std::env::var("TESEO_THREADS")
@@ -16,41 +17,13 @@ pub(crate) fn thread_count() -> usize {
         .unwrap_or(1)
 }
 
-/// Pila de cada hilo del pool.
-///
-/// El modo exacto admite hasta 300 niveles de nodos anidados (grupos, celdas
-/// de patrón y máscaras). En depuración cada nivel encadena varias llamadas
-/// (`eval_node`, `eval_node_ops`, `eval_op`, `eval_shape`, `eval_child` o
-/// `paint_tiling`) con marcos grandes por las variables locales, así que la
-/// pila por defecto de 2 MiB no basta. 64 MiB dejan más de 200 KiB por nivel;
-/// la reserva es virtual y solo se toca lo que se usa.
-const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
+pub(crate) use sys::threads::{Latecomers, scoped};
 
-fn spawn_worker<'scope, 'env, F, T>(
-    scope: &'scope thread::Scope<'scope, 'env>,
-    work: F,
-) -> thread::ScopedJoinHandle<'scope, T>
-where
-    F: FnOnce() -> T + Send + 'scope,
-    T: Send + 'scope,
-{
-    Builder::new()
-        .stack_size(WORKER_STACK_SIZE)
-        .spawn_scoped(scope, work)
-        .expect("no se pudo crear un hilo del pool")
-}
-
-fn join_handles<T>(handles: Vec<thread::ScopedJoinHandle<'_, T>>) {
-    let mut first_panic = None;
-    for handle in handles {
-        if let Err(payload) = handle.join()
-            && first_panic.is_none()
-        {
-            first_panic = Some(payload);
-        }
-    }
-    if let Some(payload) = first_panic {
-        std::panic::resume_unwind(payload);
+/// Crea de antemano los hilos del pool, fuera de cualquier reloj.
+pub fn warm_up() {
+    let threads = thread_count();
+    if threads > 1 {
+        sys::threads::reserve(threads);
     }
 }
 
@@ -90,28 +63,20 @@ pub fn parallel_chunks(len: usize, chunk: usize, f: impl Fn(usize, Range<usize>)
         work(0);
         return;
     }
-    thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for worker in 0..workers {
-            let work = &work;
-            handles.push(spawn_worker(scope, move || work(worker)));
-        }
-        join_handles(handles);
+    scoped(workers - 1, Latecomers::Revoke, &|i| work(i + 1), || {
+        work(0)
     });
 }
 
-/// Corre `work` en `threads` hilos, contando el que llama, que también
-/// trabaja. Un pánico en cualquiera de ellos se propaga.
+/// Corre `work` en hasta `threads` hilos, contando el que llama, que también
+/// trabaja. `work` saca su trabajo de una cola común: cuando el que llama la
+/// agota, los hilos que aún no han empezado ya no lo hacen. Un pánico en cualquiera de ellos se propaga.
 pub(crate) fn run_workers(threads: usize, work: &(impl Fn() + Sync)) {
     if threads <= 1 {
         work();
         return;
     }
-    thread::scope(|scope| {
-        let handles: Vec<_> = (1..threads).map(|_| spawn_worker(scope, work)).collect();
-        work();
-        join_handles(handles);
-    });
+    scoped(threads - 1, Latecomers::Revoke, &|_| work(), work);
 }
 
 /// Aplica `f` a `0..len` y devuelve los resultados en orden.
@@ -154,14 +119,7 @@ pub fn parallel_map<T: Send>(len: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T
                 parts.lock().unwrap().push((start, values));
             }
         };
-        thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for worker in 0..workers {
-                let work = &work;
-                handles.push(spawn_worker(scope, move || work(worker)));
-            }
-            join_handles(handles);
-        });
+        scoped(workers, Latecomers::Run, &work, || {});
     }
     let mut parts = parts.into_inner().unwrap();
     parts.sort_unstable_by_key(|(start, _)| *start);

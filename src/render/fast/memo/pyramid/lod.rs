@@ -45,9 +45,6 @@ const BASE_SAMPLES_PER_SIDE: f64 = 128.0;
 const PAGE_BLOCK_ROWS: usize = 8;
 /// Filas de textura que dibuja cada tarea.
 const TEXTURE_BLOCK_ROWS: usize = 4;
-/// Pila de los hilos de las pasadas: las operaciones de la raíz pueden
-/// evaluar glifos y trazos con la geometría exacta.
-const WORKER_STACK: usize = 16 * 1024 * 1024;
 /// Filas a partir de las cuales una pasada se reparte entre hilos.
 const PARALLEL_ROWS: usize = 64;
 
@@ -671,15 +668,7 @@ fn for_each_block<T: Send>(
         drain();
         return;
     }
-    std::thread::scope(|scope| {
-        for _ in 1..threads {
-            std::thread::Builder::new()
-                .stack_size(WORKER_STACK)
-                .spawn_scoped(scope, drain)
-                .expect("no se pudo crear un hilo");
-        }
-        drain();
-    });
+    pool::run_workers(threads, &drain);
 }
 
 /// Compone sobre el píxel la cadena (`chain`, premultiplicada) entre las

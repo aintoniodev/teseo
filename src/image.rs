@@ -47,6 +47,19 @@ impl Image {
     }
 }
 
+/// Toca y libera la memoria de una imagen cuadrada de `side` píxeles: el
+/// asignador la reutiliza ya paginada. Con lados enormes no hace nada.
+pub fn warm_up(side: u32) {
+    let side = side as usize;
+    if side <= WARM_SIDE_MAX {
+        let buffer = std::hint::black_box(vec![1u8; side * side * 3]);
+        std::hint::black_box(&buffer);
+    }
+}
+
+/// Lado máximo que se toca de antemano.
+const WARM_SIDE_MAX: usize = 4096;
+
 /// Indica si todos los píxeles de la imagen tienen el mismo color.
 pub fn is_uniform(image: &Image) -> bool {
     image.is_uniform()

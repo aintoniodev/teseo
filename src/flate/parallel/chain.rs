@@ -20,9 +20,10 @@ use super::marker::{
     needs_window, resolve_adler, should_switch, window_after_body,
 };
 use super::search::find_candidate;
+use super::window::{Feed, Window};
 use super::{
-    Config, HUGE_STREAM, IN_FLIGHT_BUDGET, MAX_INITIAL_CHUNK_OUTPUT, Pools, SERIAL_THRESHOLD,
-    U8_POOL_BUDGET, U16_POOL_BUDGET, decode_reserve, default_config, invalid,
+    Config, HUGE_IN_FLIGHT_BUDGET, HUGE_STREAM, IN_FLIGHT_BUDGET, MAX_INITIAL_CHUNK_OUTPUT, Pools,
+    SERIAL_THRESHOLD, U8_POOL_BUDGET, U16_POOL_BUDGET, decode_reserve, default_config, invalid,
 };
 use crate::error::Error;
 
@@ -49,6 +50,13 @@ enum History {
 }
 
 impl DecodedChunk {
+    /// Pasa las posiciones de bit de la ventana a las del flujo.
+    fn shifted(mut self, base_bits: u64) -> Self {
+        self.start_bit += base_bits;
+        self.end_bit += base_bits;
+        self
+    }
+
     /// Un trozo que no acaba el flujo ni llega a su límite paró por el tope
     /// de salida y sigue en una continuación.
     fn capped(finished: bool, end_bit: u64, limit: Option<u64>) -> bool {
@@ -1545,8 +1553,70 @@ fn decode_plan(
     ))
 }
 
-fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools: &Pools) {
-    let _ = worker_id;
+/// Igual que `decode_plan`, pero sobre la ventana leída del archivo. Un fallo
+/// exacto puede deberse a que la ventana se queda corta, así que se repite con
+/// el flujo entero; uno especulativo ya lo rehace la cadena.
+fn decode_plan_fed(
+    feed: &Feed<'_>,
+    window: &mut Window,
+    cfg: Config,
+    plan: &Plan,
+    history: Option<History>,
+    pools: &Pools,
+) -> Outcome {
+    let Some((bytes, base_bits)) = window.load(feed, plan.search_start, plan.limit) else {
+        return decode_plan(feed.payload, cfg, plan, history, pools);
+    };
+    let local = Plan {
+        candidate: plan.candidate.map(|bit| bit - base_bits),
+        search_start: plan.search_start - base_bits,
+        search_end: plan.search_end.saturating_sub(base_bits),
+        limit: plan.limit.map(|bit| bit - base_bits),
+        ..*plan
+    };
+    match decode_plan(bytes, cfg, &local, history, pools) {
+        Outcome::Exact(Ok(chunk)) => Outcome::Exact(Ok(chunk.shifted(base_bits))),
+        Outcome::Exact(Err(_)) => decode_plan(feed.payload, cfg, plan, None, pools),
+        Outcome::Spec(result) => {
+            Outcome::Spec(result.map(|found| found.map(|chunk| chunk.shifted(base_bits))))
+        }
+        Outcome::Redone(result) => Outcome::Redone(result.map(|chunk| chunk.shifted(base_bits))),
+    }
+}
+
+/// Rehace en exacto un trozo, sobre la ventana si basta.
+fn redo_fed(
+    feed: &Feed<'_>,
+    window: &mut Window,
+    cfg: Config,
+    req: &RedoRequest,
+    pools: &Pools,
+) -> Result<DecodedChunk, Error> {
+    if let Some((bytes, base_bits)) = window.load(feed, req.start_bit, req.limit) {
+        let result = decode_exact_chunk(
+            bytes,
+            req.start_bit - base_bits,
+            req.limit.map(|bit| bit - base_bits),
+            &req.window,
+            cfg,
+            pools,
+        );
+        if let Ok(chunk) = result {
+            return Ok(chunk.shifted(base_bits));
+        }
+    }
+    decode_exact_chunk(
+        feed.payload,
+        req.start_bit,
+        req.limit,
+        &req.window,
+        cfg,
+        pools,
+    )
+}
+
+fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools: &Pools) {
+    let mut window = Window::default();
     let mut preferred: Option<usize> = None;
     loop {
         let work = {
@@ -1568,28 +1638,27 @@ fn worker_loop(worker_id: usize, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools
                 plan,
                 history,
             } => {
-                let (payload, cfg) = {
+                let cfg = {
                     let state = lock(shared);
                     if state.abort {
                         return;
                     }
-                    (state.payload, state.cfg)
+                    state.cfg
                 };
-                let outcome = decode_plan(payload, cfg, &plan, history, pools);
+                let outcome = decode_plan_fed(feed, &mut window, cfg, &plan, history, pools);
                 store_decoded(shared, cv, plan_id, plan, outcome);
                 preferred = Some(plan_id);
             }
             Work::Redo(req) => {
                 let plan_id = req.plan_id;
-                let (payload, cfg) = {
+                let cfg = {
                     let state = lock(shared);
                     if state.abort {
                         return;
                     }
-                    (state.payload, state.cfg)
+                    state.cfg
                 };
-                let result =
-                    decode_exact_chunk(payload, req.start_bit, req.limit, &req.window, cfg, pools);
+                let result = redo_fed(feed, &mut window, cfg, &req, pools);
                 store_redo(shared, cv, plan_id, result);
                 preferred = Some(plan_id);
             }
@@ -1683,7 +1752,7 @@ fn build_shared<'a>(
         in_flight_bytes: 0,
         decode_reserve: decode_reserve(cfg.max_output),
         in_flight_limit: if payload_len > HUGE_STREAM {
-            128 << 20
+            HUGE_IN_FLIGHT_BUDGET
         } else {
             IN_FLIGHT_BUDGET
         },
@@ -1709,9 +1778,10 @@ fn run_pipeline<'a>(
     let shared = Mutex::new(build_shared(payload, cfg, callback, storage));
     let cv = Condvar::new();
     let pools = super::global_pools();
-    let work = |worker_id: usize| {
+    let feed = Feed::new(payload);
+    let work = || {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            worker_loop(worker_id, &shared, &cv, pools);
+            worker_loop(&feed, &shared, &cv, pools);
         }));
         if let Err(payload) = result {
             let mut state = lock(&shared);
@@ -1725,11 +1795,10 @@ fn run_pipeline<'a>(
     let workers = cfg.threads.max(1);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers.saturating_sub(1));
-        for worker_id in 1..workers {
-            let work = &work;
-            handles.push(scope.spawn(move || work(worker_id)));
+        for _ in 1..workers {
+            handles.push(scope.spawn(work));
         }
-        work(0);
+        work();
         for handle in handles {
             if let Err(payload) = handle.join() {
                 let mut state = lock(&shared);
@@ -1777,8 +1846,19 @@ fn inflate_chunks_serial(
     input: &[u8],
     f: &(dyn Fn(u64, &[u8]) + Sync),
 ) -> Result<(u64, Stats), Error> {
+    if let Some((source, start)) = Feed::file_of(input) {
+        let fetch = |offset: usize, out: &mut [u8]| source.read_at(start + offset, out);
+        let decoder = crate::flate::WindowDecoder::new(input.len(), fetch)?;
+        return deliver_serial(decoder, f);
+    }
+    deliver_serial(crate::flate::Decoder::new(input)?, f)
+}
+
+fn deliver_serial(
+    mut decoder: impl Read,
+    f: &(dyn Fn(u64, &[u8]) + Sync),
+) -> Result<(u64, Stats), Error> {
     const CHUNK: usize = 1 << 20;
-    let mut decoder = crate::flate::Decoder::new(input)?;
     let mut buf = vec![0u8; CHUNK];
     let mut offset = 0u64;
     loop {

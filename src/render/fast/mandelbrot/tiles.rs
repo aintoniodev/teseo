@@ -276,10 +276,7 @@ pub(super) fn render_with_threads(params: &RenderParams, rgb: &mut [u8], threads
         worker();
         return;
     }
-    std::thread::scope(|scope| {
-        for _ in 1..threads {
-            scope.spawn(worker);
-        }
-        worker();
-    });
+    // Con barrera, todos los hilos tienen que llegar a correr.
+    let late = pool::Latecomers::Run;
+    pool::scoped(threads - 1, late, &|_| worker(), worker);
 }
