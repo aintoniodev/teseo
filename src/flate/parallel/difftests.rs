@@ -400,6 +400,7 @@ fn config(threads: usize, chunk_bytes: usize, max_output: usize) -> Config {
         chunk_bytes,
         threads,
         max_output,
+        expansion_percent: 300,
     }
 }
 
@@ -632,4 +633,49 @@ fn copy_before_start_fails_like_reference() {
         let got = inflate_parallel_with_config(&input, None, config(3, 64, 1 << 20));
         assert!(got.is_err(), "caso {case}: paralelo");
     }
+}
+
+/// Trozos que pasan a bytes con los grupos llenos de búferes sucios, y la
+/// reserva inicial sacada de una pista que se queda corta, se pasa o falta.
+#[test]
+fn switching_chunks_with_dirty_pools_and_wrong_hints() {
+    let mut rng = Rng(0x3C6E_F372_FE94_F82B);
+    let mut w = BitWriter::default();
+    w.out.extend_from_slice(&[0x78, 0x9c]);
+    let mut text = Vec::new();
+    for b in 0..40 {
+        let symbols: Vec<Symbol> = (0..8000)
+            .map(|_| {
+                let byte = rng.below(200) as u8;
+                text.push(byte);
+                Symbol::Literal(byte)
+            })
+            .collect();
+        write_dynamic_block(&mut w, &mut rng, &symbols, b == 39);
+    }
+    let input = finish_stream(w, &text);
+    for hint in [None, Some(1), Some(text.len()), Some(text.len() * 50)] {
+        for threads in [1, 3, 10] {
+            let pools = super::global_pools();
+            for _ in 0..8 {
+                pools.u16_pool.lock().unwrap().push(vec![0xAAAA; 100_000]);
+                pools.u8_pool.lock().unwrap().push(vec![0x55; 100_000]);
+            }
+            let cfg = config(threads, input.len() / 8, 1 << 20).for_fixed_output(input.len(), hint);
+            let out = inflate_parallel_with_config(&input, hint, cfg);
+            assert_eq!(out.ok().as_deref(), Some(&text[..]), "{threads} {hint:?}");
+        }
+    }
+}
+
+#[test]
+fn fixed_output_config_bounds_chunk_and_estimate() {
+    let cfg = config(10, 2 << 20, 1 << 20).for_fixed_output(1000, Some(1140));
+    assert_eq!((cfg.chunk_bytes, cfg.expansion_percent), (320 << 10, 114));
+    let low = config(10, 64, 1 << 20).for_fixed_output(1000, Some(10));
+    assert_eq!((low.chunk_bytes, low.expansion_percent), (64, 100));
+    let high = config(10, 64, 1 << 20).for_fixed_output(1000, Some(1 << 30));
+    assert_eq!(high.expansion_percent, 300);
+    let none = config(10, 64, 1 << 20).for_fixed_output(1000, None);
+    assert_eq!(none.expansion_percent, 300);
 }

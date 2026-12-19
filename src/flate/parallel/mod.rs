@@ -95,6 +95,27 @@ pub(super) struct Config {
     pub(super) chunk_bytes: usize,
     pub(super) threads: usize,
     pub(super) max_output: usize,
+    /// Salida esperada por cada 100 bytes comprimidos, para la reserva
+    /// inicial de cada trozo.
+    pub(super) expansion_percent: usize,
+}
+
+/// Tope de trozo al escribir en un destino ya reservado. Lo que cada hilo tiene
+/// a medio entregar crece con el trozo y se suma al destino en la memoria
+/// máxima; `inflate_chunks` no reserva la salida y conserva trozos grandes.
+const FIXED_OUTPUT_MAX_CHUNK: usize = 320 << 10;
+
+impl Config {
+    pub(super) fn for_fixed_output(mut self, payload_len: usize, size_hint: Option<usize>) -> Self {
+        self.chunk_bytes = self.chunk_bytes.min(FIXED_OUTPUT_MAX_CHUNK);
+        // Reservar de más se paga en memoria, porque el búfer se pone a cero;
+        // quedarse corto solo cuesta agrandarlo.
+        if let Some(hint) = size_hint.filter(|&h| h > 0) {
+            self.expansion_percent = (hint.saturating_mul(100) / payload_len.max(1))
+                .clamp(100, EXPANSION_ESTIMATE * 100);
+        }
+        self
+    }
 }
 
 fn choose_chunk_bytes(payload_len: usize, threads: usize) -> usize {
@@ -139,5 +160,6 @@ pub(super) fn default_config(payload_len: usize) -> Config {
         chunk_bytes: choose_chunk_bytes(payload_len, threads),
         threads,
         max_output,
+        expansion_percent: EXPANSION_ESTIMATE * 100,
     }
 }
