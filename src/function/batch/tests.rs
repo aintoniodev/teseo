@@ -1164,7 +1164,7 @@ fn shading_mesh_colors_are_none() {
         kind: ShadingKind::LatticeMesh {
             columns: 2,
             rows: 1,
-            vertices: Vec::new(),
+            vertices: Vec::new().into(),
         },
         background: None,
         bbox: None,

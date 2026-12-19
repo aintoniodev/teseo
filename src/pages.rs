@@ -7,7 +7,8 @@ use crate::error::Error;
 use crate::geom::Rect;
 use crate::scene::Group;
 use crate::syntax::{Dict, Obj, ObjRef};
-use index::{ChainIndex, Indexed, PageIndex};
+pub use index::ChainProfile;
+use index::{ChainIndex, Indexed, PageIndex, Probe};
 use std::sync::{Arc, OnceLock};
 
 /// Secuencias de objetos distintas que el recorrido sin índice puede tocar antes
@@ -302,6 +303,16 @@ impl PageTree {
                 }
             }
         }
+    }
+
+    /// Construye de nuevo el índice de cadena, sin guardarlo, y devuelve el
+    /// reparto de su tiempo; `None` si el árbol no es una cadena. Solo para
+    /// medir: `page` construye el índice cuando le compensa.
+    #[doc(hidden)]
+    pub fn chain_profile(&self, doc: &Document) -> Option<ChainProfile> {
+        let probe = Probe::new();
+        ChainIndex::build_probed(doc, self.root, self.count, Some(&probe))?;
+        Some(probe.finish())
     }
 
     fn chain_pays_off(&self, number: u32) -> bool {
@@ -1661,9 +1672,18 @@ mod tests {
     }
 
     fn force_chain(doc: &Document, tree: &PageTree) -> bool {
-        tree.chain
+        let built = tree
+            .chain
             .get_or_init(|| ChainIndex::build(doc, tree.root, tree.count).map(Arc::new))
-            .is_some()
+            .is_some();
+        // La construcción medida debe decidir lo mismo y contar cada nodo una vez.
+        let profile = tree.chain_profile(doc);
+        assert_eq!(profile.is_some(), built, "medir cambia el resultado");
+        if let Some(profile) = profile {
+            assert_eq!(profile.nodes, u64::from(tree.count));
+            assert!(profile.inflated_bytes > 0 && profile.objects >= profile.nodes);
+        }
+        built
     }
 
     #[test]

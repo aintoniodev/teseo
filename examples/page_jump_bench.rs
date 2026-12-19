@@ -1,18 +1,100 @@
 //! Mide apertura y salto a páginas de `infinito` por fases.
 //!
 //! Uso: `page_jump_bench FICHERO REPETICIONES PAGINA...`
+//!
+//! `TESEO_BENCH_SIN_DIBUJO=1` quita el dibujo. `TESEO_BENCH_REPARTO=N` añade
+//! N construcciones medidas del índice de cadena: inflado, pares, búsqueda y
+//! análisis de nodos, reserva, validación y espera del hilo más lento.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 use teseo::content::build_scene;
 use teseo::document::Document;
-use teseo::pages::PageTree;
+use teseo::pages::{ChainProfile, PageTree};
 use teseo::render::{self, Mode, Options};
+use teseo::sys::process_cpu_time;
 use teseo::view::View;
 
 fn median(values: &mut [Duration]) -> Duration {
     values.sort_unstable();
     values[values.len() / 2]
+}
+
+fn ms(value: Duration) -> f64 {
+    value.as_secs_f64() * 1000.0
+}
+
+fn report(name: &str, values: &mut [Duration]) {
+    let min = values.iter().copied().min().unwrap();
+    let med = median(values);
+    println!("{name}: min {:.3} ms  mediana {:.3} ms", ms(min), ms(med));
+}
+
+/// Espera del hilo más lento: del primer hilo que acaba al último.
+fn slowest_wait(profile: &ChainProfile) -> Duration {
+    let finished = profile.worker_finish.iter().filter(|d| !d.is_zero());
+    let first = finished.clone().min().copied().unwrap_or_default();
+    let last = finished.max().copied().unwrap_or_default();
+    last - first
+}
+
+fn chain_breakdown(doc: &Document, tree: &PageTree, repetitions: usize) {
+    let mut fields: Vec<(&str, Vec<Duration>)> = [
+        "reparto: construir (pared)",
+        "reparto: CPU del proceso",
+        "reparto: reservar (serie)",
+        "reparto: inflar+extraer (pared)",
+        "reparto: validar cadena",
+        "reparto: espera del hilo más lento",
+        "reparto: CPU inflar",
+        "reparto: CPU pares",
+        "reparto: CPU buscar y analizar nodos",
+    ]
+    .into_iter()
+    .map(|name| (name, Vec::new()))
+    .collect();
+    let mut last = None;
+    for _ in 0..repetitions {
+        let cpu = process_cpu_time();
+        let t = Instant::now();
+        let Some(profile) = tree.chain_profile(doc) else {
+            println!("reparto: el árbol no es una cadena");
+            return;
+        };
+        let values = [
+            t.elapsed(),
+            process_cpu_time() - cpu,
+            profile.alloc,
+            profile.extract,
+            profile.validate,
+            slowest_wait(&profile),
+            profile.inflate_cpu,
+            profile.pairs_cpu,
+            profile.scan_cpu,
+        ];
+        for ((_, list), value) in fields.iter_mut().zip(values) {
+            list.push(value);
+        }
+        last = Some(profile);
+    }
+    for (name, list) in &mut fields {
+        report(name, list);
+    }
+    if let Some(p) = last {
+        let nodes = p.nodes.max(1) as f64;
+        println!(
+            "reparto: {} object streams lentos, {:.1} MB inflados, {} objetos, {} nodos",
+            p.slow_streams,
+            p.inflated_bytes as f64 / 1e6,
+            p.objects,
+            p.nodes
+        );
+        println!(
+            "reparto: {:.1} ns de buscar y analizar por nodo, {:.0} bytes inflados por nodo",
+            p.scan_cpu.as_nanos() as f64 / nodes,
+            p.inflated_bytes as f64 / nodes
+        );
+    }
 }
 
 fn main() {
@@ -64,15 +146,6 @@ fn main() {
             assert_eq!(again.contents, page.contents);
         }
     }
-    let report = |name: &str, values: &mut Vec<Duration>| {
-        let min = values.iter().copied().min().unwrap();
-        let med = median(values);
-        println!(
-            "{name}: min {:.3} ms  mediana {:.3} ms",
-            min.as_secs_f64() * 1000.0,
-            med.as_secs_f64() * 1000.0
-        );
-    };
     report("abrir documento", &mut open_times);
     report("abrir árbol", &mut tree_times);
     for (i, &number) in pages.iter().enumerate() {
@@ -81,5 +154,14 @@ fn main() {
         report(&format!("escena p{number}"), &mut scene_times[i]);
         report(&format!("dibujo p{number}"), &mut draw_times[i]);
         report(&format!("linea pagina p{number}"), &mut total_times[i]);
+    }
+    let breakdown: usize = std::env::var("TESEO_BENCH_REPARTO")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if breakdown > 0 {
+        let doc = Document::open(path).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        chain_breakdown(&doc, &tree, breakdown);
     }
 }

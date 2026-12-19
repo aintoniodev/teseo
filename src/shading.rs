@@ -2,8 +2,9 @@
 //!
 //! El tipo 5 se decodifica de un flujo binario. Cada vértice debe ocupar un número
 //! entero de bytes (por ejemplo 12 + 12 + 8·3); si los bits por vértice no son
-//! múltiplo de 8 se devuelve `Error::Unsupported`. Hay un camino rápido para 16 bits
-//! por coordenada, 8 por componente y RGB; el general da exactamente el mismo resultado.
+//! múltiplo de 8 se devuelve `Error::Unsupported`. Con 16 bits por coordenada, 8 por
+//! componente y RGB se guarda el flujo empaquetado (ver [`MeshVertices`]); al leerlo da
+//! exactamente los mismos vértices que el camino general.
 //! El tipo 1 usa `Domain` `[0 1 0 1]` cuando falta.
 //!
 //! `Shading::color_at` recibe, en el tipo 1, coordenadas del DOMINIO: no aplica
@@ -21,10 +22,16 @@ use crate::geom::{Matrix, Point, Rect};
 use crate::syntax::{Dict, Obj};
 use std::sync::Arc;
 
+mod vertices;
+pub use vertices::{
+    CoordTable, MeshVertices, PACKED_VERTEX_BYTES, PackedVertices, VertexSource, VertexTables,
+    coord_table, raw_xy,
+};
+
 /// Vértice de una malla de sombreado: posición y color RGB.
 ///
-/// Cada vértice ocupa 12 bytes con el relleno de alineación de `f32`; una malla
-/// de nueve millones de vértices ocupa unos 108 MB.
+/// Cada vértice ocupa 12 bytes con el relleno de alineación de `f32`. Las
+/// mallas grandes se guardan empaquetadas en [`MeshVertices::Packed`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshVertex {
     pub x: f32,
@@ -52,7 +59,7 @@ pub enum ShadingKind {
     LatticeMesh {
         columns: u32,
         rows: u32,
-        vertices: Vec<MeshVertex>,
+        vertices: MeshVertices,
     },
 }
 
@@ -282,7 +289,7 @@ pub(crate) struct MeshParams {
 pub(crate) struct LatticeMesh {
     pub columns: u32,
     pub rows: u32,
-    pub vertices: Vec<MeshVertex>,
+    pub vertices: MeshVertices,
 }
 
 impl LatticeMesh {
@@ -339,40 +346,44 @@ fn decode_mesh(bytes: &[u8], params: &MeshParams, general: bool) -> Result<Latti
     if rows > u32::MAX as usize {
         return Err(Error::Invalid("demasiadas filas en malla tipo 5".into()));
     }
-    let mut vertices = vec![MeshVertex::zero(); total];
     let bpc = params.bits_per_coordinate;
     let bpc_comp = params.bits_per_component;
     let dec = &params.decode;
     if !general && bpc == 16 && bpc_comp == 8 && params.components == 3 {
-        decode_fast_parallel(&mut vertices, bytes, rows, vpr as usize, dec)?;
-    } else {
-        let mut reader = BitReader::new(bytes);
-        for vertex in vertices.iter_mut() {
-            let xr = reader.read(bpc)?;
-            let yr = reader.read(bpc)?;
-            let x = decode_value(xr, bpc, dec[0]) as f32;
-            let y = decode_value(yr, bpc, dec[1]) as f32;
-            let color = if params.components == 1 {
-                let g = reader.read(bpc_comp)?;
-                let g = byte_color(decode_value(g, bpc_comp, dec[2]));
-                [g, g, g]
-            } else {
-                let r = reader.read(bpc_comp)?;
-                let g = reader.read(bpc_comp)?;
-                let b = reader.read(bpc_comp)?;
-                [
-                    byte_color(decode_value(r, bpc_comp, dec[2])),
-                    byte_color(decode_value(g, bpc_comp, dec[3])),
-                    byte_color(decode_value(b, bpc_comp, dec[4])),
-                ]
-            };
-            *vertex = MeshVertex { x, y, color };
-        }
+        let bytes = bytes[..total * PACKED_VERTEX_BYTES].to_vec();
+        return Ok(LatticeMesh {
+            columns: vpr,
+            rows: rows as u32,
+            vertices: MeshVertices::Packed(PackedVertices::new(bytes, VertexTables::new(dec))),
+        });
+    }
+    let mut vertices = Vec::with_capacity(total);
+    let mut reader = BitReader::new(bytes);
+    for _ in 0..total {
+        let xr = reader.read(bpc)?;
+        let yr = reader.read(bpc)?;
+        let x = decode_value(xr, bpc, dec[0]) as f32;
+        let y = decode_value(yr, bpc, dec[1]) as f32;
+        let color = if params.components == 1 {
+            let g = reader.read(bpc_comp)?;
+            let g = byte_color(decode_value(g, bpc_comp, dec[2]));
+            [g, g, g]
+        } else {
+            let r = reader.read(bpc_comp)?;
+            let g = reader.read(bpc_comp)?;
+            let b = reader.read(bpc_comp)?;
+            [
+                byte_color(decode_value(r, bpc_comp, dec[2])),
+                byte_color(decode_value(g, bpc_comp, dec[3])),
+                byte_color(decode_value(b, bpc_comp, dec[4])),
+            ]
+        };
+        vertices.push(MeshVertex { x, y, color });
     }
     Ok(LatticeMesh {
         columns: vpr,
         rows: rows as u32,
-        vertices,
+        vertices: vertices.into(),
     })
 }
 
@@ -401,59 +412,8 @@ fn plain_flate(doc: &Document, dict: &Dict) -> bool {
     }
 }
 
-struct FastTables {
-    x: Vec<f32>,
-    y: Vec<f32>,
-    r: Vec<u8>,
-    g: Vec<u8>,
-    b: Vec<u8>,
-}
-
-impl FastTables {
-    fn new(dec: &[(f64, f64)]) -> Self {
-        let x = (0..65536u64)
-            .map(|raw| decode_value(raw, 16, dec[0]) as f32)
-            .collect();
-        let y = (0..65536u64)
-            .map(|raw| decode_value(raw, 16, dec[1]) as f32)
-            .collect();
-        let r = (0..256u64)
-            .map(|raw| byte_color(decode_value(raw, 8, dec[2])))
-            .collect();
-        let g = (0..256u64)
-            .map(|raw| byte_color(decode_value(raw, 8, dec[3])))
-            .collect();
-        let b = (0..256u64)
-            .map(|raw| byte_color(decode_value(raw, 8, dec[4])))
-            .collect();
-        Self { x, y, r, g, b }
-    }
-}
-
-#[inline(always)]
-fn decode_table_vertex(bytes: &[u8], tables: &FastTables) -> MeshVertex {
-    let xr = ((bytes[0] as usize) << 8) | bytes[1] as usize;
-    let yr = ((bytes[2] as usize) << 8) | bytes[3] as usize;
-    MeshVertex {
-        x: tables.x[xr],
-        y: tables.y[yr],
-        color: [
-            tables.r[bytes[4] as usize],
-            tables.g[bytes[5] as usize],
-            tables.b[bytes[6] as usize],
-        ],
-    }
-}
-
-fn decode_fast_chunk(out: &mut [MeshVertex], bytes: &[u8], tables: &FastTables) {
-    for (vertex, chunk) in out.iter_mut().zip(bytes.as_chunks::<7>().0) {
-        *vertex = decode_table_vertex(chunk, tables);
-    }
-}
-
-/// Decodifica una malla del camino rápido con Flate en paralelo y conversión
-/// en paralelo. Devuelve `None` si no es aplicable y hay que seguir el camino
-/// general.
+/// Infla en paralelo una malla del camino rápido y la guarda empaquetada.
+/// Devuelve `None` si no es aplicable y hay que seguir el camino general.
 fn decode_flate_stream(
     doc: &Document,
     stream: &crate::syntax::Stream,
@@ -475,55 +435,14 @@ fn decode_flate_stream(
     }
     let raw = doc.raw_stream(stream)?;
     let estimate = raw.len().saturating_mul(13) / 10;
-    let vpr = params.vertices_per_row as usize;
-    let cap_vertices = estimate / 7 + 1;
-    let sink = DecodeSink {
-        out: crate::sys::ScatterVec::with_capacity(cap_vertices),
-        tables: FastTables::new(&params.decode),
-        overflow: std::sync::atomic::AtomicBool::new(false),
-        pending: std::sync::Mutex::new(std::collections::HashMap::new()),
-    };
-    let total = crate::flate::inflate_chunks(raw, |pos, bytes| {
-        sink.feed(pos, bytes);
-    })?;
+    let mut bytes = crate::flate::inflate_parallel(raw, Some(estimate))?;
     let source = doc.source();
     let _ = source.advise(crate::sys::Advice::DontNeed, 0..source.len());
-    if sink.overflow.load(std::sync::atomic::Ordering::Relaxed) {
-        return decode_flate_slow(raw, params);
-    }
-    let total = total as usize;
-    if total == 0 {
-        return Err(Error::Invalid("malla tipo 5 vacía".into()));
-    }
-    let total_vertices = total / 7;
-    if !total_vertices.is_multiple_of(vpr) {
-        return Err(Error::Invalid("filas incompletas en malla tipo 5".into()));
-    }
-    let rows = total_vertices / vpr;
-    if rows > u32::MAX as usize {
-        return Err(Error::Invalid("demasiadas filas en malla tipo 5".into()));
-    }
-    if total_vertices > sink.out.capacity() {
-        return decode_flate_slow(raw, params);
-    }
-    let integrated = sink.out.finish(total_vertices);
-    Ok(Some(LatticeMesh {
-        columns: params.vertices_per_row,
-        rows: rows as u32,
-        vertices: integrated,
-    }))
-}
-
-/// Camino de reserva cuando la estimación de salida se queda corta.
-fn decode_flate_slow(raw: &[u8], params: &MeshParams) -> Result<Option<LatticeMesh>, Error> {
-    let estimate = raw.len().saturating_mul(13) / 10;
-    let bytes = crate::flate::inflate_parallel(raw, Some(estimate))?;
-    let total = bytes.len();
-    if total == 0 {
+    let total_vertices = bytes.len() / PACKED_VERTEX_BYTES;
+    if total_vertices == 0 {
         return Err(Error::Invalid("malla tipo 5 vacía".into()));
     }
     let vpr = params.vertices_per_row as usize;
-    let total_vertices = total / 7;
     if !total_vertices.is_multiple_of(vpr) {
         return Err(Error::Invalid("filas incompletas en malla tipo 5".into()));
     }
@@ -531,148 +450,13 @@ fn decode_flate_slow(raw: &[u8], params: &MeshParams) -> Result<Option<LatticeMe
     if rows > u32::MAX as usize {
         return Err(Error::Invalid("demasiadas filas en malla tipo 5".into()));
     }
-    let mut vertices = vec![MeshVertex::zero(); total_vertices];
-    decode_fast_parallel(&mut vertices, &bytes, rows, vpr, &params.decode)?;
+    bytes.truncate(total_vertices * PACKED_VERTEX_BYTES);
+    let tables = VertexTables::new(&params.decode);
     Ok(Some(LatticeMesh {
         columns: params.vertices_per_row,
         rows: rows as u32,
-        vertices,
+        vertices: MeshVertices::Packed(PackedVertices::new(bytes, tables)),
     }))
-}
-
-/// Convierte cada trozo del inflado y lo escribe en su posición final del
-/// vector de vértices; los vértices partidos entre dos trozos esperan en
-/// `pending` hasta completar los siete bytes.
-struct DecodeSink {
-    out: crate::sys::ScatterVec<MeshVertex>,
-    tables: FastTables,
-    overflow: std::sync::atomic::AtomicBool,
-    pending: std::sync::Mutex<std::collections::HashMap<usize, ([u8; 7], u8)>>,
-}
-
-impl DecodeSink {
-    fn write(&self, index: usize, vertex: MeshVertex) {
-        if index < self.out.capacity() {
-            self.out.write(index, vertex);
-        } else {
-            self.overflow
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    fn feed(&self, pos: u64, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        let pos = pos as usize;
-        let end_byte = pos + bytes.len();
-        let v0 = pos.div_ceil(7);
-        let v1 = end_byte / 7;
-        if v0 < v1 {
-            let byte_start = v0 * 7 - pos;
-            let full = &bytes[byte_start..byte_start + (v1 - v0) * 7];
-            let mut buffer = [MeshVertex::zero(); 64];
-            for (block_index, block) in full.as_chunks::<7>().0.chunks(64).enumerate() {
-                let mut count = 0usize;
-                for chunk in block {
-                    buffer[count] = decode_table_vertex(chunk, &self.tables);
-                    count += 1;
-                }
-                let start_index = v0 + block_index * 64;
-                if start_index + count <= self.out.capacity() {
-                    self.out.write_run(start_index, &buffer[..count]);
-                } else {
-                    self.overflow
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    return;
-                }
-            }
-        }
-        if pos.is_multiple_of(7) && end_byte.is_multiple_of(7) {
-            return;
-        }
-        let mut partial = [usize::MAX; 2];
-        let mut count = 0usize;
-        if !pos.is_multiple_of(7) {
-            partial[count] = pos / 7;
-            count += 1;
-        }
-        if !end_byte.is_multiple_of(7) {
-            let last = end_byte / 7;
-            if count == 0 || partial[0] != last {
-                partial[count] = last;
-                count += 1;
-            }
-        }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        for &vi in &partial[..count] {
-            let vb = vi * 7;
-            let lo = pos.max(vb);
-            let hi = end_byte.min(vb + 7);
-            if lo >= hi {
-                continue;
-            }
-            let entry = pending.entry(vi).or_insert(([0u8; 7], 0u8));
-            let n = hi - lo;
-            entry.0[(lo - vb)..(hi - vb)].copy_from_slice(&bytes[(lo - pos)..(hi - pos)]);
-            let bits = if n >= 8 {
-                0xffu8
-            } else {
-                ((1u8 << n) - 1) << (lo - vb)
-            };
-            entry.1 |= bits;
-            if entry.1 == 0x7f {
-                let slot = entry.0;
-                pending.remove(&vi);
-                drop(pending);
-                self.write(vi, decode_table_vertex(&slot, &self.tables));
-                pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            }
-        }
-    }
-}
-
-fn decode_fast_parallel(
-    vertices: &mut [MeshVertex],
-    bytes: &[u8],
-    rows: usize,
-    vpr: usize,
-    dec: &[(f64, f64)],
-) -> Result<(), Error> {
-    let total = vertices.len();
-    let tables = FastTables::new(dec);
-    let threads = crate::pool::thread_count().min(rows.max(1)).max(1);
-    let chunk_rows = rows.div_ceil(threads).max(1);
-    let chunk_vertices = chunk_rows * vpr;
-    let chunk_bytes = chunk_vertices * 7;
-    if threads <= 1 || chunk_rows >= rows {
-        decode_fast_chunk(vertices, &bytes[..total * 7], &tables);
-        return Ok(());
-    }
-    let byte_len = total * 7;
-    if bytes.len() < byte_len {
-        return Err(Error::Invalid("malla truncada".into()));
-    }
-    let tables_ref = &tables;
-    std::thread::scope(|scope| {
-        for (out, input) in vertices
-            .chunks_mut(chunk_vertices)
-            .zip(bytes[..byte_len].chunks(chunk_bytes))
-        {
-            scope.spawn(move || decode_fast_chunk(out, input, tables_ref));
-        }
-    });
-    Ok(())
-}
-
-impl MeshVertex {
-    fn zero() -> Self {
-        Self {
-            x: 0.0,
-            y: 0.0,
-            color: [0; 3],
-        }
-    }
 }
 
 fn decode_value(raw: u64, bits: u32, range: (f64, f64)) -> f64 {

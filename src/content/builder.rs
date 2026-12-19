@@ -861,10 +861,23 @@ impl<'d> Builder<'d> {
             return;
         }
         let doc = self.doc;
-        let parsed = crate::pool::parallel_map(items.len(), |i| {
-            crate::shading::Shading::parse(doc, &items[i].1)
+        // Los flujos grandes ya se inflan en paralelo por dentro; leerlos a la
+        // vez no acelera y suma la memoria en vuelo de cada inflado.
+        let (large, small): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .partition(|(_, value)| stream_len(doc, value) >= LARGE_SHADING_STREAM);
+        let parsed = crate::pool::parallel_map(small.len(), |i| {
+            crate::shading::Shading::parse(doc, &small[i].1)
         });
-        for ((r, _), result) in items.into_iter().zip(parsed) {
+        let large_parsed: Vec<_> = large
+            .iter()
+            .map(|(_, value)| crate::shading::Shading::parse(doc, value))
+            .collect();
+        let results = small
+            .into_iter()
+            .zip(parsed)
+            .chain(large.into_iter().zip(large_parsed));
+        for ((r, _), result) in results {
             if let Ok(shading) = result {
                 self.prefetched_shadings.insert(r, shading);
             }
@@ -955,4 +968,18 @@ impl<'d> Builder<'d> {
             }
         }
     }
+}
+
+/// Flujos de sombreado a partir de este tamaño comprimido se leen de uno en uno.
+const LARGE_SHADING_STREAM: usize = 8 << 20;
+
+/// Bytes comprimidos del flujo de `value`, o 0 si no es un flujo.
+fn stream_len(doc: &Document, value: &Obj) -> usize {
+    doc.deref(value)
+        .ok()
+        .and_then(|obj| {
+            obj.as_stream()
+                .and_then(|stream| doc.raw_stream(stream).ok().map(<[u8]>::len))
+        })
+        .unwrap_or(0)
 }

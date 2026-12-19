@@ -15,6 +15,7 @@ use crate::pool;
 use crate::syntax::{Dict, Lexer, Obj, ObjRef};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const TAG_LEAF: u32 = 1;
 const TAG_NODE: u32 = 2;
@@ -1105,6 +1106,94 @@ impl SharedChain {
     }
 }
 
+/// Tiempos y cuentas de una construcción del índice de cadena, para medir
+/// su reparto. Las sumas por object stream son tiempo de CPU de los hilos.
+#[derive(Clone, Debug, Default)]
+pub struct ChainProfile {
+    /// Reserva de las casillas de la cadena, en serie.
+    pub alloc: Duration,
+    /// Pasada en paralelo por los object streams (pared).
+    pub extract: Duration,
+    /// Validación de la cadena, en paralelo.
+    pub validate: Duration,
+    /// Suma de inflados.
+    pub inflate_cpu: Duration,
+    /// Suma de lecturas del índice de pares de cada object stream.
+    pub pairs_cpu: Duration,
+    /// Suma de búsquedas de `/Kids` y análisis de nodos.
+    pub scan_cpu: Duration,
+    /// Tiempo ocupado de cada hilo, desde el arranque hasta su último object
+    /// stream; la diferencia entre el más lento y el más rápido es la espera.
+    pub worker_finish: Vec<Duration>,
+    pub inflated_bytes: u64,
+    pub objects: u64,
+    pub nodes: u64,
+    /// Object streams que no admitió el camino rápido.
+    pub slow_streams: u64,
+}
+
+/// Acumuladores compartidos de `ChainProfile`.
+pub(super) struct Probe {
+    inflate_ns: AtomicU64,
+    pairs_ns: AtomicU64,
+    scan_ns: AtomicU64,
+    inflated: AtomicU64,
+    objects: AtomicU64,
+    nodes: AtomicU64,
+    slow_streams: AtomicU64,
+    worker_finish_ns: Vec<AtomicU64>,
+    serial: Mutex<[Duration; 3]>,
+}
+
+impl Probe {
+    pub(super) fn new() -> Self {
+        Self {
+            inflate_ns: AtomicU64::new(0),
+            pairs_ns: AtomicU64::new(0),
+            scan_ns: AtomicU64::new(0),
+            inflated: AtomicU64::new(0),
+            objects: AtomicU64::new(0),
+            nodes: AtomicU64::new(0),
+            slow_streams: AtomicU64::new(0),
+            worker_finish_ns: (0..pool::thread_count().max(1))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            serial: Mutex::new([Duration::ZERO; 3]),
+        }
+    }
+
+    fn add(&self, counter: &AtomicU64, elapsed: Duration) {
+        counter.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    fn worker_done(&self, worker: usize, started: Instant) {
+        let finish = started.elapsed().as_nanos() as u64;
+        self.worker_finish_ns[worker].fetch_max(finish, Ordering::Relaxed);
+    }
+
+    fn set_serial(&self, alloc: Duration, extract: Duration, validate: Duration) {
+        *self.serial.lock().unwrap() = [alloc, extract, validate];
+    }
+
+    pub(super) fn finish(&self) -> ChainProfile {
+        let ns = |counter: &AtomicU64| Duration::from_nanos(counter.load(Ordering::Relaxed));
+        let [alloc, extract, validate] = *self.serial.lock().unwrap();
+        ChainProfile {
+            alloc,
+            extract,
+            validate,
+            inflate_cpu: ns(&self.inflate_ns),
+            pairs_cpu: ns(&self.pairs_ns),
+            scan_cpu: ns(&self.scan_ns),
+            worker_finish: self.worker_finish_ns.iter().map(ns).collect(),
+            inflated_bytes: self.inflated.load(Ordering::Relaxed),
+            objects: self.objects.load(Ordering::Relaxed),
+            nodes: self.nodes.load(Ordering::Relaxed),
+            slow_streams: self.slow_streams.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Índice de una cadena degenerada: la página `p` está en la profundidad
 /// `p - 1` y el `/Count` de cada nodo la sitúa sin recorrer en serie.
 pub(super) struct ChainIndex {
@@ -1119,6 +1208,16 @@ impl ChainIndex {
     /// `[hoja, nodo]` con un `/Count` por profundidad y todas las hojas
     /// apuntadas desde su nodo. Ante cualquier duda devuelve `None`.
     pub(super) fn build(doc: &Document, root: ObjRef, count: u32) -> Option<Self> {
+        Self::build_probed(doc, root, count, None)
+    }
+
+    /// Igual que `build`, apuntando tiempos y cuentas en `probe` si lo hay.
+    pub(super) fn build_probed(
+        doc: &Document,
+        root: ObjRef,
+        count: u32,
+        probe: Option<&Probe>,
+    ) -> Option<Self> {
         // Cada profundidad necesita un objeto nodo distinto de la xref: un
         // `/Count` mayor no puede ser una cadena y no merece reservar casillas.
         if count == 0 || count as usize > doc.object_count() {
@@ -1128,11 +1227,21 @@ impl ChainIndex {
         if streams.is_empty() {
             return None;
         }
+        let start = Instant::now();
         let chain = SharedChain::new(count, doc.max_object_number());
-        let mut attrs = extract_all(doc, &streams, &chain)?;
-        if !chain.validate(root) {
-            return None;
+        let allocated = Instant::now();
+        let attrs = extract_all(doc, &streams, &chain, probe);
+        let extracted = Instant::now();
+        let valid = attrs.is_some() && chain.validate(root);
+        let validated = Instant::now();
+        if let Some(probe) = probe {
+            probe.set_serial(
+                allocated - start,
+                extracted - allocated,
+                validated - extracted,
+            );
         }
+        let mut attrs = attrs.filter(|_| valid)?;
         attrs.media.sort_by_key(|(depth, _)| *depth);
         attrs.rotates.sort_by_key(|(depth, _)| *depth);
         attrs.resources.sort_by_key(|(depth, _)| *depth);
@@ -1302,7 +1411,7 @@ impl ScanState<'_> {
             return false;
         }
         let object = &data[start..end];
-        let acc = parse_node_fast(object).unwrap_or_else(|| parse_node_object(object));
+        let acc = parse_node_fast(object).map_or_else(|| parse_node_object(object), NodeAcc::from);
         let ok = self.finish_node(acc, self.pairs[self.pair_idx].0);
         self.last_parsed = Some(self.pair_idx);
         ok
@@ -1355,19 +1464,30 @@ impl ScanState<'_> {
 
 /// Recorre todos los object streams en paralelo, de uno en uno para que el
 /// último trabajador no se quede con un trozo grande al final.
-fn extract_all(doc: &Document, streams: &[u32], chain: &SharedChain) -> Option<ChainAttrs> {
+fn extract_all(
+    doc: &Document,
+    streams: &[u32],
+    chain: &SharedChain,
+    probe: Option<&Probe>,
+) -> Option<ChainAttrs> {
     let incremental = doc.is_incremental();
     let scratches: Vec<Mutex<ChainScratch>> = (0..pool::thread_count().max(1))
         .map(|_| Mutex::default())
         .collect();
     let failed = AtomicBool::new(false);
+    let started = Instant::now();
     pool::parallel_chunks(streams.len(), 1, |worker, range| {
         if failed.load(Ordering::Relaxed) {
             return;
         }
-        let mut scratch = scratches[worker % scratches.len()].lock().unwrap();
+        let worker = worker % scratches.len();
+        let mut scratch = scratches[worker].lock().unwrap();
         for &stream_num in &streams[range] {
-            if !extract_chain_stream(doc, stream_num, chain, incremental, &mut scratch) {
+            let ok = extract_chain_stream(doc, stream_num, chain, incremental, &mut scratch, probe);
+            if let Some(probe) = probe {
+                probe.worker_done(worker, started);
+            }
+            if !ok {
                 failed.store(true, Ordering::Relaxed);
                 return;
             }
@@ -1389,11 +1509,13 @@ fn extract_chain_stream(
     chain: &SharedChain,
     incremental: bool,
     scratch: &mut ChainScratch,
+    probe: Option<&Probe>,
 ) -> bool {
     let ChainScratch { data, pairs, attrs } = scratch;
-    let Some((len, first)) = load_chain_stream(doc, stream_num, data, pairs) else {
+    let Some((len, first)) = load_chain_stream(doc, stream_num, data, pairs, probe) else {
         return false;
     };
+    let scan_start = probe.map(|_| Instant::now());
     if len > u32::MAX as usize {
         return false;
     }
@@ -1410,11 +1532,19 @@ fn extract_chain_stream(
         attrs,
         placed: 0,
     };
-    if !scan_nodes(data, first.min(len), len, &mut state) {
-        return false;
+    let ok = scan_nodes(data, first.min(len), len, &mut state);
+    if let (Some(probe), Some(scan_start)) = (probe, scan_start) {
+        probe.add(&probe.scan_ns, scan_start.elapsed());
+        probe.inflated.fetch_add(len as u64, Ordering::Relaxed);
+        probe
+            .objects
+            .fetch_add(pairs.len() as u64, Ordering::Relaxed);
+        probe.nodes.fetch_add(state.placed, Ordering::Relaxed);
     }
-    chain.placed.fetch_add(state.placed, Ordering::Relaxed);
-    true
+    if ok {
+        chain.placed.fetch_add(state.placed, Ordering::Relaxed);
+    }
+    ok
 }
 
 const CLASS_WHITE: u8 = 1;
@@ -1441,6 +1571,28 @@ const BYTE_CLASS: [u8; 256] = {
     table
 };
 
+/// Lo que el camino rápido saca de un nodo: sin atributos heredables, que
+/// van siempre por el analizador general. Pequeño para no copiar un
+/// `NodeAcc` entero por cada nodo.
+struct FastAcc {
+    has_kids: bool,
+    kids: [ObjRef; 2],
+    kids_len: u8,
+    count: Option<u32>,
+}
+
+impl From<FastAcc> for NodeAcc {
+    fn from(fast: FastAcc) -> Self {
+        Self {
+            has_kids: fast.has_kids,
+            kids: fast.kids,
+            kids_len: fast.kids_len,
+            count: fast.count,
+            ..Self::default()
+        }
+    }
+}
+
 /// Lector de bytes del camino rápido de nodos: solo acepta valores con la
 /// forma habitual y devuelve `None` en cuanto algo no encaja.
 struct FastNode<'a> {
@@ -1453,6 +1605,7 @@ impl FastNode<'_> {
         self.data.get(self.pos).copied()
     }
 
+    #[inline]
     fn skip_ws(&mut self) -> usize {
         let start = self.pos;
         while self
@@ -1469,6 +1622,7 @@ impl FastNode<'_> {
     }
 
     /// Entero sin signo seguido de blanco o delimitador, como `read_digits`.
+    #[inline]
     fn digits(&mut self, max: u64) -> Option<u64> {
         let start = self.pos;
         let value = match self.data.get(start..start + 8).and_then(swar_digits) {
@@ -1493,6 +1647,7 @@ impl FastNode<'_> {
 
     /// `num gen R` separados por blancos, como `parse_reference_fast` sin
     /// comentarios.
+    #[inline]
     fn reference(&mut self) -> Option<ObjRef> {
         let num = self.digits(u64::from(u32::MAX))?;
         if self.skip_ws() == 0 {
@@ -1513,7 +1668,7 @@ impl FastNode<'_> {
     }
 
     /// `[` con una o dos referencias y `]`, como `parse_kids_fixed`.
-    fn kids(&mut self, acc: &mut NodeAcc) -> Option<()> {
+    fn kids(&mut self, acc: &mut FastAcc) -> Option<()> {
         self.skip_ws();
         if self.peek()? != b'[' {
             return None;
@@ -1533,7 +1688,7 @@ impl FastNode<'_> {
         acc.has_kids.then_some(())
     }
 
-    fn count(&mut self, acc: &mut NodeAcc) -> Option<()> {
+    fn count(&mut self, acc: &mut FastAcc) -> Option<()> {
         self.skip_ws();
         acc.count = Some(self.digits(u64::from(u32::MAX))? as u32);
         Some(())
@@ -1623,18 +1778,20 @@ fn classify_name(data: &[u8], start: usize) -> FastName {
     const LOW6: u64 = 0xffff_ffff_ffff;
     let word = load_word(data, start);
     let ends_at = |len: usize| is_boundary_at(data, start + len);
-    if word & LOW4 == name_word(b"Kids") && ends_at(4) {
-        FastName::Kids
-    } else if word & LOW5 == name_word(b"Count") && ends_at(5) {
-        FastName::Count
-    } else if (word == name_word(b"MediaBox") && ends_at(8))
-        || (word & LOW6 == name_word(b"Rotate") && ends_at(6))
-        || (word == name_word(b"Resource") && data.get(start + 8) == Some(&b's') && ends_at(9))
-    {
-        FastName::Inherited
-    } else {
-        FastName::Other
-    }
+    // La primera letra descarta de un golpe casi todos los nombres
+    // (`/Type`, `/Pages`, `/Parent`...), cuyo orden cambia de un objeto a otro.
+    let matched = match word as u8 {
+        b'K' => (word & LOW4 == name_word(b"Kids") && ends_at(4)).then_some(FastName::Kids),
+        b'C' => (word & LOW5 == name_word(b"Count") && ends_at(5)).then_some(FastName::Count),
+        b'M' => (word == name_word(b"MediaBox") && ends_at(8)).then_some(FastName::Inherited),
+        b'R' => ((word & LOW6 == name_word(b"Rotate") && ends_at(6))
+            || (word == name_word(b"Resource")
+                && data.get(start + 8) == Some(&b's')
+                && ends_at(9)))
+        .then_some(FastName::Inherited),
+        _ => None,
+    };
+    matched.unwrap_or(FastName::Other)
 }
 
 /// Mismo resultado que `parse_node_object`, que mira cada `/` del objeto como
@@ -1643,8 +1800,13 @@ fn classify_name(data: &[u8], start: usize) -> FastName {
 /// solo se leen los valores de `/Kids` y `/Count`. Devuelve `None` (y el
 /// llamador usa el analizador general) ante atributos heredables, claves
 /// repetidas o valores con otra forma.
-fn parse_node_fast(slice: &[u8]) -> Option<NodeAcc> {
-    let mut acc = NodeAcc::default();
+fn parse_node_fast(slice: &[u8]) -> Option<FastAcc> {
+    let mut acc = FastAcc {
+        has_kids: false,
+        kids: [ZERO_REF; 2],
+        kids_len: 0,
+        count: None,
+    };
     let mut seen_kids = false;
     let mut seen_count = false;
     let mut base = 0usize;
@@ -1814,9 +1976,13 @@ fn load_chain_stream(
     stream_num: u32,
     data: &mut Vec<u8>,
     pairs: &mut Vec<(u32, u32)>,
+    probe: Option<&Probe>,
 ) -> Option<(usize, usize)> {
-    if let Some(fast) = load_chain_stream_fast(doc, stream_num, data, pairs) {
+    if let Some(fast) = load_chain_stream_fast(doc, stream_num, data, pairs, probe) {
         return Some(fast);
+    }
+    if let Some(probe) = probe {
+        probe.slow_streams.fetch_add(1, Ordering::Relaxed);
     }
     let stream = doc.object_stream_for_index(stream_num).ok()?;
     pairs.clear();
@@ -1833,6 +1999,7 @@ fn load_chain_stream_fast(
     stream_num: u32,
     data: &mut Vec<u8>,
     pairs: &mut Vec<(u32, u32)>,
+    probe: Option<&Probe>,
 ) -> Option<(usize, usize)> {
     let stream = doc.direct_stream(stream_num).ok()?;
     let dict = &stream.dict;
@@ -1845,11 +2012,20 @@ fn load_chain_stream_fast(
         _ => return None,
     };
     let raw = doc.raw_stream(&stream).ok()?;
+    let inflate_start = probe.map(|_| Instant::now());
     let len = inflate_object_stream(dict, raw, data)?;
+    let pairs_start = probe.map(|_| Instant::now());
     if first > len {
         return None;
     }
-    parse_pairs_fast(&data[..first], count, first, len, pairs)?;
+    let parsed = parse_pairs_fast(&data[..first], count, first, len, pairs);
+    if let (Some(probe), Some(inflate_start), Some(pairs_start)) =
+        (probe, inflate_start, pairs_start)
+    {
+        probe.add(&probe.inflate_ns, pairs_start - inflate_start);
+        probe.add(&probe.pairs_ns, pairs_start.elapsed());
+    }
+    parsed?;
     Some((len, first))
 }
 
@@ -1891,8 +2067,8 @@ fn skip_ws_comment(data: &[u8], pos: &mut usize) {
     }
 }
 
-fn read_u32_fast(data: &[u8], pos: &mut usize) -> Option<u32> {
-    skip_ws_comment(data, pos);
+/// Entero sin signo en `pos`, sin saltar nada antes.
+fn read_u32_digits(data: &[u8], pos: &mut usize) -> Option<u32> {
     let start = *pos;
     if let Some((value, len)) = data.get(start..start + 8).and_then(swar_digits) {
         *pos += len;
@@ -1912,6 +2088,17 @@ fn read_u32_fast(data: &[u8], pos: &mut usize) -> Option<u32> {
     Some(value as u32)
 }
 
+/// Salta blancos y comentarios tras un número. Lo habitual es un solo
+/// espacio, que se salta sin entrar en el bucle general.
+fn skip_separator(data: &[u8], pos: &mut usize) {
+    if data.get(*pos) == Some(&b' ') {
+        *pos += 1;
+    }
+    if data.get(*pos).is_some_and(|&b| is_white(b) || b == b'%') {
+        skip_ws_comment(data, pos);
+    }
+}
+
 fn parse_pairs_fast(
     data: &[u8],
     count: usize,
@@ -1923,11 +2110,15 @@ fn parse_pairs_fast(
     if count > data.len() / 2 + 1 {
         return None;
     }
+    pairs.reserve(count);
     let mut pos = 0usize;
     let mut previous = 0u32;
+    skip_ws_comment(data, &mut pos);
     for _ in 0..count {
-        let num = read_u32_fast(data, &mut pos)?;
-        let offset = read_u32_fast(data, &mut pos)?;
+        let num = read_u32_digits(data, &mut pos)?;
+        skip_separator(data, &mut pos);
+        let offset = read_u32_digits(data, &mut pos)?;
+        skip_separator(data, &mut pos);
         if offset < previous
             || usize::try_from(offset)
                 .ok()
@@ -1939,7 +2130,6 @@ fn parse_pairs_fast(
         previous = offset;
         pairs.push((num, offset));
     }
-    skip_ws_comment(data, &mut pos);
     (pos == data.len()).then_some(())
 }
 
@@ -2115,7 +2305,7 @@ mod tests {
             b"<</Kids [12345678 0 R 1 65535 R] /Count 7/Foo<</Bar/Baz>>>>",
         ];
         for body in usual {
-            let fast = parse_node_fast(body).expect("forma habitual");
+            let fast = NodeAcc::from(parse_node_fast(body).expect("forma habitual"));
             assert!(same_acc(&fast, &parse_node_object(body)));
         }
     }
@@ -2249,11 +2439,13 @@ mod tests {
             let bytes = body.as_bytes();
             if let Some(fast) = parse_node_fast(bytes) {
                 accepted += 1;
+                let fast = NodeAcc::from(fast);
                 assert!(same_acc(&fast, &parse_node_object(bytes)), "{body:?}");
             }
             // Recortes: el objeto puede acabar en cualquier byte del flujo.
             let cut = rng.below(bytes.len() + 1);
             if let Some(fast) = parse_node_fast(&bytes[..cut]) {
+                let fast = NodeAcc::from(fast);
                 assert!(
                     same_acc(&fast, &parse_node_object(&bytes[..cut])),
                     "{body:?} hasta {cut}"
@@ -2304,5 +2496,59 @@ mod tests {
             }
             assert_eq!(next_kids(&data, from, len), expected);
         }
+    }
+
+    /// Lo que acepta `Document::load_object_stream` en la cabecera de pares.
+    fn lexer_pairs(header: &[u8], count: usize, total: usize) -> Option<Vec<(u32, u32)>> {
+        let mut lex = Lexer::new(header, 0);
+        let mut pairs = Vec::new();
+        let mut previous = 0u32;
+        for _ in 0..count {
+            let num = match lex.next().ok()? {
+                crate::syntax::Token::Int(n) => u32::try_from(n).ok()?,
+                _ => return None,
+            };
+            let offset = match lex.next().ok()? {
+                crate::syntax::Token::Int(n) => u32::try_from(n).ok()?,
+                _ => return None,
+            };
+            if offset < previous || header.len() + offset as usize > total {
+                return None;
+            }
+            previous = offset;
+            pairs.push((num, offset));
+        }
+        Some(pairs)
+    }
+
+    #[test]
+    fn fast_pairs_match_lexer_on_random_headers() {
+        let mut rng = Lcg(0xa11);
+        let seps = [" ", " ", " ", "  ", "\n", "\r\n", "\t", "%c\n", "\0", ""];
+        let odd = ["+5", "3.0", "a", "4294967296", "12345678", "-1", "007"];
+        let mut accepted = 0;
+        for _ in 0..50_000 {
+            let count = rng.below(6);
+            let mut header = String::from(rng.pick(&["", " ", "%x\n"]));
+            let mut offset = 0u32;
+            for _ in 0..count * 2 {
+                let token = if rng.below(40) == 0 {
+                    rng.pick(&odd).to_string()
+                } else {
+                    offset += rng.below(3) as u32;
+                    offset.to_string()
+                };
+                header.push_str(&token);
+                header.push_str(rng.pick(&seps));
+            }
+            let bytes = header.as_bytes();
+            let total = bytes.len() + 64;
+            let mut fast = Vec::new();
+            if parse_pairs_fast(bytes, count, bytes.len(), total, &mut fast).is_some() {
+                accepted += 1;
+                assert_eq!(lexer_pairs(bytes, count, total), Some(fast), "{header:?}");
+            }
+        }
+        assert!(accepted > 10_000, "aceptadas {accepted}");
     }
 }

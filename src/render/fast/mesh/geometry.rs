@@ -4,7 +4,9 @@
 use crate::geom::Matrix;
 use crate::pool;
 use crate::scene::ShadingId;
-use crate::shading::MeshVertex;
+use crate::shading::{
+    CoordTable, MeshVertex, PACKED_VERTEX_BYTES, PackedVertices, VertexSource, coord_table, raw_xy,
+};
 use std::sync::Mutex;
 
 /// Identificador de malla y matriz de dispositivo que la lleva a píxeles.
@@ -19,39 +21,120 @@ pub(super) struct GeomSpec {
 
 /// Transforma los vértices de la malla al espacio de dispositivo en `f32`,
 /// escribiendo en un vector reutilizado.
-pub(super) fn transform_into(
-    vertices: &[MeshVertex],
+pub(super) fn transform_into<V: VertexSource + ?Sized>(
+    vertices: &V,
     cols: usize,
     rows: usize,
     matrix: &Matrix,
     out: &mut [[f32; 2]],
 ) {
-    let out = &mut out[..vertices.len()];
+    let out = &mut out[..vertices.vertex_count()];
     let threads = crate::pool::thread_count().min(rows.max(1)).max(1);
     let chunk_rows = rows.div_ceil(threads).max(1);
     let chunk_vertices = chunk_rows * cols;
     if threads <= 1 || chunk_rows >= rows {
-        transform_chunk(out, vertices, matrix);
+        transform_chunk(out, 0, vertices, matrix);
         return;
     }
     std::thread::scope(|scope| {
-        for (dst, src) in out
-            .chunks_mut(chunk_vertices)
-            .zip(vertices.chunks(chunk_vertices))
-        {
-            scope.spawn(move || transform_chunk(dst, src, matrix));
+        for (k, dst) in out.chunks_mut(chunk_vertices).enumerate() {
+            scope.spawn(move || transform_chunk(dst, k * chunk_vertices, vertices, matrix));
         }
     });
 }
 
-fn transform_chunk(out: &mut [[f32; 2]], vertices: &[MeshVertex], m: &Matrix) {
-    let (a, b, c, d, e, f) = (m.a, m.b, m.c, m.d, m.e, m.f);
-    for (dst, vertex) in out.iter_mut().zip(vertices) {
-        let x = f64::from(vertex.x);
-        let y = f64::from(vertex.y);
-        let dx = a * x + c * y + e;
-        let dy = b * x + d * y + f;
-        *dst = [dx as f32, dy as f32];
+fn transform_chunk<V: VertexSource + ?Sized>(
+    out: &mut [[f32; 2]],
+    first: usize,
+    vertices: &V,
+    m: &Matrix,
+) {
+    for (k, dst) in out.iter_mut().enumerate() {
+        *dst = device_point(m, vertices.vertex(first + k));
+    }
+}
+
+/// Posición de dispositivo de un vértice, la misma para todos los almacenes.
+#[inline(always)]
+fn device_point(m: &Matrix, vertex: MeshVertex) -> [f32; 2] {
+    let x = f64::from(vertex.x);
+    let y = f64::from(vertex.y);
+    let dx = m.a * x + m.c * y + m.e;
+    let dy = m.b * x + m.d * y + m.f;
+    [dx as f32, dy as f32]
+}
+
+/// Posiciones de los vértices de una malla en dispositivo, por índice.
+pub(super) trait DevicePoints: Sync {
+    fn point(&self, index: usize) -> [f32; 2];
+
+    /// Amplía `bbox` con los vértices `start..start + count`.
+    fn include_run(&self, start: usize, count: usize, bbox: &mut BBox) {
+        for index in start..start + count {
+            bbox.include(self.point(index));
+        }
+    }
+}
+
+impl DevicePoints for [[f32; 2]] {
+    #[inline(always)]
+    fn point(&self, index: usize) -> [f32; 2] {
+        self[index]
+    }
+}
+
+/// Malla empaquetada con una matriz sin giro ni cizalla: cada coordenada de
+/// dispositivo depende de un solo valor crudo, así que se tabula y no hace
+/// falta guardar las posiciones transformadas.
+pub(super) struct AxisPoints<'a> {
+    raw: &'a [[u8; PACKED_VERTEX_BYTES]],
+    x: CoordTable,
+    y: CoordTable,
+}
+
+impl<'a> AxisPoints<'a> {
+    /// Tablas de la malla, o `None` si la matriz gira o cizalla.
+    pub(super) fn new(packed: &'a PackedVertices, m: &Matrix) -> Option<Self> {
+        if m.b != 0.0 || m.c != 0.0 {
+            return None;
+        }
+        let tables = packed.tables();
+        // `c·y` y `b·x` valen cero con coordenadas finitas: el mismo cálculo
+        // que `device_point` sin el término nulo.
+        let x = coord_table(|raw| (m.a * f64::from(tables.x[usize::from(raw)]) + m.e) as f32);
+        let y = coord_table(|raw| (m.d * f64::from(tables.y[usize::from(raw)]) + m.f) as f32);
+        Some(Self {
+            raw: packed.raw(),
+            x,
+            y,
+        })
+    }
+}
+
+impl DevicePoints for AxisPoints<'_> {
+    #[inline(always)]
+    fn point(&self, index: usize) -> [f32; 2] {
+        let (xr, yr) = raw_xy(&self.raw[index]);
+        [self.x[usize::from(xr)], self.y[usize::from(yr)]]
+    }
+
+    /// Cada tabla es monótona en el valor crudo (composición de pasos
+    /// monótonos y redondeos), así que los extremos de la caja salen de los
+    /// extremos crudos sin consultar las tablas vértice a vértice.
+    fn include_run(&self, start: usize, count: usize, bbox: &mut BBox) {
+        let mut lo = [u16::MAX; 2];
+        let mut hi = [0u16; 2];
+        for raw in &self.raw[start..start + count] {
+            let (xr, yr) = raw_xy(raw);
+            lo = [lo[0].min(xr), lo[1].min(yr)];
+            hi = [hi[0].max(xr), hi[1].max(yr)];
+        }
+        if count == 0 {
+            return;
+        }
+        for (xr, yr) in [(lo[0], lo[1]), (hi[0], hi[1])] {
+            bbox.include([self.x[usize::from(xr)], self.y[usize::from(yr)]]);
+        }
     }
 }
 
@@ -59,8 +142,8 @@ fn transform_chunk(out: &mut [[f32; 2]], vertices: &[MeshVertex], m: &Matrix) {
 const BLOCK_CELLS: usize = 16;
 const BLOCK_FAN: usize = 8;
 /// Lado máximo de las teselas de pantalla y lado efectivo configurable.
-const TILE_MAX: usize = 64;
-fn tile_side() -> usize {
+pub(super) const TILE_MAX: usize = 64;
+pub(super) fn tile_side() -> usize {
     static SIDE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *SIDE.get_or_init(|| {
         std::env::var("TESEO_TILE")
@@ -82,7 +165,7 @@ pub(super) struct MeshBlocks {
 }
 
 impl MeshBlocks {
-    pub(super) fn build(device: &[[f32; 2]], cols: usize, rows: usize) -> Self {
+    pub(super) fn build<D: DevicePoints + ?Sized>(device: &D, cols: usize, rows: usize) -> Self {
         let cells_x = cols - 1;
         let cells_y = rows - 1;
         let total = cells_x * cells_y;
@@ -129,6 +212,28 @@ impl MeshBlocks {
         }
     }
 
+    /// Mete en `stack` los hijos del nodo `(level, idx)` que `wanted` acepta,
+    /// de menor a mayor índice para que salga antes el mayor.
+    #[inline(always)]
+    fn push_children(
+        &self,
+        (level, idx): (usize, usize),
+        stack: &mut Vec<(u8, u32)>,
+        wanted: impl Fn(&BBox) -> bool,
+    ) {
+        let below = &self.levels[level - 1];
+        let start = idx * BLOCK_FAN;
+        let end = (start + BLOCK_FAN).min(below.len());
+        for (child, bbox) in below.iter().enumerate().take(end).skip(start) {
+            // Lo descubierto solo mengua: un hijo que no pasa ahora tampoco
+            // pasaría al sacarlo de la pila.
+            if !wanted(bbox) {
+                continue;
+            }
+            stack.push((level as u8 - 1, child as u32));
+        }
+    }
+
     /// Anchura y altura de la caja de toda la malla en dispositivo.
     pub(super) fn root_extent(&self) -> Option<(f64, f64)> {
         let root = *self.levels.last()?.first()?;
@@ -143,9 +248,9 @@ impl MeshBlocks {
     }
 
     /// Indica si alguna celda tiene su caja sobre el píxel `(col, row)`.
-    pub(super) fn touches_pixel(
+    pub(super) fn touches_pixel<D: DevicePoints + ?Sized>(
         &self,
-        device: &[[f32; 2]],
+        device: &D,
         col: usize,
         row: usize,
         stack: &mut Vec<(u8, u32)>,
@@ -175,10 +280,10 @@ impl MeshBlocks {
                     let cx = t % self.cells_x;
                     let i00 = cy * self.cols + cx;
                     let v = [
-                        device[i00],
-                        device[i00 + 1],
-                        device[i00 + self.cols],
-                        device[i00 + self.cols + 1],
+                        device.point(i00),
+                        device.point(i00 + 1),
+                        device.point(i00 + self.cols),
+                        device.point(i00 + self.cols + 1),
                     ];
                     let min_x = v[0][0].min(v[1][0]).min(v[2][0]).min(v[3][0]);
                     let max_x = v[0][0].max(v[1][0]).max(v[2][0]).max(v[3][0]);
@@ -208,8 +313,8 @@ impl MeshBlocks {
     }
 }
 
-fn block_cells_bbox(
-    device: &[[f32; 2]],
+fn block_cells_bbox<D: DevicePoints + ?Sized>(
+    device: &D,
     cols: usize,
     cells_x: usize,
     start: usize,
@@ -225,11 +330,8 @@ fn block_cells_bbox(
     while t < end {
         let seg = (end - t).min(cells_x - cx);
         let row0 = cy * cols + cx;
-        let row1 = row0 + cols;
-        for k in 0..=seg {
-            bbox.include(device[row0 + k]);
-            bbox.include(device[row1 + k]);
-        }
+        device.include_run(row0, seg + 1, &mut bbox);
+        device.include_run(row0 + cols, seg + 1, &mut bbox);
         t += seg;
         cy += 1;
         cx = 0;
@@ -300,54 +402,48 @@ impl TileState {
     }
 }
 
-/// Rasteriza las esquinas de la rejilla de píxeles en teselas, recorriendo la
-/// jerarquía lineal de bloques de índice mayor a menor y anotando cada esquina
-/// con el primer triángulo que la cubre.
-pub(super) fn rasterize_tiles(
+/// Rasteriza las esquinas `(c0..c0 + tw, r0..r0 + th)` de la rejilla de
+/// píxeles, recorriendo la jerarquía lineal de bloques de índice mayor a menor
+/// y anotando cada esquina con el primer triángulo que la cubre, o 0. `out`
+/// va por filas de `tw` y debe llegar a cero.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rasterize_corner_tile<D: DevicePoints + ?Sized>(
     blocks: &MeshBlocks,
-    device: &[[f32; 2]],
+    device: &D,
+    (c0, r0, tw, th): (usize, usize, usize, usize),
     width: usize,
     height: usize,
-) -> Vec<u32> {
-    let sample_w = width + 1;
-    let sample_h = height + 1;
-    let tile = tile_side();
-    let tile_cols = sample_w.div_ceil(tile);
-    let tile_rows = sample_h.div_ceil(tile);
-    let out = Mutex::new(vec![0u32; sample_w * sample_h]);
-    pool::parallel_chunks(tile_rows, 1, |_worker, rows| {
-        let mut stack = Vec::with_capacity(64);
-        for tr in rows {
-            let tr0 = tr * tile;
-            let th = (sample_h - tr0).min(tile);
-            let mut local = vec![0u32; th * sample_w];
-            for tc in 0..tile_cols {
-                let tc0 = tc * tile;
-                let tw = (sample_w - tc0).min(tile);
-                process_tile(
-                    blocks, device, tc0, tr0, tw, th, &mut local, sample_w, width, height,
-                    &mut stack,
-                );
-            }
-            let start = tr0 * sample_w;
-            out.lock().unwrap()[start..start + local.len()].copy_from_slice(&local);
-        }
-    });
-    out.into_inner().unwrap()
+    stack: &mut Vec<(u8, u32)>,
+    out: &mut [u32],
+) {
+    let target = TileTarget {
+        vis: out,
+        stride: tw,
+        col_base: c0,
+        width,
+        height,
+    };
+    process_tile(blocks, device, c0, r0, tw, th, target, stack);
+}
+
+/// Destino de la visibilidad de una tesela de esquinas.
+struct TileTarget<'v> {
+    vis: &'v mut [u32],
+    stride: usize,
+    col_base: usize,
+    width: usize,
+    height: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_tile(
+fn process_tile<D: DevicePoints + ?Sized>(
     blocks: &MeshBlocks,
-    device: &[[f32; 2]],
+    device: &D,
     tc0: usize,
     tr0: usize,
     tw: usize,
     th: usize,
-    vis: &mut [u32],
-    sample_w: usize,
-    width: usize,
-    height: usize,
+    mut target: TileTarget,
     stack: &mut Vec<(u8, u32)>,
 ) {
     let mut state = TileState::new(tc0, tr0, tw, th);
@@ -371,54 +467,70 @@ fn process_tile(
             let total = blocks.cells_x * blocks.cells_y;
             let start = idx * BLOCK_CELLS;
             let end = (start + BLOCK_CELLS).min(total);
-            for t in (start..end).rev() {
-                process_cell(
-                    blocks,
-                    device,
-                    t,
-                    &mut state,
-                    &mut remaining,
-                    vis,
-                    sample_w,
-                    width,
-                    height,
-                );
-                if remaining == 0 {
-                    break;
-                }
-            }
+            for_cells_rev(blocks, device, start, end, |t, corners| {
+                process_cell(t, corners, &mut state, &mut remaining, &mut target);
+                remaining != 0
+            });
             continue;
         }
-        let prev_count = blocks.levels[level - 1].len();
-        let start = idx * BLOCK_FAN;
-        let end = (start + BLOCK_FAN).min(prev_count);
-        for child in start..end {
-            stack.push((level as u8 - 1, child as u32));
+        blocks.push_children((level, idx), stack, |b| state.has_uncovered(b));
+    }
+}
+
+/// Esquinas de dispositivo de una celda: `[v00, v10, v01, v11]`.
+type CellCorners = [[f32; 2]; 4];
+
+/// Recorre las celdas `start..end` de mayor a menor índice con sus cuatro
+/// esquinas. Las esquinas izquierdas de una celda son las derechas de la
+/// anterior en la misma fila, así que cada vértice se lee una sola vez.
+/// Se detiene cuando `f` devuelve `false`.
+#[inline(always)]
+fn for_cells_rev<D: DevicePoints + ?Sized>(
+    blocks: &MeshBlocks,
+    device: &D,
+    start: usize,
+    end: usize,
+    mut f: impl FnMut(usize, CellCorners) -> bool,
+) {
+    if start >= end {
+        return;
+    }
+    let cols = blocks.cols;
+    let last = end - 1;
+    let mut cy = last / blocks.cells_x;
+    let mut cx = last % blocks.cells_x;
+    let mut right: Option<[[f32; 2]; 2]> = None;
+    for t in (start..end).rev() {
+        let i00 = cy * cols + cx;
+        let [v10, v11] = match right {
+            Some(points) => points,
+            None => [device.point(i00 + 1), device.point(i00 + cols + 1)],
+        };
+        let v00 = device.point(i00);
+        let v01 = device.point(i00 + cols);
+        if !f(t, [v00, v10, v01, v11]) {
+            return;
+        }
+        if cx == 0 {
+            cy = cy.wrapping_sub(1);
+            cx = blocks.cells_x - 1;
+            right = None;
+        } else {
+            cx -= 1;
+            right = Some([v00, v01]);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn process_cell(
-    blocks: &MeshBlocks,
-    device: &[[f32; 2]],
     t: usize,
+    corners: CellCorners,
     state: &mut TileState,
     remaining: &mut usize,
-    vis: &mut [u32],
-    sample_w: usize,
-    width: usize,
-    height: usize,
+    target: &mut TileTarget,
 ) {
-    let cells_x = blocks.cells_x;
-    let cy = t / cells_x;
-    let cx = t % cells_x;
-    let cols = blocks.cols;
-    let i00 = cy * cols + cx;
-    let v00 = device[i00];
-    let v10 = device[i00 + 1];
-    let v01 = device[i00 + cols];
-    let v11 = device[i00 + cols + 1];
+    let [v00, v10, v01, v11] = corners;
+    let (width, height) = (target.width, target.height);
     let min_x = v00[0].min(v10[0]).min(v01[0]).min(v11[0]);
     let max_x = v00[0].max(v10[0]).max(v01[0]).max(v11[0]);
     let min_y = v00[1].min(v10[1]).min(v01[1]).min(v11[1]);
@@ -459,7 +571,8 @@ fn process_cell(
             let x = col as f32;
             let hit1 = hits(&second, ok1, x, y);
             if hit1 || hits(&first, ok0, x, y) {
-                vis[lr * sample_w + col] = if hit1 { key1 } else { key0 };
+                target.vis[lr * target.stride + col - target.col_base] =
+                    if hit1 { key1 } else { key0 };
                 state.rows[lr] &= !(1u64 << lc);
                 *remaining -= 1;
             }
@@ -503,7 +616,7 @@ fn hits(coeffs: &[f32; 9], ok: bool, x: f32, y: f32) -> bool {
 
 /// Caja en coordenadas de dispositivo de un bloque de la jerarquía de malla.
 #[derive(Clone, Copy)]
-struct BBox {
+pub(super) struct BBox {
     min_x: f32,
     min_y: f32,
     max_x: f32,
@@ -602,219 +715,235 @@ impl PixelTile {
     }
 }
 
-/// Rasteriza las muestras interiores de los píxeles refinados agrupadas por
-/// teselas, con el mismo recorrido decreciente de bloques que la base.
+/// Memoria de un hilo para refinar teselas, reutilizada entre teselas.
+pub(super) struct RefineScratch {
+    sx: Vec<f32>,
+    sy: Vec<f32>,
+    remaining: Vec<u32>,
+    pix_map: Vec<u32>,
+    stack: Vec<(u8, u32)>,
+}
+
+impl RefineScratch {
+    pub(super) fn new() -> Self {
+        Self {
+            sx: Vec::new(),
+            sy: Vec::new(),
+            remaining: Vec::new(),
+            pix_map: vec![u32::MAX; TILE_MAX * TILE_MAX],
+            stack: Vec::with_capacity(64),
+        }
+    }
+}
+
+/// Píxeles refinados de una tesela con sus muestras y su visibilidad.
+struct RefineJob<'a> {
+    state: PixelTile,
+    n: usize,
+    active: usize,
+    sx: &'a [f32],
+    sy: &'a [f32],
+    remaining: &'a mut [u32],
+    pix_map: &'a [u32],
+    vis: &'a mut [u32],
+}
+
+/// Rasteriza las muestras interiores de los píxeles refinados `pixels` (índices
+/// absolutos dentro de la tesela `(c0, r0, tw, th)`), con el mismo recorrido
+/// decreciente de bloques que la base. Deja en `out`, que debe llegar a cero,
+/// `offsets.len()` claves por píxel en el orden de `pixels`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn rasterize_refined_tiles(
+pub(super) fn refine_tile<D: DevicePoints + ?Sized>(
     blocks: &MeshBlocks,
-    device: &[[f32; 2]],
+    device: &D,
+    (c0, r0, tw, th): (usize, usize, usize, usize),
     width: usize,
     pixels: &[u32],
     offsets: &[[f32; 2]],
-) -> Vec<u32> {
+    scratch: &mut RefineScratch,
+    out: &mut [u32],
+) {
     let n = offsets.len();
-    let total_out = pixels.len() * n;
-    let out = Mutex::new(vec![0u32; total_out]);
-    if pixels.is_empty() || n == 0 {
-        return out.into_inner().unwrap();
+    let m = pixels.len();
+    if m == 0 || n == 0 {
+        return;
     }
-    let tile = tile_side();
-    let tile_cols = width.div_ceil(tile);
-    let screen_h = pixels
-        .iter()
-        .map(|&p| p as usize / width)
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let tile_rows = screen_h.div_ceil(tile).max(1);
-    let mut buckets: Vec<Vec<(u32, u32)>> =
-        (0..tile_cols * tile_rows).map(|_| Vec::new()).collect();
-    for (ordinal, &pixel) in pixels.iter().enumerate() {
+    let mut state = PixelTile::new(c0, r0, tw, th);
+    let RefineScratch {
+        sx,
+        sy,
+        remaining,
+        pix_map,
+        stack,
+    } = scratch;
+    sx.clear();
+    sy.clear();
+    remaining.clear();
+    remaining.resize(m, n as u32);
+    for (local, &pixel) in pixels.iter().enumerate() {
         let col = pixel as usize % width;
         let row = pixel as usize / width;
-        let tc = col / tile;
-        let tr = row / tile;
-        buckets[tr * tile_cols + tc].push((pixel, ordinal as u32));
-    }
-    type TileBucket = (usize, usize, Vec<(u32, u32)>);
-    let active: Vec<TileBucket> = buckets
-        .into_iter()
-        .enumerate()
-        .filter(|(_, b)| !b.is_empty())
-        .map(|(index, b)| (index % tile_cols, index / tile_cols, b))
-        .collect();
-    pool::parallel_chunks(active.len(), 1, |_worker, range| {
-        let mut stack = Vec::with_capacity(64);
-        let mut local_vis: Vec<u32> = Vec::new();
-        let mut sx: Vec<f32> = Vec::new();
-        let mut sy: Vec<f32> = Vec::new();
-        let mut remaining: Vec<u32> = Vec::new();
-        let mut pix_map = [u32::MAX; TILE_MAX * TILE_MAX];
-        for tile_index in range {
-            let (tc, tr, list) = &active[tile_index];
-            let tc0 = *tc * tile;
-            let tr0 = *tr * tile;
-            let tw = tile.min(width.saturating_sub(tc0));
-            let th = tile;
-            let mut state = PixelTile::new(tc0, tr0, tw, th);
-            for slot in pix_map.iter_mut() {
-                *slot = u32::MAX;
-            }
-            let m = list.len();
-            local_vis.clear();
-            local_vis.resize(m * n, 0);
-            sx.clear();
-            sx.resize(m * n, 0.0);
-            sy.clear();
-            sy.resize(m * n, 0.0);
-            remaining.clear();
-            remaining.resize(m, n as u32);
-            for (local, &(pixel, _ord)) in list.iter().enumerate() {
-                let col = pixel as usize % width;
-                let row = pixel as usize / width;
-                let lc = col - tc0;
-                let lr = row - tr0;
-                pix_map[lr * TILE_MAX + lc] = local as u32;
-                state.rows[lr] |= 1u64 << lc;
-                let base = local * n;
-                for (k, offset) in offsets.iter().enumerate() {
-                    sx[base + k] = col as f32 + offset[0];
-                    sy[base + k] = row as f32 + offset[1];
-                }
-            }
-            let mut active_pixels = m;
-            let top = blocks.levels.len() - 1;
-            let root = &blocks.levels[top][0];
-            if state.has_pending(root.min_x, root.min_y, root.max_x, root.max_y) {
-                stack.clear();
-                stack.push((top as u8, 0));
-            }
-            while let Some((level, idx)) = stack.pop() {
-                if active_pixels == 0 {
-                    break;
-                }
-                let level = level as usize;
-                let idx = idx as usize;
-                let bbox = &blocks.levels[level][idx];
-                if !state.has_pending(bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y) {
-                    continue;
-                }
-                if level == 0 {
-                    let total = blocks.cells_x * blocks.cells_y;
-                    let start = idx * BLOCK_CELLS;
-                    let end = (start + BLOCK_CELLS).min(total);
-                    for t in (start..end).rev() {
-                        if active_pixels == 0 {
-                            break;
-                        }
-                        let cy = t / blocks.cells_x;
-                        let cx = t % blocks.cells_x;
-                        let cols = blocks.cols;
-                        let i00 = cy * cols + cx;
-                        let v00 = device[i00];
-                        let v10 = device[i00 + 1];
-                        let v01 = device[i00 + cols];
-                        let v11 = device[i00 + cols + 1];
-                        let cell_min_x = v00[0].min(v10[0]).min(v01[0]).min(v11[0]);
-                        let cell_max_x = v00[0].max(v10[0]).max(v01[0]).max(v11[0]);
-                        let cell_min_y = v00[1].min(v10[1]).min(v01[1]).min(v11[1]);
-                        let cell_max_y = v00[1].max(v10[1]).max(v01[1]).max(v11[1]);
-                        let (first, ok0) = edge_coeffs(v00, v01, v10);
-                        let (second, ok1) = edge_coeffs(v01, v10, v11);
-                        let t0_min_x = v00[0].min(v01[0]).min(v10[0]);
-                        let t0_max_x = v00[0].max(v01[0]).max(v10[0]);
-                        let t0_min_y = v00[1].min(v01[1]).min(v10[1]);
-                        let t0_max_y = v00[1].max(v01[1]).max(v10[1]);
-                        let t1_min_x = v01[0].min(v10[0]).min(v11[0]);
-                        let t1_max_x = v01[0].max(v10[0]).max(v11[0]);
-                        let t1_min_y = v01[1].min(v10[1]).min(v11[1]);
-                        let t1_max_y = v01[1].max(v10[1]).max(v11[1]);
-                        let key0 = (t * 2 + 1) as u32;
-                        let key1 = key0 + 1;
-                        let lo = ((cell_min_x.floor() as i64) - 1).max(state.tc0 as i64);
-                        let hi = (cell_max_x.ceil() as i64).min((state.tc0 + state.tw - 1) as i64);
-                        let rlo = ((cell_min_y.floor() as i64) - 1).max(state.tr0 as i64);
-                        let rhi = (cell_max_y.ceil() as i64).min((state.tr0 + state.th - 1) as i64);
-                        if lo > hi || rlo > rhi {
-                            continue;
-                        }
-                        for row in rlo..=rhi {
-                            let lr = (row - state.tr0 as i64) as usize;
-                            let mut bits = state.rows[lr];
-                            let w = (hi - lo + 1) as u32;
-                            let mask: u64 = if w >= 64 {
-                                u64::MAX
-                            } else {
-                                ((1u64 << w) - 1) << (lo - state.tc0 as i64)
-                            };
-                            bits &= mask;
-                            while bits != 0 {
-                                let lc = bits.trailing_zeros() as usize;
-                                bits &= bits - 1;
-                                let local = pix_map[lr * TILE_MAX + lc] as usize;
-                                let base = local * n;
-                                let px0 = (state.tc0 + lc) as f32;
-                                let py0 = (state.tr0 + lr) as f32;
-                                let px1 = px0 + 1.0;
-                                let py1 = py0 + 1.0;
-                                let mut hit = 0u32;
-                                if t1_max_x >= px0
-                                    && t1_min_x <= px1
-                                    && t1_max_y >= py0
-                                    && t1_min_y <= py1
-                                {
-                                    hit += test_tile_samples(
-                                        &second,
-                                        ok1,
-                                        key1,
-                                        &sx[base..base + n],
-                                        &sy[base..base + n],
-                                        &mut local_vis[base..base + n],
-                                    );
-                                }
-                                if remaining[local] > hit
-                                    && t0_max_x >= px0
-                                    && t0_min_x <= px1
-                                    && t0_max_y >= py0
-                                    && t0_min_y <= py1
-                                {
-                                    hit += test_tile_samples(
-                                        &first,
-                                        ok0,
-                                        key0,
-                                        &sx[base..base + n],
-                                        &sy[base..base + n],
-                                        &mut local_vis[base..base + n],
-                                    );
-                                }
-                                if hit > 0 {
-                                    remaining[local] -= hit;
-                                    if remaining[local] == 0 {
-                                        state.rows[lr] &= !(1u64 << lc);
-                                        active_pixels -= 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                let prev_count = blocks.levels[level - 1].len();
-                let start = idx * BLOCK_FAN;
-                let end = (start + BLOCK_FAN).min(prev_count);
-                for child in start..end {
-                    stack.push((level as u8 - 1, child as u32));
-                }
-            }
-            let mut guard = out.lock().unwrap();
-            for (local, &(_pixel, ordinal)) in list.iter().enumerate() {
-                let base = local * n;
-                let dst = ordinal as usize * n;
-                guard[dst..dst + n].copy_from_slice(&local_vis[base..base + n]);
-            }
+        let (lc, lr) = (col - c0, row - r0);
+        pix_map[lr * TILE_MAX + lc] = local as u32;
+        state.rows[lr] |= 1u64 << lc;
+        for offset in offsets {
+            sx.push(col as f32 + offset[0]);
+            sy.push(row as f32 + offset[1]);
         }
-    });
-    out.into_inner().unwrap()
+    }
+    let mut job = RefineJob {
+        state,
+        n,
+        active: m,
+        sx,
+        sy,
+        remaining,
+        pix_map,
+        vis: out,
+    };
+    refine_traverse(blocks, device, &mut job, stack);
+    for &pixel in pixels {
+        let (lc, lr) = (pixel as usize % width - c0, pixel as usize / width - r0);
+        pix_map[lr * TILE_MAX + lc] = u32::MAX;
+    }
+}
+
+fn refine_traverse<D: DevicePoints + ?Sized>(
+    blocks: &MeshBlocks,
+    device: &D,
+    job: &mut RefineJob,
+    stack: &mut Vec<(u8, u32)>,
+) {
+    stack.clear();
+    let top = blocks.levels.len() - 1;
+    let root = &blocks.levels[top][0];
+    if job
+        .state
+        .has_pending(root.min_x, root.min_y, root.max_x, root.max_y)
+    {
+        stack.push((top as u8, 0));
+    }
+    while let Some((level, idx)) = stack.pop() {
+        if job.active == 0 {
+            break;
+        }
+        let level = level as usize;
+        let idx = idx as usize;
+        let bbox = &blocks.levels[level][idx];
+        if !job
+            .state
+            .has_pending(bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y)
+        {
+            continue;
+        }
+        if level == 0 {
+            let total = blocks.cells_x * blocks.cells_y;
+            let start = idx * BLOCK_CELLS;
+            let end = (start + BLOCK_CELLS).min(total);
+            for_cells_rev(blocks, device, start, end, |t, corners| {
+                refine_cell(t, corners, job);
+                job.active != 0
+            });
+            continue;
+        }
+        let state = &job.state;
+        blocks.push_children((level, idx), stack, |b| {
+            state.has_pending(b.min_x, b.min_y, b.max_x, b.max_y)
+        });
+    }
+}
+
+/// Caja `[min_x, max_x, min_y, max_y]` de un triángulo.
+#[inline(always)]
+fn triangle_box(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> [f32; 4] {
+    [
+        a[0].min(b[0]).min(c[0]),
+        a[0].max(b[0]).max(c[0]),
+        a[1].min(b[1]).min(c[1]),
+        a[1].max(b[1]).max(c[1]),
+    ]
+}
+
+#[inline(always)]
+fn box_meets_pixel(b: &[f32; 4], px0: f32, py0: f32) -> bool {
+    b[1] >= px0 && b[0] <= px0 + 1.0 && b[3] >= py0 && b[2] <= py0 + 1.0
+}
+
+fn refine_cell(t: usize, corners: CellCorners, job: &mut RefineJob) {
+    let [v00, v10, v01, v11] = corners;
+    let cell_min_x = v00[0].min(v10[0]).min(v01[0]).min(v11[0]);
+    let cell_max_x = v00[0].max(v10[0]).max(v01[0]).max(v11[0]);
+    let cell_min_y = v00[1].min(v10[1]).min(v01[1]).min(v11[1]);
+    let cell_max_y = v00[1].max(v10[1]).max(v01[1]).max(v11[1]);
+    let state = &job.state;
+    let lo = ((cell_min_x.floor() as i64) - 1).max(state.tc0 as i64);
+    let hi = (cell_max_x.ceil() as i64).min((state.tc0 + state.tw - 1) as i64);
+    let rlo = ((cell_min_y.floor() as i64) - 1).max(state.tr0 as i64);
+    let rhi = (cell_max_y.ceil() as i64).min((state.tr0 + state.th - 1) as i64);
+    if lo > hi || rlo > rhi {
+        return;
+    }
+    let w = (hi - lo + 1) as u32;
+    let mask: u64 = if w >= 64 {
+        u64::MAX
+    } else {
+        ((1u64 << w) - 1) << (lo - job.state.tc0 as i64)
+    };
+    let (lr0, lr1) = (
+        (rlo - job.state.tr0 as i64) as usize,
+        (rhi - job.state.tr0 as i64) as usize,
+    );
+    // La mayoría de las celdas no tiene píxeles pendientes debajo: se
+    // descartan antes de calcular las aristas.
+    if job.state.rows[lr0..=lr1].iter().all(|row| row & mask == 0) {
+        return;
+    }
+    let tris = [
+        (edge_coeffs(v01, v10, v11), triangle_box(v01, v10, v11)),
+        (edge_coeffs(v00, v01, v10), triangle_box(v00, v01, v10)),
+    ];
+    let key0 = (t * 2 + 1) as u32;
+    let keys = [key0 + 1, key0];
+    for row in rlo..=rhi {
+        let lr = (row - job.state.tr0 as i64) as usize;
+        let mut bits = job.state.rows[lr] & mask;
+        while bits != 0 {
+            let lc = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            refine_pixel(job, lr, lc, &tris, keys);
+        }
+    }
+}
+
+type RefineTri = (([f32; 9], bool), [f32; 4]);
+
+#[inline(always)]
+fn refine_pixel(job: &mut RefineJob, lr: usize, lc: usize, tris: &[RefineTri; 2], keys: [u32; 2]) {
+    let local = job.pix_map[lr * TILE_MAX + lc] as usize;
+    let n = job.n;
+    let base = local * n;
+    let px0 = (job.state.tc0 + lc) as f32;
+    let py0 = (job.state.tr0 + lr) as f32;
+    let mut hit = 0u32;
+    for (k, ((coeffs, ok), tri_box)) in tris.iter().enumerate() {
+        if (k == 0 || job.remaining[local] > hit) && box_meets_pixel(tri_box, px0, py0) {
+            hit += test_tile_samples(
+                coeffs,
+                *ok,
+                keys[k],
+                &job.sx[base..base + n],
+                &job.sy[base..base + n],
+                &mut job.vis[base..base + n],
+            );
+        }
+    }
+    if hit > 0 {
+        job.remaining[local] -= hit;
+        if job.remaining[local] == 0 {
+            job.state.rows[lr] &= !(1u64 << lc);
+            job.active -= 1;
+        }
+    }
 }
 
 #[inline]
