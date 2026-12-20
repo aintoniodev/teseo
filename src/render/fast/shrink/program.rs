@@ -1,0 +1,188 @@
+//! De la escena a una lista de recortes, restauraciones y rellenos.
+
+use super::shape::Shape;
+use crate::pool;
+use crate::scene::{Blend, ClipId, Op, Paint, Scene};
+use crate::view::View;
+use std::sync::Mutex;
+
+/// Marca de la raíz: sin recorte.
+pub(super) const ROOT: u32 = u32::MAX;
+
+/// Un paso del dibujo de una banda.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Step {
+    /// Guarda el recorte vigente, que más tarde habrá que recuperar.
+    Save(u32),
+    /// Vuelve al recorte guardado con esa marca.
+    Restore(u32),
+    /// Interseca el recorte vigente con la figura.
+    Clip(u32),
+    /// Pinta la figura con un color y una opacidad.
+    Fill {
+        shape: u32,
+        color: [f32; 3],
+        alpha: f32,
+    },
+}
+
+pub(super) struct Program {
+    pub steps: Vec<Step>,
+    pub shapes: Vec<Shape>,
+}
+
+/// Cambios de recorte entre dos operaciones: hasta dónde se vuelve y qué se
+/// añade después.
+struct Change {
+    back_to: Option<u32>,
+    pushed: std::ops::Range<usize>,
+    op: usize,
+}
+
+struct Chain {
+    changes: Vec<Change>,
+    pushed: Vec<ClipId>,
+    saved: Vec<bool>,
+    root_saved: bool,
+}
+
+/// Recorre las operaciones y sigue la cadena de recortes como una pila.
+fn follow_clips(scene: &Scene, clips_of_ops: &[Option<ClipId>]) -> Option<Chain> {
+    let mut chain = Chain {
+        changes: Vec::with_capacity(clips_of_ops.len()),
+        pushed: Vec::new(),
+        saved: vec![false; scene.clips.len()],
+        root_saved: false,
+    };
+    let mut stack: Vec<ClipId> = Vec::new();
+    let mut depth = vec![usize::MAX; scene.clips.len()];
+    for (op, &target) in clips_of_ops.iter().enumerate() {
+        let start = chain.pushed.len();
+        let mut current = target;
+        let mut keep = 0;
+        while let Some(id) = current {
+            let level = *depth.get(id.index())?;
+            if level < stack.len() && stack[level] == id {
+                keep = level + 1;
+                break;
+            }
+            chain.pushed.push(id);
+            current = scene.clips.get(id.index())?.parent;
+        }
+        chain.pushed[start..].reverse();
+        let mut back_to = None;
+        if keep < stack.len() {
+            stack.truncate(keep);
+            match stack.last() {
+                Some(id) => {
+                    chain.saved[id.index()] = true;
+                    back_to = Some(id.0);
+                }
+                None => {
+                    chain.root_saved = true;
+                    back_to = Some(ROOT);
+                }
+            }
+        }
+        for &id in &chain.pushed[start..] {
+            depth[id.index()] = stack.len();
+            stack.push(id);
+        }
+        chain.changes.push(Change {
+            back_to,
+            pushed: start..chain.pushed.len(),
+            op,
+        });
+    }
+    Some(chain)
+}
+
+/// Color, opacidad y recorte de cada operación; `None` si alguna no es un
+/// relleno liso en modo normal.
+type Fills = Vec<([f32; 3], f32, Option<ClipId>)>;
+
+fn plain_fills(scene: &Scene, ops: &[Op]) -> Option<Fills> {
+    ops.iter()
+        .map(|op| {
+            let Op::Fill { paint, state, .. } = *op else {
+                return None;
+            };
+            let state = scene.states.get(state.index())?;
+            if state.blend != Blend::Normal || state.soft_mask.is_some() {
+                return None;
+            }
+            let Paint::Rgb(color) = *scene.paints.get(paint.index())? else {
+                return None;
+            };
+            Some((color, state.fill_alpha.clamp(0.0, 1.0), state.clip))
+        })
+        .collect()
+}
+
+/// Prepara en paralelo las figuras de los rellenos y de los recortes.
+fn shapes_of(scene: &Scene, ops: &[Op], clips: &[ClipId], view: &View) -> Vec<Shape> {
+    let total = ops.len() + clips.len();
+    let mut shapes = vec![Shape::Empty; total];
+    let chunk = 1024;
+    let parts: Vec<Mutex<&mut [Shape]>> = shapes.chunks_mut(chunk).map(Mutex::new).collect();
+    pool::parallel_chunks(total, chunk, |_, range| {
+        let mut out = parts[range.start / chunk].lock().expect("figuras");
+        for (slot, i) in out.iter_mut().zip(range) {
+            *slot = match ops.get(i) {
+                Some(Op::Fill {
+                    path,
+                    to_node,
+                    rule,
+                    ..
+                }) => scene
+                    .matrices
+                    .get(to_node.index())
+                    .map_or(Shape::Empty, |m| {
+                        Shape::new(scene, *path, &m.then(view.page_to_pixel), *rule)
+                    }),
+                Some(_) => Shape::Empty,
+                None => {
+                    let clip = &scene.clips[clips[i - ops.len()].index()];
+                    let to_device = clip.to_node.then(view.page_to_pixel);
+                    Shape::new(scene, clip.path, &to_device, clip.rule)
+                }
+            };
+        }
+    });
+    drop(parts);
+    shapes
+}
+
+pub(super) fn build(scene: &Scene, view: &View) -> Option<Program> {
+    let root = scene.nodes.get(scene.root.index())?;
+    if root.bbox.is_some() || root.group.is_some() {
+        return None;
+    }
+    let fills = plain_fills(scene, &root.ops)?;
+    let clips_of_ops: Vec<_> = fills.iter().map(|f| f.2).collect();
+    let chain = follow_clips(scene, &clips_of_ops)?;
+    let shapes = shapes_of(scene, &root.ops, &chain.pushed, view);
+    let mut steps = Vec::with_capacity(root.ops.len() + chain.pushed.len());
+    if chain.root_saved {
+        steps.push(Step::Save(ROOT));
+    }
+    for change in &chain.changes {
+        if let Some(mark) = change.back_to {
+            steps.push(Step::Restore(mark));
+        }
+        for i in change.pushed.clone() {
+            steps.push(Step::Clip((root.ops.len() + i) as u32));
+            let id = chain.pushed[i];
+            if chain.saved[id.index()] {
+                steps.push(Step::Save(id.0));
+            }
+        }
+        let (color, alpha, _) = fills[change.op];
+        steps.push(Step::Fill {
+            shape: change.op as u32,
+            color,
+            alpha,
+        });
+    }
+    Some(Program { steps, shapes })
+}
