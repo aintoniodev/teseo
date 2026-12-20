@@ -773,7 +773,7 @@ fn chunks_with(input: &[u8], threads: usize, chunk_bytes: usize) -> Vec<u8> {
 
 /// Flujo zlib con `count` bloques guardados de un byte, con cabeceras a
 /// posiciones de bit arbitrarias y longitudes falsas en los datos.
-fn stored_blocks_stream(count: usize) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn stored_blocks_stream(count: usize) -> (Vec<u8>, Vec<u8>) {
     struct BitWriter {
         value: u64,
         bits: u32,
@@ -1017,7 +1017,7 @@ fn adler_combine_matches_whole() {
     );
 }
 
-fn config_with_cap(threads: usize, chunk_bytes: usize, max_output: usize) -> Config {
+pub(super) fn config_with_cap(threads: usize, chunk_bytes: usize, max_output: usize) -> Config {
     Config {
         chunk_bytes,
         threads,
@@ -1026,7 +1026,10 @@ fn config_with_cap(threads: usize, chunk_bytes: usize, max_output: usize) -> Con
     }
 }
 
-fn with_timeout<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) fn with_timeout<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(f());
@@ -1199,14 +1202,14 @@ fn redone_and_capped_match_serial() {
     assert_eq!(out, expected);
 }
 
-struct TestBits {
+pub(super) struct TestBits {
     value: u64,
     bits: u32,
     bytes: Vec<u8>,
 }
 
 impl TestBits {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             value: 0,
             bits: 0,
@@ -1214,7 +1217,7 @@ impl TestBits {
         }
     }
 
-    fn write(&mut self, value: u32, n: u32) {
+    pub(super) fn write(&mut self, value: u32, n: u32) {
         debug_assert!(n <= 32);
         self.value |= (value as u64) << self.bits;
         self.bits += n;
@@ -1225,7 +1228,7 @@ impl TestBits {
         }
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    pub(super) fn finish(mut self) -> Vec<u8> {
         if self.bits > 0 {
             self.bytes.push(self.value as u8);
         }
@@ -1243,7 +1246,7 @@ fn adler32_bytes(bytes: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
-fn wrap_zlib(payload: Vec<u8>, expected: &[u8]) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn wrap_zlib(payload: Vec<u8>, expected: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut zlib = vec![0x78, 0x01];
     zlib.extend_from_slice(&payload);
     zlib.extend_from_slice(&adler32_bytes(expected).to_be_bytes());
@@ -1261,7 +1264,7 @@ fn fixed_symbol(symbol: u16) -> (u32, u32) {
     (reversed, len)
 }
 
-fn write_fixed_symbol(bits: &mut TestBits, symbol: u16) {
+pub(super) fn write_fixed_symbol(bits: &mut TestBits, symbol: u16) {
     let (code, len) = fixed_symbol(symbol);
     bits.write(code, len);
 }
@@ -1269,7 +1272,7 @@ fn write_fixed_symbol(bits: &mut TestBits, symbol: u16) {
 /// Flujo zlib de bloques con Huffman fijo (tipo 1). La búsqueda de candidatos
 /// no reconoce este tipo de bloque y la cadena acaba abandonando la
 /// especulación.
-fn fixed_huffman_stream(blocks: usize, literals_per_block: usize) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn fixed_huffman_stream(blocks: usize, literals_per_block: usize) -> (Vec<u8>, Vec<u8>) {
     let mut bits = TestBits::new();
     let mut expected = Vec::with_capacity(blocks * literals_per_block);
     for block in 0..blocks {
@@ -1334,7 +1337,7 @@ fn dynamic_zero_block(bits: &mut TestBits, last: bool, matches: usize, literals:
 
 /// Flujo de ceros de 64 MiB en bloques dinámicos que solo usan el literal 0 y
 /// coincidencias de longitud 258 a distancia 1.
-fn zeros_64mb_stream() -> (Vec<u8>, usize) {
+pub(super) fn zeros_64mb_stream() -> (Vec<u8>, usize) {
     let blocks = 512usize;
     let matches = 508usize;
     let literals = 8usize;
@@ -1475,7 +1478,7 @@ fn write_stored_block(bits: &mut TestBits, last: bool, data: &[u8]) {
     }
 }
 
-fn mixed_incompressible_zone_stream(
+pub(super) fn mixed_incompressible_zone_stream(
     before: usize,
     zone_len: usize,
     after: usize,
