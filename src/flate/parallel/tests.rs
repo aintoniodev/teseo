@@ -735,6 +735,7 @@ fn config(threads: usize, chunk_bytes: usize) -> Config {
         threads,
         max_output: default_max_output(threads),
         expansion_percent: 300,
+        in_flight_limit: None,
     }
 }
 
@@ -1023,6 +1024,7 @@ pub(super) fn config_with_cap(threads: usize, chunk_bytes: usize, max_output: us
         threads,
         max_output,
         expansion_percent: 300,
+        in_flight_limit: None,
     }
 }
 

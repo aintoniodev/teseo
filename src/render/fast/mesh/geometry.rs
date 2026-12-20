@@ -5,7 +5,8 @@ use crate::geom::Matrix;
 use crate::pool;
 use crate::scene::ShadingId;
 use crate::shading::{
-    CoordTable, MeshVertex, PACKED_VERTEX_BYTES, PackedVertices, VertexSource, coord_table, raw_xy,
+    CompactVertices, CoordTable, MeshVertex, PACKED_VERTEX_BYTES, PackedVertices, SPAN,
+    VertexSource, coord_table, raw_xy,
 };
 use std::sync::Mutex;
 
@@ -76,6 +77,44 @@ pub(super) trait DevicePoints: Sync {
             bbox.include(self.point(index));
         }
     }
+
+    /// Recorre las celdas `start..end` en orden inverso con sus cuatro esquinas.
+    fn for_cells_rev(
+        &self,
+        cols: usize,
+        cells_x: usize,
+        start: usize,
+        end: usize,
+        mut f: impl FnMut(usize, CellCorners) -> bool,
+    ) {
+        if start >= end {
+            return;
+        }
+        let last = end - 1;
+        let mut cy = last / cells_x;
+        let mut cx = last % cells_x;
+        let mut right: Option<[[f32; 2]; 2]> = None;
+        for t in (start..end).rev() {
+            let i00 = cy * cols + cx;
+            let [v10, v11] = match right {
+                Some(points) => points,
+                None => [self.point(i00 + 1), self.point(i00 + cols + 1)],
+            };
+            let v00 = self.point(i00);
+            let v01 = self.point(i00 + cols);
+            if !f(t, [v00, v10, v01, v11]) {
+                return;
+            }
+            if cx == 0 {
+                cy = cy.wrapping_sub(1);
+                cx = cells_x - 1;
+                right = None;
+            } else {
+                cx -= 1;
+                right = Some([v00, v01]);
+            }
+        }
+    }
 }
 
 impl DevicePoints for [[f32; 2]] {
@@ -136,6 +175,126 @@ impl DevicePoints for AxisPoints<'_> {
         }
         for (xr, yr) in [(lo[0], lo[1]), (hi[0], hi[1])] {
             bbox.include([self.x[usize::from(xr)], self.y[usize::from(yr)]]);
+        }
+    }
+}
+
+/// Igual que [`AxisPoints`], pero leyendo bloques delta compactos.
+pub(super) struct CompactAxisPoints<'a> {
+    compact: &'a CompactVertices,
+    x: CoordTable,
+    y: CoordTable,
+}
+
+impl<'a> CompactAxisPoints<'a> {
+    pub(super) fn new(compact: &'a CompactVertices, m: &Matrix) -> Option<Self> {
+        if m.b != 0.0 || m.c != 0.0 {
+            return None;
+        }
+        let tables = compact.tables();
+        let x = coord_table(|raw| (m.a * f64::from(tables.x[usize::from(raw)]) + m.e) as f32);
+        let y = coord_table(|raw| (m.d * f64::from(tables.y[usize::from(raw)]) + m.f) as f32);
+        Some(Self { compact, x, y })
+    }
+}
+
+impl DevicePoints for CompactAxisPoints<'_> {
+    #[inline(always)]
+    fn point(&self, index: usize) -> [f32; 2] {
+        let (xr, yr) = self.compact.raw_xy_at(index);
+        [self.x[usize::from(xr)], self.y[usize::from(yr)]]
+    }
+
+    fn include_run(&self, start: usize, count: usize, bbox: &mut BBox) {
+        if count == 0 {
+            return;
+        }
+        let cols = self.compact.cols();
+        let row = start / cols;
+        let mut col = start % cols;
+        let end_col = col + count;
+        let full_end = ((cols - 1) / SPAN) * SPAN;
+        let mut lo = [u16::MAX; 2];
+        let mut hi = [0u16; 2];
+        let mut span_buf = [(0u16, 0u16); SPAN + 1];
+        while col < end_col && col < full_end {
+            let span_in_row = col / SPAN;
+            let k0 = col % SPAN;
+            let k1 = (SPAN + 1).min(k0 + (end_col - col));
+            self.compact.decode_span_xy(row, span_in_row, &mut span_buf);
+            for &(xr, yr) in &span_buf[k0..k1] {
+                lo = [lo[0].min(xr), lo[1].min(yr)];
+                hi = [hi[0].max(xr), hi[1].max(yr)];
+            }
+            col = (span_in_row * SPAN + k1).max(col + 1);
+        }
+        while col < end_col {
+            let (xr, yr) = self.compact.raw_xy_rc(row, col);
+            lo = [lo[0].min(xr), lo[1].min(yr)];
+            hi = [hi[0].max(xr), hi[1].max(yr)];
+            col += 1;
+        }
+        for (xr, yr) in [(lo[0], lo[1]), (hi[0], hi[1])] {
+            bbox.include([self.x[usize::from(xr)], self.y[usize::from(yr)]]);
+        }
+    }
+
+    fn for_cells_rev(
+        &self,
+        cols: usize,
+        cells_x: usize,
+        start: usize,
+        end: usize,
+        mut f: impl FnMut(usize, CellCorners) -> bool,
+    ) {
+        if start >= end {
+            return;
+        }
+        let full_end = ((cols - 1) / SPAN) * SPAN;
+        let mut r0_buf = [(0u16, 0u16); SPAN + 1];
+        let mut r1_buf = [(0u16, 0u16); SPAN + 1];
+        let mut r0_key = (usize::MAX, usize::MAX);
+        let mut r1_key = (usize::MAX, usize::MAX);
+        let mut fetch = |row: usize, col: usize, is_r1: bool| -> [f32; 2] {
+            let (xr, yr) = if col < full_end {
+                let sp = col / SPAN;
+                let (key, buf) = if is_r1 {
+                    (&mut r1_key, &mut r1_buf)
+                } else {
+                    (&mut r0_key, &mut r0_buf)
+                };
+                if *key != (row, sp) {
+                    self.compact.decode_span_xy(row, sp, buf);
+                    *key = (row, sp);
+                }
+                buf[col % SPAN]
+            } else {
+                self.compact.raw_xy_rc(row, col)
+            };
+            [self.x[usize::from(xr)], self.y[usize::from(yr)]]
+        };
+        let last = end - 1;
+        let mut cy = last / cells_x;
+        let mut cx = last % cells_x;
+        let mut right: Option<[[f32; 2]; 2]> = None;
+        for t in (start..end).rev() {
+            let [v10, v11] = match right {
+                Some(points) => points,
+                None => [fetch(cy, cx + 1, false), fetch(cy + 1, cx + 1, true)],
+            };
+            let v00 = fetch(cy, cx, false);
+            let v01 = fetch(cy + 1, cx, true);
+            if !f(t, [v00, v10, v01, v11]) {
+                return;
+            }
+            if cx == 0 {
+                cy = cy.wrapping_sub(1);
+                cx = cells_x - 1;
+                right = None;
+            } else {
+                cx -= 1;
+                right = Some([v00, v01]);
+            }
         }
     }
 }
@@ -492,36 +651,9 @@ fn for_cells_rev<D: DevicePoints + ?Sized>(
     device: &D,
     start: usize,
     end: usize,
-    mut f: impl FnMut(usize, CellCorners) -> bool,
+    f: impl FnMut(usize, CellCorners) -> bool,
 ) {
-    if start >= end {
-        return;
-    }
-    let cols = blocks.cols;
-    let last = end - 1;
-    let mut cy = last / blocks.cells_x;
-    let mut cx = last % blocks.cells_x;
-    let mut right: Option<[[f32; 2]; 2]> = None;
-    for t in (start..end).rev() {
-        let i00 = cy * cols + cx;
-        let [v10, v11] = match right {
-            Some(points) => points,
-            None => [device.point(i00 + 1), device.point(i00 + cols + 1)],
-        };
-        let v00 = device.point(i00);
-        let v01 = device.point(i00 + cols);
-        if !f(t, [v00, v10, v01, v11]) {
-            return;
-        }
-        if cx == 0 {
-            cy = cy.wrapping_sub(1);
-            cx = blocks.cells_x - 1;
-            right = None;
-        } else {
-            cx -= 1;
-            right = Some([v00, v01]);
-        }
-    }
+    device.for_cells_rev(blocks.cols, blocks.cells_x, start, end, f);
 }
 
 fn process_cell(

@@ -7,6 +7,7 @@
 //! conversión directa, así que `get` devuelve el mismo vértice en los dos
 //! almacenes.
 
+use super::compact::CompactVertices;
 use super::{MeshVertex, byte_color, decode_value};
 use crate::geom::Rect;
 use std::sync::Arc;
@@ -21,6 +22,8 @@ pub enum MeshVertices {
     Decoded(Vec<MeshVertex>),
     /// Flujo de 16 + 16 + 8·3 bits con sus tablas de conversión.
     Packed(PackedVertices),
+    /// Flujo empaquetado con compresión delta por bloques sin pérdida.
+    Compact(CompactVertices),
 }
 
 impl Default for MeshVertices {
@@ -40,6 +43,7 @@ impl MeshVertices {
         match self {
             Self::Decoded(v) => v.len(),
             Self::Packed(p) => p.len(),
+            Self::Compact(c) => c.len(),
         }
     }
 
@@ -53,6 +57,7 @@ impl MeshVertices {
         match self {
             Self::Decoded(v) => v[index],
             Self::Packed(p) => p.get(index),
+            Self::Compact(c) => c.get(index),
         }
     }
 
@@ -71,6 +76,7 @@ impl MeshVertices {
         let [x0, y0, x1, y1] = match self {
             Self::Decoded(v) => bounds_of(v.iter().map(|v| (v.x, v.y)))?,
             Self::Packed(p) => p.bounds()?,
+            Self::Compact(c) => c.bounds()?,
         };
         Some(Rect::new(
             f64::from(x0),
@@ -198,7 +204,7 @@ impl PackedVertices {
         self.tables.vertex(&self.raw()[index])
     }
 
-    fn bounds(&self) -> Option<[f32; 4]> {
+    pub(super) fn bounds(&self) -> Option<[f32; 4]> {
         let mut used_x = vec![false; 65536];
         let mut used_y = vec![false; 65536];
         for raw in self.raw() {

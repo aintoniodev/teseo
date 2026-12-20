@@ -22,7 +22,9 @@ use crate::geom::{Matrix, Point, Rect};
 use crate::syntax::{Dict, Obj};
 use std::sync::Arc;
 
+mod compact;
 mod vertices;
+pub use compact::{CompactVertices, SPAN};
 pub use vertices::{
     CoordTable, MeshVertices, PACKED_VERTEX_BYTES, PackedVertices, VertexSource, VertexTables,
     coord_table, raw_xy,
@@ -434,15 +436,20 @@ fn decode_flate_stream(
         return Ok(None);
     }
     let raw = doc.raw_stream(stream)?;
+    let vpr = params.vertices_per_row as usize;
     let estimate = raw.len().saturating_mul(13) / 10;
-    let mut bytes = crate::flate::inflate_parallel(raw, Some(estimate))?;
+    let builder = compact::CompactBuilder::new(vpr);
+    let total_bytes =
+        crate::flate::inflate_chunks_bounded(raw, Some(estimate), 10 << 20, |off, bytes| {
+            builder.push_chunk(off, bytes);
+        })? as usize;
+    crate::flate::clear_pools();
     let source = doc.source();
     let _ = source.advise(crate::sys::Advice::DontNeed, 0..source.len());
-    let total_vertices = bytes.len() / PACKED_VERTEX_BYTES;
+    let total_vertices = total_bytes / PACKED_VERTEX_BYTES;
     if total_vertices == 0 {
         return Err(Error::Invalid("malla tipo 5 vacía".into()));
     }
-    let vpr = params.vertices_per_row as usize;
     if !total_vertices.is_multiple_of(vpr) {
         return Err(Error::Invalid("filas incompletas en malla tipo 5".into()));
     }
@@ -450,7 +457,19 @@ fn decode_flate_stream(
     if rows > u32::MAX as usize {
         return Err(Error::Invalid("demasiadas filas en malla tipo 5".into()));
     }
-    bytes.truncate(total_vertices * PACKED_VERTEX_BYTES);
+    let tables = VertexTables::new(&params.decode);
+    let valid_bytes = total_vertices * PACKED_VERTEX_BYTES;
+    if let Some(compact) = builder.finish(valid_bytes, rows, tables)? {
+        return Ok(Some(LatticeMesh {
+            columns: params.vertices_per_row,
+            rows: rows as u32,
+            vertices: MeshVertices::Compact(compact),
+        }));
+    }
+    let estimate = raw.len().saturating_mul(13) / 10;
+    let mut bytes = crate::flate::inflate_parallel(raw, Some(estimate))?;
+    crate::flate::clear_pools();
+    bytes.truncate(valid_bytes);
     let tables = VertexTables::new(&params.decode);
     Ok(Some(LatticeMesh {
         columns: params.vertices_per_row,

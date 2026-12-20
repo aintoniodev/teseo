@@ -1784,12 +1784,16 @@ fn build_shared<'a>(
         deliveries_pending: 0,
         active_decodes: 0,
         in_flight_bytes: 0,
-        decode_reserve: decode_reserve(cfg.max_output),
-        in_flight_limit: if payload_len > HUGE_STREAM {
+        decode_reserve: if cfg.in_flight_limit.is_some() {
+            cfg.max_output.saturating_mul(2).max(2 << 20)
+        } else {
+            decode_reserve(cfg.max_output)
+        },
+        in_flight_limit: cfg.in_flight_limit.unwrap_or(if payload_len > HUGE_STREAM {
             HUGE_IN_FLIGHT_BUDGET
         } else {
             IN_FLIGHT_BUDGET
-        },
+        }),
         recovering: false,
         serial_span: 1,
         abort: false,
@@ -1965,6 +1969,29 @@ pub fn inflate_chunks(input: &[u8], f: impl Fn(u64, &[u8]) + Sync) -> Result<u64
         return Ok(out.len() as u64);
     }
     let cfg = default_config(payload.len());
+    let (total, _) = inflate_chunks_with_config_stats(input, cfg, &f)?;
+    Ok(total)
+}
+
+/// Entrega la salida por trozos, en cualquier orden y desde varios hilos a la vez,
+/// con reserva inicial ajustada y tope de memoria en vuelo acotado.
+pub fn inflate_chunks_bounded(
+    input: &[u8],
+    size_hint: Option<usize>,
+    in_flight_limit: usize,
+    f: impl Fn(u64, &[u8]) + Sync,
+) -> Result<u64, Error> {
+    let payload = parse_zlib_header(input)?;
+    if payload.len() < SERIAL_THRESHOLD {
+        let out = crate::flate::inflate(input, size_hint)?;
+        if !out.is_empty() {
+            f(0, &out);
+        }
+        return Ok(out.len() as u64);
+    }
+    let mut cfg = default_config(payload.len()).for_fixed_output(payload.len(), size_hint);
+    cfg.max_output = cfg.max_output.min(512 << 10);
+    cfg.in_flight_limit = Some(in_flight_limit);
     let (total, _) = inflate_chunks_with_config_stats(input, cfg, &f)?;
     Ok(total)
 }
