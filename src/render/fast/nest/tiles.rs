@@ -56,6 +56,8 @@ impl TileJob<'_> {
         let mut out = vec![0u8; (x1 - x0) * (y1 - y0) * 3];
         let mut scratch = green::Scratch::default();
         scratch.approx = true;
+        scratch.subdivide =
+            self.layout.block_w * self.layout.block_h >= super::block::SUBDIVIDE_PIXELS;
         self.nest.draw_tile(
             &tile,
             x0..x1,
