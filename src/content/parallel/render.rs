@@ -159,8 +159,6 @@ pub(crate) fn return_scene(pool: &ScenePool, mut scene: Scene) {
     }
 }
 
-/// Predice el estado inicial de los bloques con el prefijo del contenido y,
-/// si el contenido es pequeño, lo infla entero de antemano.
 /// Comprueba rápido si el prefijo del contenido contiene un operador de
 /// recorte (`W` o `W*`) antes de arrancar los hilos de flujo.
 pub(crate) fn prefix_has_clip(raws: &[&[u8]]) -> bool {
@@ -178,6 +176,7 @@ pub(crate) fn prefix_has_clip(raws: &[&[u8]]) -> bool {
         .any(|w| is_delim(w[0]) && w[1] == b'W' && (is_delim(w[2]) || w[2] == b'*'))
 }
 
+/// Predice el estado inicial de los bloques con el prefijo del contenido.
 fn predict_only(doc: &Document, page: &PageInfo, raws: &[&[u8]]) -> Option<super::Predicted> {
     let prefix = decode_prefix(raws)?;
     let chunks = vec![prefix, vec![b' ']];
@@ -185,6 +184,7 @@ fn predict_only(doc: &Document, page: &PageInfo, raws: &[&[u8]]) -> Option<super
     Some(super::predict_state(doc, page, &chunks, total))
 }
 
+/// Como `predict_only`, y además infla de antemano el contenido si es pequeño.
 fn stream_predict(
     doc: &Document,
     page: &PageInfo,
