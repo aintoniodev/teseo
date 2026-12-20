@@ -153,6 +153,85 @@ fn shapes_of(scene: &Scene, ops: &[Op], clips: &[ClipId], view: &View) -> Vec<Sh
     shapes
 }
 
+/// Construye el programa a partir de rellenos y recortes ya extraídos de
+/// bloques en flujo, sin guardar `PathData`.
+pub(super) fn build_from_stream(
+    clip_parents: &[Option<ClipId>],
+    clip_shapes: &[u32],
+    fills: &[([f32; 3], f32, Option<ClipId>, u32)],
+    shapes: Vec<Shape>,
+) -> Option<Program> {
+    let mut chain = Chain {
+        changes: Vec::with_capacity(fills.len()),
+        pushed: Vec::new(),
+        saved: vec![false; clip_parents.len()],
+        root_saved: false,
+    };
+    let mut stack: Vec<ClipId> = Vec::new();
+    let mut depth = vec![usize::MAX; clip_parents.len()];
+    for (op, &(_, _, target, _)) in fills.iter().enumerate() {
+        let start = chain.pushed.len();
+        let mut current = target;
+        let mut keep = 0;
+        while let Some(id) = current {
+            let level = *depth.get(id.index())?;
+            if level < stack.len() && stack[level] == id {
+                keep = level + 1;
+                break;
+            }
+            chain.pushed.push(id);
+            current = *clip_parents.get(id.index())?;
+        }
+        chain.pushed[start..].reverse();
+        let mut back_to = None;
+        if keep < stack.len() {
+            stack.truncate(keep);
+            match stack.last() {
+                Some(id) => {
+                    chain.saved[id.index()] = true;
+                    back_to = Some(id.0);
+                }
+                None => {
+                    chain.root_saved = true;
+                    back_to = Some(ROOT);
+                }
+            }
+        }
+        for &id in &chain.pushed[start..] {
+            depth[id.index()] = stack.len();
+            stack.push(id);
+        }
+        chain.changes.push(Change {
+            back_to,
+            pushed: start..chain.pushed.len(),
+            op,
+        });
+    }
+    let mut steps = Vec::with_capacity(fills.len() + chain.pushed.len());
+    if chain.root_saved {
+        steps.push(Step::Save(ROOT));
+    }
+    for change in &chain.changes {
+        if let Some(mark) = change.back_to {
+            steps.push(Step::Restore(mark));
+        }
+        for i in change.pushed.clone() {
+            let id = chain.pushed[i];
+            steps.push(Step::Clip(clip_shapes[id.index()]));
+            if chain.saved[id.index()] {
+                steps.push(Step::Save(id.0));
+            }
+        }
+        let (color, alpha, _, shape) = fills[change.op];
+        steps.push(Step::Fill {
+            shape,
+            color,
+            alpha,
+        });
+    }
+    Some(Program { steps, shapes })
+}
+
 pub(super) fn build(scene: &Scene, view: &View) -> Option<Program> {
     let root = scene.nodes.get(scene.root.index())?;
     if root.bbox.is_some() || root.group.is_some() {

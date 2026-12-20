@@ -59,13 +59,21 @@ pub fn render_page_streaming(
     let Some(raws) = builder.raw_flate_contents(page) else {
         return Ok(None);
     };
+    let total: usize = raws.iter().map(|raw| raw.len()).sum();
     // Con poco contenido la escena entera es barata, y probar el flujo para
     // abandonarlo después cuesta más de lo que ahorra.
-    if raws.iter().map(|raw| raw.len()).sum::<usize>() < MIN_STREAMING_BYTES {
-        return Ok(None);
+    if total >= MIN_STREAMING_BYTES {
+        return crate::render::fast::render_streaming(doc, page, &raws, view);
     }
-    crate::render::fast::render_streaming(doc, page, &raws, view)
+    if total >= MIN_SHRINK_STREAM_BYTES {
+        return Ok(crate::render::fast::render_shrink_streaming(
+            doc, page, &raws, view,
+        ));
+    }
+    Ok(None)
 }
 
 /// Bytes comprimidos de contenido a partir de los que se prueba el flujo.
 const MIN_STREAMING_BYTES: usize = 32 << 20;
+/// Bytes comprimidos a partir de los que se prueba el flujo de recortes.
+const MIN_SHRINK_STREAM_BYTES: usize = 4 << 20;

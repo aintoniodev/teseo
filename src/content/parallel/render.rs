@@ -161,16 +161,36 @@ pub(crate) fn return_scene(pool: &ScenePool, mut scene: Scene) {
 
 /// Predice el estado inicial de los bloques con el prefijo del contenido y,
 /// si el contenido es pequeño, lo infla entero de antemano.
+/// Comprueba rápido si el prefijo del contenido contiene un operador de
+/// recorte (`W` o `W*`) antes de arrancar los hilos de flujo.
+pub(crate) fn prefix_has_clip(raws: &[&[u8]]) -> bool {
+    let Some(prefix) = decode_prefix(raws) else {
+        return false;
+    };
+    let is_delim = |b: u8| {
+        matches!(
+            b,
+            b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | 0 | b']' | b')' | b'>'
+        )
+    };
+    prefix
+        .windows(3)
+        .any(|w| is_delim(w[0]) && w[1] == b'W' && (is_delim(w[2]) || w[2] == b'*'))
+}
+
+fn predict_only(doc: &Document, page: &PageInfo, raws: &[&[u8]]) -> Option<super::Predicted> {
+    let prefix = decode_prefix(raws)?;
+    let chunks = vec![prefix, vec![b' ']];
+    let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+    Some(super::predict_state(doc, page, &chunks, total))
+}
+
 fn stream_predict(
     doc: &Document,
     page: &PageInfo,
     raws: &[&[u8]],
 ) -> Option<(super::Predicted, Option<Vec<u8>>)> {
-    let prefix = decode_prefix(raws)?;
-    let chunks = vec![prefix, vec![b' ']];
-    let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
-    let predicted = super::predict_state(doc, page, &chunks, total);
-    Some((predicted, inflate_raws(raws)))
+    Some((predict_only(doc, page, raws)?, inflate_raws(raws)))
 }
 
 fn new_session() -> Session {
@@ -237,11 +257,59 @@ pub(crate) fn stream_accepted(
     raws: &[&[u8]],
     interpreters: usize,
     pool: &ScenePool,
-    mut on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
+    on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
 ) -> bool {
     let Some((predicted, preloaded)) = stream_predict(doc, page, raws) else {
         return false;
     };
+    stream_accepted_with(
+        doc,
+        page,
+        raws,
+        interpreters,
+        pool,
+        predicted,
+        preloaded,
+        on_chunk,
+    )
+}
+
+/// Como `stream_accepted`, pero sin preinflar el flujo entero: permite abortar
+/// pronto en páginas que no encajan.
+pub(crate) fn stream_accepted_lazy(
+    doc: &Document,
+    page: &PageInfo,
+    raws: &[&[u8]],
+    interpreters: usize,
+    pool: &ScenePool,
+    on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
+) -> bool {
+    let Some(predicted) = predict_only(doc, page, raws) else {
+        return false;
+    };
+    stream_accepted_with(
+        doc,
+        page,
+        raws,
+        interpreters,
+        pool,
+        predicted,
+        None,
+        on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_accepted_with(
+    doc: &Document,
+    page: &PageInfo,
+    raws: &[&[u8]],
+    interpreters: usize,
+    pool: &ScenePool,
+    predicted: super::Predicted,
+    preloaded: Option<Vec<u8>>,
+    mut on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
+) -> bool {
     let pipeline = Pipeline::new(STREAM_LIMITS);
     let pipeline_ref = &pipeline;
     thread::scope(|scope| {
@@ -299,11 +367,37 @@ pub(crate) fn stream_accepted_serial(
     page: &PageInfo,
     raws: &[&[u8]],
     pool: &ScenePool,
-    mut on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
+    on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
 ) -> bool {
     let Some((predicted, preloaded)) = stream_predict(doc, page, raws) else {
         return false;
     };
+    stream_accepted_serial_with(doc, page, raws, pool, predicted, preloaded, on_chunk)
+}
+
+/// Como `stream_accepted_serial`, sin preinflar el flujo entero.
+pub(crate) fn stream_accepted_lazy_serial(
+    doc: &Document,
+    page: &PageInfo,
+    raws: &[&[u8]],
+    pool: &ScenePool,
+    on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
+) -> bool {
+    let Some(predicted) = predict_only(doc, page, raws) else {
+        return false;
+    };
+    stream_accepted_serial_with(doc, page, raws, pool, predicted, None, on_chunk)
+}
+
+fn stream_accepted_serial_with(
+    doc: &Document,
+    page: &PageInfo,
+    raws: &[&[u8]],
+    pool: &ScenePool,
+    predicted: super::Predicted,
+    preloaded: Option<Vec<u8>>,
+    mut on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
+) -> bool {
     let mut session = new_session();
     let sink = SinkFn::new(|block: Vec<u8>| {
         let scene = pool.lock().unwrap().pop().unwrap_or_default();
