@@ -31,7 +31,7 @@ mod ordered;
 #[cfg(test)]
 mod ordered_tests;
 
-pub use ordered::{OrderedReader, inflate_ordered};
+pub use ordered::{OrderedReader, inflate_ordered, inflate_ordered_with_ahead};
 
 /// Resultado de decodificar un trozo.
 struct DecodedChunk {
