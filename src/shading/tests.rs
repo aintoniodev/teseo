@@ -858,13 +858,13 @@ fn parse_type5_mesh_16_8_rgb() {
 #[test]
 fn reject_unsupported_shading_type_and_color_space() {
     let objects = vec![
-        b"<< /ShadingType 2 >>".to_vec(),
+        b"<< /ShadingType 8 >>".to_vec(),
         b"<< /ShadingType 1 /ColorSpace /DeviceCMYK >>".to_vec(),
     ];
     let doc = crate::document::Document::from_bytes(pdf_with_objects(&objects)).unwrap();
     assert!(matches!(
         Shading::parse(&doc, &reference(4)),
-        Err(Error::Unsupported(ref m)) if m.contains("ShadingType 2")
+        Err(Error::Unsupported(ref m)) if m.contains("ShadingType 8")
     ));
     assert!(matches!(
         Shading::parse(&doc, &reference(5)),

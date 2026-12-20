@@ -187,7 +187,11 @@ pub struct PatternHeader {
 
 pub enum ParsedPattern {
     Tiling(PatternHeader),
-    Shading { shading: Obj, matrix: Matrix },
+    Shading {
+        shading: Obj,
+        matrix: Matrix,
+        ext_gstate: Option<Obj>,
+    },
 }
 
 pub fn parse_pattern_header(doc: &Document, raw: &Obj) -> Result<ParsedPattern, Error> {
@@ -229,6 +233,7 @@ pub fn parse_pattern_header(doc: &Document, raw: &Obj) -> Result<ParsedPattern, 
             Ok(ParsedPattern::Shading {
                 shading: shading_obj,
                 matrix,
+                ext_gstate: get_optional(doc, dict, b"ExtGState")?,
             })
         }
         other => Err(Error::Unsupported(format!("PatternType {other}"))),
