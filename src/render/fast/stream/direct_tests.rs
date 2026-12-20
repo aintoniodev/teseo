@@ -900,3 +900,77 @@ fn check_boundary(head: &str, tail: &str) {
         }
     }
 }
+
+/// Manzanas con vértices en mitad de sus lados y polígonos con lados escritos
+/// como curvas rectas. `plain` escribe lo mismo solo con `l`.
+fn straight_content(plain: bool) -> String {
+    let mut rng = Rng::new(15);
+    let mut out = String::from("0.5 w 1 j 0.2 0.3 0.4 RG ");
+    for i in 0..40 {
+        let (x, y) = ((i % 8) as f64 * 12.0 + 1.0, (i / 8) as f64 * 12.0 + 1.0);
+        let (x2, y2, xm) = (x + 9.0, y + 9.0, x + 4.5);
+        let mid = if plain {
+            String::new()
+        } else {
+            format!("{xm} {y} l ")
+        };
+        out.push_str(&format!(
+            "{x} {y} m {mid}{x2} {y} l {x2} {y2} l {x} {y2} l h\n"
+        ));
+    }
+    out.push_str("S\n");
+    for i in 0..60 {
+        let (x, y) = ((i % 10) * 9, (i / 10) * 14);
+        let points = [
+            (x, y),
+            (x + 7, y + 1),
+            (x + 8, y + 9),
+            (x + 4, y + 12),
+            (x, y + 7),
+        ];
+        out.push_str(&format!("0.7 0.1 0.2 rg {x} {y} m "));
+        for k in 1..points.len() {
+            let ((ax, ay), (bx, by)) = (points[k - 1], points[k]);
+            let form = rng.below(4);
+            out.push_str(&match if plain { 0 } else { form } {
+                1 => format!("{ax} {ay} {bx} {by} {bx} {by} c "),
+                2 => format!("{bx} {by} {bx} {by} v "),
+                3 => format!("{ax} {ay} {bx} {by} y "),
+                _ => format!("{bx} {by} l "),
+            });
+        }
+        out.push_str("h f\n");
+    }
+    out
+}
+
+#[test]
+fn straight_curves_and_split_sides_draw_like_lines() {
+    let draw = |content: &str, block: usize, threads: usize| {
+        let mut rng = Rng::new(1);
+        let pdf = page_pdf(content.as_bytes(), &[], &mut rng, false);
+        let doc = Document::from_bytes(pdf).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        let page = tree.page(&doc, 1).unwrap();
+        let view = View::new(&page, SIDE);
+        let raws = raw_contents(&doc, &page);
+        let tuning = StreamTuning {
+            threads,
+            direct: true,
+            block,
+            min_ops: 0,
+            early_min_ops: 0,
+        };
+        let (image, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
+        assert!(direct, "bloques de {block}, {threads} hilos");
+        image.unwrap()
+    };
+    let expected = draw(&straight_content(true), 1 << 20, 1);
+    let written = straight_content(false);
+    for block in (16..400).step_by(7) {
+        for threads in THREADS {
+            let got = draw(&written, block, threads);
+            assert!(got == expected, "bloques de {block}, {threads} hilos");
+        }
+    }
+}

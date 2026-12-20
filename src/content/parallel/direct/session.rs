@@ -11,7 +11,7 @@ use crate::content::interp::{
 use crate::content::parallel::{ChunkKind, OutputChunk, TableCounts};
 use crate::content::state::{ColorValue, GraphicsState, matrix_bits};
 use crate::geom::Matrix;
-use crate::scene::{Op, Paint, PathBuilder, PathData, PathId, VERB_CLOSE, VERB_MOVE};
+use crate::scene::{Op, Paint, PathBuilder, PathData, PathId, VERB_CLOSE, VERB_MOVE, append_path};
 
 pub(super) struct Session {
     pub(super) state: GraphicsState,
@@ -192,8 +192,7 @@ impl Session {
         if out.path.leading_close && verbs.last() != Some(&VERB_CLOSE) {
             verbs.push(VERB_CLOSE);
         }
-        verbs.extend_from_slice(local_verbs);
-        points.extend_from_slice(local_points);
+        append_path(&mut verbs, &mut points, local_verbs, local_points);
         Ok(Some((pid, PathData { verbs, points })))
     }
 
@@ -216,8 +215,8 @@ impl Session {
             if out.path.leading_close && self.path.verbs.last() != Some(&VERB_CLOSE) {
                 self.path.verbs.push(VERB_CLOSE);
             }
-            self.path.verbs.extend_from_slice(&local.verbs);
-            self.path.points.extend_from_slice(&local.points);
+            let (verbs, points) = (&mut self.path.verbs, &mut self.path.points);
+            append_path(verbs, points, &local.verbs, &local.points);
             return Ok(());
         }
         if local.verbs[0] != VERB_MOVE {

@@ -1008,6 +1008,112 @@ pub fn adler32(adler: u32, data: &[u8]) -> u32 {
     ((s2 % BASE) << 16 | (s1 % BASE)) as u32
 }
 
+/// Carriles de 32 bits que `modular_rounds` lleva a la vez.
+pub const ROUND_LANES: usize = 56;
+
+/// Aplica a cada par `(a[i], b[i])` las rondas de `table`, cada una
+/// `[k, round(2^31 / m), m, 0]`: `(a, b) → (b, a + b² + k - q m)`, con `q` el
+/// cociente redondeado. Sin `canonical` el resto queda cerca de `[-m/2, m/2]`
+/// y solo es congruente con el exacto; con él queda en `[0, m)`.
+///
+/// Quien llama garantiza `a + b² + k < 2^24`. Las longitudes de `a` y `b` son
+/// iguales y múltiplos de [`ROUND_LANES`].
+pub fn modular_rounds(table: &[[i32; 4]], canonical: bool, a: &mut [i32], b: &mut [i32]) {
+    assert_eq!(a.len(), b.len(), "un segundo valor por cada primero");
+    assert!(a.len().is_multiple_of(ROUND_LANES), "bloques incompletos");
+    let blocks = a
+        .as_chunks_mut::<ROUND_LANES>()
+        .0
+        .iter_mut()
+        .zip(b.as_chunks_mut::<ROUND_LANES>().0);
+    for (a, b) in blocks {
+        if canonical {
+            rounds_block::<true>(table, a, b);
+        } else {
+            rounds_block::<false>(table, a, b);
+        }
+    }
+}
+
+/// Las rondas van de dos en dos y en el sitio: la primera escribe sobre `a` y
+/// la segunda sobre `b`, sin mover registros. Catorce vectores independientes
+/// bastan para tener ocupadas todas las unidades pese a la latencia.
+#[cfg(target_arch = "aarch64")]
+fn rounds_block<const CANONICAL: bool>(
+    table: &[[i32; 4]],
+    a: &mut [i32; ROUND_LANES],
+    b: &mut [i32; ROUND_LANES],
+) {
+    use std::arch::aarch64::*;
+    const VECTORS: usize = ROUND_LANES / 4;
+
+    #[inline(always)]
+    fn step<const CANONICAL: bool>(
+        entry: &[i32; 4],
+        target: &mut [int32x4_t; VECTORS],
+        source: &[int32x4_t; VECTORS],
+    ) {
+        // SAFETY: NEON forma parte de la base de aarch64 y la entrada tiene
+        // los cuatro valores que lee la carga.
+        unsafe {
+            let c = vld1q_s32(entry.as_ptr());
+            let k = vdupq_laneq_s32::<0>(c);
+            for (t, s) in target.iter_mut().zip(source) {
+                let sum = vmlaq_s32(vaddq_s32(*t, k), *s, *s);
+                let q = vqrdmulhq_laneq_s32::<1>(sum, c);
+                let mut r = vmlsq_laneq_s32::<2>(sum, q, c);
+                if CANONICAL {
+                    let negative = vshrq_n_s32::<31>(r);
+                    r = vaddq_s32(r, vandq_s32(negative, vdupq_laneq_s32::<2>(c)));
+                }
+                *t = r;
+            }
+        }
+    }
+
+    // SAFETY: cada carga y cada escritura cae dentro de los `ROUND_LANES` valores.
+    let load = |v: &[i32; ROUND_LANES]| -> [int32x4_t; VECTORS] {
+        std::array::from_fn(|i| unsafe { vld1q_s32(v.as_ptr().add(4 * i)) })
+    };
+    let mut x = load(a);
+    let mut y = load(b);
+    let (pairs, odd) = table.as_chunks::<2>();
+    for [first, second] in pairs {
+        step::<CANONICAL>(first, &mut x, &y);
+        step::<CANONICAL>(second, &mut y, &x);
+    }
+    if let [last] = odd {
+        step::<CANONICAL>(last, &mut x, &y);
+        std::mem::swap(&mut x, &mut y);
+    }
+    for i in 0..VECTORS {
+        // SAFETY: como en la carga.
+        unsafe {
+            vst1q_s32(a.as_mut_ptr().add(4 * i), x[i]);
+            vst1q_s32(b.as_mut_ptr().add(4 * i), y[i]);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn rounds_block<const CANONICAL: bool>(
+    table: &[[i32; 4]],
+    a: &mut [i32; ROUND_LANES],
+    b: &mut [i32; ROUND_LANES],
+) {
+    for &[k, inverse, m, _] in table {
+        for (a, b) in a.iter_mut().zip(b.iter_mut()) {
+            let sum = *a + *b * *b + k;
+            let q = (i64::from(sum) * i64::from(inverse) + (1 << 30)) >> 31;
+            let mut r = sum - q as i32 * m;
+            if CANONICAL && r < 0 {
+                r += m;
+            }
+            (*a, *b) = (*b, r);
+        }
+    }
+}
+
 /// Pool de hilos persistente con ámbito. Los hilos esperan dormidos en vez de
 /// lanzarse en cada región paralela. Cada tarea ocupa un hilo libre (se crean
 /// los que falten), así que las tareas de una región pueden esperarse entre sí

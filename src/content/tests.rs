@@ -121,7 +121,7 @@ fn stream_body(dict: &str, data: &str) -> String {
 #[test]
 fn path_and_fill_basics() {
     let s = scene(
-        "5 5 m 20 5 l 20 15 10 15 10 10 c 5 5 5 5 1 1 v 2 2 3 3 4 4 y h W n 0 0 10 10 re f* S",
+        "5 5 m 20 5 l 20 15 10 15 10 10 c 5 5 5 6 1 1 v 2 2 3 2 4 4 y h W n 0 0 10 10 re f* S",
         "<< >>",
         &[],
     )

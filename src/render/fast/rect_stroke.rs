@@ -379,6 +379,18 @@ impl GridSpill {
     }
 }
 
+/// Cuatro esquinas, un vértice en mitad de cada lado y la vuelta al inicio.
+const MAX_VERTICES: usize = 9;
+
+/// Si `b` está en mitad del lado recto y paralelo a un eje que va de `a` a
+/// `c`. Ahí la unión no pinta nada (ni redonda, ni biselada, ni en inglete) y
+/// el trazo es el mismo sin el vértice; los guiones se descartan antes.
+#[inline]
+fn mid_side(a: crate::geom::Point, b: crate::geom::Point, c: crate::geom::Point) -> bool {
+    (a.y == b.y && b.y == c.y && (b.x - a.x) * (c.x - b.x) > 0.0)
+        || (a.x == b.x && b.x == c.x && (b.y - a.y) * (c.y - b.y) > 0.0)
+}
+
 struct GridParser {
     a: f64,
     d: f64,
@@ -387,7 +399,7 @@ struct GridParser {
     active: bool,
     closed: bool,
     n: usize,
-    vertices: [crate::geom::Point; 5],
+    vertices: [crate::geom::Point; MAX_VERTICES],
     first: bool,
     row_y0: f32,
     row_y1: f32,
@@ -410,7 +422,7 @@ impl GridParser {
             active: false,
             closed: false,
             n: 0,
-            vertices: [zero; 5],
+            vertices: [zero; MAX_VERTICES],
             first: true,
             row_y0: 0.0,
             row_y1: 0.0,
@@ -440,7 +452,11 @@ impl GridParser {
         if last.x == p.x && last.y == p.y {
             return Some(());
         }
-        if self.n >= 4 {
+        if self.n >= 2 && mid_side(self.vertices[self.n - 2], last, p) {
+            self.vertices[self.n - 1] = p;
+            return Some(());
+        }
+        if self.n >= MAX_VERTICES {
             return None;
         }
         self.vertices[self.n] = p;
@@ -453,16 +469,28 @@ impl GridParser {
         if !self.active || self.closed {
             return None;
         }
-        if self.n == 4 {
-            let first = self.vertices[0];
-            let last = self.vertices[3];
-            // Un cuarto lado explícito hasta el punto inicial sobra.
-            if last.x == first.x && last.y == first.y {
-                self.n = 3;
-            }
-        }
+        self.trim_closing_side();
         self.closed = true;
         Some(())
+    }
+
+    /// Quita lo que sobra en la costura del subtrazado cerrado: el lado
+    /// explícito hasta el punto inicial y los vértices en mitad del lado que
+    /// cierra o del que sale del inicio.
+    #[inline]
+    fn trim_closing_side(&mut self) {
+        let first = self.vertices[0];
+        let last = self.vertices[self.n - 1];
+        if self.n > 4 && last.x == first.x && last.y == first.y {
+            self.n -= 1;
+        }
+        if self.n > 4 && mid_side(self.vertices[self.n - 2], self.vertices[self.n - 1], first) {
+            self.n -= 1;
+        }
+        if self.n > 4 && mid_side(self.vertices[self.n - 1], first, self.vertices[1]) {
+            self.vertices[0] = self.vertices[self.n - 1];
+            self.n -= 1;
+        }
     }
 
     /// Cierra el subtrazado actual y lo valida como rectángulo de la rejilla.
@@ -686,4 +714,84 @@ fn overlap_range(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
     let lo = a0.max(b0);
     let hi = a1.min(b1);
     if hi > lo { hi - lo } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::plan::build_rect_stroke;
+    use super::*;
+    use crate::geom::Point;
+    use crate::scene::{LineCap, Op, Paint, PathBuilder, Scene, State};
+
+    /// Rectángulos del trazado que recorre `vertices` y cierra, si el plan lo
+    /// reconoce con esa unión y esos guiones.
+    fn rects(vertices: &[(f64, f64)], join: LineJoin, dash: &[f64]) -> Option<Vec<[f32; 4]>> {
+        let mut builder = PathBuilder::new();
+        builder.move_to(Point::new(vertices[0].0, vertices[0].1));
+        for &(x, y) in &vertices[1..] {
+            builder.line_to(Point::new(x, y));
+        }
+        builder.close();
+        let mut scene = Scene::default();
+        let path = scene.add_path(builder.finish());
+        let op = Op::Stroke {
+            path,
+            to_node: scene.add_matrix(Matrix::identity()),
+            style: scene.add_stroke(StrokeStyle {
+                width: 2.0,
+                cap: LineCap::Butt,
+                join,
+                miter_limit: 10.0,
+                dash: dash.to_vec(),
+                dash_phase: 0.0,
+            }),
+            paint: scene.add_paint(Paint::Rgb([0.0; 3])),
+            state: scene.add_state(State::default()),
+        };
+        let m = Matrix::identity();
+        let plan = build_rect_stroke(&scene, &op, &m, false, false, 1, 100, 100, 100, None)?;
+        Some(
+            plan.bands[0]
+                .iter()
+                .map(|r| [r.x0, r.y0, r.x1, r.y1])
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn mid_side_vertices_are_dropped() {
+        let plain = [(10.0, 10.0), (30.0, 10.0), (30.0, 30.0), (10.0, 30.0)];
+        let split = [
+            (10.0, 10.0),
+            (20.0, 10.0),
+            (30.0, 10.0),
+            (30.0, 30.0),
+            (10.0, 30.0),
+            (10.0, 20.0),
+        ];
+        for join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
+            let expected = rects(&plain, join, &[]).unwrap();
+            for start in 0..split.len() {
+                let mut turned = split;
+                turned.rotate_left(start);
+                assert_eq!(rects(&turned, join, &[]), Some(expected.clone()), "{start}");
+                turned.reverse();
+                assert_eq!(rects(&turned, join, &[]), Some(expected.clone()), "{start}");
+                // Con la vuelta explícita al punto inicial.
+                let mut back = turned.to_vec();
+                back.push(turned[0]);
+                assert_eq!(rects(&back, join, &[]), Some(expected.clone()), "{start}");
+            }
+            assert_eq!(rects(&split, join, &[3.0, 2.0]), None);
+        }
+        // Un vértice en la recta del lado pero que vuelve atrás pinta otra cosa.
+        let spur = [
+            (10.0, 10.0),
+            (40.0, 10.0),
+            (30.0, 10.0),
+            (30.0, 30.0),
+            (10.0, 30.0),
+        ];
+        assert_eq!(rects(&spur, LineJoin::Round, &[]), None);
+    }
 }
