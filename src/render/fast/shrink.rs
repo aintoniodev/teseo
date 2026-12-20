@@ -8,6 +8,7 @@
 mod band;
 mod program;
 mod shape;
+pub(crate) mod stream;
 
 use crate::image::Image;
 use crate::pool;
@@ -57,30 +58,34 @@ impl Shrink<'_> {
     /// Dibuja la página. `None` si la memoria de tramos se pasaría del tope y
     /// hay que seguir por el camino general.
     pub fn render(&self) -> Option<Image> {
-        let mut pixels = vec![255u8; self.width * self.height * 3];
-        let overflow = AtomicBool::new(false);
-        let bands: Vec<Mutex<&mut [u8]>> = pixels
-            .chunks_mut(self.width * BAND_ROWS * 3)
-            .map(Mutex::new)
-            .collect();
-        pool::parallel_chunks(bands.len(), 1, |_, range| {
-            for index in range {
-                if overflow.load(Ordering::Relaxed) {
-                    return;
-                }
-                let mut out = bands[index].lock().expect("banda");
-                let top = index * BAND_ROWS;
-                if !band::draw(self.scene, &self.program, top, self.width, &mut out) {
-                    overflow.store(true, Ordering::Relaxed);
-                }
-            }
-        });
-        drop(bands);
-        if overflow.load(Ordering::Relaxed) {
-            return None;
-        }
-        Image::new(self.width as u32, self.height as u32, pixels).ok()
+        render_program(self.scene, &self.program, self.width, self.height)
     }
+}
+
+fn render_program(scene: &Scene, program: &Program, width: usize, height: usize) -> Option<Image> {
+    let mut pixels = vec![255u8; width * height * 3];
+    let overflow = AtomicBool::new(false);
+    let bands: Vec<Mutex<&mut [u8]>> = pixels
+        .chunks_mut(width * BAND_ROWS * 3)
+        .map(Mutex::new)
+        .collect();
+    pool::parallel_chunks(bands.len(), 1, |_, range| {
+        for index in range {
+            if overflow.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut out = bands[index].lock().expect("banda");
+            let top = index * BAND_ROWS;
+            if !band::draw(scene, program, top, width, &mut out) {
+                overflow.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    drop(bands);
+    if overflow.load(Ordering::Relaxed) {
+        return None;
+    }
+    Image::new(width as u32, height as u32, pixels).ok()
 }
 
 #[cfg(test)]

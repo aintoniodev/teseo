@@ -280,6 +280,17 @@ pub fn bench_stream_phases(scene: &Scene, view: &View) -> Result<Option<(Image, 
     Ok(Some((image, reduce, finish)))
 }
 
+/// Dibuja en flujo una página de recortes y rellenos lisos sin materializar la
+/// escena completa.
+pub(crate) fn render_shrink_streaming(
+    doc: &crate::document::Document,
+    page: &crate::pages::PageInfo,
+    raws: &[&[u8]],
+    view: &View,
+) -> Option<Image> {
+    shrink::stream::render_streaming(doc, page, raws, view)
+}
+
 /// Mide la suma de una racha de píxeles RGB, para el banco de rendimiento.
 #[doc(hidden)]
 pub fn bench_row_sum(bytes: &[u8]) -> [u64; 3] {

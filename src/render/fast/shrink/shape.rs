@@ -2,7 +2,7 @@
 
 use crate::geom::{Matrix, Point};
 use crate::render::fast::flatten::{self, Line, Region};
-use crate::scene::{FillRule, PathId, Scene, Segment};
+use crate::scene::{FillRule, PathId, PathRef, Scene, Segment};
 
 /// Subfilas de muestreo por píxel; a lo ancho la cobertura es exacta.
 pub(super) const SUBROWS: usize = 4;
@@ -37,11 +37,26 @@ pub(super) enum Shape {
 
 impl Shape {
     pub fn new(scene: &Scene, path: PathId, to_device: &Matrix, rule: FillRule) -> Self {
-        if to_device.invert().is_none() || scene.paths.get(path).is_none() {
+        if to_device.invert().is_none() {
             return Shape::Empty;
         }
-        circle(scene, path, to_device)
-            .or_else(|| rect(scene, path, to_device))
+        let Some(data) = scene.paths.get(path) else {
+            return Shape::Empty;
+        };
+        Self::from_ref(data, path, to_device, rule)
+    }
+
+    pub(super) fn from_ref(
+        data: PathRef<'_>,
+        path: PathId,
+        to_device: &Matrix,
+        rule: FillRule,
+    ) -> Self {
+        if to_device.invert().is_none() {
+            return Shape::Empty;
+        }
+        circle_ref(data, to_device)
+            .or_else(|| rect_ref(data, to_device))
             .unwrap_or(Shape::Path {
                 path,
                 to_device: *to_device,
@@ -51,9 +66,9 @@ impl Shape {
 }
 
 /// Un solo subtrazado de cuatro lados que alternan horizontal y vertical.
-fn rect(scene: &Scene, path: PathId, m: &Matrix) -> Option<Shape> {
+fn rect_ref(data: PathRef<'_>, m: &Matrix) -> Option<Shape> {
     let mut points: Vec<Point> = Vec::with_capacity(5);
-    for (i, segment) in scene.paths.get(path)?.segments().enumerate() {
+    for (i, segment) in data.segments().enumerate() {
         match segment {
             Segment::Move(p) if i == 0 => points.push(m.apply(p)),
             Segment::Line(p) if points.len() < 5 => points.push(m.apply(p)),
@@ -95,10 +110,10 @@ fn rect(scene: &Scene, path: PathId, m: &Matrix) -> Option<Shape> {
 }
 
 /// Muestras de un único subtrazado cerrado hecho solo de curvas.
-fn arc_samples(scene: &Scene, path: PathId, m: &Matrix, out: &mut Vec<Point>) -> Option<()> {
+fn arc_samples_ref(data: PathRef<'_>, m: &Matrix, out: &mut Vec<Point>) -> Option<()> {
     let mut current = None;
     let mut arcs = 0;
-    for segment in scene.paths.get(path)?.segments() {
+    for segment in data.segments() {
         match segment {
             Segment::Move(p) if current.is_none() => current = Some(m.apply(p)),
             Segment::Cubic(c1, c2, p) if arcs < MAX_ARCS => {
@@ -137,9 +152,9 @@ fn circumcenter(a: Point, b: Point, c: Point) -> Option<Point> {
 }
 
 /// El trazado, si no se aparta de un círculo y le da una sola vuelta.
-fn circle(scene: &Scene, path: PathId, m: &Matrix) -> Option<Shape> {
+fn circle_ref(data: PathRef<'_>, m: &Matrix) -> Option<Shape> {
     let mut samples = Vec::new();
-    arc_samples(scene, path, m, &mut samples)?;
+    arc_samples_ref(data, m, &mut samples)?;
     let n = samples.len();
     let center = circumcenter(samples[0], samples[n / 3], samples[2 * n / 3])?;
     let r = (samples[0] - center).x.hypot((samples[0] - center).y);
