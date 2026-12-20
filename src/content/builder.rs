@@ -170,6 +170,8 @@ pub struct Builder<'d> {
     prefetched_streams: HashMap<ObjRef, Vec<u8>>,
     prefetched_headers: HashMap<ObjRef, crate::content::resources::PatternHeader>,
     prefetched_shadings: HashMap<ObjRef, crate::shading::Shading>,
+    /// Texto pintado glifo a glifo: trazados, recorte y topes.
+    pub(crate) text: crate::content::embedded_text::OutlineText,
 }
 
 impl<'d> Builder<'d> {
@@ -209,6 +211,7 @@ impl<'d> Builder<'d> {
             prefetched_streams: HashMap::new(),
             prefetched_headers: HashMap::new(),
             prefetched_shadings: HashMap::new(),
+            text: Default::default(),
         }
     }
 

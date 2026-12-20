@@ -342,115 +342,156 @@ impl<'a> Font<'a> {
     }
 
     fn outline_glyph(&self, gid: u32) -> Result<PathData, Error> {
-        let mut budget = MAX_POINTS;
-        let contours = self.glyph_contours(gid as usize, 0, &mut budget)?;
-        let mut builder = PathBuilder::new();
+        let glyphs = |g| self.glyph_slice(g);
         let scale = 1.0 / self.units_per_em;
-        for contour in &contours {
-            emit_contour(&mut builder, &contour.points, scale);
-        }
-        Ok(builder.finish())
+        outline_from_glyf(&glyphs, gid as usize, scale, MAX_POINTS)
     }
+}
 
-    fn glyph_contours(
-        &self,
-        gid: usize,
-        depth: usize,
-        budget: &mut usize,
-    ) -> Result<Vec<Contour>, Error> {
-        if depth > MAX_DEPTH {
-            return Err(invalid("glifo compuesto demasiado profundo"));
-        }
-        let data = self.glyph_slice(gid)?;
-        if data.is_empty() {
-            return Ok(Vec::new());
-        }
-        let num_contours = need(read_i16(data, 0), "glifo truncado")?;
-        if num_contours >= 0 {
-            parse_simple_glyph(data, num_contours as usize, budget)
-        } else if num_contours == -1 {
-            self.parse_compound_glyph(data, depth, budget)
-        } else {
-            Err(invalid("número de contornos no válido"))
-        }
+/// Acceso a los datos `glyf` de un glifo, sea la fuente incluida o embebida.
+type Glyphs<'f, 'a> = &'f dyn Fn(usize) -> Result<&'a [u8], Error>;
+
+/// Contorno de un glifo `glyf`, escalado. El presupuesto acota los puntos y los
+/// componentes, también en glifos compuestos que se repiten sin fin.
+pub(crate) fn outline_from_glyf<'a>(
+    glyphs: Glyphs<'_, 'a>,
+    gid: usize,
+    scale: f64,
+    mut budget: usize,
+) -> Result<PathData, Error> {
+    let contours = glyph_contours(glyphs, gid, 0, &mut budget)?;
+    let mut builder = PathBuilder::new();
+    for contour in &contours {
+        emit_contour(&mut builder, &contour.points, scale);
     }
+    Ok(builder.finish())
+}
 
-    fn parse_compound_glyph(
-        &self,
-        data: &[u8],
-        depth: usize,
-        budget: &mut usize,
-    ) -> Result<Vec<Contour>, Error> {
-        let mut pos = 10usize;
-        let mut contours = Vec::new();
-        let mut components = 0usize;
-        loop {
-            components += 1;
-            if components > MAX_COMPONENTS {
-                return Err(invalid("demasiados componentes"));
-            }
-            let flags = need(read_u16(data, pos), "glifo compuesto truncado")?;
-            let component_gid = need(read_u16(data, pos + 2), "glifo compuesto truncado")? as usize;
+fn glyph_contours<'a>(
+    glyphs: Glyphs<'_, 'a>,
+    gid: usize,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Vec<Contour>, Error> {
+    if depth > MAX_DEPTH {
+        return Err(invalid("glifo compuesto demasiado profundo"));
+    }
+    let data = glyphs(gid)?;
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let num_contours = need(read_i16(data, 0), "glifo truncado")?;
+    if num_contours >= 0 {
+        parse_simple_glyph(data, num_contours as usize, budget)
+    } else if num_contours == -1 {
+        parse_compound_glyph(glyphs, data, depth, budget)
+    } else {
+        Err(invalid("número de contornos no válido"))
+    }
+}
+
+/// Matriz 2×2 de un componente y posición que le sigue.
+fn component_scale(data: &[u8], mut pos: usize, flags: u16) -> Result<([f64; 4], usize), Error> {
+    let mut m = [1.0, 0.0, 0.0, 1.0];
+    let mut read = || {
+        let value = need(read_f2dot14(data, pos), "escala del glifo truncada");
+        pos += 2;
+        value
+    };
+    if flags & WE_HAVE_A_SCALE != 0 {
+        let s = read()?;
+        m = [s, 0.0, 0.0, s];
+    } else if flags & WE_HAVE_AN_X_AND_Y_SCALE != 0 {
+        m[0] = read()?;
+        m[3] = read()?;
+    } else if flags & WE_HAVE_A_TWO_BY_TWO != 0 {
+        m = [read()?, read()?, read()?, read()?];
+    }
+    Ok((m, pos))
+}
+
+/// Desplazamiento que hace coincidir un punto ya colocado con otro del
+/// componente.
+fn match_points(
+    placed: &[Contour],
+    child: &[Contour],
+    m: [f64; 4],
+    (parent, own): (f64, f64),
+) -> Result<(f64, f64), Error> {
+    let [xx, xy, yx, yy] = m;
+    let at = |contours: &[Contour], index: f64| {
+        let points = contours.iter().flat_map(|c| &c.points);
+        let found = points.map(|p| (p.x, p.y)).nth(index as u16 as usize);
+        need(found, "punto de unión inexistente")
+    };
+    let (px, py) = at(placed, parent)?;
+    let (x, y) = at(child, own)?;
+    Ok((px - (xx * x + yx * y), py - (xy * x + yy * y)))
+}
+
+fn parse_compound_glyph<'a>(
+    glyphs: Glyphs<'_, 'a>,
+    data: &[u8],
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Vec<Contour>, Error> {
+    let mut pos = 10usize;
+    let mut contours = Vec::new();
+    let mut components = 0usize;
+    loop {
+        components += 1;
+        if components > MAX_COMPONENTS || *budget == 0 {
+            return Err(invalid("demasiados componentes"));
+        }
+        *budget -= 1;
+        let flags = need(read_u16(data, pos), "glifo compuesto truncado")?;
+        let component_gid = need(read_u16(data, pos + 2), "glifo compuesto truncado")? as usize;
+        pos += 4;
+        let (arg1, arg2) = if flags & ARG_1_AND_2_ARE_WORDS != 0 {
+            let a = need(read_i16(data, pos), "glifo compuesto truncado")?;
+            let b = need(read_i16(data, pos + 2), "glifo compuesto truncado")?;
             pos += 4;
-            let (arg1, arg2) = if flags & ARG_1_AND_2_ARE_WORDS != 0 {
-                let a = need(read_i16(data, pos), "glifo compuesto truncado")?;
-                let b = need(read_i16(data, pos + 2), "glifo compuesto truncado")?;
-                pos += 4;
-                (f64::from(a), f64::from(b))
+            (f64::from(a), f64::from(b))
+        } else {
+            let a = need(read_i8(data, pos), "glifo compuesto truncado")?;
+            let b = need(read_i8(data, pos + 1), "glifo compuesto truncado")?;
+            pos += 2;
+            (f64::from(a), f64::from(b))
+        };
+        let (m, next) = component_scale(data, pos, flags)?;
+        let [xx, xy, yx, yy] = m;
+        pos = next;
+        let child = glyph_contours(glyphs, component_gid, depth + 1, budget)?;
+
+        let (mut dx, mut dy) = (arg1, arg2);
+        if flags & ARGS_ARE_XY_VALUES == 0 {
+            // Aquí los argumentos son índices de punto, sin signo.
+            let range = if flags & ARG_1_AND_2_ARE_WORDS != 0 {
+                65536.0
             } else {
-                let a = need(read_i8(data, pos), "glifo compuesto truncado")?;
-                let b = need(read_i8(data, pos + 1), "glifo compuesto truncado")?;
-                pos += 2;
-                (f64::from(a), f64::from(b))
+                256.0
             };
-
-            let (mut xx, mut xy, mut yx, mut yy) = (1.0, 0.0, 0.0, 1.0);
-            if flags & WE_HAVE_A_SCALE != 0 {
-                let s = need(read_f2dot14(data, pos), "escala del glifo truncada")?;
-                pos += 2;
-                xx = s;
-                yy = s;
-            } else if flags & WE_HAVE_AN_X_AND_Y_SCALE != 0 {
-                xx = need(read_f2dot14(data, pos), "escala del glifo truncada")?;
-                yy = need(read_f2dot14(data, pos + 2), "escala del glifo truncada")?;
-                pos += 4;
-            } else if flags & WE_HAVE_A_TWO_BY_TWO != 0 {
-                xx = need(read_f2dot14(data, pos), "escala del glifo truncada")?;
-                xy = need(read_f2dot14(data, pos + 2), "escala del glifo truncada")?;
-                yx = need(read_f2dot14(data, pos + 4), "escala del glifo truncada")?;
-                yy = need(read_f2dot14(data, pos + 6), "escala del glifo truncada")?;
-                pos += 8;
-            }
-
-            if flags & ARGS_ARE_XY_VALUES == 0 {
-                return Err(invalid("glifo compuesto sin desplazamiento"));
-            }
-            let (mut dx, mut dy) = (arg1, arg2);
-            if flags & SCALED_COMPONENT_OFFSET != 0 && flags & UNSCALED_COMPONENT_OFFSET == 0 {
-                let scaled_x = xx * dx + yx * dy;
-                let scaled_y = xy * dx + yy * dy;
-                dx = scaled_x;
-                dy = scaled_y;
-            }
-
-            let child = self.glyph_contours(component_gid, depth + 1, budget)?;
-            for contour in child {
-                let mut points = Vec::with_capacity(contour.points.len());
-                for p in contour.points {
-                    points.push(GlyphPoint {
-                        x: xx * p.x + yx * p.y + dx,
-                        y: xy * p.x + yy * p.y + dy,
-                        on: p.on,
-                    });
-                }
-                contours.push(Contour { points });
-            }
-            if flags & MORE_COMPONENTS == 0 {
-                break;
-            }
+            let indices = (arg1.rem_euclid(range), arg2.rem_euclid(range));
+            (dx, dy) = match_points(&contours, &child, m, indices)?;
+        } else if flags & SCALED_COMPONENT_OFFSET != 0 && flags & UNSCALED_COMPONENT_OFFSET == 0 {
+            (dx, dy) = (xx * dx + yx * dy, xy * dx + yy * dy);
         }
-        Ok(contours)
+        for contour in child {
+            let mut points = Vec::with_capacity(contour.points.len());
+            for p in contour.points {
+                points.push(GlyphPoint {
+                    x: xx * p.x + yx * p.y + dx,
+                    y: xy * p.x + yy * p.y + dy,
+                    on: p.on,
+                });
+            }
+            contours.push(Contour { points });
+        }
+        if flags & MORE_COMPONENTS == 0 {
+            break;
+        }
     }
+    Ok(contours)
 }
 
 fn parse_cmap(data: &[u8], cmap: &Table) -> Result<Vec<CmapSegment>, Error> {
@@ -929,7 +970,8 @@ mod tests {
             if let Ok(font) = Font::parse(&data) {
                 for gid in 0..font.num_glyphs.min(64) {
                     let mut budget = 1024;
-                    let _ = font.glyph_contours(gid, 0, &mut budget);
+                    let glyphs = |g| font.glyph_slice(g);
+                    glyph_contours(&glyphs, gid, 0, &mut budget).ok();
                 }
                 for &gid in &font.code_to_glyph {
                     if gid != 0 {

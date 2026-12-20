@@ -339,21 +339,23 @@ impl RunBuilder {
 }
 
 pub struct Exec<'a> {
-    scope: ResourceScopeId,
-    depth: usize,
-    state: GraphicsState,
+    pub(crate) scope: ResourceScopeId,
+    pub(crate) depth: usize,
+    pub(crate) state: GraphicsState,
     saved: Vec<GraphicsState>,
-    ops: Vec<Op>,
+    pub(crate) ops: Vec<Op>,
     operands: OperandStack<'a>,
     arena: Vec<ArrayItem<'a>>,
     path: PathState,
     bx_depth: u32,
-    spec: Option<Box<SpecControl>>,
+    pub(crate) spec: Option<Box<SpecControl>>,
     run_glyphs: Vec<RunGlyph>,
     last_font: Option<(Vec<u8>, crate::content::state::FontDefId)>,
 }
 
-enum ResolvedPaint {
+type Resolved = Result<ResolvedPaint, Error>;
+
+pub(crate) enum ResolvedPaint {
     Paint(Paint),
     Shading(PatternDefId),
 }
@@ -599,6 +601,9 @@ impl<'d> Builder<'d> {
             return Ok(());
         }
         match word {
+            _ if self.skips_color(word) => {}
+            b"d0" => {}
+            b"d1" => self.text.uncolored = true,
             b"q" => {
                 exec.saved.push(exec.state.clone());
                 if SPEC {
@@ -811,6 +816,7 @@ impl<'d> Builder<'d> {
                 }
             }
             b"ET" => {
+                self.apply_text_clip(exec);
                 if SPEC {
                     let s = Self::spec(exec);
                     s.bt_depth = (s.bt_depth - 1).max(0);
@@ -866,7 +872,7 @@ impl<'d> Builder<'d> {
             b"Tr" => {
                 exec.operands.require(1, "Tr")?;
                 let mode = exec.operands.integer(0, "Tr")?;
-                if mode != 0 && mode != 3 {
+                if !(0..=7).contains(&mode) {
                     return Err(Error::Unsupported(format!("Tr {mode}")));
                 }
                 exec.state.render_mode = mode;
@@ -979,14 +985,7 @@ impl<'d> Builder<'d> {
                             ArrayItem::Str(raw, kind) => {
                                 self.show_string(exec, raw, kind, &mut run)?
                             }
-                            ArrayItem::Number(n) => {
-                                let hscale = exec.state.horizontal_scale / 100.0;
-                                let tx = (-n / 1000.0) * exec.state.font_size * hscale;
-                                let m = exec.state.text_matrix;
-                                exec.state.text_matrix =
-                                    Matrix::new(m.a, m.b, m.c, m.d, tx * m.a + m.e, tx * m.b + m.f);
-                                run.local_x += tx;
-                            }
+                            ArrayItem::Number(n) => self.adjust_text(exec, n, &mut run.local_x),
                             _ => {
                                 return Err(Error::Invalid("TJ espera cadenas y números".into()));
                             }
@@ -1558,6 +1557,18 @@ impl<'d> Builder<'d> {
         bytes: &[u8],
         run: &mut RunBuilder,
     ) -> Result<(), Error> {
+        if self.needs_outlines(exec) {
+            return self.show_outlines(exec, bytes);
+        }
+        self.show_standard_bytes(exec, bytes, run)
+    }
+
+    fn show_standard_bytes(
+        &mut self,
+        exec: &mut Exec<'_>,
+        bytes: &[u8],
+        run: &mut RunBuilder,
+    ) -> Result<(), Error> {
         let font_id = exec
             .state
             .font
@@ -1919,7 +1930,7 @@ impl<'d> Builder<'d> {
         Ok(())
     }
 
-    fn resolve_paint(&mut self, color: ColorValue, depth: usize) -> Result<ResolvedPaint, Error> {
+    pub(super) fn resolve_paint(&mut self, color: ColorValue, depth: usize) -> Resolved {
         match color {
             ColorValue::Rgb(rgb) => Ok(ResolvedPaint::Paint(Paint::Rgb(rgb))),
             ColorValue::UnsetPattern => {
