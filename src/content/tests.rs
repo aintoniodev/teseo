@@ -1026,7 +1026,7 @@ fn images_rgb_gray_and_flate_range() {
 fn unsupported_operators_and_operands() {
     assert!(matches!(
         scene("BI ID", "<< >>", &[]),
-        Err(Error::Unsupported(s)) if s.contains("BI")
+        Err(Error::Invalid(s)) if s.contains("EI")
     ));
     assert!(matches!(
         scene("/Name foobar", "<< >>", &[]),

@@ -1930,14 +1930,26 @@ pub(super) fn inflate_parallel_with_config(
     size_hint: Option<usize>,
     cfg: Config,
 ) -> Result<Vec<u8>, Error> {
+    inflate_capped_with_config(input, size_hint, usize::MAX, cfg)
+}
+
+/// La salida pasa de `limit` si el flujo da más; nunca se reserva mucho más.
+fn inflate_capped_with_config(
+    input: &[u8],
+    size_hint: Option<usize>,
+    limit: usize,
+    cfg: Config,
+) -> Result<Vec<u8>, Error> {
     if cfg.threads.max(1) == 1 {
-        return crate::flate::inflate(input, size_hint);
+        return crate::flate::inflate_limited(input, size_hint, limit);
     }
     let payload = parse_zlib_header(input)?;
+    let ceiling = limit.saturating_add(1);
     let mut capacity = size_hint
         .filter(|&h| h > 0)
         .unwrap_or_else(|| payload.len().saturating_mul(5))
-        .clamp(1 << 20, 1 << 30);
+        .clamp(1 << 20, 1 << 30)
+        .min(ceiling);
     loop {
         let mut storage = vec![0u8; capacity];
         match run_pipeline(payload, cfg, None, Some(&mut storage))? {
@@ -1950,7 +1962,17 @@ pub(super) fn inflate_parallel_with_config(
             }
             RunOutcome::Overflow => {
                 drop(storage);
-                capacity = capacity.saturating_mul(2);
+                if capacity >= ceiling {
+                    // Más que el tope: basta el principio, en serie.
+                    return crate::flate::inflate_limited(input, size_hint, limit);
+                }
+                // Con tope se salta a él: la memoria sin escribir no cuesta y
+                // cada reintento repite el trabajo.
+                capacity = if limit == usize::MAX {
+                    capacity.saturating_mul(2)
+                } else {
+                    ceiling
+                };
             }
         }
     }
@@ -1994,6 +2016,20 @@ pub fn inflate_chunks_bounded(
     cfg.in_flight_limit = Some(in_flight_limit);
     let (total, _) = inflate_chunks_with_config_stats(input, cfg, &f)?;
     Ok(total)
+}
+
+/// Como `inflate_parallel`, con el tope de `inflate_limited`.
+pub fn inflate_parallel_limited(
+    input: &[u8],
+    size_hint: Option<usize>,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
+    let payload = parse_zlib_header(input)?;
+    if payload.len() < SERIAL_THRESHOLD {
+        return crate::flate::inflate_limited(input, size_hint, limit);
+    }
+    let cfg = default_config(payload.len()).for_fixed_output(payload.len(), size_hint);
+    inflate_capped_with_config(input, size_hint, limit, cfg)
 }
 
 /// Igual que `inflate`, repartido entre núcleos. Los flujos pequeños van por el

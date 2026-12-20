@@ -208,6 +208,20 @@ impl<'a, const B: bool> Lexer<'a, B> {
         self.offset_base + self.pos as u64
     }
 
+    /// Lo que queda del flujo actual, para leer datos que no son piezas.
+    pub fn rest(&self) -> &'a [u8] {
+        let data = self.current_chunk().unwrap_or(&[]);
+        data.get(self.pos..).unwrap_or(&[])
+    }
+
+    /// Salta `count` bytes de `rest`.
+    pub fn advance(&mut self, count: usize) {
+        self.pos += count.min(self.rest().len());
+        if B && self.offset() > self.limit {
+            self.mark_limit_bad();
+        }
+    }
+
     fn current_chunk(&self) -> Option<&'a [u8]> {
         let chunks: &'a [Vec<u8>] = self.chunks;
         let item = chunks.get(self.chunk)?;

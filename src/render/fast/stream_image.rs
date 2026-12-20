@@ -1267,7 +1267,7 @@ fn decode_in_memory(
     let input = source
         .get(range)
         .ok_or_else(|| Error::Invalid("rango de imagen no válido".into()))?;
-    let mut decoded = crate::flate::inflate_parallel(input, Some(expected))?;
+    let mut decoded = crate::flate::inflate_parallel_limited(input, Some(expected), expected)?;
     if decoded.len() < expected {
         return Err(Error::Invalid(
             "imagen RGB truncada: el flujo Flate termina antes que la imagen".into(),

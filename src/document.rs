@@ -1,6 +1,7 @@
 //! Documento PDF: tabla de referencias cruzadas, flujos de objetos y caché.
 
 use crate::error::Error;
+use crate::filters::{self, Cap};
 use crate::pool::{parallel_chunks, parallel_map};
 use crate::source::Source;
 use crate::syntax::{Dict, Lexer, Obj, ObjRef, Stream, Token};
@@ -991,7 +992,8 @@ fn parse_xref_stream(data: &[u8], mut lex: Lexer<'_>, first_num: i64) -> Result<
     let (runs, compact) = match streamed {
         Some(result) => (Vec::new(), Some(result?)),
         None => {
-            let decoded = decode_filters(&dict, raw, reject_ref)?;
+            let decoded =
+                decode_filters(&dict, raw, Cap::strict(filters::STREAM_LIMIT), reject_ref)?;
             (xref_runs(&decoded, widths, &index_pairs)?, None)
         }
     };
@@ -1023,127 +1025,12 @@ fn merge_missing(dst: &mut Dict, src: &Dict) {
     }
 }
 
-/// A partir de este tamaño comprimido la descompresión en paralelo gana al
-/// camino en serie (medido: 6 MB 22,6 ms frente a 17,8 ms; 12 MB 29,6 ms
-/// frente a 35,2 ms; 24 MB 56,6 ms frente a 72,0 ms).
-const PARALLEL_INFLATE_THRESHOLD: usize = 8 << 20;
-
-fn inflate_bytes(input: &[u8]) -> Result<Vec<u8>, Error> {
-    if input.len() >= PARALLEL_INFLATE_THRESHOLD {
-        crate::flate::inflate_parallel(input, None)
-    } else {
-        crate::flate::inflate(input, None)
-    }
-}
-
-fn decode_filters<F>(dict: &Dict, raw: &[u8], mut deref: F) -> Result<Vec<u8>, Error>
+fn decode_filters<F>(dict: &Dict, raw: &[u8], cap: Cap, deref: F) -> Result<Vec<u8>, Error>
 where
     F: FnMut(&Obj) -> Result<Obj, Error>,
 {
-    let filter_obj = match dict.get(b"Filter") {
-        None => return Ok(raw.to_vec()),
-        Some(o) => deref(o)?,
-    };
-    let filters: Vec<Vec<u8>> = match filter_obj {
-        Obj::Null => return Ok(raw.to_vec()),
-        Obj::Name(n) => vec![n.to_vec()],
-        Obj::Array(a) => {
-            let mut names = Vec::with_capacity(a.len());
-            for item in a.iter() {
-                let resolved = deref(item)?;
-                match resolved {
-                    Obj::Name(n) => names.push(n.to_vec()),
-                    _ => return Err(Error::Invalid("/Filter en array no es nombre".into())),
-                }
-            }
-            names
-        }
-        _ => return Err(Error::Invalid("/Filter no válido".into())),
-    };
-    if filters.is_empty() {
-        return Ok(raw.to_vec());
-    }
-
-    let parms: Vec<Option<Dict>> = match dict.get(b"DecodeParms") {
-        None => vec![None; filters.len()],
-        Some(o) => {
-            let resolved = deref(o)?;
-            match resolved {
-                Obj::Null => vec![None; filters.len()],
-                Obj::Dict(d) => {
-                    if filters.len() != 1 {
-                        return Err(Error::Invalid(
-                            "/DecodeParms debe ser array con varios filtros".into(),
-                        ));
-                    }
-                    vec![Some((*d).clone())]
-                }
-                Obj::Array(a) => {
-                    if a.len() != filters.len() {
-                        return Err(Error::Invalid(
-                            "/DecodeParms con longitud distinta de /Filter".into(),
-                        ));
-                    }
-                    let mut out = Vec::with_capacity(a.len());
-                    for item in a.iter() {
-                        let r = deref(item)?;
-                        match r {
-                            Obj::Null => out.push(None),
-                            Obj::Dict(d) => out.push(Some((*d).clone())),
-                            _ => {
-                                return Err(Error::Invalid(
-                                    "elemento de /DecodeParms no válido".into(),
-                                ));
-                            }
-                        }
-                    }
-                    out
-                }
-                _ => return Err(Error::Invalid("/DecodeParms no válido".into())),
-            }
-        }
-    };
-
-    if filters.len() == 1 && filters[0].as_slice() == b"FlateDecode" {
-        if let Some(p) = parms[0].as_ref()
-            && let Some(pred) = p.get(b"Predictor")
-        {
-            let resolved = deref(pred)?;
-            match resolved {
-                Obj::Null | Obj::Int(1) => {}
-                Obj::Int(n) => return Err(Error::Unsupported(format!("Predictor {n}"))),
-                _ => return Err(Error::Invalid("/Predictor no válido".into())),
-            }
-        }
-        return inflate_bytes(raw);
-    }
-    let mut data = raw.to_vec();
-    for (filter, parm) in filters.iter().zip(parms.iter()) {
-        match filter.as_slice() {
-            b"FlateDecode" => {
-                if let Some(p) = parm
-                    && let Some(pred) = p.get(b"Predictor")
-                {
-                    let resolved = deref(pred)?;
-                    match resolved {
-                        Obj::Null | Obj::Int(1) => {}
-                        Obj::Int(n) => {
-                            return Err(Error::Unsupported(format!("Predictor {n}")));
-                        }
-                        _ => return Err(Error::Invalid("/Predictor no válido".into())),
-                    }
-                }
-                data = inflate_bytes(&data)?;
-            }
-            other => {
-                return Err(Error::Unsupported(format!(
-                    "filtro {}",
-                    String::from_utf8_lossy(other)
-                )));
-            }
-        }
-    }
-    Ok(data)
+    let chain = filters::parse(dict, deref)?;
+    filters::decode(&chain, raw, cap)
 }
 
 impl Document {
@@ -1637,27 +1524,33 @@ impl Document {
     /// Igual que `stream_data`, pero devuelve el vector sin convertirlo a `Arc`
     /// para no duplicar los flujos grandes de contenido.
     pub fn stream_data_vec(&self, stream: &Stream) -> Result<Vec<u8>, Error> {
+        self.stream_data_capped(stream, Cap::strict(filters::STREAM_LIMIT))
+    }
+
+    /// Igual que `stream_data_vec`, con el tope que pida quien lo usa.
+    pub fn stream_data_capped(&self, stream: &Stream, cap: Cap) -> Result<Vec<u8>, Error> {
         let mut stack = Vec::new();
-        self.stream_data_vec_inner(stream, &mut stack, 0)
+        self.stream_data_vec_inner(stream, cap, &mut stack, 0)
     }
 
     fn stream_data_vec_inner(
         &self,
         stream: &Stream,
+        cap: Cap,
         stack: &mut Vec<ObjRef>,
         depth: usize,
     ) -> Result<Vec<u8>, Error> {
         let raw = self.raw_stream(stream)?;
         let raw_len = raw.len();
-        let mut decoded = decode_filters(&stream.dict, raw, |obj| {
+        let mut decoded = decode_filters(&stream.dict, raw, cap, |obj| {
             self.deref_obj(obj, stack, depth + 1)
         })?;
-        if raw_len >= PARALLEL_INFLATE_THRESHOLD
+        if raw_len >= filters::PARALLEL_INFLATE_THRESHOLD
             && decoded.capacity() > decoded.len().saturating_add(1 << 20)
         {
             decoded.shrink_to_fit();
         }
-        if raw_len >= PARALLEL_INFLATE_THRESHOLD
+        if raw_len >= filters::PARALLEL_INFLATE_THRESHOLD
             && let (Ok(start), Ok(end)) = (
                 usize::try_from(stream.range.start),
                 usize::try_from(stream.range.end),
@@ -1674,7 +1567,8 @@ impl Document {
         stack: &mut Vec<ObjRef>,
         depth: usize,
     ) -> Result<Arc<[u8]>, Error> {
-        let decoded = self.stream_data_vec_inner(stream, stack, depth)?;
+        let cap = Cap::strict(filters::STREAM_LIMIT);
+        let decoded = self.stream_data_vec_inner(stream, cap, stack, depth)?;
         Ok(Arc::from(decoded))
     }
 }
@@ -2116,25 +2010,13 @@ mod tests {
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
             b"<< /Type /Page /MediaBox [0 0 10 10] >>".to_vec(),
-            b"<< /Length 4 /Filter /FlateDecode /DecodeParms << /Predictor 12 >> >>\nstream\nhola\nendstream".to_vec(),
+            b"<< /Length 4 /Filter /JBIG2Decode >>\nstream\nhola\nendstream".to_vec(),
         ];
         let doc = Document::from_bytes(build_classic(&objects, "")).unwrap();
         let s = doc.resolve(ObjRef { num: 4, r#gen: 0 }).unwrap();
         assert!(matches!(
             doc.stream_data(s.as_stream().unwrap()),
-            Err(Error::Unsupported(ref m)) if m.contains("Predictor")
-        ));
-        let objects = vec![
-            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-            b"<< /Type /Page /MediaBox [0 0 10 10] >>".to_vec(),
-            b"<< /Length 4 /Filter /LZWDecode >>\nstream\nhola\nendstream".to_vec(),
-        ];
-        let doc = Document::from_bytes(build_classic(&objects, "")).unwrap();
-        let s = doc.resolve(ObjRef { num: 4, r#gen: 0 }).unwrap();
-        assert!(matches!(
-            doc.stream_data(s.as_stream().unwrap()),
-            Err(Error::Unsupported(_))
+            Err(Error::Unsupported(ref m)) if m.contains("JBIG2Decode")
         ));
     }
 

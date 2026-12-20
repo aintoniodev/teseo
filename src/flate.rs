@@ -12,7 +12,7 @@ mod parallel;
 pub(crate) use parallel::clear_pools;
 pub use parallel::{
     OrderedReader, inflate_chunks, inflate_chunks_bounded, inflate_ordered,
-    inflate_ordered_with_ahead, inflate_parallel,
+    inflate_ordered_with_ahead, inflate_parallel, inflate_parallel_limited,
 };
 
 /// Ventana de historia que exige DEFLATE.
@@ -1592,6 +1592,16 @@ fn reserve_output(output: &mut Vec<u8>, needed: usize) -> Result<(), Error> {
 /// `size_hint` reserva capacidad inicial; un valor enorme se recorta a
 /// `MAX_INITIAL_RESERVE` para que una pista falsa no infle la memoria.
 pub fn inflate(input: &[u8], size_hint: Option<usize>) -> Result<Vec<u8>, Error> {
+    inflate_limited(input, size_hint, usize::MAX)
+}
+
+/// Como `inflate`, pero deja de descomprimir en cuanto la salida pasa de
+/// `limit` y la devuelve así, más larga que el tope y sin comprobar el resto.
+pub fn inflate_limited(
+    input: &[u8],
+    size_hint: Option<usize>,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
     let payload = parse_zlib_header(input)?;
     let exact = size_hint.and_then(|hint| {
         hint.checked_add(HUFFMAN_SLACK)
@@ -1639,6 +1649,9 @@ pub fn inflate(input: &[u8], size_hint: Option<usize>) -> Result<Vec<u8>, Error>
             return Ok(output);
         }
         output.truncate(end);
+        if end > limit {
+            return Ok(output);
+        }
     }
 }
 
