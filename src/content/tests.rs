@@ -443,8 +443,8 @@ fn tj_array_numbers_adjust_position() {
 fn unsupported_text_and_fonts() {
     let resources = "<< /Font << /F1 5 0 R >> >>";
     let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
-    assert!(scene("BT /F1 10 Tf 1 Tr (A) Tj ET", resources, &[font]).is_err());
-    assert!(scene("BT /F1 10 Tf 2 Tr (A) Tj ET", resources, &[font]).is_err());
+    assert!(scene("BT /F1 10 Tf 8 Tr (A) Tj ET", resources, &[font]).is_err());
+    assert!(scene("BT /F1 10 Tf -1 Tr (A) Tj ET", resources, &[font]).is_err());
     let courier = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>";
     assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[courier]).is_err());
     let embedded = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 6 0 R >>";
