@@ -42,9 +42,24 @@ pub(super) struct U16Buf<'a> {
     step: usize,
 }
 
+/// Entradas reservadas en cada búfer de salida `u16`, 16 MiB de direcciones:
+/// por encima de lo que produce un trozo salvo con expansiones enormes.
+const U16_CAPACITY: usize = 8 << 20;
+
 impl<'a> U16Buf<'a> {
     pub(super) fn new(values: &'a mut Vec<u16>, est_entries: usize) -> Result<Self, Error> {
         let initial = est_entries.max(1 << 16);
+        // La capacidad se reserva entera desde el principio: solo ocupa lo
+        // que se llega a escribir, y un búfer que crece a saltos deja en el
+        // asignador de macOS cada bloque soltado (cientos de megas). Si no
+        // cabe, se sigue creciendo a saltos.
+        if values.capacity() < U16_CAPACITY
+            && values
+                .try_reserve_exact(U16_CAPACITY - values.len())
+                .is_err()
+        {
+            values.shrink_to_fit();
+        }
         if values.len() < initial {
             let delta = initial - values.len();
             values

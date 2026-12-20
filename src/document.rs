@@ -8,7 +8,7 @@ use crate::sys::Advice;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 const MAX_OBJSTM_CACHE: usize = 256 * 1024 * 1024;
 const MAX_RESOLVE_DEPTH: usize = 256;
@@ -17,51 +17,50 @@ const MAX_DENSE_XREF: u64 = 16_000_000;
 /// Entradas por trozo al repartir la lectura de una xref en flujo.
 const XREF_CHUNK: usize = 1 << 16;
 
-/// Entrada de la tabla xref empaquetada en 16 bytes.
+/// Entrada de la tabla xref empaquetada en 8 bytes: un millón de páginas son
+/// cuatro millones de entradas.
 ///
-/// `meta & 3` es la etiqueta: 0 ausente, 1 en uso, 2 comprimido, 3 libre.
+/// Los dos bits bajos son la etiqueta: 0 ausente, 1 en uso, 2 comprimido, 3
+/// libre. En uso siguen la generación (16 bits) y la posición (46); comprimido,
+/// el object stream (32) y el índice (30). Lo que no cabe se satura: una
+/// posición así cae fuera del archivo y un índice así, fuera del object stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct XrefEntry {
-    data: u64,
-    meta: u64,
-}
+struct XrefEntry(u64);
+
+const MAX_PACKED_OFFSET: u64 = (1 << 46) - 1;
+const MAX_PACKED_INDEX: u64 = (1 << 30) - 1;
 
 impl XrefEntry {
-    const ABSENT: Self = Self { data: 0, meta: 0 };
-    const FREE: Self = Self { data: 0, meta: 3 };
+    const ABSENT: Self = Self(0);
+    const FREE: Self = Self(3);
 
     fn in_use(offset: u64, generation: u16) -> Self {
-        Self {
-            data: offset,
-            meta: (u64::from(generation) << 2) | 1,
-        }
+        Self((offset.min(MAX_PACKED_OFFSET) << 18) | (u64::from(generation) << 2) | 1)
     }
 
     fn compressed(stream: u32, index: u32) -> Self {
-        Self {
-            data: (u64::from(stream) << 32) | u64::from(index),
-            meta: 2,
-        }
+        let index = u64::from(index).min(MAX_PACKED_INDEX);
+        Self((index << 34) | (u64::from(stream) << 2) | 2)
     }
 
     fn tag(self) -> u8 {
-        (self.meta & 3) as u8
+        (self.0 & 3) as u8
     }
 
     fn offset(self) -> u64 {
-        self.data
+        self.0 >> 18
     }
 
     fn generation(self) -> u16 {
-        (self.meta >> 2) as u16
+        (self.0 >> 2) as u16
     }
 
     fn stream(self) -> u32 {
-        (self.data >> 32) as u32
+        (self.0 >> 2) as u32
     }
 
     fn index(self) -> u32 {
-        self.data as u32
+        (self.0 >> 34) as u32
     }
 }
 
@@ -77,7 +76,7 @@ enum XrefStorage {
 }
 
 /// Object streams citados por una tabla densa. Con millones de entradas la
-/// lectura (16 bytes por entrada) se reparte entre hilos sobre un mapa de bits
+/// lectura (8 bytes por entrada) se reparte entre hilos sobre un mapa de bits
 /// compartido; cada palabra se escribe solo la primera vez que aparece su
 /// flujo, así que los hilos casi no compiten.
 fn dense_compressed_streams(entries: &[XrefEntry], max_num: u32) -> Vec<u32> {
@@ -167,9 +166,10 @@ impl XrefTable {
     }
 }
 
-/// Atajo para una xref en un solo tramo contiguo que empieza en 0: evita el
-/// pase previo para hallar el máximo y la puesta a cero de la tabla densa.
-fn build_single_dense(section: &Section) -> Option<XrefTable> {
+/// Atajo para una xref de una sola sección con tramos contiguos desde 0: evita
+/// el pase previo para hallar el máximo y la puesta a cero de la tabla densa.
+/// Con un solo tramo, además, la tabla es ese vector, sin copiarlo.
+fn build_single_dense(section: &mut Section) -> Option<XrefTable> {
     let first = section.runs.first()?;
     if first.first != 0 || first.entries.is_empty() {
         return None;
@@ -201,8 +201,10 @@ fn build_single_dense(section: &Section) -> Option<XrefTable> {
             }
         }
     }
-    let mut table = Vec::with_capacity(total_len);
-    for run in &section.runs {
+    let mut runs = std::mem::take(&mut section.runs).into_iter();
+    let mut table = runs.next()?.entries;
+    table.reserve_exact(total_len - table.len());
+    for run in runs {
         table.extend_from_slice(&run.entries);
     }
     Some(XrefTable {
@@ -212,9 +214,9 @@ fn build_single_dense(section: &Section) -> Option<XrefTable> {
     })
 }
 
-fn build_xref(sections: Vec<Section>) -> XrefTable {
+fn build_xref(mut sections: Vec<Section>) -> XrefTable {
     if sections.len() == 1
-        && let Some(table) = build_single_dense(&sections[0])
+        && let Some(table) = build_single_dense(&mut sections[0])
     {
         return table;
     }
@@ -500,15 +502,18 @@ fn read_xref_field(bytes: &[u8], pos: &mut usize, width: usize, default: u64) ->
     value
 }
 
-fn parse_xref_entries(bytes: &[u8], widths: [usize; 3]) -> Result<Vec<XrefEntry>, Error> {
+fn parse_xref_entries(
+    bytes: &[u8],
+    widths: [usize; 3],
+    out: &mut [XrefEntry],
+) -> Result<usize, Error> {
     let entry_size = widths[0] + widths[1] + widths[2];
-    let mut out = Vec::with_capacity(bytes.len() / entry_size);
-    for entry in bytes.chunks_exact(entry_size) {
+    for (entry, slot) in bytes.chunks_exact(entry_size).zip(out.iter_mut()) {
         let mut pos = 0usize;
         let ty = read_xref_field(entry, &mut pos, widths[0], 1);
         let f2 = read_xref_field(entry, &mut pos, widths[1], 0);
         let f3 = read_xref_field(entry, &mut pos, widths[2], 0);
-        let value = match ty {
+        *slot = match ty {
             0 => XrefEntry::FREE,
             1 => {
                 let generation = u16::try_from(f3)
@@ -524,9 +529,142 @@ fn parse_xref_entries(bytes: &[u8], widths: [usize; 3]) -> Result<Vec<XrefEntry>
             }
             _ => XrefEntry::ABSENT,
         };
-        out.push(value);
     }
-    Ok(out)
+    Ok((bytes.len() / entry_size).min(out.len()))
+}
+
+/// Lee un tramo entero repartido entre hilos, directamente en su vector.
+fn parse_xref_run(bytes: &[u8], widths: [usize; 3]) -> Result<Vec<XrefEntry>, Error> {
+    let entry_size = widths[0] + widths[1] + widths[2];
+    let mut entries = vec![XrefEntry::ABSENT; bytes.len() / entry_size];
+    let parts: Vec<Mutex<&mut [XrefEntry]>> =
+        entries.chunks_mut(XREF_CHUNK).map(Mutex::new).collect();
+    let chunk_bytes = XREF_CHUNK * entry_size;
+    let results = parallel_map(parts.len(), |i| {
+        let start = i * chunk_bytes;
+        let end = (start + chunk_bytes).min(bytes.len());
+        let mut out = parts[i].lock().unwrap_or_else(PoisonError::into_inner);
+        parse_xref_entries(&bytes[start..end], widths, &mut out).map(|_| ())
+    });
+    results.into_iter().collect::<Result<(), _>>()?;
+    drop(parts);
+    Ok(entries)
+}
+
+/// Reparte los bytes descomprimidos entre los tramos de `/Index`.
+fn xref_runs(
+    decoded: &[u8],
+    widths: [usize; 3],
+    index_pairs: &[(u64, u64)],
+) -> Result<Vec<XrefRun>, Error> {
+    let entry_size = widths[0] + widths[1] + widths[2];
+    let mut runs = Vec::new();
+    let mut pos = 0usize;
+    for &(first, count) in index_pairs {
+        if count == 0 {
+            continue;
+        }
+        let needed = count
+            .checked_mul(entry_size as u64)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or_else(|| syntax(decoded.len(), "entradas xref en flujo incompletas"))?;
+        if pos
+            .checked_add(needed)
+            .is_none_or(|end| end > decoded.len())
+        {
+            return Err(syntax(decoded.len(), "entradas xref en flujo incompletas"));
+        }
+        let last = first
+            .checked_add(count - 1)
+            .ok_or_else(|| Error::Invalid("número de objeto xref desbordado".into()))?;
+        u32::try_from(first)
+            .map_err(|_| Error::Invalid("número de objeto xref fuera de rango".into()))?;
+        u32::try_from(last)
+            .map_err(|_| Error::Invalid("número de objeto xref fuera de rango".into()))?;
+        let run_bytes = &decoded[pos..pos + needed];
+        pos += needed;
+        runs.push(XrefRun {
+            first: first as u32,
+            entries: parse_xref_run(run_bytes, widths)?,
+        });
+    }
+    Ok(runs)
+}
+
+/// Flujo xref comprimido a partir del cual se infla por trozos, directamente
+/// sobre la tabla: descomprimido entero son decenas de megas que el asignador
+/// retiene aun después de soltarlos.
+const STREAMED_XREF_BYTES: usize = 4 << 20;
+/// Avance en la entrada comprimida entre dos sueltas de páginas.
+const XREF_RELEASE_BYTES: usize = 2 << 20;
+
+/// Infla la xref de un tramo de `count` entradas sin guardar su salida.
+/// Devuelve `None` si el flujo no tiene la forma simple que lo permite.
+fn streamed_xref_run(
+    dict: &Dict,
+    raw: &[u8],
+    widths: [usize; 3],
+    count: usize,
+) -> Option<Result<Vec<XrefEntry>, Error>> {
+    let flate = matches!(dict.get(b"Filter"), Some(Obj::Name(n)) if n.as_ref() == b"FlateDecode");
+    let plain = matches!(dict.get(b"DecodeParms"), None | Some(Obj::Null));
+    if !flate || !plain || raw.len() < STREAMED_XREF_BYTES || count > MAX_DENSE_XREF as usize {
+        return None;
+    }
+    let mut entries = vec![XrefEntry::ABSENT; count];
+    let read = crate::flate::inflate_ordered(raw, |reader| {
+        read_xref_entries(reader, raw, widths, &mut entries)
+    });
+    Some(read.map(|()| entries))
+}
+
+/// Rellena `entries` según llegan los bytes, y lee el flujo hasta el final para
+/// que se compruebe entero.
+fn read_xref_entries(
+    reader: &mut crate::flate::OrderedReader<'_, '_>,
+    raw: &[u8],
+    widths: [usize; 3],
+    entries: &mut [XrefEntry],
+) -> Result<(), Error> {
+    let size = widths[0] + widths[1] + widths[2];
+    let mut done = 0usize;
+    // Entrada a medias entre dos trozos.
+    let mut carry: Vec<u8> = Vec::with_capacity(size);
+    // La entrada ya consumida se suelta según avanza, a ojo por la fracción de
+    // entradas leídas: soltar de más solo cuesta volver a traer la página.
+    let mapped = Source::backing_of(raw);
+    let mut released = 0usize;
+    loop {
+        if let Some((source, start)) = &mapped {
+            let consumed = raw.len() / entries.len().max(1) * done;
+            if consumed >= released + XREF_RELEASE_BYTES {
+                let upto = consumed - XREF_RELEASE_BYTES / 2;
+                source.release(*start..*start + upto);
+                released = consumed;
+            }
+        }
+        let mut bytes = reader.next_slice(XREF_CHUNK)?;
+        if bytes.is_empty() {
+            break;
+        }
+        if !carry.is_empty() {
+            let missing = (size - carry.len()).min(bytes.len());
+            carry.extend_from_slice(&bytes[..missing]);
+            bytes = &bytes[missing..];
+            if carry.len() < size {
+                continue;
+            }
+            done += parse_xref_entries(&carry, widths, &mut entries[done..])?;
+            carry.clear();
+        }
+        let whole = bytes.len() / size * size;
+        done += parse_xref_entries(&bytes[..whole], widths, &mut entries[done..])?;
+        carry.extend_from_slice(&bytes[whole..]);
+    }
+    if done < entries.len() {
+        return Err(syntax(done * size, "entradas xref en flujo incompletas"));
+    }
+    Ok(())
 }
 
 fn parse_xref_stream(data: &[u8], mut lex: Lexer<'_>, first_num: i64) -> Result<Section, Error> {
@@ -573,8 +711,6 @@ fn parse_xref_stream(data: &[u8], mut lex: Lexer<'_>, first_num: i64) -> Result<
         )),
         _ => Ok(o.clone()),
     };
-    let decoded = decode_filters(&dict, &data[data_start..data_end], reject_ref)?;
-
     let w_obj = dict
         .get(b"W")
         .ok_or(Error::Missing("/W en xref en flujo"))?;
@@ -632,49 +768,28 @@ fn parse_xref_stream(data: &[u8], mut lex: Lexer<'_>, first_num: i64) -> Result<
         }
     };
 
-    let mut runs = Vec::new();
-    let mut pos = 0usize;
-    for (first, count) in index_pairs {
-        if count == 0 {
-            continue;
+    let raw = &data[data_start..data_end];
+    let single = match index_pairs[..] {
+        [(first, count)] => u32::try_from(first)
+            .ok()
+            .zip(usize::try_from(count).ok())
+            .filter(|&(first, count)| u64::from(first) + count as u64 <= u64::from(u32::MAX)),
+        _ => None,
+    };
+    let streamed = single.and_then(|(first, count)| {
+        let entries = streamed_xref_run(&dict, raw, widths, count)?;
+        Some(entries.map(|entries| vec![XrefRun { first, entries }]))
+    });
+    let runs = match streamed {
+        Some(runs) => runs?,
+        None => {
+            let decoded = decode_filters(&dict, raw, reject_ref)?;
+            xref_runs(&decoded, widths, &index_pairs)?
         }
-        let needed = count
-            .checked_mul(entry_size as u64)
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .ok_or_else(|| syntax(decoded.len(), "entradas xref en flujo incompletas"))?;
-        if pos
-            .checked_add(needed)
-            .is_none_or(|end| end > decoded.len())
-        {
-            return Err(syntax(decoded.len(), "entradas xref en flujo incompletas"));
-        }
-        let last = first
-            .checked_add(count - 1)
-            .ok_or_else(|| Error::Invalid("número de objeto xref desbordado".into()))?;
-        u32::try_from(first)
-            .map_err(|_| Error::Invalid("número de objeto xref fuera de rango".into()))?;
-        u32::try_from(last)
-            .map_err(|_| Error::Invalid("número de objeto xref fuera de rango".into()))?;
-        let entry_count = count as usize;
-        let run_bytes = &decoded[pos..pos + needed];
-        pos += needed;
-        let chunk_bytes = XREF_CHUNK * entry_size;
-        let chunks = entry_count.div_ceil(XREF_CHUNK);
-        let parts = parallel_map(chunks, |chunk_index| {
-            let start = chunk_index * chunk_bytes;
-            let end = (start + chunk_bytes).min(run_bytes.len());
-            parse_xref_entries(&run_bytes[start..end], widths)
-        });
-        for (chunk_index, part) in parts.into_iter().enumerate() {
-            let entries = part?;
-            if !entries.is_empty() {
-                let chunk_first = first + (chunk_index * XREF_CHUNK) as u64;
-                runs.push(XrefRun {
-                    first: chunk_first as u32,
-                    entries,
-                });
-            }
-        }
+    };
+    // El flujo comprimido ya no hace falta: fuera antes de montar la tabla.
+    if let Some((source, start)) = Source::backing_of(raw) {
+        source.release(start..start + raw.len());
     }
     let prev = parse_optional_offset(&dict, b"Prev")?;
     Ok(Section {
@@ -878,6 +993,7 @@ impl Document {
         }
         let incremental = sections.len() > 1;
         let xref = build_xref(sections);
+        source.release(0..source.len());
         Ok(Self {
             source,
             xref,
@@ -931,6 +1047,22 @@ impl Document {
         match self.resolve_ref(reference, &mut stack, 0)? {
             Obj::Stream(stream) => Ok(stream),
             _ => Err(Error::Invalid("object stream no es un flujo".into())),
+        }
+    }
+
+    /// Suelta la memoria del archivo que ocupan estos object streams, ya
+    /// recorridos: el tramo entre el primero y el último.
+    pub(crate) fn release_streams(&self, streams: &[u32]) {
+        let offsets = streams
+            .iter()
+            .map(|&num| self.xref.get(num))
+            .filter(|entry| entry.tag() == 1)
+            .filter_map(|entry| usize::try_from(entry.offset()).ok());
+        let (low, high) = offsets.fold((usize::MAX, 0), |(low, high), at| {
+            (low.min(at), high.max(at))
+        });
+        if low < high {
+            self.source.release(low..high);
         }
     }
 
@@ -1345,6 +1477,60 @@ mod tests {
     use crate::error::Error;
     use crate::pages::PageTree;
     use crate::syntax::{Obj, ObjRef};
+
+    /// Envuelve `data` en zlib con bloques almacenados, sin comprimir.
+    fn zlib_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        let blocks = data.chunks(u16::MAX as usize);
+        let last = blocks.len() - 1;
+        for (i, block) in blocks.enumerate() {
+            let len = block.len() as u16;
+            out.push(u8::from(i == last));
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(block);
+        }
+        out.extend_from_slice(&crate::flate::adler32_update(1, data).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn packed_xref_entry_round_trips() {
+        let used = super::XrefEntry::in_use(123_456_789_012, u16::MAX);
+        assert_eq!((used.tag(), used.offset()), (1, 123_456_789_012));
+        assert_eq!(used.generation(), u16::MAX);
+        let packed = super::XrefEntry::compressed(u32::MAX, 70_000);
+        assert_eq!((packed.tag(), packed.stream()), (2, u32::MAX));
+        assert_eq!(packed.index(), 70_000);
+        let far = super::XrefEntry::in_use(u64::MAX, 0);
+        assert_eq!(far.offset(), super::MAX_PACKED_OFFSET);
+    }
+
+    #[test]
+    fn streamed_xref_matches_whole_decoding() {
+        let widths = [1, 4, 2];
+        let count = 700_000usize;
+        let mut plain = Vec::with_capacity(count * 7);
+        for i in 0..count as u32 {
+            plain.push((i % 3) as u8);
+            plain.extend_from_slice(&i.wrapping_mul(2_654_435_761).to_be_bytes());
+            plain.extend_from_slice(&((i % 1000) as u16).to_be_bytes());
+        }
+        let raw = zlib_stored(&plain);
+        let dict = crate::syntax::Lexer::new(b"<< /Filter /FlateDecode >>", 0)
+            .parse_object()
+            .unwrap();
+        let Obj::Dict(dict) = dict else {
+            panic!("no es un diccionario");
+        };
+        let streamed = super::streamed_xref_run(&dict, &raw, widths, count)
+            .expect("camino por trozos")
+            .unwrap();
+        let whole = super::parse_xref_run(&plain, widths).unwrap();
+        assert!(streamed.iter().map(|e| e.0).eq(whole.iter().map(|e| e.0)));
+        let short = super::streamed_xref_run(&dict, &raw, widths, count + 1);
+        assert!(short.expect("camino por trozos").is_err());
+    }
 
     fn build_classic(objects: &[Vec<u8>], trailer_extra: &str) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n".to_vec();
