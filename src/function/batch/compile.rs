@@ -14,6 +14,8 @@ use crate::function::{Function, FunctionKind, Instr, Op, Program, Value};
 
 /// Límite de anidamiento de ramas al compilar. Más allá se usa `eval`.
 const MAX_NEST: usize = 256;
+/// Instrucciones distintas que como mucho se compilan por lotes.
+const MAX_CODE: usize = 100_000;
 
 /// Capacidad de la pila de la norma.
 const STACK_LIMIT: usize = 256;
@@ -406,6 +408,11 @@ fn compile_type4(
     range: &[(f64, f64)],
     options: Options,
 ) -> Result<Compiled, Unsupported> {
+    // Cada nodo lleva su propio bloque de carriles: un programa enorme sin
+    // repeticiones gastaría gigabytes. Ese se evalúa punto a punto.
+    if program.forms.iter().map(Vec::len).sum::<usize>() > MAX_CODE {
+        return Err(Unsupported);
+    }
     let mut interner = Interner::new();
     let segs = segment_templates(program, inputs, &mut interner)?;
 

@@ -11,6 +11,7 @@
 
 pub mod batch;
 mod program;
+mod rounds;
 
 pub use batch::BatchFunction;
 
@@ -487,31 +488,41 @@ fn eval_type4(
         for index in 0..program.segment_count() {
             run_code(program.segment(index), stack, &mut sp)?;
         }
-        if sp < outputs {
-            return Err(Error::Invalid("faltan salidas en la pila".into()));
-        }
-        let base = sp - outputs;
-        for i in 0..outputs {
-            let raw = match stack[base + i] {
-                Value::Real(r) => r,
-                Value::Int(n) => n as f64,
-                Value::Bool(_) => return Err(Error::Invalid("salida booleana".into())),
-            };
-            if !raw.is_finite() {
-                return Err(Error::Invalid("salida no finita".into()));
-            }
-            let (lo, hi) = range[i];
-            let v = if raw < lo {
-                lo
-            } else if raw > hi {
-                hi
-            } else {
-                raw
-            };
-            output[i] = v;
-        }
-        Ok(())
+        finish_type4(stack, sp, outputs, range, output)
     })
+}
+
+/// Saca las salidas de la pila y las recorta a `Range`.
+fn finish_type4(
+    stack: &[Value; STACK_CAP],
+    sp: usize,
+    outputs: usize,
+    range: &[(f64, f64)],
+    output: &mut [f64],
+) -> Result<(), Error> {
+    if sp < outputs {
+        return Err(Error::Invalid("faltan salidas en la pila".into()));
+    }
+    let base = sp - outputs;
+    for i in 0..outputs {
+        let raw = match stack[base + i] {
+            Value::Real(r) => r,
+            Value::Int(n) => n as f64,
+            Value::Bool(_) => return Err(Error::Invalid("salida booleana".into())),
+        };
+        if !raw.is_finite() {
+            return Err(Error::Invalid("salida no finita".into()));
+        }
+        let (lo, hi) = range[i];
+        output[i] = if raw < lo {
+            lo
+        } else if raw > hi {
+            hi
+        } else {
+            raw
+        };
+    }
+    Ok(())
 }
 
 /// Ejecuta el código de un segmento; sus saltos son relativos a su inicio.
