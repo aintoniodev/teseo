@@ -1117,7 +1117,7 @@ fn rounds_block<const CANONICAL: bool>(
 /// Las rondas de [`modular_rounds`] en la GPU, con Metal cargado al vuelo: el
 /// resto de documentos no paga ni el enlace ni el arranque.
 #[cfg(target_os = "macos")]
-pub(crate) mod metal {
+pub mod metal {
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::ptr::{NonNull, null_mut};
 
@@ -1483,11 +1483,219 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
             }
         }
     }
+
+    /// Tipos de datos simples que se pueden copiar byte a byte a la GPU.
+    pub trait Pod: Copy {}
+    impl Pod for u8 {}
+    impl Pod for u16 {}
+    impl Pod for u32 {}
+    impl Pod for i32 {}
+    impl Pod for f32 {}
+
+    /// Búfer compartido entre la CPU y la GPU.
+    pub struct Buffer {
+        api: Api,
+        id: Id,
+        bytes: usize,
+    }
+
+    impl Buffer {
+        /// Copia `data` a partir del elemento `offset`. Entra en pánico si no cabe.
+        pub fn write<T: Pod>(&self, offset: usize, data: &[T]) {
+            let size = std::mem::size_of::<T>();
+            assert!(
+                (offset + data.len()) * size <= self.bytes,
+                "no cabe en el búfer"
+            );
+            // SAFETY: `contents` apunta a `bytes` bytes propios y la comprobación
+            // anterior deja el destino dentro; `run` espera a la GPU.
+            unsafe {
+                let base = send!(self.api, self.id, c"contents"; *mut T);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), base.add(offset), data.len());
+            }
+        }
+
+        /// Copia a `out` los elementos desde `offset`. Entra en pánico si no caben.
+        pub fn read<T: Pod>(&self, offset: usize, out: &mut [T]) {
+            let size = std::mem::size_of::<T>();
+            assert!((offset + out.len()) * size <= self.bytes, "fuera del búfer");
+            // SAFETY: como en `write`.
+            unsafe {
+                let base = send!(self.api, self.id, c"contents"; *const T);
+                std::ptr::copy_nonoverlapping(base.add(offset), out.as_mut_ptr(), out.len());
+            }
+        }
+    }
+
+    impl Drop for Buffer {
+        fn drop(&mut self) {
+            // SAFETY: el búfer se creó con `new…`, así que es nuestro.
+            unsafe {
+                send!(self.api, self.id, c"release"; ());
+            }
+        }
+    }
+
+    /// GPU de uso general: compila un fuente de Metal y lanza sus kernels.
+    pub struct Compute {
+        api: Api,
+        device: Id,
+        queue: Id,
+        pipelines: Vec<Id>,
+    }
+
+    // SAFETY: como `Gpu`: los objetos de Metal sirven desde cualquier hilo y
+    // `run` espera a que acabe cada envío.
+    unsafe impl Send for Compute {}
+
+    impl Drop for Compute {
+        fn drop(&mut self) {
+            // SAFETY: todos los objetos son nuestros y ningún envío sigue en marcha.
+            unsafe {
+                for &object in self.pipelines.iter().chain([&self.queue, &self.device]) {
+                    send!(self.api, object, c"release"; ());
+                }
+            }
+        }
+    }
+
+    impl Compute {
+        /// Compila `source` y prepara los `kernels`, en ese orden. `None` si no
+        /// hay GPU o el fuente no compila.
+        pub fn open(source: &CStr, kernels: &[&CStr]) -> Option<Self> {
+            let api = Api::load()?;
+            // SAFETY: ver `Gpu::open`.
+            unsafe {
+                let pool = (api.pool_push)();
+                let made = Self::build(api, source, kernels);
+                (api.pool_pop)(pool);
+                made
+            }
+        }
+
+        /// # Safety
+        /// Necesita un `autoreleasepool` abierto.
+        unsafe fn build(api: Api, source: &CStr, kernels: &[&CStr]) -> Option<Self> {
+            // SAFETY: ver `Gpu::open`.
+            unsafe {
+                let device = Gpu::first_device(&api)?;
+                let queue = NonNull::new(send!(api, device, c"newCommandQueue"; Id))?.as_ptr();
+                let mut made = Self {
+                    api,
+                    device,
+                    queue,
+                    pipelines: Vec::new(),
+                };
+                let string = |text: &CStr| {
+                    let class = (api.class)(c"NSString".as_ptr());
+                    send!(api, class, c"stringWithUTF8String:", text.as_ptr() => *const c_char; Id)
+                };
+                let class = (api.class)(c"MTLCompileOptions".as_ptr());
+                let options = send!(api, send!(api, class, c"alloc"; Id), c"init"; Id);
+                let library = send!(api, device, c"newLibraryWithSource:options:error:",
+                    string(source) => Id, options => Id, null_mut() => *mut Id; Id);
+                send!(api, options, c"release"; ());
+                let library = NonNull::new(library)?.as_ptr();
+                for kernel in kernels {
+                    let found =
+                        send!(api, library, c"newFunctionWithName:", string(kernel) => Id; Id);
+                    let pipeline = NonNull::new(found).and_then(|found| {
+                        let state = send!(api, device, c"newComputePipelineStateWithFunction:error:",
+                            found.as_ptr() => Id, null_mut() => *mut Id; Id);
+                        send!(api, found.as_ptr(), c"release"; ());
+                        NonNull::new(state)
+                    });
+                    let Some(pipeline) = pipeline else {
+                        send!(api, library, c"release"; ());
+                        return None;
+                    };
+                    made.pipelines.push(pipeline.as_ptr());
+                }
+                send!(api, library, c"release"; ());
+                Some(made)
+            }
+        }
+
+        /// Reserva un búfer de `len` elementos.
+        pub fn buffer<T: Pod>(&self, len: usize) -> Option<Buffer> {
+            let bytes = len * std::mem::size_of::<T>();
+            // SAFETY: `device` es un `MTLDevice` y el búfer pasa a ser nuestro.
+            let id = unsafe {
+                send!(self.api, self.device, c"newBufferWithLength:options:",
+                    bytes.max(16) => usize, 0 => usize; Id)
+            };
+            Some(Buffer {
+                api: self.api,
+                id: NonNull::new(id)?.as_ptr(),
+                bytes: bytes.max(16),
+            })
+        }
+
+        /// Lanza `kernel` con `threads` hilos en grupos de `group` (0 = el
+        /// máximo), los `buffers` en los índices 0.. y las `constants` (`u32`)
+        /// a continuación, y espera. Devuelve los segundos que la GPU tardó.
+        pub fn run(
+            &self,
+            kernel: usize,
+            buffers: &[&Buffer],
+            constants: &[u32],
+            threads: usize,
+            group: usize,
+        ) -> Option<f64> {
+            /// `MTLCommandBufferStatusCompleted`.
+            const COMPLETED: usize = 4;
+            let pipeline = *self.pipelines.get(kernel)?;
+            // SAFETY: ver `Gpu::submit`; los índices de argumentos son contiguos.
+            unsafe {
+                let api = self.api;
+                let pool = (api.pool_push)();
+                let commands = send!(api, self.queue, c"commandBuffer"; Id);
+                let encoder = send!(api, commands, c"computeCommandEncoder"; Id);
+                let max = send!(api, pipeline, c"maxTotalThreadsPerThreadgroup"; usize);
+                let width = if group == 0 { max } else { group.min(max) };
+                let mut seconds = None;
+                if !commands.is_null() && !encoder.is_null() {
+                    send!(api, encoder, c"setComputePipelineState:", pipeline => Id; ());
+                    for (index, buffer) in buffers.iter().enumerate() {
+                        send!(api, encoder, c"setBuffer:offset:atIndex:",
+                            buffer.id => Id, 0 => usize, index => usize; ());
+                    }
+                    for (index, constant) in constants.iter().enumerate() {
+                        send!(api, encoder, c"setBytes:length:atIndex:",
+                            std::ptr::from_ref(constant).cast() => *const c_void, 4 => usize,
+                            buffers.len() + index => usize; ());
+                    }
+                    let grid = Size {
+                        width: threads,
+                        height: 1,
+                        depth: 1,
+                    };
+                    let local = Size {
+                        width,
+                        height: 1,
+                        depth: 1,
+                    };
+                    send!(api, encoder, c"dispatchThreads:threadsPerThreadgroup:",
+                        grid => Size, local => Size; ());
+                    send!(api, encoder, c"endEncoding"; ());
+                    send!(api, commands, c"commit"; ());
+                    send!(api, commands, c"waitUntilCompleted"; ());
+                    if send!(api, commands, c"status"; usize) == COMPLETED {
+                        let start = send!(api, commands, c"GPUStartTime"; f64);
+                        let end = send!(api, commands, c"GPUEndTime"; f64);
+                        seconds = Some(end - start);
+                    }
+                }
+                (api.pool_pop)(pool);
+                seconds
+            }
+        }
+    }
 }
 
 /// Sin Metal no hay GPU: todo va por la CPU.
 #[cfg(not(target_os = "macos"))]
-pub(crate) mod metal {
+pub mod metal {
     pub(crate) struct Gpu;
 
     impl Gpu {
@@ -1497,6 +1705,36 @@ pub(crate) mod metal {
 
         pub(crate) fn run(&mut self, _: &mut [i32], _: &mut [i32]) -> bool {
             false
+        }
+    }
+    /// Tipos que se copian byte a byte a la GPU.
+    pub trait Pod: Copy {}
+    impl Pod for u8 {}
+    impl Pod for u16 {}
+    impl Pod for u32 {}
+    impl Pod for i32 {}
+    impl Pod for f32 {}
+
+    pub struct Buffer;
+
+    impl Buffer {
+        pub fn write<T: Pod>(&self, _: usize, _: &[T]) {}
+        pub fn read<T: Pod>(&self, _: usize, _: &mut [T]) {}
+    }
+
+    pub struct Compute;
+
+    impl Compute {
+        pub fn open(_: &std::ffi::CStr, _: &[&std::ffi::CStr]) -> Option<Self> {
+            None
+        }
+
+        pub fn buffer<T: Pod>(&self, _: usize) -> Option<Buffer> {
+            None
+        }
+
+        pub fn run(&self, _: usize, _: &[&Buffer], _: &[u32], _: usize, _: usize) -> Option<f64> {
+            None
         }
     }
 }
