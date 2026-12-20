@@ -13,6 +13,7 @@ mod kernels;
 mod tests;
 
 use crate::function::Function;
+use crate::function::rounds::Rounds;
 
 use compile::Compiled;
 pub(crate) use compile::MandelbrotPlan;
@@ -23,25 +24,33 @@ use eval::scalar_point;
 pub struct BatchFunction {
     function: Function,
     compiled: Option<Compiled>,
+    /// Rondas modulares reconocidas: entonces no hace falta compilar.
+    rounds: Option<Rounds>,
     fast_trig: bool,
 }
 
 impl Function {
     /// Prepara esta función para evaluar muchos puntos por lotes.
     pub fn batch(&self) -> BatchFunction {
-        BatchFunction {
-            function: self.clone(),
-            compiled: compile::compile(self, compile::Options::default()).ok(),
-            fast_trig: false,
-        }
+        self.prepare_batch(false)
     }
 
     /// Como `batch`, con seno y coseno vectoriales de precisión cercana a libm.
     pub fn batch_fast(&self) -> BatchFunction {
+        self.prepare_batch(true)
+    }
+
+    fn prepare_batch(&self, fast_trig: bool) -> BatchFunction {
+        let rounds = Rounds::recognize(self);
+        let compiled = match rounds {
+            Some(_) => None,
+            None => compile::compile(self, compile::Options::default()).ok(),
+        };
         BatchFunction {
             function: self.clone(),
-            compiled: compile::compile(self, compile::Options::default()).ok(),
-            fast_trig: true,
+            compiled,
+            rounds,
+            fast_trig,
         }
     }
 }
@@ -51,6 +60,7 @@ fn batch_with(function: &Function, options: compile::Options) -> BatchFunction {
     BatchFunction {
         function: function.clone(),
         compiled: compile::compile(function, options).ok(),
+        rounds: None,
         fast_trig: false,
     }
 }
@@ -59,6 +69,12 @@ impl BatchFunction {
     /// Número de entradas de la función.
     pub(crate) fn input_count(&self) -> usize {
         self.function.inputs()
+    }
+
+    /// Cada punto cuesta miles de veces más que en una función corriente:
+    /// quien reparte el trabajo debe hacerlo en trozos pequeños.
+    pub(crate) fn is_costly(&self) -> bool {
+        self.rounds.is_some()
     }
 
     /// Parámetros si la función entera es el Mandelbrot reconocido del oráculo.
@@ -105,6 +121,10 @@ impl BatchFunction {
     }
 
     fn eval_flat_inner(&self, flat: &[f64], out: &mut [Option<[f32; 3]>]) {
+        if let Some(rounds) = &self.rounds {
+            rounds.eval_flat(flat, out);
+            return;
+        }
         if let Some(compiled) = &self.compiled {
             eval::eval_compiled(compiled, &self.function, flat, out, self.fast_trig);
             return;

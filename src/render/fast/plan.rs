@@ -24,6 +24,9 @@ pub(super) const OP_BUDGET: u64 = 50_000_000;
 pub(super) const MAX_CELLS: u128 = 100_000;
 /// Tamaño de banda elegido midiendo los monstruos.
 pub(super) const BAND_HEIGHT: usize = 32;
+/// Alto de banda con sombreados costosos: hay núcleos lentos y con bandas
+/// altas el último tarda demasiado en acabar la suya.
+const COSTLY_BAND_HEIGHT: usize = 4;
 
 pub(super) const BUDGET_MESSAGE: &str = "la escena expandida supera 50 millones de operaciones";
 pub(super) const MOSAIC_MESSAGE: &str = "mosaico con celdas menores que el píxel";
@@ -750,6 +753,15 @@ fn layout_bands(plan: &mut Plan) {
     plan.bands = bands;
 }
 
+/// Con sombreados costosos hay núcleos lentos: bandas bajas reparten mejor.
+fn band_for(batches: &[Option<BatchFunction>], band_height: usize) -> usize {
+    if batches.iter().flatten().any(BatchFunction::is_costly) {
+        band_height.min(COSTLY_BAND_HEIGHT)
+    } else {
+        band_height
+    }
+}
+
 pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<Plan, Error> {
     mesh::validate_scene(scene)?;
     let weights = node_weights(scene)?;
@@ -780,6 +792,7 @@ pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<
             crate::shading::ShadingKind::LatticeMesh { .. } => None,
         })
         .collect();
+    let band_height = band_for(&batches, band_height);
     let base_ops: usize = scene.nodes.iter().map(|n| n.ops.len()).sum();
     let reserved = base_ops.min(OP_BUDGET as usize);
     let mut expander = Expander {
