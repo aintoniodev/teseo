@@ -977,6 +977,7 @@ pub(super) fn build_rect_stroke(
         half_width,
         corner,
         bands,
+        compact: None,
     }))
 }
 
@@ -991,7 +992,7 @@ pub(super) fn build_spilled_rect_stroke(
     rest: &crate::scene::PathData,
     band_count: usize,
     band_height: usize,
-    width: u32,
+    _width: u32,
     height: u32,
 ) -> Option<Arc<RectStroke>> {
     let (m, half_width, corner) = rect_stroke_setup(scene, op, node_to_device)?;
@@ -1000,18 +1001,13 @@ pub(super) fn build_spilled_rect_stroke(
     if !(same(m.a, sm.a) && same(m.d, sm.d) && same(m.e, sm.e) && same(m.f, sm.f)) {
         return None;
     }
-    let bands = spill.finish(
-        rest.path_ref(),
-        half_width,
-        band_count,
-        band_height,
-        width,
-        height,
-    )?;
+    let compact =
+        spill.finish_compact(rest.path_ref(), half_width, band_count, band_height, height)?;
     Some(Arc::new(RectStroke {
         half_width,
         corner,
-        bands,
+        bands: Vec::new(),
+        compact: Some(compact),
     }))
 }
 
