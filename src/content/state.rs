@@ -1,5 +1,10 @@
 //! Estado gráfico persistente, colores y claves de deduplicación.
 
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use crate::color::Space;
+use crate::error::Error;
 use crate::geom::Matrix;
 use crate::scene::{Blend, Clip, ClipId, LineCap, LineJoin, State, StrokeStyle};
 
@@ -54,18 +59,43 @@ impl DeviceSpace {
     }
 }
 
+/// Espacio que no es de dispositivo. Se compara por identidad: dos lecturas
+/// iguales cuentan como distintas y, como mucho, repiten trabajo.
+#[derive(Debug, Clone)]
+pub struct SharedSpace(pub Arc<Space>);
+
+impl PartialEq for SharedSpace {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SharedSpace {}
+
+impl Hash for SharedSpace {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
 /// Espacio de color actual, incluido el patrón con su espacio base opcional.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ColorSpace {
     Device(DeviceSpace),
     Pattern(Option<DeviceSpace>),
+    Special(SharedSpace),
+    PatternSpecial(SharedSpace),
 }
 
 impl ColorSpace {
-    pub fn initial_rgb(self) -> Option<[f32; 3]> {
+    /// Color vigente nada más elegir el espacio (ISO 32000 §8.6).
+    pub fn initial_color(&self) -> Result<ColorValue, Error> {
         match self {
-            ColorSpace::Device(space) => Some(space.initial_rgb()),
-            ColorSpace::Pattern(_) => None,
+            ColorSpace::Device(space) => Ok(ColorValue::Rgb(space.initial_rgb())),
+            ColorSpace::Pattern(_) | ColorSpace::PatternSpecial(_) => Ok(ColorValue::UnsetPattern),
+            ColorSpace::Special(SharedSpace(space)) => {
+                Ok(ColorValue::from_tint(space.to_rgb(&space.initial())?))
+            }
         }
     }
 }
@@ -109,6 +139,8 @@ pub enum ColorValue {
         color: Option<PatternColor>,
     },
     UnsetPattern,
+    /// El color no pinta (`/None` en Separation o DeviceN).
+    Invisible,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -119,9 +151,15 @@ pub enum ColorValueKey {
         color: Option<PatternColorKey>,
     },
     UnsetPattern,
+    Invisible,
 }
 
 impl ColorValue {
+    /// De lo que da un espacio de color: sin tinta no se pinta.
+    pub fn from_tint(rgb: Option<[f32; 3]>) -> ColorValue {
+        rgb.map_or(ColorValue::Invisible, ColorValue::Rgb)
+    }
+
     pub fn key(self) -> ColorValueKey {
         match self {
             ColorValue::Rgb(rgb) => {
@@ -132,6 +170,7 @@ impl ColorValue {
                 color: color.map(PatternColor::key),
             },
             ColorValue::UnsetPattern => ColorValueKey::UnsetPattern,
+            ColorValue::Invisible => ColorValueKey::Invisible,
         }
     }
 }

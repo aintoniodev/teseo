@@ -1,12 +1,14 @@
 //! Intérprete de operadores de contenido PDF a operaciones de `Scene`.
 
+use crate::color::{MAX_COMPONENTS, Space};
 use crate::content::builder::{Builder, PatternInfo};
 use crate::content::lexer::{Lexer, StringKind, TokenKind, decode_name, decode_string};
 use crate::content::operands::{ArrayItem, Operand, OperandStack, parse_array, skip_dict};
+use crate::content::optional::MarkedContent;
 use crate::content::resources::{ExtGStateDef, PaintType, ResourceScopeId};
 use crate::content::state::{
-    ColorSpace, ColorValue, DeviceSpace, GraphicsState, PatternColor, StateKey, StrokeKey,
-    clamp_unit, parse_line_cap, parse_line_join, state_key, stroke_key,
+    ColorSpace, ColorValue, DeviceSpace, GraphicsState, PatternColor, SharedSpace, StateKey,
+    StrokeKey, clamp_unit, parse_line_cap, parse_line_join, state_key, stroke_key,
 };
 use crate::content::text;
 use crate::error::Error;
@@ -349,6 +351,7 @@ pub struct Exec<'a> {
     spec: Option<Box<SpecControl>>,
     run_glyphs: Vec<RunGlyph>,
     last_font: Option<(Vec<u8>, crate::content::state::FontDefId)>,
+    marks: MarkedContent,
 }
 
 enum ResolvedPaint {
@@ -384,6 +387,7 @@ impl<'d> Builder<'d> {
             spec: None,
             run_glyphs: Vec::new(),
             last_font: None,
+            marks: MarkedContent::default(),
         };
         let mut lex = Lexer::new(chunks);
         while let Some(tok) = lex.next_common()? {
@@ -462,6 +466,7 @@ impl<'d> Builder<'d> {
             spec,
             run_glyphs: Vec::new(),
             last_font: None,
+            marks: MarkedContent::default(),
         };
         let finish = |exec: Exec<'_>, boundary_bad: bool| -> ExecOutcome {
             let Exec {
@@ -706,30 +711,7 @@ impl<'d> Builder<'d> {
                 let def = self.get_extgstate(exec.scope, name.as_ref())?;
                 self.apply_extgstate(exec, &def)?;
             }
-            b"cs" | b"CS" => {
-                let fill = word == b"cs";
-                let name = word_name(word);
-                let space = self.color_space_operand(exec, name)?;
-                if fill {
-                    exec.state.fill_space = space;
-                    exec.state.fill_color = match space.initial_rgb() {
-                        Some(rgb) => ColorValue::Rgb(rgb),
-                        None => ColorValue::UnsetPattern,
-                    };
-                    if SPEC {
-                        Self::spec(exec).flags &= !(INH_FILL_SPACE | INH_FILL_COLOR);
-                    }
-                } else {
-                    exec.state.stroke_space = space;
-                    exec.state.stroke_color = match space.initial_rgb() {
-                        Some(rgb) => ColorValue::Rgb(rgb),
-                        None => ColorValue::UnsetPattern,
-                    };
-                    if SPEC {
-                        Self::spec(exec).flags &= !(INH_STROKE_SPACE | INH_STROKE_COLOR);
-                    }
-                }
-            }
+            b"cs" | b"CS" => self.select_color_space::<SPEC>(exec, word)?,
             b"g" | b"G" => {
                 let name = word_name(word);
                 exec.operands.require(1, name)?;
@@ -1043,17 +1025,7 @@ impl<'d> Builder<'d> {
                     Self::spec(exec).renounced = true;
                     return Ok(());
                 }
-                exec.operands.require(1, "sh")?;
-                let raw = exec.operands.name(0, "sh")?;
-                let name = decode_name(raw)?;
-                let shading = self.get_shading(exec.scope, name.as_ref())?;
-                let state = self.intern_state(exec.state.scene_state());
-                let to_node = self.intern_matrix(exec.state.ctm);
-                exec.ops.push(Op::Shade {
-                    shading,
-                    to_node,
-                    state,
-                });
+                self.paint_shading(exec)?;
             }
             b"Do" => {
                 if SPEC {
@@ -1063,7 +1035,7 @@ impl<'d> Builder<'d> {
                 exec.operands.require(1, "Do")?;
                 let raw = exec.operands.name(0, "Do")?;
                 let name = decode_name(raw)?;
-                self.do_xobject(exec, name.as_ref())?;
+                self.paint_xobject(exec, name.as_ref())?;
             }
             b"m" => {
                 exec.operands.require(2, "m")?;
@@ -1308,25 +1280,7 @@ impl<'d> Builder<'d> {
                 self.finish_paint::<SPEC>(exec, PaintMode::Both, FillRule::EvenOdd)?;
             }
             b"n" => self.finish_no_paint::<SPEC>(exec)?,
-            b"BMC" | b"MP" => {
-                let name = word_name(word);
-                exec.operands.require(1, name)?;
-                let _ = exec.operands.name(0, name)?;
-            }
-            b"BDC" | b"DP" => {
-                let name = word_name(word);
-                exec.operands.require(2, name)?;
-                let _ = exec.operands.name(1, name)?;
-                match exec.operands.back(0)? {
-                    Operand::Name(_) | Operand::Dict => {}
-                    _ => {
-                        return Err(Error::Invalid(format!(
-                            "el operador {name} espera nombre o diccionario"
-                        )));
-                    }
-                }
-            }
-            b"EMC" => {}
+            b"BMC" | b"MP" | b"BDC" | b"DP" | b"EMC" => self.marked_content(exec, word)?,
             _ => {
                 return Err(Error::Unsupported(format!(
                     "operador {}",
@@ -1385,6 +1339,101 @@ impl<'d> Builder<'d> {
         Ok(ColorSpace::Pattern(base))
     }
 
+    fn select_color_space<const SPEC: bool>(
+        &mut self,
+        exec: &mut Exec<'_>,
+        word: &[u8],
+    ) -> Result<(), Error> {
+        let fill = word == b"cs";
+        let space = self.color_space_operand(exec, word_name(word))?;
+        let color = space.initial_color()?;
+        let flags = if fill {
+            exec.state.fill_space = space;
+            exec.state.fill_color = color;
+            INH_FILL_SPACE | INH_FILL_COLOR
+        } else {
+            exec.state.stroke_space = space;
+            exec.state.stroke_color = color;
+            INH_STROKE_SPACE | INH_STROKE_COLOR
+        };
+        if SPEC {
+            Self::spec(exec).flags &= !flags;
+        }
+        Ok(())
+    }
+
+    /// Lee los componentes de `space`, saltando los `skip` operandos de encima.
+    fn read_color(
+        exec: &Exec<'_>,
+        space: &Space,
+        skip: usize,
+        name: &str,
+    ) -> Result<Option<[f32; 3]>, Error> {
+        let n = space.components();
+        exec.operands.require(n + skip, name)?;
+        let mut comps = [0.0f64; MAX_COMPONENTS];
+        for (i, slot) in comps.iter_mut().take(n).enumerate() {
+            *slot = exec.operands.number(n - 1 - i + skip, name)?;
+        }
+        space.to_rgb(&comps[..n.min(MAX_COMPONENTS)])
+    }
+
+    /// `scn` de un patrón; `space` es el espacio `Pattern` vigente.
+    fn pattern_color(
+        &mut self,
+        exec: &mut Exec<'_>,
+        space: &ColorSpace,
+        name: &str,
+    ) -> Result<ColorValue, Error> {
+        let raw_name = exec.operands.name(0, name)?;
+        let decoded = decode_name(raw_name)?;
+        let def = self.get_pattern_def(exec.scope, decoded.as_ref())?;
+        let is_uncolored = matches!(
+            self.pattern_info(def),
+            PatternInfo::Tiling {
+                paint_type: PaintType::Uncolored,
+                ..
+            }
+        );
+        if !is_uncolored {
+            return Ok(ColorValue::Pattern { def, color: None });
+        }
+        let base = match space {
+            ColorSpace::PatternSpecial(SharedSpace(base)) => {
+                let Some(rgb) = Self::read_color(exec, base, 1, name)? else {
+                    return Ok(ColorValue::Invisible);
+                };
+                let color = Some(PatternColor {
+                    rgb,
+                    space: DeviceSpace::Rgb,
+                });
+                return Ok(ColorValue::Pattern { def, color });
+            }
+            ColorSpace::Pattern(Some(base)) => *base,
+            _ => match exec.operands.len().saturating_sub(1) {
+                1 => DeviceSpace::Gray,
+                3 => DeviceSpace::Rgb,
+                4 => DeviceSpace::Cmyk,
+                _ => {
+                    return Err(Error::Invalid(
+                        "patrón sin coloración sin espacio base".into(),
+                    ));
+                }
+            },
+        };
+        let n = base.components();
+        exec.operands.require(n + 1, name)?;
+        let mut comps = [0.0f32; 4];
+        for i in 0..n {
+            comps[n - 1 - i] = clamp_unit(exec.operands.number(i + 1, name)?);
+        }
+        let color = Some(PatternColor {
+            rgb: base.to_rgb(&comps[..n]),
+            space: base,
+        });
+        Ok(ColorValue::Pattern { def, color })
+    }
+
     fn set_color_operand<const SPEC: bool>(
         &mut self,
         exec: &mut Exec<'_>,
@@ -1393,9 +1442,9 @@ impl<'d> Builder<'d> {
     ) -> Result<(), Error> {
         exec.operands.require(1, name)?;
         let space = if fill {
-            exec.state.fill_space
+            exec.state.fill_space.clone()
         } else {
-            exec.state.stroke_space
+            exec.state.stroke_space.clone()
         };
         if SPEC {
             let space_flag = if fill {
@@ -1408,7 +1457,7 @@ impl<'d> Builder<'d> {
                 s.used_default |= space_flag;
             }
         }
-        let color = match space {
+        let color = match &space {
             ColorSpace::Device(dev) => {
                 let n = dev.components();
                 exec.operands.require(n, name)?;
@@ -1418,54 +1467,15 @@ impl<'d> Builder<'d> {
                 }
                 ColorValue::Rgb(dev.to_rgb(&comps[..n]))
             }
-            ColorSpace::Pattern(base) => {
+            ColorSpace::Special(SharedSpace(space)) => {
+                ColorValue::from_tint(Self::read_color(exec, space, 0, name)?)
+            }
+            ColorSpace::Pattern(_) | ColorSpace::PatternSpecial(_) => {
                 if SPEC {
                     Self::spec(exec).renounced = true;
                     return Ok(());
                 }
-                let raw_name = exec.operands.name(0, name)?;
-                let decoded = decode_name(raw_name)?;
-                let def = self.get_pattern_def(exec.scope, decoded.as_ref())?;
-                let is_uncolored = matches!(
-                    self.pattern_info(def),
-                    PatternInfo::Tiling {
-                        paint_type: PaintType::Uncolored,
-                        ..
-                    }
-                );
-                let color = if is_uncolored {
-                    let inferred;
-                    let base = match base {
-                        Some(space) => space,
-                        None => {
-                            let count = exec.operands.len().saturating_sub(1);
-                            inferred = match count {
-                                1 => DeviceSpace::Gray,
-                                3 => DeviceSpace::Rgb,
-                                4 => DeviceSpace::Cmyk,
-                                _ => {
-                                    return Err(Error::Invalid(
-                                        "patrón sin coloración sin espacio base".into(),
-                                    ));
-                                }
-                            };
-                            inferred
-                        }
-                    };
-                    let n = base.components();
-                    exec.operands.require(n + 1, name)?;
-                    let mut comps = [0.0f32; 4];
-                    for i in 0..n {
-                        comps[n - 1 - i] = clamp_unit(exec.operands.number(i + 1, name)?);
-                    }
-                    Some(PatternColor {
-                        rgb: base.to_rgb(&comps[..n]),
-                        space: base,
-                    })
-                } else {
-                    None
-                };
-                ColorValue::Pattern { def, color }
+                self.pattern_color(exec, &space, name)?
             }
         };
         if fill {
@@ -1564,7 +1574,7 @@ impl<'d> Builder<'d> {
         let hscale = exec.state.horizontal_scale / 100.0;
         let char_spacing = exec.state.char_spacing;
         let word_spacing = exec.state.word_spacing;
-        let render_text = exec.state.render_mode == 0;
+        let render_text = exec.state.render_mode == 0 && Self::shows_fill(exec);
         let outline = text::outline_table();
         let glyph_codes = font::code_to_glyph_table();
         let advances = text::advance_table();
@@ -1724,7 +1734,7 @@ impl<'d> Builder<'d> {
             ColorValue::UnsetPattern => {
                 Err(Error::Invalid("color de patrón sin seleccionar".into()))
             }
-            ColorValue::Pattern { .. } => {
+            ColorValue::Pattern { .. } | ColorValue::Invisible => {
                 Self::spec(exec).renounced = true;
                 Ok(None)
             }
@@ -1845,6 +1855,75 @@ impl<'d> Builder<'d> {
         Ok(())
     }
 
+    fn paint_shading(&mut self, exec: &mut Exec<'_>) -> Result<(), Error> {
+        exec.operands.require(1, "sh")?;
+        let raw = exec.operands.name(0, "sh")?;
+        let name = decode_name(raw)?;
+        if exec.marks.hidden() {
+            return Ok(());
+        }
+        let shading = self.get_shading(exec.scope, name.as_ref())?;
+        let state = self.intern_state(exec.state.scene_state());
+        let to_node = self.intern_matrix(exec.state.ctm);
+        exec.ops.push(Op::Shade {
+            shading,
+            to_node,
+            state,
+        });
+        Ok(())
+    }
+
+    /// `Do`, salvo que lo oculte la secuencia marcada o su propio `/OC`.
+    fn paint_xobject(&mut self, exec: &mut Exec<'_>, name: &[u8]) -> Result<(), Error> {
+        if exec.marks.hidden() {
+            return Ok(());
+        }
+        let raw = self.get_xobject_raw(exec.scope, name)?;
+        let resolved = self.doc.deref(&raw)?;
+        let membership = resolved.as_stream().and_then(|s| s.dict.get(b"OC"));
+        if membership.is_some_and(|object| self.is_hidden(object)) {
+            return Ok(());
+        }
+        self.do_xobject(exec, name)
+    }
+
+    fn marked_content(&mut self, exec: &mut Exec<'_>, word: &[u8]) -> Result<(), Error> {
+        let name = word_name(word);
+        match word {
+            b"EMC" => exec.marks.end(),
+            b"BMC" | b"MP" => {
+                exec.operands.require(1, name)?;
+                let _tag = exec.operands.name(0, name)?;
+                if word == b"BMC" {
+                    exec.marks.begin(false);
+                }
+            }
+            _ => {
+                exec.operands.require(2, name)?;
+                let tag = decode_name(exec.operands.name(1, name)?)?;
+                let properties = match exec.operands.back(0)? {
+                    Operand::Name(raw) => Some(decode_name(raw)?),
+                    Operand::Dict => None,
+                    _ => {
+                        return Err(Error::Invalid(format!(
+                            "el operador {name} espera nombre o diccionario"
+                        )));
+                    }
+                };
+                if word == b"BDC" {
+                    let hidden = match properties {
+                        Some(list) if tag.as_ref() == b"OC" => {
+                            self.hidden_properties(exec.scope, list.as_ref())?
+                        }
+                        _ => false,
+                    };
+                    exec.marks.begin(hidden);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn do_xobject(&mut self, exec: &mut Exec<'_>, name: &[u8]) -> Result<(), Error> {
         let raw = self.get_xobject_raw(exec.scope, name)?;
         let reference = raw.as_ref();
@@ -1920,7 +1999,7 @@ impl<'d> Builder<'d> {
     fn resolve_paint(&mut self, color: ColorValue, depth: usize) -> Result<ResolvedPaint, Error> {
         match color {
             ColorValue::Rgb(rgb) => Ok(ResolvedPaint::Paint(Paint::Rgb(rgb))),
-            ColorValue::UnsetPattern => {
+            ColorValue::UnsetPattern | ColorValue::Invisible => {
                 Err(Error::Invalid("color de patrón sin seleccionar".into()))
             }
             ColorValue::Pattern { def, color } => match self.pattern_info(def).clone() {
@@ -1976,7 +2055,32 @@ impl<'d> Builder<'d> {
         }
     }
 
+    /// Pinta el camino, salvo lo que esté en una capa oculta o sin tinta: el
+    /// recorte pendiente se aplica igual.
     fn finish_paint<const SPEC: bool>(
+        &mut self,
+        exec: &mut Exec<'_>,
+        mode: PaintMode,
+        rule: FillRule,
+    ) -> Result<(), Error> {
+        let fill = !matches!(mode, PaintMode::Stroke) && Self::shows_fill(exec);
+        let stroke = !matches!(mode, PaintMode::Fill)
+            && !exec.marks.hidden()
+            && exec.state.stroke_color != ColorValue::Invisible;
+        let mode = match (fill, stroke) {
+            (true, true) => PaintMode::Both,
+            (true, false) => PaintMode::Fill,
+            (false, true) => PaintMode::Stroke,
+            (false, false) => return self.finish_no_paint::<SPEC>(exec),
+        };
+        self.finish_visible_paint::<SPEC>(exec, mode, rule)
+    }
+
+    fn shows_fill(exec: &Exec<'_>) -> bool {
+        !exec.marks.hidden() && exec.state.fill_color != ColorValue::Invisible
+    }
+
+    fn finish_visible_paint<const SPEC: bool>(
         &mut self,
         exec: &mut Exec<'_>,
         mode: PaintMode,

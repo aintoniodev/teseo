@@ -10,6 +10,7 @@
 //! `Program::analyze`. `atan` de `0 0` devuelve 0.
 
 pub mod batch;
+mod extended;
 mod program;
 mod rounds;
 
@@ -120,6 +121,8 @@ pub(crate) enum FunctionKind {
     },
     /// Envoltorio que convierte una salida de gris en tres componentes RGB.
     GrayToRgb { inner: Box<Function> },
+    /// Tipos 0 y 3.
+    Extended(Arc<extended::Extended>),
 }
 
 /// Función de cálculo ya analizada.
@@ -200,7 +203,13 @@ impl Function {
                 let ran: Vec<[f64; 2]> = range.iter().map(|&(a, b)| [a, b]).collect();
                 Function::from_type4(&data, &dom, &ran)
             }
-            other => Err(Error::Unsupported(format!("FunctionType {other}"))),
+            other => extended::parse(doc, &resolved, other).map(Self::from_extended),
+        }
+    }
+
+    fn from_extended(inner: extended::Extended) -> Self {
+        Function {
+            kind: FunctionKind::Extended(Arc::new(inner)),
         }
     }
 
@@ -302,6 +311,7 @@ impl Function {
             FunctionKind::Type4 { inputs, .. } => *inputs,
             FunctionKind::Array { inputs, .. } => *inputs,
             FunctionKind::GrayToRgb { inner } => inner.inputs(),
+            FunctionKind::Extended(inner) => inner.inputs(),
         }
     }
 
@@ -312,12 +322,14 @@ impl Function {
             FunctionKind::Type4 { outputs, .. } => *outputs,
             FunctionKind::Array { outputs, .. } => *outputs,
             FunctionKind::GrayToRgb { .. } => 3,
+            FunctionKind::Extended(inner) => inner.outputs(),
         }
     }
 
     /// Evalúa la función sobre `input` y escribe el resultado en `output`.
     pub fn eval(&self, input: &[f64], output: &mut [f64]) -> Result<(), Error> {
         match &self.kind {
+            FunctionKind::Extended(inner) => inner.eval(input, output),
             FunctionKind::Type2 {
                 domain,
                 c0,

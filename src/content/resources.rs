@@ -1,8 +1,11 @@
 //! Lectura de recursos PDF: formularios, patrones, fuentes, estados, imágenes y
 //! espacios de color.
 
+use crate::color::Space;
+use crate::content::pixels;
 use crate::content::state::{
-    ColorSpace, DeviceSpace, clamp_unit, parse_blend_name, parse_line_cap, parse_line_join,
+    ColorSpace, DeviceSpace, SharedSpace, clamp_unit, parse_blend_name, parse_line_cap,
+    parse_line_join,
 };
 use crate::document::Document;
 use crate::error::Error;
@@ -566,26 +569,30 @@ pub fn parse_color_space_obj(doc: &Document, raw: &Obj) -> Result<ColorSpace, Er
             let first_name = first_obj
                 .as_name()
                 .ok_or_else(|| Error::Invalid("ColorSpace no es nombre".into()))?;
-            if first_name == b"Pattern" {
-                let base = if let Some(second) = items.get(1) {
-                    let base_obj = doc.deref(second)?;
-                    let base_name = base_obj
-                        .as_name()
-                        .ok_or_else(|| Error::Invalid("ColorSpace base no es nombre".into()))?;
-                    Some(parse_device_space(base_name)?)
-                } else {
-                    None
-                };
-                Ok(ColorSpace::Pattern(base))
-            } else {
-                Err(Error::Unsupported(format!(
-                    "ColorSpace /{}",
-                    String::from_utf8_lossy(first_name)
-                )))
+            if first_name != b"Pattern" {
+                return parse_special_space(doc, raw);
+            }
+            let Some(base) = items.get(1) else {
+                return Ok(ColorSpace::Pattern(None));
+            };
+            match parse_special_space(doc, base)? {
+                ColorSpace::Device(device) => Ok(ColorSpace::Pattern(Some(device))),
+                ColorSpace::Special(shared) => Ok(ColorSpace::PatternSpecial(shared)),
+                _ => Err(Error::Invalid("ColorSpace base no válido".into())),
             }
         }
         _ => Err(Error::Invalid("ColorSpace no válido".into())),
     }
+}
+
+/// Lee un espacio por su definición; los de dispositivo conservan su variante.
+fn parse_special_space(doc: &Document, raw: &Obj) -> Result<ColorSpace, Error> {
+    Ok(match Space::parse(doc, raw)? {
+        Space::Gray => ColorSpace::Device(DeviceSpace::Gray),
+        Space::Rgb => ColorSpace::Device(DeviceSpace::Rgb),
+        Space::Cmyk => ColorSpace::Device(DeviceSpace::Cmyk),
+        other => ColorSpace::Special(SharedSpace(Arc::new(other))),
+    })
 }
 
 pub fn parse_color_space_name(name: &[u8]) -> Result<ColorSpace, Error> {
@@ -618,6 +625,30 @@ fn predictor_is_identity(doc: &Document, parms: &Dict) -> Result<bool, Error> {
         None => Ok(true),
         Some(v) => Ok(matches!(v, Obj::Int(1))),
     }
+}
+
+fn parse_interpolate(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+    match get_optional(doc, dict, b"Interpolate")? {
+        None => Ok(false),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| Error::Invalid("Interpolate no es booleano".into())),
+    }
+}
+
+/// Componentes de una imagen que se usa tal cual: gris o RGB de 8 bits, sin
+/// DCT ni `/Decode`. `None` si hay que convertirla.
+fn plain_components(doc: &Document, dict: &Dict, bits: i64) -> Result<Option<usize>, Error> {
+    let space = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
+    let components = match space.as_name() {
+        Some(b"DeviceRGB") => 3,
+        Some(b"DeviceGray") => 1,
+        _ => return Ok(None),
+    };
+    let plain = bits == 8
+        && !pixels::is_dct(doc, dict)?
+        && parse_image_decode(doc, dict, components).is_ok();
+    Ok(plain.then_some(components))
 }
 
 fn is_single_flate_without_predictor(doc: &Document, dict: &Dict) -> Result<bool, Error> {
@@ -713,29 +744,15 @@ pub fn parse_image(
         None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
         Some(v) => as_integer(&v, "BitsPerComponent")?,
     };
-    if bits != 8 {
-        return Err(Error::Unsupported(format!("BitsPerComponent {bits}")));
-    }
-    let cs_obj = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
-    let cs_name = cs_obj
-        .as_name()
-        .ok_or_else(|| Error::Unsupported("Image ColorSpace no admitido".into()))?;
-    let components = match cs_name {
-        b"DeviceRGB" => 3usize,
-        b"DeviceGray" => 1usize,
-        other => {
-            return Err(Error::Unsupported(format!(
-                "Image ColorSpace /{}",
-                String::from_utf8_lossy(other)
-            )));
-        }
-    };
-    parse_image_decode(doc, dict, components)?;
-    let interpolate = match get_optional(doc, dict, b"Interpolate")? {
-        None => false,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| Error::Invalid("Interpolate no es booleano".into()))?,
+    let interpolate = parse_interpolate(doc, dict)?;
+    let Some(components) = plain_components(doc, dict, bits)? else {
+        let data = pixels::decode_image(doc, &stream, width, height, bits)?;
+        return Ok(ImageSource {
+            width,
+            height,
+            interpolate,
+            data,
+        });
     };
     let single_flate = is_single_flate_without_predictor(doc, dict)?;
     let data = if single_flate && components == 3 {

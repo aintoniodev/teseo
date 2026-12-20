@@ -64,9 +64,9 @@ fn copy_field(bit: u32, real: &mut GraphicsState, end: &GraphicsState) {
             real.dash.clone_from(&end.dash);
             real.dash_phase = end.dash_phase;
         }
-        INH_FILL_SPACE => real.fill_space = end.fill_space,
+        INH_FILL_SPACE => real.fill_space = end.fill_space.clone(),
         INH_FILL_COLOR => real.fill_color = end.fill_color,
-        INH_STROKE_SPACE => real.stroke_space = end.stroke_space,
+        INH_STROKE_SPACE => real.stroke_space = end.stroke_space.clone(),
         INH_STROKE_COLOR => real.stroke_color = end.stroke_color,
         INH_CHAR_SPACING => real.char_spacing = end.char_spacing,
         INH_WORD_SPACING => real.word_spacing = end.word_spacing,

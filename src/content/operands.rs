@@ -3,7 +3,7 @@
 use crate::content::lexer::{Lexer, StringKind, TokenKind};
 use crate::error::Error;
 
-const CAP: usize = 16;
+const CAP: usize = 64;
 
 /// Elemento de un array de operandos de contenido.
 #[derive(Debug, Clone, Copy)]

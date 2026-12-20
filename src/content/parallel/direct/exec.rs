@@ -526,16 +526,17 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
     fn set_space(&mut self, fill: bool) -> Result<(), Fail> {
         let raw = self.name(0)?;
         let space = match &self.space {
-            Some((name, space)) if name.as_slice() == raw => *space,
+            Some((name, space)) if name.as_slice() == raw => space.clone(),
             _ => {
                 let space = self.res.color_space(raw)?;
-                self.space = Some((raw.to_vec(), space));
+                self.space = Some((raw.to_vec(), space.clone()));
                 space
             }
         };
-        let Some(rgb) = space.initial_rgb() else {
+        let ColorSpace::Device(device) = space else {
             return Err(Fail::Unsupported);
         };
+        let rgb = device.initial_rgb();
         self.store_color(fill, space, rgb);
         Ok(())
     }
@@ -557,20 +558,20 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
             };
             let space = ColorSpace::Device(space);
             if fill {
-                self.state.fill_space = space;
+                self.state.fill_space = space.clone();
                 self.guess.fill_space = space;
             } else {
-                self.state.stroke_space = space;
+                self.state.stroke_space = space.clone();
                 self.guess.stroke_space = space;
             }
         }
         self.read(bit);
         let space = if fill {
-            self.state.fill_space
+            &self.state.fill_space
         } else {
-            self.state.stroke_space
+            &self.state.stroke_space
         };
-        let ColorSpace::Device(dev) = space else {
+        let &ColorSpace::Device(dev) = space else {
             return Err(Fail::Unsupported);
         };
         let n = dev.components();
