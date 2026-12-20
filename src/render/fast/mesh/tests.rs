@@ -453,13 +453,9 @@ fn scene_with_other_operations_uses_general_path() {
     assert_close(&got, &want, "escena general");
 }
 
-/// Codifica `vertices` como un flujo de tipo 5 de 16 bits por coordenada y 8
-/// por componente y lo lee: da la malla empaquetada y sus vértices ya
-/// convertidos, iguales uno a uno.
-fn packed_and_decoded(
-    vertices: &[MeshVertex],
-    cols: u32,
-) -> (crate::shading::MeshVertices, Vec<MeshVertex>) {
+/// Los bytes de un flujo de tipo 5 de 16 bits por coordenada y 8 por
+/// componente, con sus parámetros.
+fn encoded(vertices: &[MeshVertex], cols: u32) -> (Vec<u8>, crate::shading::MeshParams) {
     let (lo, hi) = (-4.0f64, 28.0f64);
     let mut bytes = Vec::with_capacity(vertices.len() * 7);
     for v in vertices {
@@ -478,6 +474,17 @@ fn packed_and_decoded(
         decode: vec![(lo, hi), (lo, hi), (0.0, 1.0), (0.0, 1.0), (0.0, 1.0)],
         vertices_per_row: cols,
     };
+    (bytes, params)
+}
+
+/// Codifica `vertices` como un flujo de tipo 5 de 16 bits por coordenada y 8
+/// por componente y lo lee: da la malla empaquetada y sus vértices ya
+/// convertidos, iguales uno a uno.
+fn packed_and_decoded(
+    vertices: &[MeshVertex],
+    cols: u32,
+) -> (crate::shading::MeshVertices, Vec<MeshVertex>) {
+    let (bytes, params) = encoded(vertices, cols);
     let mesh = crate::shading::LatticeMesh::decode(&bytes, &params).expect("malla");
     assert!(matches!(
         mesh.vertices,
@@ -543,4 +550,88 @@ fn packed_meshes_draw_like_decoded_ones() {
             assert_eq!(got.rgb, want.rgb, "caso {case}");
         }
     }
+}
+
+/// Rejilla casi lineal (se guarda en el almacén compacto) con unos pocos
+/// vértices lanzados lejos, que hacen pliegues y triángulos grandes.
+fn lattice_vertices(
+    rng: &mut Rng,
+    cols: u32,
+    rows: u32,
+    area: Rect,
+    phase: f64,
+) -> Vec<MeshVertex> {
+    let mut out = Vec::with_capacity((cols * rows) as usize);
+    for j in 0..rows {
+        let v = f64::from(j) / f64::from(rows - 1);
+        for i in 0..cols {
+            let u = f64::from(i) / f64::from(cols - 1);
+            let x = area.x0() + (u + 0.05 * v * phase.sin()) * area.width();
+            let y = area.y0() + (v + 0.05 * u * phase.cos()) * area.height();
+            out.push(MeshVertex {
+                x: x as f32,
+                y: y as f32,
+                color: [(i * 8) as u8, (j * 8) as u8, 10 + (i + j) as u8 * 3],
+            });
+        }
+    }
+    for _ in 0..2 {
+        let index = (rng.next() % u64::from(cols * rows)) as usize;
+        out[index].x += rng.range(-0.4, 0.4) as f32 * area.width() as f32;
+        out[index].y += rng.range(-0.4, 0.4) as f32 * area.height() as f32;
+    }
+    out
+}
+
+/// Escena de dos mallas compactas (como las del inflado de un flujo grande).
+fn compact_scene(rng: &mut Rng, case: u32, area: Rect) -> (Scene, Scene) {
+    let (cols, rows) = (25 + case % 3, 30 + case % 4);
+    let first = lattice_vertices(rng, cols, rows, area, 0.5 + f64::from(case));
+    let second = lattice_vertices(rng, cols, rows, area, 2.1 + f64::from(case));
+    let blend = if case & 1 != 0 {
+        Blend::Hue
+    } else {
+        Blend::Normal
+    };
+    let mut compact = pair_scene(cols, rows, first.clone(), second.clone(), blend, 0.8, true);
+    let slots = [encoded(&first, cols), encoded(&second, cols)];
+    for (shade, (bytes, params)) in compact.shadings.iter_mut().zip(slots) {
+        if let ShadingKind::LatticeMesh { vertices, .. } = &mut shade.kind {
+            *vertices = crate::shading::compact_vertices(&bytes, &params).expect("compacta");
+        }
+    }
+    let plain = pair_scene(cols, rows, first, second, blend, 0.8, true);
+    (compact, plain)
+}
+
+#[test]
+fn gpu_meshes_match_cpu_and_repeat() {
+    if !super::gpu::available() {
+        return;
+    }
+    let mut rng = Rng::new(0x9b0_c0de);
+    let view = view_of(24, 24);
+    let area = Rect::new(-2.0, -2.0, 26.0, 26.0);
+    for case in 0..8u32 {
+        let (scene, _) = compact_scene(&mut rng, case, area);
+        let gpu = fast(&scene, &view);
+        assert_eq!(gpu.rgb, fast(&scene, &view).rgb, "repetición, caso {case}");
+        super::gpu::FORCE_FAILURE.with(|f| f.set(true));
+        let cpu = fast(&scene, &view);
+        super::gpu::FORCE_FAILURE.with(|f| f.set(false));
+        let (mean, p99) = compare(&gpu, &cpu);
+        assert!(mean <= 1.5 && p99 <= 24.0, "caso {case}: {mean} {p99}");
+    }
+}
+
+#[test]
+fn gpu_failure_falls_back_to_the_cpu_path() {
+    let mut rng = Rng::new(0x51_1ab);
+    let view = view_of(24, 24);
+    let area = Rect::new(-2.0, -2.0, 26.0, 26.0);
+    let (scene, plain) = compact_scene(&mut rng, 3, area);
+    super::gpu::FORCE_FAILURE.with(|f| f.set(true));
+    let forced = fast(&scene, &view);
+    super::gpu::FORCE_FAILURE.with(|f| f.set(false));
+    assert_close(&forced, &fast(&plain, &view), "respaldo de la CPU");
 }

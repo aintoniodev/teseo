@@ -445,6 +445,10 @@ impl MeshAccel {
         let width = view.width as usize;
         let height = view.height as usize;
         let mut times = MeshTimings::default();
+        if let Some(image) = super::gpu::render(scene, view, &self.program, &self.geoms, &mut times)
+        {
+            return Ok((image, times));
+        }
         let prepared = self.prepare(scene, &mut times)?;
         let source = SceneGeoms::new(scene, &self.geoms)?;
         let page = TilePage::new(

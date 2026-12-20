@@ -1394,13 +1394,26 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
             mixed: bool,
             string: &dyn Fn(&CStr) -> Id,
         ) -> Option<Id> {
+            let name = if mixed {
+                c"mixed_modulus"
+            } else {
+                c"fixed_modulus"
+            };
+            // SAFETY: ver `open`.
+            unsafe { Self::pipeline_of(api, device, library, name, string) }
+        }
+
+        /// # Safety
+        /// Como `compile`, con `library` recién compilada en `device`.
+        unsafe fn pipeline_of(
+            api: &Api,
+            device: Id,
+            library: Id,
+            name: &CStr,
+            string: &dyn Fn(&CStr) -> Id,
+        ) -> Option<Id> {
             // SAFETY: ver `open`.
             unsafe {
-                let name = if mixed {
-                    c"mixed_modulus"
-                } else {
-                    c"fixed_modulus"
-                };
                 let kernel = send!(api, library, c"newFunctionWithName:", string(name) => Id; Id);
                 let kernel = NonNull::new(kernel)?.as_ptr();
                 let pipeline = send!(api, device, c"newComputePipelineStateWithFunction:error:",
@@ -1483,6 +1496,231 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
             }
         }
     }
+
+    /// Núcleos de cómputo de un fuente MSL cualquiera, con búferes propios.
+    pub(crate) struct Compute {
+        api: Api,
+        device: Id,
+        queue: Id,
+        pipelines: Vec<Id>,
+    }
+
+    impl Drop for Compute {
+        fn drop(&mut self) {
+            // SAFETY: cada objeto se creó con `new…` y es nuestro; `run`
+            // espera a que acabe todo envío.
+            unsafe {
+                let api = self.api;
+                for &object in self.pipelines.iter().chain([&self.queue, &self.device]) {
+                    send!(api, object, c"release"; ());
+                }
+            }
+        }
+    }
+
+    // SAFETY: como `Gpu`: `run` y `buffer` solo se usan desde un hilo a la vez.
+    unsafe impl Send for Compute {}
+    // SAFETY: Metal permite usar el dispositivo y la cola desde varios hilos;
+    // `run` crea su propio búfer de órdenes en cada llamada.
+    unsafe impl Sync for Compute {}
+
+    /// Búfer de Metal. Con `shared` lo ven la CPU y la GPU; si no, solo la GPU.
+    pub(crate) struct Buffer {
+        api: Api,
+        id: Id,
+        len: usize,
+        contents: *mut u8,
+    }
+
+    impl Drop for Buffer {
+        fn drop(&mut self) {
+            // SAFETY: el búfer es nuestro y ningún envío sigue en marcha.
+            unsafe { send!(self.api, self.id, c"release"; ()) };
+        }
+    }
+
+    // SAFETY: como `Gpu`: el contenido solo se toca con `&mut self`.
+    unsafe impl Send for Buffer {}
+
+    impl Buffer {
+        /// Los bytes del búfer compartido; vacío si es solo de la GPU. La GPU
+        /// no trabaja con él mientras se tiene el préstamo: `Compute::run`
+        /// espera a que termine cada envío.
+        pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+            if self.contents.is_null() {
+                return &mut [];
+            }
+            // SAFETY: `contents` apunta a `len` bytes vivos mientras el
+            // búfer exista, y `&mut self` impide otro préstamo.
+            unsafe { std::slice::from_raw_parts_mut(self.contents, self.len) }
+        }
+    }
+
+    /// Un envío: el núcleo `kernel`, sus búferes con desplazamiento en
+    /// los índices `0..`, constantes por índice y los hilos de la rejilla.
+    pub(crate) struct Dispatch<'a> {
+        pub kernel: usize,
+        pub buffers: &'a [(&'a Buffer, usize)],
+        pub constants: &'a [(usize, &'a [u8])],
+        pub threads: usize,
+    }
+
+    impl Compute {
+        /// Compila `source` y prepara los núcleos `kernels`. `None` si no hay
+        /// GPU o algo no compila.
+        pub(crate) fn open(source: &CStr, kernels: &[&CStr]) -> Option<Self> {
+            let api = Api::load()?;
+            // SAFETY: ver `Gpu::open`.
+            unsafe {
+                let pool = (api.pool_push)();
+                let made = Self::build(api, source, kernels);
+                (api.pool_pop)(pool);
+                made
+            }
+        }
+
+        /// # Safety
+        /// Necesita un `autoreleasepool` abierto.
+        unsafe fn build(api: Api, source: &CStr, kernels: &[&CStr]) -> Option<Self> {
+            // SAFETY: ver `Gpu::open`.
+            unsafe {
+                let device = Gpu::first_device(&api)?;
+                let queue = send!(api, device, c"newCommandQueue"; Id);
+                let mut made = Self {
+                    api,
+                    device,
+                    queue,
+                    pipelines: Vec::new(),
+                };
+                // Enviar `release` a `nil` no hace nada: `Drop` sirve igual.
+                if queue.is_null() {
+                    return None;
+                }
+                let string = |text: &CStr| {
+                    let class = (api.class)(c"NSString".as_ptr());
+                    send!(api, class, c"stringWithUTF8String:", text.as_ptr() => *const c_char; Id)
+                };
+                let library = send!(api, device, c"newLibraryWithSource:options:error:",
+                    string(source) => Id, null_mut() => Id, null_mut() => *mut Id; Id);
+                let library = NonNull::new(library)?.as_ptr();
+                for name in kernels {
+                    let pipeline = Gpu::pipeline_of(&api, device, library, name, &string);
+                    let Some(pipeline) = pipeline else {
+                        send!(api, library, c"release"; ());
+                        return None;
+                    };
+                    made.pipelines.push(pipeline);
+                }
+                send!(api, library, c"release"; ());
+                Some(made)
+            }
+        }
+
+        /// Búfer de `len` bytes, o `None` si Metal no lo da.
+        pub(crate) fn buffer(&self, len: usize, shared: bool) -> Option<Buffer> {
+            /// `MTLResourceStorageModePrivate`.
+            const PRIVATE: usize = 2 << 4;
+            let options = if shared { 0 } else { PRIVATE };
+            let api = self.api;
+            // SAFETY: firma de `newBufferWithLength:options:`; el resultado
+            // es nuestro (`new…`) y `contents` solo existe en los compartidos.
+            unsafe {
+                let pool = (api.pool_push)();
+                let id = send!(api, self.device, c"newBufferWithLength:options:",
+                    len.max(16) => usize, options => usize; Id);
+                (api.pool_pop)(pool);
+                let id = NonNull::new(id)?.as_ptr();
+                let contents = if shared {
+                    send!(api, id, c"contents"; *mut u8)
+                } else {
+                    null_mut()
+                };
+                Some(Buffer {
+                    api,
+                    id,
+                    len,
+                    contents,
+                })
+            }
+        }
+
+        /// Ejecuta los envíos en orden y espera a que acaben. `false` si
+        /// alguno falla.
+        pub(crate) fn run(&self, dispatches: &[Dispatch]) -> bool {
+            // SAFETY: ver `Gpu::submit`; cada índice de núcleo se comprueba.
+            unsafe {
+                let api = self.api;
+                let pool = (api.pool_push)();
+                let done = self.encode_and_wait(dispatches);
+                (api.pool_pop)(pool);
+                done
+            }
+        }
+
+        /// # Safety
+        /// Hay un `autoreleasepool` abierto.
+        unsafe fn encode_and_wait(&self, dispatches: &[Dispatch]) -> bool {
+            /// `MTLCommandBufferStatusCompleted`.
+            const COMPLETED: usize = 4;
+            // SAFETY: ver `Gpu::submit`.
+            unsafe {
+                let api = self.api;
+                let commands = send!(api, self.queue, c"commandBuffer"; Id);
+                if commands.is_null() {
+                    return false;
+                }
+                for dispatch in dispatches {
+                    let Some(&pipeline) = self.pipelines.get(dispatch.kernel) else {
+                        return false;
+                    };
+                    if !self.encode(commands, pipeline, dispatch) {
+                        return false;
+                    }
+                }
+                send!(api, commands, c"commit"; ());
+                send!(api, commands, c"waitUntilCompleted"; ());
+                send!(api, commands, c"status"; usize) == COMPLETED
+            }
+        }
+
+        /// # Safety
+        /// Como `encode_and_wait`, con `pipeline` de este `Compute`.
+        unsafe fn encode(&self, commands: Id, pipeline: Id, dispatch: &Dispatch) -> bool {
+            // SAFETY: ver `Gpu::submit`; los búferes viven hasta `run`.
+            unsafe {
+                let api = self.api;
+                let encoder = send!(api, commands, c"computeCommandEncoder"; Id);
+                if encoder.is_null() {
+                    return false;
+                }
+                send!(api, encoder, c"setComputePipelineState:", pipeline => Id; ());
+                for (index, &(buffer, offset)) in dispatch.buffers.iter().enumerate() {
+                    send!(api, encoder, c"setBuffer:offset:atIndex:",
+                        buffer.id => Id, offset => usize, index => usize; ());
+                }
+                for &(index, bytes) in dispatch.constants {
+                    send!(api, encoder, c"setBytes:length:atIndex:",
+                        bytes.as_ptr().cast() => *const c_void, bytes.len() => usize,
+                        index => usize; ());
+                }
+                let width = send!(api, pipeline, c"maxTotalThreadsPerThreadgroup"; usize);
+                let grid = Size {
+                    width: dispatch.threads,
+                    height: 1,
+                    depth: 1,
+                };
+                let group = Size {
+                    width: width.min(256),
+                    height: 1,
+                    depth: 1,
+                };
+                send!(api, encoder, c"dispatchThreads:threadsPerThreadgroup:",
+                    grid => Size, group => Size; ());
+                send!(api, encoder, c"endEncoding"; ());
+                true
+            }
+        }
+    }
 }
 
 /// Sin Metal no hay GPU: todo va por la CPU.
@@ -1496,6 +1734,41 @@ pub(crate) mod metal {
         }
 
         pub(crate) fn run(&mut self, _: &mut [i32], _: &mut [i32]) -> bool {
+            false
+        }
+    }
+
+    pub(crate) struct Compute;
+
+    pub(crate) struct Buffer;
+
+    pub(crate) struct Dispatch<'a> {
+        pub kernel: usize,
+        pub buffers: &'a [(&'a Buffer, usize)],
+        pub constants: &'a [(usize, &'a [u8])],
+        pub threads: usize,
+    }
+
+    impl Buffer {
+        pub(crate) fn len(&self) -> usize {
+            0
+        }
+
+        pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+            &mut []
+        }
+    }
+
+    impl Compute {
+        pub(crate) fn open(_: &std::ffi::CStr, _: &[&std::ffi::CStr]) -> Option<Self> {
+            None
+        }
+
+        pub(crate) fn buffer(&self, _: usize, _: bool) -> Option<Buffer> {
+            None
+        }
+
+        pub(crate) fn run(&self, _: &[Dispatch]) -> bool {
             false
         }
     }

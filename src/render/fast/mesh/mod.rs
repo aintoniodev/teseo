@@ -3,6 +3,12 @@
 
 mod accel;
 mod geometry;
+mod gpu;
+
+/// Empieza a preparar la GPU para una malla grande (ver `gpu::warm_up`).
+pub(crate) fn warm_up_gpu() {
+    gpu::warm_up();
+}
 mod program;
 #[cfg(test)]
 mod tests;
