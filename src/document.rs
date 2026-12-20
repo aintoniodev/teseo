@@ -403,20 +403,22 @@ fn build_single_dense(section: &mut Section) -> Option<XrefTable> {
     })
 }
 
+/// Tabla de una sección xref ya leída en formato compacto, si lo tiene.
+fn build_compact(section: &mut Section) -> Option<XrefTable> {
+    let compact = section.compact.take()?;
+    Some(XrefTable {
+        count: compact.count,
+        max_num: compact.max_num,
+        storage: XrefStorage::Compact(compact),
+    })
+}
+
 fn build_xref(mut sections: Vec<Section>) -> XrefTable {
-    if sections.len() == 1 {
-        if let Some(compact) = sections[0].compact.take() {
-            let count = compact.count;
-            let max_num = compact.max_num;
-            return XrefTable {
-                storage: XrefStorage::Compact(compact),
-                count,
-                max_num,
-            };
-        }
-        if let Some(table) = build_single_dense(&mut sections[0]) {
-            return table;
-        }
+    if sections.len() == 1
+        && let Some(table) =
+            build_compact(&mut sections[0]).or_else(|| build_single_dense(&mut sections[0]))
+    {
+        return table;
     }
     let mut max_num = 0u32;
     let mut slots = 0u64;
