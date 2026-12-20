@@ -70,7 +70,194 @@ struct XrefRun {
     entries: Vec<XrefEntry>,
 }
 
+const COMPACT_STREAM_BITS: u32 = 15;
+const COMPACT_STREAM_LIMIT: usize = 1 << COMPACT_STREAM_BITS;
+const COMPACT_INDEX_LIMIT: u32 = 1 << 15;
+const COMPACT_OFFSET_LIMIT: u64 = 1 << 30;
+const COMPACT_OVERFLOW_LIMIT: usize = (1 << 30) - 1;
+const COMPACT_EMPTY_SLOT: u16 = u16::MAX;
+
+/// Tabla xref densa desde 0 empaquetada en 4 bytes por entrada.
+///
+/// Etiqueta en los dos bits bajos: 0 ausente, 1 en uso (generación 0 y
+/// desplazamiento < 1 GiB), 2 comprimido (índice de `streams` en 15 bits e
+/// índice en el object stream en 15 bits), 3 libre si el valor es 3 o índice
+/// en `overflow` (más 1) en otro caso.
+struct CompactXref {
+    entries: Vec<u32>,
+    streams: Vec<u32>,
+    overflow: Vec<XrefEntry>,
+    count: usize,
+    max_num: u32,
+}
+
+impl CompactXref {
+    fn get(&self, num: u32) -> XrefEntry {
+        let Some(&raw) = self.entries.get(num as usize) else {
+            return XrefEntry::ABSENT;
+        };
+        match raw & 3 {
+            0 => XrefEntry::ABSENT,
+            1 => XrefEntry::in_use(u64::from(raw >> 2), 0),
+            2 => {
+                let slot = ((raw >> 2) & ((1 << COMPACT_STREAM_BITS) - 1)) as usize;
+                let index = raw >> (2 + COMPACT_STREAM_BITS);
+                XrefEntry::compressed(self.streams[slot], index)
+            }
+            _ if raw == 3 => XrefEntry::FREE,
+            _ => self.overflow[(raw >> 2) as usize - 1],
+        }
+    }
+
+    fn compressed_streams(&self) -> Vec<u32> {
+        let mut out = self.streams.clone();
+        for entry in &self.overflow {
+            if entry.tag() == 2 {
+                out.push(entry.stream());
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// Constructor en flujo de `CompactXref` con tabla abierta pequeña para
+/// asignar ranuras a los object streams sin pagar SipHash.
+struct CompactBuilder {
+    streams: Vec<u32>,
+    stream_table: Vec<(u32, u16)>,
+    overflow: Vec<XrefEntry>,
+    count: usize,
+}
+
+impl CompactBuilder {
+    fn new() -> Self {
+        Self {
+            streams: Vec::new(),
+            stream_table: vec![(0, COMPACT_EMPTY_SLOT); 4096],
+            overflow: Vec::new(),
+            count: 0,
+        }
+    }
+
+    fn stream_slot(&mut self, stream: u32) -> Option<u16> {
+        let mask = self.stream_table.len() - 1;
+        let mut pos = (stream.wrapping_mul(0x9E37_79B1) as usize) & mask;
+        loop {
+            let (key, slot) = self.stream_table[pos];
+            if slot == COMPACT_EMPTY_SLOT {
+                break;
+            }
+            if key == stream {
+                return Some(slot);
+            }
+            pos = (pos + 1) & mask;
+        }
+        if self.streams.len() >= COMPACT_STREAM_LIMIT {
+            return None;
+        }
+        let slot = self.streams.len() as u16;
+        self.streams.push(stream);
+        self.stream_table[pos] = (stream, slot);
+        if self.streams.len() * 2 >= self.stream_table.len()
+            && self.stream_table.len() < COMPACT_STREAM_LIMIT * 2
+        {
+            self.grow_table();
+        }
+        Some(slot)
+    }
+
+    fn grow_table(&mut self) {
+        let new_len = self.stream_table.len() * 2;
+        let mask = new_len - 1;
+        let mut next = vec![(0, COMPACT_EMPTY_SLOT); new_len];
+        for &(key, slot) in &self.stream_table {
+            if slot == COMPACT_EMPTY_SLOT {
+                continue;
+            }
+            let mut pos = (key.wrapping_mul(0x9E37_79B1) as usize) & mask;
+            while next[pos].1 != COMPACT_EMPTY_SLOT {
+                pos = (pos + 1) & mask;
+            }
+            next[pos] = (key, slot);
+        }
+        self.stream_table = next;
+    }
+
+    fn push_overflow(&mut self, entry: XrefEntry) -> Result<u32, Error> {
+        if self.overflow.len() >= COMPACT_OVERFLOW_LIMIT {
+            return Err(Error::Invalid("demasiadas entradas xref".into()));
+        }
+        self.overflow.push(entry);
+        Ok(((self.overflow.len() as u32) << 2) | 3)
+    }
+
+    fn parse_entries(
+        &mut self,
+        bytes: &[u8],
+        widths: [usize; 3],
+        out: &mut [u32],
+    ) -> Result<usize, Error> {
+        let entry_size = widths[0] + widths[1] + widths[2];
+        for (entry, slot) in bytes.chunks_exact(entry_size).zip(out.iter_mut()) {
+            let mut pos = 0usize;
+            let ty = read_xref_field(entry, &mut pos, widths[0], 1);
+            let f2 = read_xref_field(entry, &mut pos, widths[1], 0);
+            let f3 = read_xref_field(entry, &mut pos, widths[2], 0);
+            *slot = match ty {
+                0 => {
+                    self.count += 1;
+                    3
+                }
+                1 => {
+                    let generation = u16::try_from(f3)
+                        .map_err(|_| Error::Invalid("generación xref fuera de rango".into()))?;
+                    self.count += 1;
+                    if generation == 0 && f2 < COMPACT_OFFSET_LIMIT {
+                        ((f2 as u32) << 2) | 1
+                    } else {
+                        self.push_overflow(XrefEntry::in_use(f2, generation))?
+                    }
+                }
+                2 => {
+                    let stream = u32::try_from(f2)
+                        .map_err(|_| Error::Invalid("object stream fuera de rango".into()))?;
+                    let index = u32::try_from(f3).map_err(|_| {
+                        Error::Invalid("índice de object stream fuera de rango".into())
+                    })?;
+                    self.count += 1;
+                    if index < COMPACT_INDEX_LIMIT
+                        && let Some(sid) = self.stream_slot(stream)
+                    {
+                        (index << (2 + COMPACT_STREAM_BITS)) | (u32::from(sid) << 2) | 2
+                    } else {
+                        self.push_overflow(XrefEntry::compressed(stream, index))?
+                    }
+                }
+                _ => 0,
+            };
+        }
+        Ok((bytes.len() / entry_size).min(out.len()))
+    }
+
+    fn finish(self, entries: Vec<u32>) -> CompactXref {
+        let max_num = entries
+            .iter()
+            .rposition(|&e| e != 0)
+            .map_or(0, |i| i as u32);
+        CompactXref {
+            entries,
+            streams: self.streams,
+            overflow: self.overflow,
+            count: self.count,
+            max_num,
+        }
+    }
+}
+
 enum XrefStorage {
+    Compact(CompactXref),
     Dense(Vec<XrefEntry>),
     Sparse(Vec<(u32, XrefEntry)>),
 }
@@ -129,6 +316,7 @@ struct XrefTable {
 impl XrefTable {
     fn get(&self, num: u32) -> XrefEntry {
         match &self.storage {
+            XrefStorage::Compact(compact) => compact.get(num),
             XrefStorage::Dense(entries) => entries
                 .get(num as usize)
                 .copied()
@@ -151,6 +339,7 @@ impl XrefTable {
     /// Números de object stream distintos citados por entradas comprimidas.
     fn compressed_streams(&self) -> Vec<u32> {
         match &self.storage {
+            XrefStorage::Compact(compact) => compact.compressed_streams(),
             XrefStorage::Dense(entries) => dense_compressed_streams(entries, self.max_num),
             XrefStorage::Sparse(entries) => {
                 let mut out: Vec<u32> = entries
@@ -214,9 +403,20 @@ fn build_single_dense(section: &mut Section) -> Option<XrefTable> {
     })
 }
 
+/// Tabla de una sección xref ya leída en formato compacto, si lo tiene.
+fn build_compact(section: &mut Section) -> Option<XrefTable> {
+    let compact = section.compact.take()?;
+    Some(XrefTable {
+        count: compact.count,
+        max_num: compact.max_num,
+        storage: XrefStorage::Compact(compact),
+    })
+}
+
 fn build_xref(mut sections: Vec<Section>) -> XrefTable {
     if sections.len() == 1
-        && let Some(table) = build_single_dense(&mut sections[0])
+        && let Some(table) =
+            build_compact(&mut sections[0]).or_else(|| build_single_dense(&mut sections[0]))
     {
         return table;
     }
@@ -331,6 +531,7 @@ pub struct Document {
 
 struct Section {
     runs: Vec<XrefRun>,
+    compact: Option<CompactXref>,
     trailer: Dict,
     prev: Option<u64>,
     xref_stm: Option<u64>,
@@ -410,6 +611,7 @@ fn parse_classic(mut lex: Lexer<'_>) -> Result<Section, Error> {
                 let xref_stm = parse_optional_offset(&dict, b"XRefStm")?;
                 return Ok(Section {
                     runs,
+                    compact: None,
                     trailer: dict,
                     prev,
                     xref_stm,
@@ -597,27 +799,31 @@ fn xref_runs(
 const STREAMED_XREF_BYTES: usize = 4 << 20;
 /// Avance en la entrada comprimida entre dos sueltas de páginas.
 const XREF_RELEASE_BYTES: usize = 2 << 20;
+/// Tope de bytes inflados por delante al leer la xref en flujo.
+const XREF_AHEAD_BYTES: usize = 12 << 20;
 
-/// Infla la xref de un tramo de `count` entradas sin guardar su salida.
-/// Devuelve `None` si el flujo no tiene la forma simple que lo permite.
+/// Infla la xref de un tramo de `count` entradas en formato compacto de
+/// 4 bytes por entrada, sin guardar su salida. Devuelve `None` si el flujo no
+/// tiene la forma simple que lo permite.
 fn streamed_xref_run(
     dict: &Dict,
     raw: &[u8],
     widths: [usize; 3],
     count: usize,
-) -> Option<Result<Vec<XrefEntry>, Error>> {
+) -> Option<Result<CompactXref, Error>> {
     let flate = matches!(dict.get(b"Filter"), Some(Obj::Name(n)) if n.as_ref() == b"FlateDecode");
     let plain = matches!(dict.get(b"DecodeParms"), None | Some(Obj::Null));
     if !flate || !plain || raw.len() < STREAMED_XREF_BYTES || count > MAX_DENSE_XREF as usize {
         return None;
     }
-    let mut entries = vec![XrefEntry::ABSENT; count];
-    let read = crate::flate::inflate_ordered(raw, |reader| {
-        read_xref_entries(reader, raw, widths, &mut entries)
+    let mut entries = vec![0u32; count];
+    let mut builder = CompactBuilder::new();
+    let read = crate::flate::inflate_ordered_with_ahead(raw, XREF_AHEAD_BYTES, |reader| {
+        read_xref_entries(reader, raw, widths, &mut entries, &mut builder)
     });
     // Libera los búferes de inflado antes de construir el índice de páginas.
     crate::flate::clear_pools();
-    Some(read.map(|()| entries))
+    Some(read.map(|()| builder.finish(entries)))
 }
 
 /// Rellena `entries` según llegan los bytes, y lee el flujo hasta el final para
@@ -626,7 +832,8 @@ fn read_xref_entries(
     reader: &mut crate::flate::OrderedReader<'_, '_>,
     raw: &[u8],
     widths: [usize; 3],
-    entries: &mut [XrefEntry],
+    entries: &mut [u32],
+    builder: &mut CompactBuilder,
 ) -> Result<(), Error> {
     let size = widths[0] + widths[1] + widths[2];
     let mut done = 0usize;
@@ -638,7 +845,8 @@ fn read_xref_entries(
     let mut released = 0usize;
     loop {
         if let Some((source, start)) = &mapped {
-            let consumed = raw.len() / entries.len().max(1) * done;
+            let consumed =
+                ((done as u64) * (raw.len() as u64) / (entries.len().max(1) as u64)) as usize;
             if consumed >= released + XREF_RELEASE_BYTES {
                 let upto = consumed - XREF_RELEASE_BYTES / 2;
                 source.release(*start..*start + upto);
@@ -656,11 +864,11 @@ fn read_xref_entries(
             if carry.len() < size {
                 continue;
             }
-            done += parse_xref_entries(&carry, widths, &mut entries[done..])?;
+            done += builder.parse_entries(&carry, widths, &mut entries[done..])?;
             carry.clear();
         }
         let whole = bytes.len() / size * size;
-        done += parse_xref_entries(&bytes[..whole], widths, &mut entries[done..])?;
+        done += builder.parse_entries(&bytes[..whole], widths, &mut entries[done..])?;
         carry.extend_from_slice(&bytes[whole..]);
     }
     if done < entries.len() {
@@ -771,31 +979,29 @@ fn parse_xref_stream(data: &[u8], mut lex: Lexer<'_>, first_num: i64) -> Result<
     };
 
     let raw = &data[data_start..data_end];
-    let single = match index_pairs[..] {
-        [(first, count)] => u32::try_from(first)
-            .ok()
-            .zip(usize::try_from(count).ok())
-            .filter(|&(first, count)| u64::from(first) + count as u64 <= u64::from(u32::MAX)),
-        _ => None,
-    };
-    let streamed = single.and_then(|(first, count)| {
-        let entries = streamed_xref_run(&dict, raw, widths, count)?;
-        Some(entries.map(|entries| vec![XrefRun { first, entries }]))
-    });
-    let runs = match streamed {
-        Some(runs) => runs?,
+    let prev = parse_optional_offset(&dict, b"Prev")?;
+    let single_from_zero = prev.is_none()
+        && matches!(
+            index_pairs[..],
+            [(0, count)] if usize::try_from(count).is_ok_and(|c| c as u64 <= u64::from(u32::MAX))
+        );
+    let streamed = single_from_zero
+        .then(|| streamed_xref_run(&dict, raw, widths, index_pairs[0].1 as usize))
+        .flatten();
+    let (runs, compact) = match streamed {
+        Some(result) => (Vec::new(), Some(result?)),
         None => {
             let decoded = decode_filters(&dict, raw, reject_ref)?;
-            xref_runs(&decoded, widths, &index_pairs)?
+            (xref_runs(&decoded, widths, &index_pairs)?, None)
         }
     };
     // El flujo comprimido ya no hace falta: fuera antes de montar la tabla.
     if let Some((source, start)) = Source::backing_of(raw) {
         source.release(start..start + raw.len());
     }
-    let prev = parse_optional_offset(&dict, b"Prev")?;
     Ok(Section {
         runs,
+        compact,
         trailer: dict,
         prev,
         xref_stm: None,
@@ -1529,9 +1735,42 @@ mod tests {
             .expect("camino por trozos")
             .unwrap();
         let whole = super::parse_xref_run(&plain, widths).unwrap();
-        assert!(streamed.iter().map(|e| e.0).eq(whole.iter().map(|e| e.0)));
+        assert!((0..count as u32).all(|i| streamed.get(i).0 == whole[i as usize].0));
         let short = super::streamed_xref_run(&dict, &raw, widths, count + 1);
         assert!(short.expect("camino por trozos").is_err());
+    }
+
+    #[test]
+    fn compact_xref_handles_overflow() {
+        let mut builder = super::CompactBuilder::new();
+        let mut entries = vec![0u32; 6];
+        let mut raw = Vec::new();
+        let push = |buf: &mut Vec<u8>, ty: u8, f2: u64, f3: u16| {
+            buf.push(ty);
+            buf.extend_from_slice(&f2.to_be_bytes()[2..]);
+            buf.extend_from_slice(&f3.to_be_bytes());
+        };
+        push(&mut raw, 0, 0, 0); // libre
+        push(&mut raw, 1, 42, 0); // en uso compacto
+        push(&mut raw, 1, 100, 3); // generación != 0 -> overflow
+        push(&mut raw, 1, 1 << 31, 0); // desplazamiento grande -> overflow
+        push(&mut raw, 2, 77, 12); // comprimido compacto
+        push(&mut raw, 2, 99, 40_000); // índice grande -> overflow
+        let parsed = builder
+            .parse_entries(&raw, [1, 6, 2], &mut entries)
+            .unwrap();
+        assert_eq!(parsed, 6);
+        let compact = builder.finish(entries);
+        assert_eq!(compact.get(0), super::XrefEntry::FREE);
+        assert_eq!(compact.get(1), super::XrefEntry::in_use(42, 0));
+        assert_eq!(compact.get(2), super::XrefEntry::in_use(100, 3));
+        assert_eq!(compact.get(3), super::XrefEntry::in_use(1 << 31, 0));
+        assert_eq!(compact.get(4), super::XrefEntry::compressed(77, 12));
+        assert_eq!(compact.get(5), super::XrefEntry::compressed(99, 40_000));
+        assert_eq!(compact.get(6), super::XrefEntry::ABSENT);
+        assert_eq!(compact.compressed_streams(), vec![77, 99]);
+        assert_eq!(compact.count, 6);
+        assert_eq!(compact.max_num, 5);
     }
 
     fn build_classic(objects: &[Vec<u8>], trailer_extra: &str) -> Vec<u8> {
