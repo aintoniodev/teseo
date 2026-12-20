@@ -320,7 +320,6 @@ impl Rounds {
         {
             return None;
         }
-        let code = program.flat_range(0..program.segment_count());
         let mut machine = Machine {
             stack: vec![Sym::Input(0), Sym::Input(1)],
             max: Vec::new(),
@@ -328,24 +327,37 @@ impl Rounds {
             limits: [domain[0].1 as i64, domain[1].1 as i64],
             rounds: Vec::new(),
         };
-        // Último punto donde se puede cortar: instrucción, pila y rondas.
-        let mut cut: Option<(usize, Vec<Exit>, usize)> = None;
-        for (pc, &instr) in code.iter().enumerate() {
-            let before = machine.rounds.len();
-            if machine.step(instr).is_none() {
-                break;
-            }
-            if machine.rounds.len() > before
-                && let Some(exit) = machine.exit()
-            {
-                cut = Some((pc + 1, exit, machine.rounds.len()));
+        // Último punto donde se puede cortar: (segmento, índice), pila y rondas.
+        let mut cut: Option<((usize, usize), Vec<Exit>, usize)> = None;
+        let seg_count = program.segment_count();
+        'scan: for seg_idx in 0..seg_count {
+            let seg = program.segment(seg_idx);
+            for (pc, &instr) in seg.iter().enumerate() {
+                let before = machine.rounds.len();
+                if machine.step(instr).is_none() {
+                    break 'scan;
+                }
+                if machine.rounds.len() > before
+                    && let Some(exit) = machine.exit()
+                {
+                    cut = Some(((seg_idx, pc + 1), exit, machine.rounds.len()));
+                }
             }
         }
-        let (at, exit, count) = cut?;
-        let tail = &code[at..];
-        let jumps = |i: &Instr| matches!(i, Instr::Jump(_) | Instr::JumpIfFalse(_));
-        if count < MIN_ROUNDS || tail.iter().any(jumps) {
+        let ((cut_seg, cut_pc), exit, count) = cut?;
+        if count < MIN_ROUNDS {
             return None;
+        }
+        let jumps = |i: &Instr| matches!(i, Instr::Jump(_) | Instr::JumpIfFalse(_));
+        let mut tail = Vec::new();
+        for seg_idx in cut_seg..seg_count {
+            let seg = program.segment(seg_idx);
+            let start = if seg_idx == cut_seg { cut_pc } else { 0 };
+            let slice = &seg[start..];
+            if slice.iter().any(jumps) {
+                return None;
+            }
+            tail.extend_from_slice(slice);
         }
         let rounds = &machine.rounds[..count];
         let input_of = |atom: u32| machine.inputs.iter().position(|&a| a == Some(atom));

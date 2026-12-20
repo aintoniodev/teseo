@@ -25,6 +25,7 @@ unsafe_code = "deny"
 [profile.release]
 lto = "fat"
 codegen-units = 1
+strip = true
 
 [profile.test]
 opt-level = 2

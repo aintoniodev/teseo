@@ -91,6 +91,21 @@ pub(super) fn global_pools() -> &'static Pools {
     POOLS.get_or_init(Pools::default)
 }
 
+/// Suelta los búferes reutilizables acumulados tras una lectura enorme.
+pub(crate) fn clear_pools() {
+    let pools = global_pools();
+    pools
+        .u16_pool
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    pools
+        .u8_pool
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Config {
     pub(super) chunk_bytes: usize,
