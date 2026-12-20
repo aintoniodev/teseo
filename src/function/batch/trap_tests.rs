@@ -1,0 +1,151 @@
+//! Pruebas del bucle con trampa: siempre contra `Function::eval`, bit a bit.
+
+use super::compile::{Options, OuterOp, compile};
+use crate::function::Function;
+
+const STEP: &str = "2 copy dup mul exch dup mul add 4 lt {2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll} if";
+const TRAP: &str = "2 copy 16000 mul sin exch 16000 mul sin mul 0.85 gt {exch pop 100 exch} if";
+
+/// Las mismas operaciones escritas de otra forma, como hace la Pluma: cambia
+/// cómo se mueven los operandos, no el orden en que se calculan.
+const REWRITES: [(&str, &str, &str); 3] = [
+    ("original", STEP, TRAP),
+    (
+        "permutada",
+        "2 copy 0 index mul exch 0 index mul exch add 4 exch gt {2 copy exch mul 2 exch mul 3 -2 roll dup mul 2 1 roll 0 index mul exch sub 4 index add 2 -1 roll 3 index add 3 2 roll 1 exch add 3 -2 roll} if",
+        "2 copy 16000.0 mul sin exch 16000 exch mul sin exch mul .85 exch lt {2 1 roll pop +100 exch} if",
+    ),
+    (
+        "copias",
+        "2 copy 0 index mul exch 1 copy mul exch add 4. lt {2 copy mul 2 mul 3 1 roll 1 copy mul exch 0 index mul exch sub 4 index add 2 1 roll 3 index add 3 -1 roll 1 add 3 1 roll} if",
+        "2 copy 16000 mul sin 2 -1 roll 16000 mul sin mul 0.850 gt {2 1 roll pop 100 2 1 roll} if",
+    ),
+];
+
+const COLOR: &str = "pop pop 3 1 roll pop pop dup 1000 ge {pop 0 0 0} {sqrt 40 mul dup sin 1 add 2 div exch dup 50 add sin 1 add 2 div exch 110 add sin 1 add 2 div} ifelse";
+
+/// `plain` pasos puros y `trapped` con trampa; cada iteración toma una de las
+/// escrituras de `forms`.
+fn program(plain: usize, trapped: usize, forms: &[(&str, &str)], tail: &str) -> String {
+    let mut text = String::from("{ 0 0 0\n");
+    for i in 0..plain + trapped {
+        let (step, trap) = forms[(i * 7 + i / 3) % forms.len()];
+        text.push_str(step);
+        text.push('\n');
+        if i >= plain {
+            text.push_str(trap);
+            text.push('\n');
+        }
+    }
+    text.push_str(tail);
+    text.push_str(" }");
+    text
+}
+
+fn mixed_forms() -> Vec<(&'static str, &'static str)> {
+    REWRITES
+        .iter()
+        .map(|&(_, step, trap)| (step, trap))
+        .collect()
+}
+
+fn function(text: &str) -> Function {
+    let domain = [[-0.8, 0.4], [-0.6, 0.6]];
+    Function::from_type4(text.as_bytes(), &domain, &[[0.0, 1.0]; 3]).expect("función de prueba")
+}
+
+/// Si todas las iteraciones quedan en un único `OuterOp::Trapped`.
+fn trapped(function: &Function) -> bool {
+    let compiled = compile(function, Options::default()).expect("compila");
+    let count = |f: fn(&OuterOp) -> bool| compiled.ops.iter().filter(|&op| f(op)).count();
+    count(|op| matches!(op, OuterOp::Trapped { .. })) == 1
+        && count(|op| matches!(op, OuterOp::Loop { .. })) == 0
+}
+
+fn grid(side: usize) -> Vec<[f64; 2]> {
+    let mut points = Vec::new();
+    for y in 0..side {
+        for x in 0..side {
+            let at = |i: usize| (i as f64 + 0.5) / side as f64;
+            points.push([-0.8 + 1.2 * at(x), -0.6 + 1.2 * at(y)]);
+        }
+    }
+    points
+}
+
+fn assert_matches_eval(function: &Function, points: &[[f64; 2]], context: &str) {
+    let flat: Vec<f64> = points.iter().flatten().copied().collect();
+    let mut out = vec![None; points.len()];
+    function.batch().eval_flat(&flat, &mut out);
+    let mut expected = [0.0f64; 3];
+    for (point, got) in points.iter().zip(out) {
+        function.eval(point, &mut expected).expect("eval");
+        let expected = expected.map(|v| (v as f32).to_bits());
+        let got = got.expect("color").map(f32::to_bits);
+        assert_eq!(got, expected, "{context}: {point:?}");
+    }
+}
+
+#[test]
+fn every_writing_is_recognized_and_matches_eval() {
+    for (name, step, trap) in REWRITES {
+        let f = function(&program(400, 600, &[(step, trap)], COLOR));
+        assert!(trapped(&f), "{name}");
+        assert_matches_eval(&f, &grid(24), name);
+    }
+    let f = function(&program(400, 600, &mixed_forms(), COLOR));
+    assert!(trapped(&f), "mezcla de escrituras");
+    assert_matches_eval(&f, &grid(48), "mezcla de escrituras");
+}
+
+/// El color usa `zx` y `zy`: no vale el atajo del disco y el ciclo tiene que
+/// dejar el estado exacto. Sin tramo puro, el ciclo cae dentro de la trampa.
+#[test]
+fn cycle_inside_the_trapped_stretch_keeps_the_exact_state() {
+    let state = "add 2 div abs 1 index 1000 ge {1 add} if exch pop exch pop exch pop dup dup";
+    for plain in [0, 3, 400] {
+        let f = function(&program(plain, 1001, &mixed_forms(), state));
+        assert!(trapped(&f), "tramo puro {plain}");
+        // Puntos interiores, con órbitas de periodo 1 y 2.
+        let mut points = grid(16);
+        points.extend([[0.0, 0.0], [-0.1, 0.1], [-0.76, 0.0], [-0.125, 0.649]]);
+        assert_matches_eval(&f, &points, "estado exacto");
+    }
+}
+
+#[test]
+fn escaping_and_trapped_orbits_match_eval() {
+    let f = function(&program(5, 300, &mixed_forms(), COLOR));
+    // Escapan en el tramo puro, justo en su frontera y ya con trampa.
+    let points = [
+        [0.4, 0.6],
+        [0.39, 0.3],
+        [-0.8, 0.6],
+        [0.3, 0.02],
+        [0.26, 0.0],
+        [-0.75, 0.05],
+    ];
+    assert_matches_eval(&f, &points, "escape");
+}
+
+#[test]
+fn similar_functions_are_not_recognized() {
+    let near = [
+        // Otra trampa: coseno.
+        TRAP.replace("sin mul", "cos mul"),
+        // Cae en un valor que sigue iterando.
+        TRAP.replace("100", "1"),
+        // Cambia `zy` en vez de `zx`.
+        TRAP.replace("exch pop 100 exch", "pop 100"),
+        // La comparación al revés.
+        TRAP.replace("gt", "lt"),
+    ];
+    for trap in near {
+        let f = function(&program(40, 60, &[(STEP, &trap)], COLOR));
+        assert!(!trapped(&f), "{trap}");
+        assert_matches_eval(&f, &grid(8), &trap);
+    }
+    let step = STEP.replace("2 mul 3 1 roll", "3 mul 3 1 roll");
+    let f = function(&program(40, 60, &[(&step, TRAP)], COLOR));
+    assert!(!trapped(&f), "otro paso");
+}

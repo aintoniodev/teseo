@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use super::trap::{self, Trap, TrapPlan};
 use crate::function::{Function, FunctionKind, Instr, Op, Program, Value};
 
 /// Límite de anidamiento de ramas al compilar. Más allá se usa `eval`.
@@ -199,6 +200,8 @@ pub(crate) struct LoopBody {
     /// escape `|z|^2 < 4` estricto y contador entero (comprobado sobre la
     /// expresión simbólica, no sobre el texto).
     pub mandelbrot: bool,
+    /// El cuerpo es ese mismo paso precedido de una trampa (ver `trap`).
+    pub trap: Option<Trap>,
 }
 
 /// Parámetros semánticos de una función completa reconocida como el
@@ -224,6 +227,12 @@ pub(crate) enum OuterOp {
         dest: u32,
         input_vars: Vec<u32>,
         body: LoopBody,
+    },
+    /// Tramo puro y tramo con trampa en un solo bucle.
+    Trapped {
+        dest: u32,
+        input_vars: Vec<u32>,
+        plan: TrapPlan,
     },
 }
 
@@ -514,6 +523,10 @@ fn compile_type4(
             return Err(Unsupported);
         }
     }
+    if options.fixed_point && options.cycles {
+        trap::fuse_loops(&mut out.ops);
+    }
+    trap::mark_dead_state(&mut out.ops, out.vars.len(), &output_vars);
     let mandelbrot = detect_mandelbrot_plan(
         &out.ops,
         &out.vars,
@@ -1135,6 +1148,11 @@ fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopB
         } else {
             false
         };
+    let trap = if options.fixed_point {
+        trap::match_body(&template)
+    } else {
+        None
+    };
     if options.fuse {
         fuse_template(&mut template);
     }
@@ -1234,6 +1252,7 @@ fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopB
         continue_outputs,
         cycle,
         mandelbrot,
+        trap,
     }
 }
 
@@ -1436,7 +1455,7 @@ fn node_ty_ok(template: &Template, op: Operand, allowed: &[Ty]) -> bool {
 /// `z' = z^2 + c`, `n' = n + 1`, con condición `|z|^2 < 4` y las mismas
 /// ranuras de entrada y salida que el oráculo. Cualquier otra forma vuelve
 /// al camino general.
-fn match_template_mandelbrot(template: &Template, fixed: &FixedMeta) -> bool {
+pub(super) fn match_template_mandelbrot(template: &Template, fixed: &FixedMeta) -> bool {
     if template.input_types.len() != 5 || template.outputs.len() != 5 {
         return false;
     }
@@ -2910,6 +2929,7 @@ fn detect_mandelbrot_plan(
     let mut loop_count: Option<u32> = None;
     for op in ops {
         match op {
+            OuterOp::Trapped { .. } => return None,
             OuterOp::Node { dest, op, .. } => {
                 let mut weight = 1u32;
                 let operands: [Option<Operand>; 4] = match op {
