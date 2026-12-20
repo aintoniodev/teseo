@@ -808,3 +808,96 @@ fn type3_procedures_colors_and_recursion() {
     let looping = "10 0 d0 BT /F 1 Tf (A) Tj ET";
     assert!(type3_page(content, looping, "").is_err());
 }
+
+/// CFF con CID: el glifo 1 es el CID 7 y usa la segunda entrada de `FDArray`,
+/// con sus propias subrutinas locales.
+fn cid_cff(select_format: u8) -> Vec<u8> {
+    let head = vec![1, 0, 4, 4];
+    let names = index(&[b"F".to_vec()]);
+    let strings = index(&[]);
+    let gsubrs = index(&[]);
+    let glyph = t2(&[N(-107), O(10), O(ENDCHAR)]);
+    let charstrings = index(&[t2(&[O(ENDCHAR)]), glyph]);
+    let mut square = t2_square(100, 0);
+    square.push(O(11));
+    let charset = vec![0, 0, 7];
+    let select = match select_format {
+        0 => vec![0, 0, 1],
+        _ => vec![3, 0, 2, 0, 0, 0, 0, 1, 1, 0, 2],
+    };
+    let mut private = Vec::new();
+    dict_entry(&mut private, &[6], &[19]);
+    let local = index(&[t2(&square)]);
+    let top_len = index(&[vec![0; 43]]).len();
+    let at_charstrings = head.len() + names.len() + top_len + strings.len() + gsubrs.len();
+    let at_charset = at_charstrings + charstrings.len();
+    let at_select = at_charset + charset.len();
+    let at_private = at_select + select.len();
+    let at_array = at_private + private.len() + local.len();
+    let mut second = Vec::new();
+    dict_entry(&mut second, &[private.len(), at_private], &[18]);
+    let array = index(&[Vec::new(), second]);
+    let mut top = Vec::new();
+    dict_entry(&mut top, &[0, 0, 0], &[12, 30]);
+    dict_entry(&mut top, &[at_charset], &[15]);
+    dict_entry(&mut top, &[at_charstrings], &[17]);
+    dict_entry(&mut top, &[at_array], &[12, 36]);
+    dict_entry(&mut top, &[at_select], &[12, 37]);
+    let top = index(&[top]);
+    [
+        head,
+        names,
+        top,
+        strings,
+        gsubrs,
+        charstrings,
+        charset,
+        select,
+        private,
+        local,
+        array,
+    ]
+    .concat()
+}
+
+#[test]
+fn cid_keyed_cff_opentype_and_embedded_cmap() {
+    for format in [0, 3] {
+        let font = CffFont::parse(cid_cff(format)).unwrap();
+        assert_eq!(font.gid_for_cid(7), Some(1));
+        assert_eq!(font.gid_for_cid(1), None);
+        let out = run_cff(cid_cff(format), 1).unwrap();
+        assert_box(bbox_of(&out.path), [0.1, 0.0, 0.2, 0.1]);
+    }
+    let mut otto = sfnt(&[(b"CFF ", cid_cff(0))]);
+    otto[..4].copy_from_slice(b"OTTO");
+    let cmap = b"1 begincodespacerange <00> <FF> endcodespacerange\n\
+        1 begincidchar <41> 7 endcidchar";
+    let extra = [
+        b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /C /FontDescriptor 7 0 R >>".to_vec(),
+        b"<< /Type /FontDescriptor /FontName /C /Flags 4 /FontFile3 8 0 R >>".to_vec(),
+        stream("/Subtype /OpenType", &otto),
+        stream("", cmap),
+    ];
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /C /Encoding 9 0 R \
+                /DescendantFonts [6 0 R] >>";
+    let scene = page("BT /F 100 Tf 10 10 Td (AB) Tj ET", font, &extra).unwrap();
+    let boxes = fills(&scene);
+    assert_eq!(boxes.len(), 1);
+    assert_box(boxes[0], [20.0, 10.0, 30.0, 20.0]);
+    for cut in 0..otto.len() {
+        probe(otto[..cut].to_vec());
+    }
+}
+
+#[test]
+fn cmap_format_twelve() {
+    let mut sub = words(&[12, 0]);
+    [40, 0, 2, 0x41, 0x42, 1, 0x1f600, 0x1f600, 3]
+        .iter()
+        .for_each(|&v| be32(&mut sub, v));
+    let font = TrueTypeFont::parse(truetype(&[(3, 10, sub)])).unwrap();
+    let unicode = font.cmaps.unicode.as_ref().unwrap();
+    assert_eq!(unicode.get(&0x42), Some(&2));
+    assert_eq!(unicode.get(&0x1f600), Some(&3));
+}
