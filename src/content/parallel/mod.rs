@@ -1186,6 +1186,15 @@ pub(crate) fn build_scene_streaming(
     stream::build_scene_streaming(doc, page, raws)
 }
 
+/// Con una imagen en línea no se corta: sus datos binarios no se saben
+/// recorrer desde en medio.
+fn chunk_step(chunks: &[Vec<u8>], options: ParallelOptions) -> u64 {
+    if crate::content::inline::may_contain(chunks) {
+        return u64::MAX;
+    }
+    options.chunk_bytes.max(1) as u64
+}
+
 pub(crate) fn build_scene_parallel(
     doc: &Document,
     page: &PageInfo,
@@ -1208,7 +1217,7 @@ pub(crate) fn build_scene_parallel_stats(
         return Ok((scene, ParallelStats::default()));
     }
     let predicted = predict_state(doc, page, &chunks, total);
-    let step = options.chunk_bytes.max(1) as u64;
+    let step = chunk_step(&chunks, options);
     let ranges = if total <= 16 << 20 {
         let index = index::StructuralIndex::new(&chunks);
         index

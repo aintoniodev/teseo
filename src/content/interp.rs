@@ -353,6 +353,31 @@ pub struct Exec<'a> {
     last_font: Option<(Vec<u8>, crate::content::state::FontDefId)>,
 }
 
+impl<'a> Exec<'a> {
+    pub(crate) fn scope(&self) -> ResourceScopeId {
+        self.scope
+    }
+
+    pub(crate) fn graphics(&self) -> &GraphicsState {
+        &self.state
+    }
+
+    pub(crate) fn path_mut(&mut self) -> &mut PathState {
+        &mut self.path
+    }
+
+    pub(crate) fn push(&mut self, op: Op) {
+        self.ops.push(op);
+    }
+
+    /// El trozo especulativo se rehará en serie.
+    pub(crate) fn renounce(&mut self) {
+        if let Some(spec) = self.spec.as_mut() {
+            spec.renounced = true;
+        }
+    }
+}
+
 type Resolved = Result<ResolvedPaint, Error>;
 
 pub(crate) enum ResolvedPaint {
@@ -361,7 +386,7 @@ pub(crate) enum ResolvedPaint {
 }
 
 #[derive(Clone, Copy)]
-enum PaintMode {
+pub(crate) enum PaintMode {
     Fill,
     Stroke,
     Both,
@@ -423,7 +448,7 @@ impl<'d> Builder<'d> {
                     b"true" | b"false" => exec.operands.push(Operand::Bool),
                     b"null" => exec.operands.push(Operand::Null),
                     _ => {
-                        self.handle_operator::<false>(&mut exec, word, tok.offset)?;
+                        self.operator::<false, false>(&mut exec, &mut lex, word, tok.offset)?;
                         exec.operands.reset();
                         exec.arena.clear();
                     }
@@ -562,7 +587,7 @@ impl<'d> Builder<'d> {
                     b"true" | b"false" => exec.operands.push(Operand::Bool),
                     b"null" => exec.operands.push(Operand::Null),
                     _ => {
-                        self.handle_operator::<SPEC>(exec, word, tok.offset)?;
+                        self.operator::<SPEC, B>(exec, lex, word, tok.offset)?;
                         exec.operands.reset();
                         exec.arena.clear();
                         if SPEC && exec.spec.as_ref().is_some_and(|s| s.renounced) {
@@ -580,15 +605,12 @@ impl<'d> Builder<'d> {
         exec.spec.as_mut().expect("modo especulativo sin control")
     }
 
-    fn handle_operator<const SPEC: bool>(
+    pub(crate) fn handle_operator<const SPEC: bool>(
         &mut self,
         exec: &mut Exec<'_>,
         word: &[u8],
         _offset: u64,
     ) -> Result<(), Error> {
-        if word == b"BI" {
-            return Err(Error::Unsupported("BI".into()));
-        }
         if word == b"BX" {
             exec.bx_depth = exec.bx_depth.saturating_add(1);
             return Ok(());
@@ -1908,6 +1930,7 @@ impl<'d> Builder<'d> {
                     state,
                 });
             }
+            b"Image" if self.is_stencil(stream)? => self.stencil_xobject(exec, stream)?,
             b"Image" => {
                 let reference = reference
                     .ok_or_else(|| Error::Invalid("Image sin referencia indirecta".into()))?;
@@ -1986,7 +2009,7 @@ impl<'d> Builder<'d> {
         }
     }
 
-    fn finish_paint<const SPEC: bool>(
+    pub(crate) fn finish_paint<const SPEC: bool>(
         &mut self,
         exec: &mut Exec<'_>,
         mode: PaintMode,

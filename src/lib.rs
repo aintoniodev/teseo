@@ -3,6 +3,7 @@
 pub mod content;
 pub mod document;
 pub mod error;
+pub mod filters;
 pub mod flate;
 pub mod font;
 pub mod fonts;

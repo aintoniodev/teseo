@@ -7,8 +7,10 @@
 
 use crate::content::resources::{PatternHeader, parse_tiling_pattern_header};
 use crate::document::Document;
+use crate::filters::Cap;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Por debajo de tantos patrones la precarga no compensa.
@@ -139,7 +141,7 @@ fn push_pattern_refs(doc: &Document, resources: &Dict, out: &mut Vec<ObjRef>) ->
 fn decode_queue(doc: &Document, queue: &Queue, results: &Mutex<Vec<(usize, Decoded)>>) {
     let mut local = Vec::new();
     while let Some((index, reference, stream)) = queue.pop() {
-        let value = doc.stream_data_vec(&stream).ok().and_then(|data| {
+        let value = queue.decode(doc, &stream).and_then(|data| {
             let header = parse_tiling_pattern_header(doc, reference, stream).ok()?;
             Some((data, header))
         });
@@ -161,11 +163,28 @@ struct QueueState {
 
 #[derive(Default)]
 struct Queue {
+    /// Bytes ya descomprimidos y retenidos.
+    decoded: AtomicUsize,
     state: Mutex<QueueState>,
     ready: Condvar,
 }
 
+/// Lo que la precarga retiene como mucho, por patrón y en total. Si no cabe,
+/// se sigue por el camino general, que descomprime de uno en uno.
+const PREFETCH_STREAM_LIMIT: usize = 16 << 20;
+const PREFETCH_TOTAL_LIMIT: usize = 256 << 20;
+
 impl Queue {
+    fn decode(&self, doc: &Document, stream: &Stream) -> Option<Vec<u8>> {
+        if self.decoded.load(Ordering::Relaxed) > PREFETCH_TOTAL_LIMIT {
+            return None;
+        }
+        let cap = Cap::strict(PREFETCH_STREAM_LIMIT);
+        let data = doc.stream_data_capped(stream, cap).ok()?;
+        self.decoded.fetch_add(data.len(), Ordering::Relaxed);
+        Some(data)
+    }
+
     /// Añade un patrón y devuelve cuántos hay.
     fn push(&self, reference: ObjRef, stream: Arc<Stream>) -> usize {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());

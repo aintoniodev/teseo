@@ -3,6 +3,8 @@
 mod builder;
 pub mod compare;
 mod embedded_text;
+mod images;
+mod inline;
 mod interp;
 mod lexer;
 mod operands;
@@ -12,6 +14,7 @@ pub use parallel::{ParallelOptions, ParallelStats};
 pub use parallel::{StreamPhases, last_stream_phases};
 pub(crate) mod resources;
 mod state;
+mod stencil;
 mod text;
 
 #[cfg(test)]

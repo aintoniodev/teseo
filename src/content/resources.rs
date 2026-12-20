@@ -6,6 +6,7 @@ use crate::content::state::{
 };
 use crate::document::Document;
 use crate::error::Error;
+use crate::filters::{self, Cap};
 use crate::fonts::PdfFont;
 use crate::geom::{Matrix, Rect};
 use crate::pages::parse_group_value;
@@ -691,15 +692,44 @@ fn parse_image_decode(doc: &Document, dict: &Dict, components: usize) -> Result<
     Ok(())
 }
 
+/// De dónde salen las muestras de una imagen.
+pub(crate) enum ImageInput<'a> {
+    Stream(&'a Stream),
+    /// Los bytes de una imagen en línea, aún con sus filtros.
+    Inline(&'a [u8]),
+}
+
+impl ImageInput<'_> {
+    /// Los primeros `expected` bytes descomprimidos, que es lo que se usa.
+    fn samples(&self, doc: &Document, dict: &Dict, expected: usize) -> Result<Vec<u8>, Error> {
+        let cap = Cap::truncated(expected);
+        match self {
+            ImageInput::Stream(stream) => doc.stream_data_capped(stream, cap),
+            ImageInput::Inline(data) => {
+                let chain = filters::parse(dict, |obj| doc.deref(obj))?;
+                filters::decode(&chain, data, cap)
+            }
+        }
+    }
+}
+
+/// Bytes de una imagen RGB que se monta entera en memoria como mucho.
+const MAX_IMAGE_BYTES: u64 = 3 << 29;
+
 pub fn parse_image(
     doc: &Document,
     _reference: ObjRef,
     stream: Arc<Stream>,
 ) -> Result<ImageSource, Error> {
-    let dict = &stream.dict;
-    if let Some(v) = get_optional(doc, dict, b"ImageMask")?
-        && v.as_bool() == Some(true)
-    {
+    parse_image_source(doc, &stream.dict, ImageInput::Stream(&stream))
+}
+
+pub(crate) fn parse_image_source(
+    doc: &Document,
+    dict: &Dict,
+    input: ImageInput<'_>,
+) -> Result<ImageSource, Error> {
+    if crate::content::stencil::is_mask(doc, dict)? {
         return Err(Error::Unsupported("Image /ImageMask".into()));
     }
     if get_optional(doc, dict, b"Mask")?.is_some() {
@@ -721,7 +751,7 @@ pub fn parse_image(
         None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
         Some(v) => as_integer(&v, "BitsPerComponent")?,
     };
-    if bits != 8 {
+    if !matches!(bits, 1 | 2 | 4 | 8) {
         return Err(Error::Unsupported(format!("BitsPerComponent {bits}")));
     }
     let cs_obj = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
@@ -738,6 +768,9 @@ pub fn parse_image(
             )));
         }
     };
+    if bits != 8 && components != 1 {
+        return Err(Error::Unsupported(format!("BitsPerComponent {bits}")));
+    }
     parse_image_decode(doc, dict, components)?;
     let interpolate = match get_optional(doc, dict, b"Interpolate")? {
         None => false,
@@ -745,51 +778,15 @@ pub fn parse_image(
             .as_bool()
             .ok_or_else(|| Error::Invalid("Interpolate no es booleano".into()))?,
     };
-    let single_flate = is_single_flate_without_predictor(doc, dict)?;
-    let data = if single_flate && components == 3 {
-        let start = usize::try_from(stream.range.start)
-            .map_err(|_| Error::Invalid("rango de imagen no válido".into()))?;
-        let end = usize::try_from(stream.range.end)
-            .map_err(|_| Error::Invalid("rango de imagen no válido".into()))?;
-        ImageData::Flate {
-            source: doc.source().clone(),
-            range: start..end,
+    let lazy = match input {
+        ImageInput::Stream(stream) if components == 3 => {
+            is_single_flate_without_predictor(doc, dict)?.then_some(stream)
         }
-    } else {
-        let decoded = doc.stream_data(&stream)?;
-        let pixels = (width as u64)
-            .checked_mul(height as u64)
-            .ok_or_else(|| Error::Invalid("imagen demasiado grande".into()))?;
-        if components == 3 {
-            let expected = pixels
-                .checked_mul(3)
-                .ok_or_else(|| Error::Invalid("imagen demasiado grande".into()))?;
-            let expected = usize::try_from(expected)
-                .map_err(|_| Error::Invalid("imagen demasiado grande".into()))?;
-            if decoded.len() < expected {
-                return Err(Error::Invalid("imagen RGB truncada".into()));
-            }
-            if decoded.len() == expected {
-                ImageData::Rgb(decoded)
-            } else {
-                ImageData::Rgb(Arc::from(&decoded[..expected]))
-            }
-        } else {
-            let expected = usize::try_from(pixels)
-                .map_err(|_| Error::Invalid("imagen demasiado grande".into()))?;
-            if decoded.len() < expected {
-                return Err(Error::Invalid("imagen gris truncada".into()));
-            }
-            let mut rgb = Vec::with_capacity(
-                expected
-                    .checked_mul(3)
-                    .ok_or_else(|| Error::Invalid("imagen demasiado grande".into()))?,
-            );
-            for &g in &decoded[..expected] {
-                rgb.extend_from_slice(&[g, g, g]);
-            }
-            ImageData::Rgb(Arc::from(rgb))
-        }
+        _ => None,
+    };
+    let data = match lazy {
+        Some(stream) => flate_range(doc, stream)?,
+        None => load_image(doc, dict, &input, (width, height), components, bits)?,
     };
     Ok(ImageSource {
         width,
@@ -797,4 +794,64 @@ pub fn parse_image(
         interpolate,
         data,
     })
+}
+
+/// El flujo se queda en el archivo y lo descomprime quien dibuja.
+fn flate_range(doc: &Document, stream: &Stream) -> Result<ImageData, Error> {
+    let bad = |_| Error::Invalid("rango de imagen no válido".into());
+    let start = usize::try_from(stream.range.start).map_err(bad)?;
+    let end = usize::try_from(stream.range.end).map_err(bad)?;
+    Ok(ImageData::Flate {
+        source: doc.source().clone(),
+        range: start..end,
+    })
+}
+
+/// Descomprime las muestras y las deja en RGB de 8 bits.
+fn load_image(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (width, height): (u32, u32),
+    components: usize,
+    bits: i64,
+) -> Result<ImageData, Error> {
+    let too_big = || Error::Invalid("imagen demasiado grande".into());
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .filter(|&n| n.checked_mul(3).is_some_and(|n| n <= MAX_IMAGE_BYTES))
+        .ok_or_else(too_big)? as usize;
+    let width = width as usize;
+    let row = (width * components * bits as usize).div_ceil(8);
+    let expected = row.checked_mul(height as usize).ok_or_else(too_big)?;
+    let mut decoded = input.samples(doc, dict, expected)?;
+    if decoded.len() < expected {
+        let kind = if components == 3 { "RGB" } else { "gris" };
+        return Err(Error::Invalid(format!("imagen {kind} truncada")));
+    }
+    if components == 3 {
+        return Ok(ImageData::Rgb(Arc::from(decoded)));
+    }
+    if bits != 8 {
+        decoded = unpack_gray(&decoded, width, row, bits as usize);
+    }
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    for &g in &decoded[..pixels] {
+        rgb.extend_from_slice(&[g, g, g]);
+    }
+    Ok(ImageData::Rgb(Arc::from(rgb)))
+}
+
+/// Muestras de 1, 2 o 4 bits escaladas a 8; cada fila empieza en un byte.
+fn unpack_gray(data: &[u8], width: usize, row: usize, bits: usize) -> Vec<u8> {
+    let max = (1u16 << bits) - 1;
+    let mut out = Vec::with_capacity(data.len() / row * width);
+    for line in data.chunks_exact(row) {
+        out.extend((0..width).map(|x| {
+            let shift = 8 - bits - (x * bits) % 8;
+            let value = u16::from(line[x * bits / 8] >> shift) & max;
+            (value * 255 / max) as u8
+        }));
+    }
+    out
 }
