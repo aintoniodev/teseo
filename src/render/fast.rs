@@ -10,6 +10,7 @@ pub mod hatch;
 pub mod memo;
 pub mod nest;
 pub mod ovillo;
+pub mod shrink;
 pub mod stroke;
 mod subpixel;
 
@@ -92,6 +93,20 @@ fn render_recognized(scene: &Scene, view: &View) -> Option<(Image, PhaseTimes)> 
                 draw: times.accumulate + times.combine + times.fallback,
             },
         ));
+    }
+    let start = Instant::now();
+    if let Some(shrink) = shrink::recognize(scene, view) {
+        let prepare = start.elapsed();
+        let start = Instant::now();
+        if let Some(image) = shrink.render() {
+            return Some((
+                image,
+                PhaseTimes {
+                    prepare,
+                    draw: start.elapsed(),
+                },
+            ));
+        }
     }
     if let Some(hatch) = hatch::recognize(scene, view) {
         let start = Instant::now();
@@ -202,6 +217,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     }
     if let Some(ovillo) = ovillo::recognize(scene, view) {
         return Ok(ovillo.render());
+    }
+    if let Some(image) = shrink::recognize(scene, view).and_then(|s| s.render()) {
+        return Ok(image);
     }
     if let Some(image) = hatch::recognize_and_render(scene, view) {
         return Ok(image);
