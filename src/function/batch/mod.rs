@@ -11,6 +11,9 @@ mod eval;
 mod kernels;
 #[cfg(test)]
 mod tests;
+mod trap;
+#[cfg(test)]
+mod trap_tests;
 
 use crate::function::Function;
 use crate::function::rounds::Rounds;

@@ -6,6 +6,7 @@ use crate::function::Function;
 
 use super::compile::{Compiled, CycleInfo, IrOp, LoopBody, Operand, OuterOp, Ty};
 use super::kernels::{self, ArrBool, ArrF64, ArrI32, BLOCK, Dst, Src};
+use super::trap::{self, TrapPlan};
 
 /// Puntos que se procesan de una vez en el programa exterior.
 const CHUNK: usize = 131_072;
@@ -167,6 +168,13 @@ impl ChunkBuf {
             (ChunkBuf::F64(v), IrOp::ConstReal(c)) => v[b] = [*c; BLOCK],
             (ChunkBuf::Bool(v), IrOp::ConstBool(c)) => v[b] = [*c; BLOCK],
             _ => unreachable!("constante con tipo incoherente"),
+        }
+    }
+
+    fn set_i32(&mut self, blk: usize, lane: usize, v: i32) {
+        match self {
+            ChunkBuf::I32(blocks) => blocks[blk][lane] = v,
+            _ => unreachable!("se esperaba un entero"),
         }
     }
 
@@ -500,6 +508,7 @@ fn eval_chunk(
                     allow_interior_shortcut,
                 );
             }
+            OuterOp::Trapped { .. } => run_trapped_op(op, &mut values, m, &mut fallback),
         }
     }
 
@@ -552,6 +561,68 @@ fn outer_var(op: Operand) -> u32 {
     match op {
         Operand::Node(v) => v,
         Operand::Slot(_) => unreachable!("ranura en el programa exterior"),
+    }
+}
+
+/// Separa entradas y salidas del tramo con trampa y lo ejecuta.
+fn run_trapped_op(op: &OuterOp, values: &mut [ChunkBuf], m: usize, fallback: &mut [ArrBool]) {
+    let OuterOp::Trapped {
+        dest,
+        input_vars,
+        plan,
+    } = op
+    else {
+        return;
+    };
+    let (prefix, rest) = values.split_at_mut(*dest as usize);
+    let input_refs: Vec<&ChunkBuf> = input_vars.iter().map(|&v| &prefix[v as usize]).collect();
+    run_trapped(plan, &input_refs, &mut rest[..5], m, fallback);
+}
+
+/// Lee el estado de cada carril limpio, lo lleva al final y lo escribe en
+/// las cinco salidas (`cx cy n zx zy`).
+fn run_trapped(
+    plan: &TrapPlan,
+    inputs: &[&ChunkBuf],
+    outputs: &mut [ChunkBuf],
+    m: usize,
+    fallback: &mut [ArrBool],
+) {
+    let mut point = 0;
+    let mut rejected = Vec::new();
+    let skip: Vec<ArrBool> = fallback.to_vec();
+    let next = || {
+        while point < m {
+            let k = point;
+            point += 1;
+            let (b, l) = (k / BLOCK, k % BLOCK);
+            if skip[b][l] {
+                continue;
+            }
+            let state = trap::State {
+                cx: inputs[0].value_f64(b, l),
+                cy: inputs[1].value_f64(b, l),
+                n: inputs[2].value_f64(b, l) as i32,
+                zx: inputs[3].value_f64(b, l),
+                zy: inputs[4].value_f64(b, l),
+            };
+            if plan.accepts(&state) {
+                return Some((k, state));
+            }
+            rejected.push(k);
+        }
+        None
+    };
+    trap::run(plan, next, |k, s| {
+        let (b, l) = (k / BLOCK, k % BLOCK);
+        outputs[0].set_f64(b, l, s.cx);
+        outputs[1].set_f64(b, l, s.cy);
+        outputs[2].set_i32(b, l, s.n);
+        outputs[3].set_f64(b, l, s.zx);
+        outputs[4].set_f64(b, l, s.zy);
+    });
+    for k in rejected {
+        fallback[k / BLOCK][k % BLOCK] = true;
     }
 }
 

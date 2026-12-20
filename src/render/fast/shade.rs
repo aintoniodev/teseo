@@ -11,6 +11,20 @@ use crate::geom::Point;
 use crate::scene::{Blend, ShadingId, StateId};
 use crate::shading::ShadingKind;
 
+/// Puntos que se evalúan de una vez (al menos una fila).
+const BATCH_POINTS: usize = 1024;
+
+/// Lo que no cambia entre los lotes de filas de un sombreado.
+#[derive(Clone, Copy)]
+struct ShadePaint {
+    shading_id: ShadingId,
+    inv_device: crate::geom::Matrix,
+    to_domain: Option<crate::geom::Matrix>,
+    shading_bbox: Option<crate::geom::Rect>,
+    alpha_base: f32,
+    blend: Blend,
+}
+
 impl BandWorker<'_> {
     pub(super) fn draw_shade(
         &mut self,
@@ -249,13 +263,74 @@ impl BandWorker<'_> {
             }
             if varied { 10 } else { 1 }
         };
-        let step = 1.0 / grid as f64;
         let _ = dctx;
+        let paint = ShadePaint {
+            shading_id,
+            inv_device,
+            to_domain,
+            shading_bbox,
+            alpha_base,
+            blend,
+        };
+        // Las filas se evalúan en lotes pequeños: el resultado es el mismo y
+        // la memoria de la evaluación no crece con la franja.
+        let per_row = bounds.width() as usize * grid * grid;
+        let rows = (BATCH_POINTS / per_row.max(1)).max(1) as i32;
+        let mut top = bounds.y0;
+        while top < bounds.y1 {
+            let slab = Region {
+                y0: top,
+                y1: top.saturating_add(rows).min(bounds.y1),
+                ..bounds
+            };
+            self.paint_shade_rows(&paint, slab, grid, clip, mask)?;
+            top = slab.y1;
+        }
+        Ok(())
+    }
+
+    /// Evalúa y compone las filas `rows` del sombreado.
+    fn paint_shade_rows(
+        &mut self,
+        paint: &ShadePaint,
+        rows: Region,
+        grid: usize,
+        clip: &super::clip::ClipMask,
+        mask: Option<&std::sync::Arc<MaskData>>,
+    ) -> Result<(), Error> {
+        self.collect_shade_points(paint, rows, grid);
+        if self.st.batch_groups.is_empty() {
+            return Ok(());
+        }
+        let index = paint.shading_id.index();
+        self.st.batch_results.clear();
+        self.st
+            .batch_results
+            .resize(self.st.batch_points.len(), None);
+        let batch = self.plan.batches[index]
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("función de sombreado no preparada".into()))?;
+        let shade = &self.scene.shadings[index];
+        let st = &mut *self.st;
+        shade.colors_at(batch, &st.batch_points, &mut st.batch_results);
+        self.composite_shade_groups(paint, grid, clip, mask);
+        Ok(())
+    }
+
+    /// Los puntos a evaluar en las filas `rows`, agrupados por píxel.
+    fn collect_shade_points(&mut self, paint: &ShadePaint, rows: Region, grid: usize) {
+        let ShadePaint {
+            inv_device,
+            to_domain,
+            shading_bbox,
+            ..
+        } = *paint;
+        let step = 1.0 / grid as f64;
         self.st.batch_points.clear();
         self.st.batch_pixels.clear();
         self.st.batch_groups.clear();
-        for row_abs in bounds.y0..bounds.y1 {
-            for col in bounds.x0..bounds.x1 {
+        for row_abs in rows.y0..rows.y1 {
+            for col in rows.x0..rows.x1 {
                 let start = self.st.batch_points.len() as u32;
                 for sy in 0..grid {
                     for sx in 0..grid {
@@ -282,18 +357,19 @@ impl BandWorker<'_> {
                 }
             }
         }
-        if self.st.batch_groups.is_empty() {
-            return Ok(());
-        }
-        self.st.batch_results.clear();
-        self.st
-            .batch_results
-            .resize(self.st.batch_points.len(), None);
-        let batch = self.plan.batches[shading_id.index()]
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("función de sombreado no preparada".into()))?;
-        let st = &mut *self.st;
-        shade.colors_at(batch, &st.batch_points, &mut st.batch_results);
+    }
+
+    /// Promedia las muestras de cada píxel y las compone en la capa.
+    fn composite_shade_groups(
+        &mut self,
+        paint: &ShadePaint,
+        grid: usize,
+        clip: &super::clip::ClipMask,
+        mask: Option<&std::sync::Arc<MaskData>>,
+    ) {
+        let ShadePaint {
+            alpha_base, blend, ..
+        } = *paint;
         let width = self.width;
         let band_top = self.band_top;
         let group_count = self.st.batch_groups.len();
@@ -328,6 +404,5 @@ impl BandWorker<'_> {
             }
         }
         self.st.stack.push(layer);
-        Ok(())
     }
 }
