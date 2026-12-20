@@ -885,20 +885,20 @@ fn draw_coverage(
 fn draw_rect_stroke(worker: &mut Worker, fast: &RectStroke, band: usize, color: [f32; 3]) {
     worker.ensure_batch_color(color);
     let region = worker.band.band_region;
-    for rect in &fast.bands[band] {
-        let Some(span) = RingSpan::new(rect, fast.half_width, &region) else {
-            continue;
+    let r = fast.half_width;
+    let cut = fast.corner != Corner::Miter && r >= 0.08;
+    fast.for_each_rect(band, |rect| {
+        let Some(span) = RingSpan::new(&rect, r, &region) else {
+            return;
         };
-        let r = fast.half_width;
-        let cut = fast.corner != Corner::Miter && r >= 0.08;
         if !cut && span.px1 - span.px0 < 3 && span.py1 - span.py0 < 3 {
-            draw_tiny_ring(worker, rect, r, &span);
-            continue;
+            draw_tiny_ring(worker, &rect, r, &span);
+            return;
         }
         for py in span.py0..=span.py1 {
-            draw_ring_row(worker, fast, rect, &span, py);
+            draw_ring_row(worker, fast, &rect, &span, py);
         }
-    }
+    });
 }
 
 /// Anillo sin recorte de esquinas de como mucho 3×3 píxeles: los solapes de

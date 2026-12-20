@@ -31,6 +31,59 @@ pub(super) struct RectStroke {
     pub half_width: f64,
     pub corner: Corner,
     pub bands: Vec<Vec<RectF>>,
+    pub(super) compact: Option<CompactGrid>,
+}
+
+/// Fila contigua de rectángulos que comparten `(y0, y1)`.
+struct GridRow {
+    y0: f32,
+    y1: f32,
+    /// Índice del primer rectángulo dentro de `CompactGrid::spans`.
+    start: u32,
+    /// Número de rectángulos consecutivos en la fila.
+    count: u32,
+}
+
+/// Rejilla compacta para trazos volcados por `GridSpill`: conserva los trozos
+/// de `[x0, x1]` (8 bytes por rectángulo en vez de 16) sin copiarlos a bandas.
+pub(super) struct CompactGrid {
+    rows: Vec<GridRow>,
+    spans: Vec<Vec<[f32; 2]>>,
+    band_rows: Vec<Vec<u32>>,
+}
+
+impl RectStroke {
+    /// Recorre los rectángulos que tocan `band` en el orden original.
+    #[inline]
+    pub(super) fn for_each_rect(&self, band: usize, mut f: impl FnMut(RectF)) {
+        if let Some(grid) = &self.compact {
+            for &row_index in &grid.band_rows[band] {
+                let row = &grid.rows[row_index as usize];
+                let mut left = row.count as usize;
+                let mut chunk = row.start as usize / SPILL_CHUNK;
+                let mut offset = row.start as usize % SPILL_CHUNK;
+                while left > 0 {
+                    let slice = &grid.spans[chunk][offset..];
+                    let take = left.min(slice.len());
+                    for &[x0, x1] in &slice[..take] {
+                        f(RectF {
+                            x0,
+                            y0: row.y0,
+                            x1,
+                            y1: row.y1,
+                        });
+                    }
+                    left -= take;
+                    chunk += 1;
+                    offset = 0;
+                }
+            }
+            return;
+        }
+        for &rect in &self.bands[band] {
+            f(rect);
+        }
+    }
 }
 
 /// Cobertura de una celda por el anillo de un rectángulo. `rect`, `r` y las
@@ -324,16 +377,16 @@ impl GridSpill {
         Some(())
     }
 
-    /// Termina con el resto del trazado y reparte todos los rectángulos.
-    pub(super) fn finish(
+    /// Termina con el resto del trazado y devuelve una rejilla compacta por
+    /// bandas sin copiar los intervalos horizontales a `RectF`.
+    pub(super) fn finish_compact(
         mut self,
         rest: PathRef<'_>,
         half_width: f64,
         band_count: usize,
         band_height: usize,
-        view_width: u32,
         view_height: u32,
-    ) -> Option<Vec<Vec<RectF>>> {
+    ) -> Option<CompactGrid> {
         for segment in rest.segments() {
             match segment {
                 Segment::Move(p) => {
@@ -350,32 +403,46 @@ impl GridSpill {
         if let Some(rect) = self.parser.finish_subpath()? {
             self.push(rect);
         }
-        if self.rows.is_empty() {
+        if self.rows.is_empty() || band_count == 0 {
             return None;
         }
-        let mut bands: Vec<Vec<RectF>> = (0..band_count).map(|_| Vec::new()).collect();
-        let rows = self
-            .rows
-            .iter()
-            .flat_map(|&(y0, y1, count)| std::iter::repeat_n((y0, y1), count as usize));
-        // Cada trozo se suelta en cuanto se reparte.
-        for ((y0, y1), [x0, x1]) in rows.zip(self.spans.into_iter().flatten()) {
-            let rect = RectF { x0, y0, x1, y1 };
-            push_rect(
-                &mut bands,
-                rect,
-                half_width,
-                band_height,
-                view_width,
-                view_height,
-            );
-        }
-        for band in &mut bands {
-            if band.capacity() > band.len() + 16 {
-                band.shrink_to_fit();
+        let mut rows = Vec::with_capacity(self.rows.len());
+        let mut band_rows: Vec<Vec<u32>> = (0..band_count).map(|_| Vec::new()).collect();
+        let mut cursor = 0u32;
+        for (y0, y1, count) in self.rows {
+            let start = cursor;
+            cursor = cursor.checked_add(count)?;
+            let row_index = u32::try_from(rows.len()).ok()?;
+            rows.push(GridRow {
+                y0,
+                y1,
+                start,
+                count,
+            });
+            let r = half_width;
+            if f64::from(y1) + r <= 0.0 || f64::from(y0) - r >= f64::from(view_height) {
+                continue;
+            }
+            let py0 = (f64::from(y0) - r).floor().max(0.0) as usize;
+            let py1_f = (f64::from(y1) + r).ceil() - 1.0;
+            if py1_f < 0.0 {
+                continue;
+            }
+            let py1 = (py1_f as usize).min(view_height as usize - 1);
+            if py0 > py1 {
+                continue;
+            }
+            let b0 = py0 / band_height;
+            let b1 = (py1 / band_height).min(band_count - 1);
+            for band in &mut band_rows[b0..=b1] {
+                band.push(row_index);
             }
         }
-        Some(bands)
+        Some(CompactGrid {
+            rows,
+            spans: self.spans,
+            band_rows,
+        })
     }
 }
 

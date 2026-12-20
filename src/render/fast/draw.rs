@@ -802,14 +802,13 @@ impl<'a> BandWorker<'a> {
         let rx1 = region.x1 as f64;
         let ry0 = region.y0 as f64;
         let ry1 = region.y1 as f64;
-        let rects = &fast.bands[band_index];
-        for rect in rects {
+        fast.for_each_rect(band_index, |rect| {
             let ox0 = f64::from(rect.x0) - r;
             let ox1 = f64::from(rect.x1) + r;
             let oy0 = f64::from(rect.y0) - r;
             let oy1 = f64::from(rect.y1) + r;
             if oy1 <= ry0 || oy0 >= ry1 || ox1 <= rx0 || ox0 >= rx1 {
-                continue;
+                return;
             }
             let srect = RectF {
                 x0: (f64::from(rect.x0) * 2.0) as f32,
@@ -820,7 +819,7 @@ impl<'a> BandWorker<'a> {
             let py0 = (oy0.floor() as i64).max(region.y0 as i64) as i32;
             let py1 = ((oy1.ceil() as i64) - 1).min(region.y1 as i64 - 1) as i32;
             if py0 > py1 {
-                continue;
+                return;
             }
             let ix0 = f64::from(rect.x0) + r;
             let ix1 = f64::from(rect.x1) - r;
@@ -846,7 +845,7 @@ impl<'a> BandWorker<'a> {
                         let cov = if cut {
                             pixel_subcov(&srect, r2, fast.corner, px, py, cut)
                         } else {
-                            ring_subcov(rect, r, px, py)
+                            ring_subcov(&rect, r, px, py)
                         };
                         self.batch_add_subpixel_ink(px, py, cov);
                     }
@@ -854,7 +853,7 @@ impl<'a> BandWorker<'a> {
                         let cov = if cut {
                             pixel_subcov(&srect, r2, fast.corner, px, py, cut)
                         } else {
-                            ring_subcov(rect, r, px, py)
+                            ring_subcov(&rect, r, px, py)
                         };
                         self.batch_add_subpixel_ink(px, py, cov);
                     }
@@ -863,13 +862,13 @@ impl<'a> BandWorker<'a> {
                         let cov = if cut {
                             pixel_subcov(&srect, r2, fast.corner, px, py, cut)
                         } else {
-                            ring_subcov(rect, r, px, py)
+                            ring_subcov(&rect, r, px, py)
                         };
                         self.batch_add_subpixel_ink(px, py, cov);
                     }
                 }
             }
-        }
+        });
     }
 
     /// Dibuja una serie muy pequeña con la rejilla de áreas de cada glifo.
