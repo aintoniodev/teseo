@@ -119,6 +119,21 @@ impl PathBuilder {
         self.points.extend_from_slice(&[c1, c2, p]);
     }
 
+    /// Curva de un contenido de página. Una Bézier que solo recorre su cuerda
+    /// es ese segmento (ISO 32000, 8.5.3.2): se guarda como línea para que los
+    /// reconocedores vean los rectángulos y polígonos que hay detrás.
+    ///
+    /// Sin punto anterior a la vista (principio de un trozo o tras `h`) se deja
+    /// como curva; las costuras entre trozos las repasa `append_path`.
+    pub(crate) fn curve_to(&mut self, c1: Point, c2: Point, p: Point) {
+        match (self.verbs.last(), self.points.last()) {
+            (Some(&v), Some(&from)) if v != VERB_CLOSE && is_segment(from, c1, c2, p) => {
+                self.line_to(p)
+            }
+            _ => self.cubic_to(c1, c2, p),
+        }
+    }
+
     pub fn close(&mut self) {
         if !self.verbs.is_empty() && self.verbs.last() != Some(&VERB_CLOSE) {
             self.verbs.push(VERB_CLOSE);
@@ -140,6 +155,92 @@ impl PathBuilder {
             points: self.points,
         }
     }
+}
+
+/// Si los dos controles caen sobre la cuerda, en orden, la curva la recorre
+/// sin retroceder.
+fn is_segment(from: Point, c1: Point, c2: Point, to: Point) -> bool {
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let len2 = dx * dx + dy * dy;
+    // Posición del control a lo largo de la cuerda, si está en su recta.
+    let along = |c: Point| {
+        if c.x == from.x && c.y == from.y {
+            return Some(0.0);
+        }
+        if c.x == to.x && c.y == to.y {
+            return Some(len2);
+        }
+        let (cx, cy) = (c.x - from.x, c.y - from.y);
+        (cx * dy == cy * dx).then_some(cx * dx + cy * dy)
+    };
+    match (along(c1), along(c2)) {
+        (Some(a), Some(b)) if len2 > 0.0 => 0.0 <= a && a <= b && b <= len2,
+        // Cuerda nula: solo el punto repetido.
+        (Some(_), Some(_)) => c1 == from && c2 == from,
+        _ => false,
+    }
+}
+
+/// Une a un trazado abierto lo leído después. Si la costura es una curva, que
+/// se leyó sin conocer su punto inicial, se normaliza ahora: el resultado no
+/// depende de por dónde se cortó el contenido.
+pub(crate) fn append_path(
+    verbs: &mut Vec<u8>,
+    points: &mut Vec<Point>,
+    next_verbs: &[u8],
+    next_points: &[Point],
+) {
+    let (verbs_start, start) = (verbs.len(), points.len());
+    let first_is_cubic = next_verbs.first() == Some(&VERB_CUBIC);
+    // Un primer control sin número es el punto actual, que aquí ya se conoce.
+    let inherited = first_is_cubic && next_points.first().is_some_and(|c| c.x.is_nan());
+    let seam = match (verbs.last(), points.last(), next_points) {
+        (Some(&v), Some(&from), [c1, c2, to, ..])
+            if v != VERB_CLOSE
+                && first_is_cubic
+                && is_segment(from, if inherited { from } else { *c1 }, *c2, *to) =>
+        {
+            Some(*to)
+        }
+        _ => None,
+    };
+    match seam {
+        Some(to) => {
+            verbs.push(VERB_LINE);
+            points.push(to);
+            verbs.extend_from_slice(&next_verbs[1..]);
+            points.extend_from_slice(&next_points[POINTS_CUBIC..]);
+        }
+        None => {
+            verbs.extend_from_slice(next_verbs);
+            points.extend_from_slice(next_points);
+            if inherited {
+                points[start] = current_point(&verbs[..verbs_start], &points[..start]);
+            }
+        }
+    }
+}
+
+/// Punto actual tras un trazado no vacío: el último, o el inicio del
+/// subtrazado si acaba cerrado.
+fn current_point(verbs: &[u8], points: &[Point]) -> Point {
+    let last = points
+        .last()
+        .copied()
+        .unwrap_or(Point::new(f64::NAN, f64::NAN));
+    if verbs.last() != Some(&VERB_CLOSE) {
+        return last;
+    }
+    let mut end = points.len();
+    for &verb in verbs.iter().rev() {
+        match verb {
+            VERB_MOVE => return points.get(end.wrapping_sub(1)).copied().unwrap_or(last),
+            VERB_LINE => end = end.saturating_sub(1),
+            VERB_CUBIC => end = end.saturating_sub(POINTS_CUBIC),
+            _ => {}
+        }
+    }
+    last
 }
 
 /// Todos los trazados de una escena en dos vectores compactos.
@@ -868,6 +969,74 @@ mod tests {
 
     fn point(x: f64, y: f64) -> Point {
         Point::new(x, y)
+    }
+
+    fn curve(c1: Point, c2: Point, to: Point) -> Segment {
+        let mut b = PathBuilder::new();
+        b.move_to(point(1.0, 1.0));
+        b.curve_to(c1, c2, to);
+        b.finish().segments().nth(1).unwrap()
+    }
+
+    #[test]
+    fn straight_curves_become_lines() {
+        let (from, to) = (point(1.0, 1.0), point(5.0, 3.0));
+        let (third, half) = (point(2.0, 1.5), point(3.0, 2.0));
+        for (c1, c2) in [
+            (from, to),
+            (from, from),
+            (to, to),
+            (third, half),
+            (half, half),
+        ] {
+            assert_eq!(curve(c1, c2, to), Segment::Line(to), "{c1:?} {c2:?}");
+        }
+        // Fuera de la cuerda, más allá de un extremo o en orden contrario.
+        let (off, past) = (point(3.0, 2.5), point(7.0, 4.0));
+        let before = point(-1.0, 0.0);
+        for (c1, c2) in [
+            (off, to),
+            (from, off),
+            (from, past),
+            (before, to),
+            (half, third),
+        ] {
+            assert_eq!(
+                curve(c1, c2, to),
+                Segment::Cubic(c1, c2, to),
+                "{c1:?} {c2:?}"
+            );
+        }
+        assert_eq!(curve(from, from, from), Segment::Line(from));
+        assert_eq!(curve(off, from, from), Segment::Cubic(off, from, from));
+    }
+
+    #[test]
+    fn appended_curve_learns_its_start() {
+        let unknown = point(f64::NAN, f64::NAN);
+        let (a, b, c) = (point(0.0, 0.0), point(4.0, 0.0), point(4.0, 4.0));
+        let join = |prior: &dyn Fn(&mut PathBuilder), c1: Point, c2: Point| {
+            let mut head = PathBuilder::new();
+            prior(&mut head);
+            let (mut verbs, mut points) = (head.verbs, head.points);
+            append_path(&mut verbs, &mut points, &[VERB_CUBIC], &[c1, c2, c]);
+            let data = PathData { verbs, points };
+            data.segments().last().unwrap()
+        };
+        let open = |h: &mut PathBuilder| {
+            h.move_to(a);
+            h.line_to(b);
+        };
+        assert_eq!(join(&open, unknown, c), Segment::Line(c));
+        assert_eq!(join(&open, b, c), Segment::Line(c));
+        let off = point(9.0, 9.0);
+        assert_eq!(join(&open, unknown, off), Segment::Cubic(b, off, c));
+        // Tras cerrar, el punto actual es el inicio del subtrazado.
+        let closed = |h: &mut PathBuilder| {
+            open(h);
+            h.close();
+        };
+        assert_eq!(join(&closed, unknown, c), Segment::Cubic(a, c, c));
     }
 
     #[test]

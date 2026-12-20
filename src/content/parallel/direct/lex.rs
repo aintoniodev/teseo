@@ -103,18 +103,26 @@ impl<'a> Scanner<'a> {
         Some(value)
     }
 
-    /// Lee `x y l` entero si es lo que sigue; si no, no avanza.
+    /// Lee entero un tramo `l`, `c`, `v` o `y` si es lo que sigue y devuelve
+    /// su operador, con los operandos al principio de `args`. Si no, no
+    /// avanza.
     #[inline(always)]
-    pub(super) fn next_line_to(&mut self) -> Option<(f64, f64)> {
+    pub(super) fn next_segment(&mut self, args: &mut [f64; 6]) -> Option<u8> {
         let mark = self.pos;
-        if let Some(x) = self.next_number()
-            && let Some(y) = self.next_number()
-            && let Some(&[blank, b'l']) = self.data.get(self.pos..).and_then(|d| d.first_chunk())
+        let mut count = 0;
+        while count < args.len()
+            && let Some(v) = self.next_number()
+        {
+            args[count] = v;
+            count += 1;
+        }
+        if let Some(&[blank, op]) = self.data.get(self.pos..).and_then(|d| d.first_chunk())
+            && matches!((op, count), (b'l', 2) | (b'v' | b'y', 4) | (b'c', 6))
             && CLASS[blank as usize] == WHITE
             && self.data.get(self.pos + 2).is_none_or(|&c| breaks(c))
         {
             self.pos += 2;
-            return Some((x, y));
+            return Some(op);
         }
         self.pos = mark;
         None
@@ -383,18 +391,25 @@ mod tests {
             let mut plain = Scanner::new(text.as_bytes());
             let mut quick = Scanner::new(text.as_bytes());
             loop {
+                let mut args = [0.0; 6];
                 if below(2) == 0
-                    && let Some((x, y)) = quick.next_line_to()
+                    && let Some(op) = quick.next_segment(&mut args)
                 {
+                    let count = match op {
+                        b'l' => 2,
+                        b'c' => 6,
+                        _ => 4,
+                    };
+                    for &x in &args[..count] {
+                        assert!(
+                            matches!(plain.next(), Ok(Tok::Num(v)) if v == x),
+                            "{text:?}"
+                        );
+                    }
                     assert!(
-                        matches!(plain.next(), Ok(Tok::Num(v)) if v == x),
+                        matches!(plain.next(), Ok(Tok::Word(w)) if w == [op]),
                         "{text:?}"
                     );
-                    assert!(
-                        matches!(plain.next(), Ok(Tok::Num(v)) if v == y),
-                        "{text:?}"
-                    );
-                    assert!(matches!(plain.next(), Ok(Tok::Word(b"l"))), "{text:?}");
                 } else if below(2) == 0
                     && let Some(x) = quick.next_number()
                 {

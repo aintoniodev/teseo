@@ -1142,7 +1142,7 @@ impl<'d> Builder<'d> {
                     s.used_ctm = true;
                 }
                 exec.path.ensure_started(exec.state.ctm);
-                exec.path.builder.cubic_to(c1, c2, p);
+                exec.path.builder.curve_to(c1, c2, p);
                 exec.path.current = Some(p);
             }
             b"v" => {
@@ -1174,7 +1174,7 @@ impl<'d> Builder<'d> {
                     s.used_ctm = true;
                 }
                 exec.path.ensure_started(exec.state.ctm);
-                exec.path.builder.cubic_to(cur, c2, p);
+                exec.path.builder.curve_to(cur, c2, p);
                 exec.path.current = Some(p);
             }
             b"y" => {
@@ -1201,7 +1201,7 @@ impl<'d> Builder<'d> {
                     s.used_ctm = true;
                 }
                 exec.path.ensure_started(exec.state.ctm);
-                exec.path.builder.cubic_to(c1, p, p);
+                exec.path.builder.curve_to(c1, p, p);
                 exec.path.current = Some(p);
             }
             b"h" => {

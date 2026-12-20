@@ -715,8 +715,7 @@ impl Session {
             if meta.leading_virtual_close && verbs.last() != Some(&3) {
                 verbs.push(3);
             }
-            points.extend_from_slice(&local.points);
-            verbs.extend_from_slice(&local.verbs);
+            crate::scene::append_path(&mut verbs, &mut points, &local.verbs, &local.points);
             path_override = Some((pid, PathData { verbs, points }));
         }
         chunk.path_override = path_override;
@@ -758,8 +757,9 @@ impl Session {
                     };
                     resolved_points[fixup.point_index] = resolved;
                 }
-                self.path.builder.verbs.extend_from_slice(&local_verbs);
-                self.path.builder.points.extend_from_slice(&resolved_points);
+                let builder = &mut self.path.builder;
+                let (verbs, points) = (&mut builder.verbs, &mut builder.points);
+                crate::scene::append_path(verbs, points, &local_verbs, &resolved_points);
                 self.path.has_path = true;
                 self.path.current = match spec.current_sym {
                     Some(PriorPoint::Current) => prior_current,
