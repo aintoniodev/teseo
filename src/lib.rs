@@ -20,6 +20,7 @@ pub mod shading;
 pub mod source;
 pub mod syntax;
 pub mod sys;
+pub mod text;
 pub mod view;
 
 /// Prepara lo que no depende del documento, antes de poner el reloj (ADR
