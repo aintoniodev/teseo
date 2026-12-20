@@ -23,7 +23,7 @@ pub(super) const OP_BUDGET: u64 = 50_000_000;
 /// Celdas de mosaico admitidas en la página.
 pub(super) const MAX_CELLS: u128 = 100_000;
 /// Tamaño de banda elegido midiendo los monstruos.
-pub(super) const BAND_HEIGHT: usize = 32;
+pub(super) const BAND_HEIGHT: usize = 16;
 /// Alto de banda con sombreados costosos: hay núcleos lentos y con bandas
 /// altas el último tarda demasiado en acabar la suya.
 const COSTLY_BAND_HEIGHT: usize = 4;

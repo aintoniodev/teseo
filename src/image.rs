@@ -77,10 +77,11 @@ pub fn write_ppm(path: impl AsRef<Path>, image: &Image) -> Result<(), Error> {
             image.rgb.len()
         )));
     }
-    let mut data = Vec::with_capacity(expected + 32);
-    data.extend_from_slice(format!("P6\n{} {}\n255\n", image.width, image.height).as_bytes());
-    data.extend_from_slice(&image.rgb);
-    fs::write(path.as_ref(), data)?;
+    use std::io::Write;
+    let mut file = fs::File::create(path.as_ref())?;
+    let header = format!("P6\n{} {}\n255\n", image.width, image.height);
+    file.write_all(header.as_bytes())?;
+    file.write_all(&image.rgb)?;
     Ok(())
 }
 

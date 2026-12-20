@@ -615,6 +615,8 @@ fn streamed_xref_run(
     let read = crate::flate::inflate_ordered(raw, |reader| {
         read_xref_entries(reader, raw, widths, &mut entries)
     });
+    // Libera los búferes de inflado antes de construir el índice de páginas.
+    crate::flate::clear_pools();
     Some(read.map(|()| entries))
 }
 

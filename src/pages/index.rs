@@ -10,7 +10,7 @@ use crate::geom::Rect;
 use crate::pages::{PageInfo, Rotate, leaf_page, parse_resources};
 use crate::pool;
 use crate::syntax::{Dict, Lexer, Obj, ObjRef};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -948,8 +948,6 @@ fn scan_record(data: &[u8], scratch: &mut Scratch) -> ScanOutcome {
 }
 
 const ZERO_REF: ObjRef = ObjRef { num: 0, r#gen: 0 };
-/// Bit que marca una casilla de página ya escrita en `SharedChain::pages`.
-const PAGE_PRESENT: u64 = 1 << 63;
 /// Profundidades por trozo al validar la cadena en paralelo.
 const VALIDATE_CHUNK: usize = 1 << 16;
 
@@ -999,30 +997,28 @@ struct ChainScratch {
 struct SharedChain {
     total: u32,
     max_num: u32,
-    /// Por profundidad: número del nodo (32 bits bajos) y del siguiente
-    /// (altos), y la página (`num`, `gen << 32` y `PAGE_PRESENT`).
-    slots: Vec<[AtomicU64; 2]>,
-    /// Marca de los números de objeto que son nodos de la cadena.
-    node_marks: Vec<AtomicU8>,
+    /// Por profundidad: `[nodo, siguiente, página]`; las generaciones no nulas
+    /// de las páginas se guardan aparte en `page_gens`.
+    slots: Vec<[AtomicU32; 3]>,
+    has_nonzero_gen: AtomicBool,
+    page_gens: Mutex<Vec<(u32, u16)>>,
+    /// Mapa de bits de los números de objeto que son nodos de la cadena.
+    node_marks: Vec<AtomicU64>,
     placed: AtomicU64,
-}
-
-fn unpack_page(packed: u64) -> ObjRef {
-    ObjRef {
-        num: packed as u32,
-        r#gen: (packed >> 32) as u16,
-    }
 }
 
 impl SharedChain {
     fn new(total: u32, max_num: u32) -> Self {
+        let words = (max_num as usize / 64) + 1;
         Self {
             total,
             max_num,
             slots: (0..total)
-                .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+                .map(|_| [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)])
                 .collect(),
-            node_marks: (0..=max_num).map(|_| AtomicU8::new(0)).collect(),
+            has_nonzero_gen: AtomicBool::new(false),
+            page_gens: Mutex::new(Vec::new()),
+            node_marks: (0..words).map(|_| AtomicU64::new(0)).collect(),
             placed: AtomicU64::new(0),
         }
     }
@@ -1046,32 +1042,43 @@ impl SharedChain {
         } else {
             0
         };
-        let slot = &self.slots[(self.total - node.count) as usize];
-        let link = u64::from(node.num) | (u64::from(next) << 32);
-        let page = u64::from(node.kid0.num) | (u64::from(node.kid0.r#gen) << 32) | PAGE_PRESENT;
-        slot[0].store(link, Ordering::Relaxed);
-        slot[1].store(page, Ordering::Relaxed);
-        self.node_marks[node.num as usize].store(1, Ordering::Relaxed);
+        let depth = self.total - node.count;
+        let slot = &self.slots[depth as usize];
+        slot[0].store(node.num, Ordering::Relaxed);
+        slot[1].store(next, Ordering::Relaxed);
+        slot[2].store(node.kid0.num, Ordering::Relaxed);
+        if node.kid0.r#gen != 0 {
+            self.has_nonzero_gen.store(true, Ordering::Relaxed);
+            self.page_gens
+                .lock()
+                .unwrap()
+                .push((depth, node.kid0.r#gen));
+        }
+        let word = node.num as usize / 64;
+        let bit = 1u64 << (node.num % 64);
+        self.node_marks[word].fetch_or(bit, Ordering::Relaxed);
         true
     }
 
     fn is_node(&self, num: u32) -> bool {
+        let word = num as usize / 64;
+        let bit = 1u64 << (num % 64);
         self.node_marks
-            .get(num as usize)
-            .is_some_and(|mark| mark.load(Ordering::Relaxed) != 0)
+            .get(word)
+            .is_some_and(|w| w.load(Ordering::Relaxed) & bit != 0)
     }
 
     /// Cada profundidad tiene nodo y página, la página no es un nodo y el
     /// nodo apunta al de la profundidad siguiente (o a ninguno al final).
     fn valid_at(&self, depth: usize) -> bool {
-        let link = self.slots[depth][0].load(Ordering::Relaxed);
-        let page = unpack_page(self.slots[depth][1].load(Ordering::Relaxed));
-        if link as u32 == 0 || page.num == 0 || self.is_node(page.num) {
+        let node = self.slots[depth][0].load(Ordering::Relaxed);
+        let next = self.slots[depth][1].load(Ordering::Relaxed);
+        let page = self.slots[depth][2].load(Ordering::Relaxed);
+        if node == 0 || page == 0 || self.is_node(page) {
             return false;
         }
-        let next = (link >> 32) as u32;
         match self.slots.get(depth + 1) {
-            Some(following) => next == following[0].load(Ordering::Relaxed) as u32,
+            Some(following) => next == following[0].load(Ordering::Relaxed),
             None => next == 0,
         }
     }
@@ -1082,7 +1089,7 @@ impl SharedChain {
         let first = self
             .slots
             .first()
-            .map(|slot| slot[0].load(Ordering::Relaxed) as u32);
+            .map(|slot| slot[0].load(Ordering::Relaxed));
         if root.r#gen != 0
             || first != Some(root.num)
             || self.placed.load(Ordering::Relaxed) != u64::from(self.total)
@@ -1099,9 +1106,20 @@ impl SharedChain {
     }
 
     fn page(&self, depth: usize) -> Option<ObjRef> {
-        self.slots
-            .get(depth)
-            .map(|slot| unpack_page(slot[1].load(Ordering::Relaxed)))
+        let slot = self.slots.get(depth)?;
+        let num = slot[2].load(Ordering::Relaxed);
+        let r#gen = if self.has_nonzero_gen.load(Ordering::Relaxed) {
+            let target = depth as u32;
+            self.page_gens
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|&&(d, _)| d == target)
+                .map_or(0, |&(_, g)| g)
+        } else {
+            0
+        };
+        Some(ObjRef { num, r#gen })
     }
 }
 
