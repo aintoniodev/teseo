@@ -1,27 +1,66 @@
 # Rivales en el Mac de desarrollo
 
-Equipo: Apple M5, 10 núcleos, 16 GB. El de la arena es un M1 Pro.
+Equipo: Apple M5, 10 núcleos, 16 GB. El de la arena es un M1 Pro de 32 GB.
 
-Medidos el 17 de diciembre de 2026 con la semilla publicada, 860008013, en un proceso nuevo por prueba. El Mac tenía otros procesos del usuario (carga media 20-30), así que cada tiempo es el mínimo de cuatro tomas. Por eso también se tiene en cuenta el tiempo publicado por la arena: el mejor rival es el más rápido de los dos sitios.
+## Pasada final (20 de diciembre de 2026)
 
-La meta es una décima parte del mejor rival que la arena acepta como correcto (ADR 0006 y 0008).
+Teseo de `main` 4eb1104. PDFs de la semilla 860008013 (`out/`; `firmamento`, `enigma` y `cebolla` no estaban y se generaron con `generar.py` y esa semilla). Lado 1000 px, proceso nuevo por toma. El tiempo es el que ordena la web de la arena: el paso `pagina`, sin `abrir`.
 
-| Prueba | Mejor rival | Aquí | Arena (M1 Pro) | Meta |
-| --- | --- | --- | --- | --- |
-| `fractal` | kret-pdf-engine | 18,7 ms | 26,5 ms | 1,9 ms |
-| `gigapixel` | kret-pdf-engine | 4,39 s | 3,03 s | 0,30 s |
-| `abismo` | kret-pdf-engine | 0,654 s | 0,615 s | 62 ms |
-| `malla` | Quijote | 0,383 s | 0,38 s | 38 ms |
-| `infinito`, página 1 | kret-pdf-engine | 14,5 ms | 22,9 ms | 1,4 ms |
-| `infinito`, página 982.335 | LaminaPDF | | 0,134 s | 13 ms |
-| `infinito`, página 999.999 | LaminaPDF | | 0,127 s | 13 ms |
-| `babel` | Quijote | 2,9 ms | 3,6 ms | 0,29 ms |
-| `babel`, zoom × 10^20 | kret-pdf-engine | 18,9 ms | 24,7 ms | 1,9 ms |
-| `oraculo` | kret-pdf-engine | 41,3 ms | 69,6 ms | 4,1 ms |
-| `guiones` | Quijote | 1,96 ms | 2,7 ms | 0,20 ms |
-| `ovillo` | kret-pdf-engine | 82,9 ms | 90 ms | 8,3 ms |
+- **Arena**: el lector más rápido que la arena acepta en `medir/resultados.jsonl` (`ultimos` y `valor_paso` de `arena.py`, con `veredictos.json`). Son tomas del 19 y 20 de diciembre en el M1 Pro, con la semilla 836952754.
+- **Aquí**: ese mismo lector, si estaba compilado, en turnos alternos con Teseo. **Los binarios locales son del 17 de diciembre, más viejos que los de la arena**: kret-pdf-engine no es `arena-5f0974a` y Quijote es la versión 1, no la 2. Su columna no dice cuánto tarda aquí la versión publicada.
+- **Teseo**: mínimo de 7 tomas o más. La carga media fue de 1,6 a 5 en las alternas hasta `oraculo`, de 5 a 18 en `firmamento` y de 17 a 21 en `enigma`, `guiones`, `ovillo`, `cebolla` y la segunda tanda, por otros agentes.
+- **Factor**: tiempo del rival entre tiempo de Teseo. El de la arena compara máquinas distintas, y el M5 es más rápido que el M1 Pro: favorece a Teseo.
 
-LaminaPDF no está compilado aquí (pide cmake). En las páginas hondas de `infinito` su tiempo publicado es el mejor; kret-pdf-engine tarda aquí 208 y 239 ms.
+La meta es 10× frente al mejor rival aceptado (ADR 0006 y 0008). **No** marca las sesiones que no llegan, según el factor de la arena.
+
+| Prueba | Mejor rival aceptado | Arena (M1 Pro) | Aquí | Teseo aquí | Factor arena | Factor aquí | ¿10×? |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `fractal` | kret-pdf-engine | 18,5 ms | 11,0 ms | 5,13 ms | 3,6 | 2,1 | **No** |
+| `gigapixel` | Quijote | 1,64 s | 2,24 s | 0,913 s | 1,8 | 2,5 | **No** |
+| `abismo` | Galgo | 370 ms | | 213 ms | 1,7 | | **No** |
+| `malla` | kret-pdf-engine | 187 ms | 194 ms | 147 ms | 1,3 | 1,3 | **No** |
+| `infinito`, página 1 | Quijote | 12,6 ms | 27,7 ms | 4,58 ms | 2,7 | 6,0 | **No** |
+| `infinito`, página 982.335 | Quijote | 108 ms | 164 ms | 4,99 ms | 21,6 | 32,9 | Sí |
+| `infinito`, página 999.999 | Quijote | 103 ms | 160 ms | 4,58 ms | 22,4 | 34,9 | Sí |
+| `babel` | Quijote | 2,73 ms | 1,91 ms | 1,35 ms | 2,0 | 1,4 | **No** |
+| `babel`, zoom × 10^20 | BoquitaPDF | 9,88 ms | | 7,62 ms | 1,3 | | **No** |
+| `oraculo` | Quijote | 50,3 ms | 57,7 ms | 3,42 ms | 14,7 | 16,9 | Sí |
+| `firmamento` | kret-pdf-engine | 144 ms | 61,7 s | 55,2 ms | 2,6 | 1.117 (binario viejo) | **No** |
+| `enigma` | BoquitaPDF | 0,796 s | | 1,04 s | **0,77** | | **No** |
+| `guiones` | Quijote | 1,60 ms | 1,23 ms | 1,05 ms | 1,5 | 1,1 | **No** |
+| `ovillo` | Galgo | 256 ms | | 38,0 ms | 6,8 | | **No** |
+| `cebolla` | Centollo PDF | 679 ms | | 99,3 ms | 6,8 | | **No** |
+
+Llegan 3 de 15. En `enigma` BoquitaPDF publica menos tiempo que Teseo, aunque en una máquina más lenta. Galgo, BoquitaPDF y Centollo PDF no están compilados aquí.
+
+El factor de aquí sale de las tomas alternas; en `guiones` Teseo dio en ellas 1,09 ms.
+
+### Contando `abrir`
+
+La web da `abrir` en columna aparte. Solo cambia el resultado en `infinito`, donde Teseo tarda unos 56 ms en abrir. Con `abrir` + `pagina`:
+
+| Prueba | Arena | Aquí (Quijote 1) | Teseo aquí | Factor arena | Factor aquí |
+| --- | --- | --- | --- | --- | --- |
+| `infinito`, página 1 | 29,6 ms | 85,0 ms | 60,8 ms | 0,5 | 1,4 |
+| `infinito`, página 982.335 | 126 ms | 221 ms | 61,2 ms | 2,1 | 3,6 |
+| `infinito`, página 999.999 | 121 ms | 217 ms | 61,1 ms | 2,0 | 3,6 |
+
+Así, ninguna de las tres llega a 10×.
+
+### Contrastes
+
+- **Instrucciones retiradas** (`/usr/bin/time -l`, proceso entero, incluye `abrir`), rival local entre Teseo: `fractal` 1,2; `gigapixel` 1,4; `malla` 1,2; `infinito` 0,21 (página 1) y 1,9 (hondas); `babel` 1,1; `oraculo` 17; `firmamento` 1.140; `guiones` 1,0.
+- **Semilla de la arena**: Teseo con los PDFs de la semilla 836952754 (`out836/`) da tiempos parecidos, salvo `abismo` (271 ms frente a 217 en la misma tanda) y `ovillo` (46,6 ms frente a 38,0).
+
+## Ejes nuevos de la arena
+
+Medidos el 20 de diciembre con sus arneses y el mismo binario.
+
+| Eje | Arnés | Teseo |
+| --- | --- | --- |
+| Conformidad | `conformidad.py` | 33/33 |
+| Estabilidad | `estabilidad.py` | 18/18, y fuzzing 150/150 |
+| Interactividad | `interactividad.py`, 3 pasadas, carga 12-16 | 0,98-0,99: scroll 2-3 ms, salto 3 ms, zoom 16 ms, gigante 204-238 ms |
 
 ## Los rivales frente a nuestra tolerancia
 
