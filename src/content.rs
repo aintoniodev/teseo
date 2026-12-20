@@ -2,6 +2,7 @@
 
 mod builder;
 pub mod compare;
+mod embedded_text;
 mod images;
 mod inline;
 mod interp;
@@ -11,7 +12,7 @@ pub(crate) mod parallel;
 mod prefetch;
 pub use parallel::{ParallelOptions, ParallelStats};
 pub use parallel::{StreamPhases, last_stream_phases};
-mod resources;
+pub(crate) mod resources;
 mod state;
 mod stencil;
 mod text;

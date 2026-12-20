@@ -7,6 +7,7 @@ use crate::content::state::{
 use crate::document::Document;
 use crate::error::Error;
 use crate::filters::{self, Cap};
+use crate::fonts::PdfFont;
 use crate::geom::{Matrix, Rect};
 use crate::pages::parse_group_value;
 use crate::scene::{Blend, Group, ImageData, ImageSource, LineCap, LineJoin};
@@ -188,7 +189,11 @@ pub struct PatternHeader {
 
 pub enum ParsedPattern {
     Tiling(PatternHeader),
-    Shading { shading: Obj, matrix: Matrix },
+    Shading {
+        shading: Obj,
+        matrix: Matrix,
+        ext_gstate: Option<Obj>,
+    },
 }
 
 pub fn parse_pattern_header(doc: &Document, raw: &Obj) -> Result<ParsedPattern, Error> {
@@ -230,6 +235,7 @@ pub fn parse_pattern_header(doc: &Document, raw: &Obj) -> Result<ParsedPattern, 
             Ok(ParsedPattern::Shading {
                 shading: shading_obj,
                 matrix,
+                ext_gstate: get_optional(doc, dict, b"ExtGState")?,
             })
         }
         other => Err(Error::Unsupported(format!("PatternType {other}"))),
@@ -483,6 +489,8 @@ pub struct WidthsTable {
 #[derive(Debug, Clone)]
 pub struct FontDef {
     pub widths: Option<WidthsTable>,
+    /// Fuente del propio PDF (embebida, Type 0 o Type 3).
+    pub embedded: Option<Arc<PdfFont>>,
 }
 
 pub fn parse_font(doc: &Document, raw: &Obj) -> Result<FontDef, Error> {
@@ -494,6 +502,12 @@ pub fn parse_font(doc: &Document, raw: &Obj) -> Result<FontDef, Error> {
     let subtype_name = subtype
         .as_name()
         .ok_or_else(|| Error::Invalid("Font /Subtype no es nombre".into()))?;
+    if let Some(font) = crate::fonts::load::load(doc, dict, subtype_name)? {
+        return Ok(FontDef {
+            widths: None,
+            embedded: Some(font),
+        });
+    }
     if subtype_name != b"Type1" {
         return Err(Error::Unsupported(format!(
             "Font /Subtype /{}",
@@ -509,15 +523,6 @@ pub fn parse_font(doc: &Document, raw: &Obj) -> Result<FontDef, Error> {
             "Font /{}",
             String::from_utf8_lossy(base_name)
         )));
-    }
-    if let Some(fd) = get_optional(doc, dict, b"FontDescriptor")?
-        && let Some(fd_dict) = fd.as_dict()
-    {
-        for key in [b"FontFile".as_slice(), b"FontFile2", b"FontFile3"] {
-            if get_optional(doc, fd_dict, key)?.is_some() {
-                return Err(Error::Unsupported("Font incrustada".into()));
-            }
-        }
     }
     if let Some(enc) = get_optional(doc, dict, b"Encoding")? {
         match enc.as_name() {
@@ -552,7 +557,10 @@ pub fn parse_font(doc: &Document, raw: &Obj) -> Result<FontDef, Error> {
             })
         }
     };
-    Ok(FontDef { widths })
+    Ok(FontDef {
+        widths,
+        embedded: None,
+    })
 }
 
 pub fn parse_color_space_obj(doc: &Document, raw: &Obj) -> Result<ColorSpace, Error> {

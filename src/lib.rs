@@ -6,6 +6,7 @@ pub mod error;
 pub mod filters;
 pub mod flate;
 pub mod font;
+pub mod fonts;
 pub mod function;
 pub mod geom;
 pub mod image;

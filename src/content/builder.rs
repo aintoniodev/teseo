@@ -65,6 +65,7 @@ pub enum PatternInfo {
         effective_scope: ResourceScopeId,
     },
     Shading {
+        ext_gstate: Option<Arc<ExtGStateDef>>,
         shading: ShadingId,
         matrix: Matrix,
     },
@@ -172,6 +173,8 @@ pub struct Builder<'d> {
     /// Bytes de contenido descomprimido que se están ejecutando.
     live_content: usize,
     prefetched_shadings: HashMap<ObjRef, crate::shading::Shading>,
+    /// Texto pintado glifo a glifo: trazados, recorte y topes.
+    pub(crate) text: crate::content::embedded_text::OutlineText,
 }
 
 impl<'d> Builder<'d> {
@@ -212,6 +215,7 @@ impl<'d> Builder<'d> {
             prefetched_headers: HashMap::new(),
             live_content: 0,
             prefetched_shadings: HashMap::new(),
+            text: Default::default(),
         }
     }
 
@@ -602,21 +606,35 @@ impl<'d> Builder<'d> {
                 });
                 id
             }
-            ParsedPattern::Shading { shading, matrix } => {
-                let shading = self.get_shading_from_obj(&shading)?;
-                if self.scene.shadings[shading.index()].background.is_some() {
-                    return Err(Error::Unsupported(
-                        "patrón de sombreado con /Background".into(),
-                    ));
-                }
-                let id = PatternDefId(self.patterns.len() as u32);
-                self.patterns.push(PatternInfo::Shading { shading, matrix });
-                id
-            }
+            ParsedPattern::Shading {
+                shading,
+                matrix,
+                ext_gstate,
+            } => self.add_shading_pattern(&shading, matrix, ext_gstate)?,
         };
         if let Some(table) = self.resource_tables.get_mut(&scope) {
             table.patterns.push((name.to_vec(), id));
         }
+        Ok(id)
+    }
+
+    fn add_shading_pattern(
+        &mut self,
+        shading: &Obj,
+        matrix: Matrix,
+        ext_gstate: Option<Obj>,
+    ) -> Result<PatternDefId, Error> {
+        let shading = self.get_shading_from_obj(shading)?;
+        let ext_gstate = match ext_gstate {
+            Some(obj) => Some(Arc::new(parse_extgstate(self.doc, &obj)?)),
+            None => None,
+        };
+        let id = PatternDefId(self.patterns.len() as u32);
+        self.patterns.push(PatternInfo::Shading {
+            shading,
+            matrix,
+            ext_gstate,
+        });
         Ok(id)
     }
 

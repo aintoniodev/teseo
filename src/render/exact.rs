@@ -553,7 +553,9 @@ fn prepare(scene: &Scene) -> Result<Prepared, Error> {
                 rows,
                 vertices,
             } => meshes.push(Some(MeshShape::new(*columns, *rows, vertices)?)),
-            ShadingKind::FunctionBased { .. } | ShadingKind::Radial { .. } => meshes.push(None),
+            ShadingKind::FunctionBased { .. }
+            | ShadingKind::Axial { .. }
+            | ShadingKind::Radial { .. } => meshes.push(None),
         }
     }
     let mut prepared = Prepared {
@@ -1835,7 +1837,7 @@ impl<'a> Renderer<'a> {
                     };
                     run_sh.transform(&inv_matrix)
                 }
-                ShadingKind::Radial { .. } => run_sh,
+                ShadingKind::Axial { .. } | ShadingKind::Radial { .. } => run_sh,
                 ShadingKind::LatticeMesh { .. } => unreachable!(),
             };
             let Renderer { scene, worker, .. } = self;

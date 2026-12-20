@@ -788,6 +788,7 @@ pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<
         .iter()
         .map(|shade| match &shade.kind {
             crate::shading::ShadingKind::FunctionBased { function, .. }
+            | crate::shading::ShadingKind::Axial { function, .. }
             | crate::shading::ShadingKind::Radial { function, .. } => Some(function.batch()),
             crate::shading::ShadingKind::LatticeMesh { .. } => None,
         })

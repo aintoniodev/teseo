@@ -5,8 +5,8 @@ use crate::content::lexer::{Lexer, StringKind, TokenKind, decode_name, decode_st
 use crate::content::operands::{ArrayItem, Operand, OperandStack, parse_array, skip_dict};
 use crate::content::resources::{ExtGStateDef, PaintType, ResourceScopeId};
 use crate::content::state::{
-    ColorSpace, ColorValue, DeviceSpace, GraphicsState, PatternColor, StateKey, StrokeKey,
-    clamp_unit, parse_line_cap, parse_line_join, state_key, stroke_key,
+    ColorSpace, ColorValue, DeviceSpace, GraphicsState, PatternColor, PatternDefId, StateKey,
+    StrokeKey, clamp_unit, parse_line_cap, parse_line_join, state_key, stroke_key,
 };
 use crate::content::text;
 use crate::error::Error;
@@ -14,9 +14,11 @@ use crate::font;
 use crate::geom::{Matrix, Point};
 use crate::scene::{
     Blend, Clip, ClipId, FillRule, GlyphId, GlyphRun, MatrixId, Op, Paint, PaintId, PathBuilder,
-    PathId, RunGlyph, ShadingId, State, StateId, StrokeId, StrokeStyle, Tiling,
+    PathId, RunGlyph, State, StateId, StrokeId, StrokeStyle, Tiling,
 };
 use std::collections::HashMap;
+
+mod shading_pattern;
 
 pub(crate) struct PathState {
     pub(crate) builder: PathBuilder,
@@ -337,16 +339,16 @@ impl RunBuilder {
 }
 
 pub struct Exec<'a> {
-    scope: ResourceScopeId,
-    depth: usize,
-    state: GraphicsState,
+    pub(crate) scope: ResourceScopeId,
+    pub(crate) depth: usize,
+    pub(crate) state: GraphicsState,
     saved: Vec<GraphicsState>,
-    ops: Vec<Op>,
+    pub(crate) ops: Vec<Op>,
     operands: OperandStack<'a>,
     arena: Vec<ArrayItem<'a>>,
     path: PathState,
     bx_depth: u32,
-    spec: Option<Box<SpecControl>>,
+    pub(crate) spec: Option<Box<SpecControl>>,
     run_glyphs: Vec<RunGlyph>,
     last_font: Option<(Vec<u8>, crate::content::state::FontDefId)>,
 }
@@ -376,9 +378,11 @@ impl<'a> Exec<'a> {
     }
 }
 
-enum ResolvedPaint {
+type Resolved = Result<ResolvedPaint, Error>;
+
+pub(crate) enum ResolvedPaint {
     Paint(Paint),
-    Shading { shading: ShadingId, to_node: Matrix },
+    Shading(PatternDefId),
 }
 
 #[derive(Clone, Copy)]
@@ -619,6 +623,9 @@ impl<'d> Builder<'d> {
             return Ok(());
         }
         match word {
+            _ if self.skips_color(word) => {}
+            b"d0" => {}
+            b"d1" => self.text.uncolored = true,
             b"q" => {
                 exec.saved.push(exec.state.clone());
                 if SPEC {
@@ -831,6 +838,7 @@ impl<'d> Builder<'d> {
                 }
             }
             b"ET" => {
+                self.apply_text_clip(exec);
                 if SPEC {
                     let s = Self::spec(exec);
                     s.bt_depth = (s.bt_depth - 1).max(0);
@@ -886,7 +894,7 @@ impl<'d> Builder<'d> {
             b"Tr" => {
                 exec.operands.require(1, "Tr")?;
                 let mode = exec.operands.integer(0, "Tr")?;
-                if mode != 0 && mode != 3 {
+                if !(0..=7).contains(&mode) {
                     return Err(Error::Unsupported(format!("Tr {mode}")));
                 }
                 exec.state.render_mode = mode;
@@ -999,14 +1007,7 @@ impl<'d> Builder<'d> {
                             ArrayItem::Str(raw, kind) => {
                                 self.show_string(exec, raw, kind, &mut run)?
                             }
-                            ArrayItem::Number(n) => {
-                                let hscale = exec.state.horizontal_scale / 100.0;
-                                let tx = (-n / 1000.0) * exec.state.font_size * hscale;
-                                let m = exec.state.text_matrix;
-                                exec.state.text_matrix =
-                                    Matrix::new(m.a, m.b, m.c, m.d, tx * m.a + m.e, tx * m.b + m.f);
-                                run.local_x += tx;
-                            }
+                            ArrayItem::Number(n) => self.adjust_text(exec, n, &mut run.local_x),
                             _ => {
                                 return Err(Error::Invalid("TJ espera cadenas y números".into()));
                             }
@@ -1578,6 +1579,18 @@ impl<'d> Builder<'d> {
         bytes: &[u8],
         run: &mut RunBuilder,
     ) -> Result<(), Error> {
+        if self.needs_outlines(exec) {
+            return self.show_outlines(exec, bytes);
+        }
+        self.show_standard_bytes(exec, bytes, run)
+    }
+
+    fn show_standard_bytes(
+        &mut self,
+        exec: &mut Exec<'_>,
+        bytes: &[u8],
+        run: &mut RunBuilder,
+    ) -> Result<(), Error> {
         let font_id = exec
             .state
             .font
@@ -1841,7 +1854,7 @@ impl<'d> Builder<'d> {
         } else {
             let paint = match self.resolve_paint(exec.state.fill_color, exec.depth)? {
                 ResolvedPaint::Paint(p) => p,
-                ResolvedPaint::Shading { .. } => {
+                ResolvedPaint::Shading(_) => {
                     return Err(Error::Unsupported("patrón de sombreado con texto".into()));
                 }
             };
@@ -1940,7 +1953,7 @@ impl<'d> Builder<'d> {
         Ok(())
     }
 
-    fn resolve_paint(&mut self, color: ColorValue, depth: usize) -> Result<ResolvedPaint, Error> {
+    pub(super) fn resolve_paint(&mut self, color: ColorValue, depth: usize) -> Resolved {
         match color {
             ColorValue::Rgb(rgb) => Ok(ResolvedPaint::Paint(Paint::Rgb(rgb))),
             ColorValue::UnsetPattern => {
@@ -1964,10 +1977,7 @@ impl<'d> Builder<'d> {
                     });
                     Ok(ResolvedPaint::Paint(Paint::Tiling(tiling)))
                 }
-                PatternInfo::Shading { shading, matrix } => Ok(ResolvedPaint::Shading {
-                    shading,
-                    to_node: matrix,
-                }),
+                PatternInfo::Shading { .. } => Ok(ResolvedPaint::Shading(def)),
             },
         }
     }
@@ -2078,33 +2088,7 @@ impl<'d> Builder<'d> {
                     } else {
                         let resolved = self.resolve_paint(exec.state.fill_color, exec.depth)?;
                         let path_id = path_id.expect("ruta con contenido");
-                        match resolved {
-                            ResolvedPaint::Paint(paint) => {
-                                let state = self.intern_state(exec.state.scene_state());
-                                let paint = self.intern_paint(paint);
-                                let to_node = self.intern_matrix(path.path_ctm);
-                                exec.ops.push(Op::Fill {
-                                    path: path_id,
-                                    to_node,
-                                    rule,
-                                    paint,
-                                    state,
-                                });
-                            }
-                            ResolvedPaint::Shading { shading, to_node } => {
-                                let clip =
-                                    self.intern_clip(exec.state.clip, path_id, path.path_ctm, rule);
-                                let mut temp = exec.state.scene_state();
-                                temp.clip = Some(clip);
-                                let state = self.intern_state(temp);
-                                let to_node = self.intern_matrix(to_node);
-                                exec.ops.push(Op::Shade {
-                                    shading,
-                                    to_node,
-                                    state,
-                                });
-                            }
-                        }
+                        self.push_fill(exec, path_id, path.path_ctm, rule, resolved)?;
                     }
                 }
                 PaintMode::Stroke => {
@@ -2126,25 +2110,9 @@ impl<'d> Builder<'d> {
                             state,
                         });
                     } else {
-                        let paint = match self.resolve_paint(exec.state.stroke_color, exec.depth)? {
-                            ResolvedPaint::Paint(p) => p,
-                            ResolvedPaint::Shading { .. } => {
-                                return Err(Error::Unsupported(
-                                    "patrón de sombreado con trazo".into(),
-                                ));
-                            }
-                        };
-                        let style = self.intern_stroke(exec.state.stroke_style());
-                        let state = self.intern_state(exec.state.scene_state());
-                        let paint = self.intern_paint(paint);
-                        let to_node = self.intern_matrix(path.path_ctm);
-                        exec.ops.push(Op::Stroke {
-                            path: path_id.expect("ruta con contenido"),
-                            to_node,
-                            style,
-                            paint,
-                            state,
-                        });
+                        let resolved = self.resolve_paint(exec.state.stroke_color, exec.depth)?;
+                        let path_id = path_id.expect("ruta con contenido");
+                        self.push_stroke(exec, path_id, path.path_ctm, resolved)?;
                     }
                 }
                 PaintMode::Both => {
@@ -2196,44 +2164,11 @@ impl<'d> Builder<'d> {
                             state,
                         });
                     } else {
-                        let fill_paint =
-                            match self.resolve_paint(exec.state.fill_color, exec.depth)? {
-                                ResolvedPaint::Paint(p) => p,
-                                ResolvedPaint::Shading { .. } => {
-                                    return Err(Error::Unsupported(
-                                        "patrón de sombreado con trazo".into(),
-                                    ));
-                                }
-                            };
-                        let stroke_paint =
-                            match self.resolve_paint(exec.state.stroke_color, exec.depth)? {
-                                ResolvedPaint::Paint(p) => p,
-                                ResolvedPaint::Shading { .. } => {
-                                    return Err(Error::Unsupported(
-                                        "patrón de sombreado con trazo".into(),
-                                    ));
-                                }
-                            };
+                        let fill = self.resolve_paint(exec.state.fill_color, exec.depth)?;
+                        let stroke = self.resolve_paint(exec.state.stroke_color, exec.depth)?;
                         let path_id = path_id.expect("ruta con contenido");
-                        let style = self.intern_stroke(exec.state.stroke_style());
-                        let state = self.intern_state(exec.state.scene_state());
-                        let fill_paint = self.intern_paint(fill_paint);
-                        let stroke_paint = self.intern_paint(stroke_paint);
-                        let to_node = self.intern_matrix(path.path_ctm);
-                        exec.ops.push(Op::Fill {
-                            path: path_id,
-                            to_node,
-                            rule,
-                            paint: fill_paint,
-                            state,
-                        });
-                        exec.ops.push(Op::Stroke {
-                            path: path_id,
-                            to_node,
-                            style,
-                            paint: stroke_paint,
-                            state,
-                        });
+                        self.push_fill(exec, path_id, path.path_ctm, rule, fill)?;
+                        self.push_stroke(exec, path_id, path.path_ctm, stroke)?;
                     }
                 }
             }

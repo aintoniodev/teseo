@@ -479,7 +479,7 @@ fn make_root_shade_eval(
     let inv_to_shade = to_node.invert()?;
     let to_domain = match &sh.kind {
         ShadingKind::FunctionBased { matrix, .. } => inv_to_shade.then(matrix.invert()?),
-        ShadingKind::Radial { .. } => inv_to_shade,
+        ShadingKind::Axial { .. } | ShadingKind::Radial { .. } => inv_to_shade,
         ShadingKind::LatticeMesh { .. } => return None,
     };
     Some(ShadeEval {
