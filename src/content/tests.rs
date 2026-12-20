@@ -935,7 +935,7 @@ fn shading_pattern_clips_with_path_and_rejects_stroke_text() {
 }
 
 #[test]
-fn pattern_background_and_shading_errors() {
+fn pattern_background_is_painted_before_the_shading() {
     let resources = "<< /Pattern << /P 5 0 R >> >>";
     let pattern = "<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>";
     let shading = "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Background [0 0 0] /Function 7 0 R >>";
@@ -943,14 +943,16 @@ fn pattern_background_and_shading_errors() {
         "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]",
         "{ pop pop 1 0 0 }",
     );
-    assert!(
-        scene(
-            "/Pattern cs /P scn 0 0 1 1 re f",
-            resources,
-            &[pattern, shading, &func]
-        )
-        .is_err()
-    );
+    let s = scene(
+        "/Pattern cs /P scn 0 0 1 1 re f",
+        resources,
+        &[pattern, shading, &func],
+    )
+    .unwrap();
+    assert!(matches!(
+        s.nodes[0].ops[..],
+        [Op::Fill { .. }, Op::Shade { .. }]
+    ));
 }
 
 #[test]
