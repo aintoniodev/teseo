@@ -33,15 +33,20 @@ fn invalid(what: &str) -> Error {
     Error::Invalid(format!("imagen en línea: {what}"))
 }
 
-/// Lee desde justo detrás de `BI`.
-pub(crate) fn read(bytes: &[u8]) -> Result<Inline, Error> {
-    let (dict, id_end) = read_dict(bytes)?;
+/// Lee desde justo detrás de `BI`. `resolve` completa el diccionario y dice
+/// cuántas componentes tiene su espacio de color.
+pub(crate) fn read(
+    bytes: &[u8],
+    resolve: impl FnOnce(&mut Dict) -> Result<Option<usize>, Error>,
+) -> Result<Inline, Error> {
+    let (mut dict, id_end) = read_dict(bytes)?;
+    let components = resolve(&mut dict)?;
     let mut start = id_end;
     // Un solo separador tras `ID`; `CR LF` cuenta como uno.
     if bytes.get(start).is_some_and(|&b| is_white(b)) {
         start += 1 + usize::from(bytes[start..].starts_with(b"\r\n"));
     }
-    let (data_end, end) = find_end(bytes, start, &dict)?;
+    let (data_end, end) = find_end(bytes, start, &dict, components)?;
     Ok(Inline {
         dict,
         data: start..data_end,
@@ -113,12 +118,18 @@ fn full_value(key: &[u8], value: Obj) -> Obj {
 
 /// Dónde acaban los datos y dónde el `EI`. Por orden: la longitud declarada,
 /// la que se deduce de una imagen sin filtro y, si no, la búsqueda.
-fn find_end(bytes: &[u8], start: usize, dict: &Dict) -> Result<(usize, usize), Error> {
+fn find_end(
+    bytes: &[u8],
+    start: usize,
+    dict: &Dict,
+    components: Option<usize>,
+) -> Result<(usize, usize), Error> {
     let declared = dict
         .get(b"Length")
         .and_then(Obj::as_i64)
         .and_then(|n| usize::try_from(n).ok());
-    let plain = raw_size(dict).filter(|_| dict.get(b"Filter").is_none());
+    let size = raw_size(dict, components);
+    let plain = size.filter(|_| dict.get(b"Filter").is_none());
     for len in [declared, plain].into_iter().flatten() {
         let Some(data_end) = start.checked_add(len).filter(|&n| n <= bytes.len()) else {
             continue;
@@ -131,12 +142,17 @@ fn find_end(bytes: &[u8], start: usize, dict: &Dict) -> Result<(usize, usize), E
             return Ok((data_end, at + 2));
         }
     }
-    search_end(bytes, start, dict)
+    search_end(bytes, start, dict, size)
 }
 
 /// El primer `EI` tras el que sigue algo con forma de contenido y, si se puede
 /// saber, delante del cual están todas las muestras.
-fn search_end(bytes: &[u8], start: usize, dict: &Dict) -> Result<(usize, usize), Error> {
+fn search_end(
+    bytes: &[u8],
+    start: usize,
+    dict: &Dict,
+    size: Option<usize>,
+) -> Result<(usize, usize), Error> {
     let mut rejected = Vec::new();
     let mut at = start;
     while at + 2 <= bytes.len() && rejected.len() < MAX_TRIALS {
@@ -144,7 +160,7 @@ fn search_end(bytes: &[u8], start: usize, dict: &Dict) -> Result<(usize, usize),
         if separated && is_end_operator(bytes, at) && looks_like_content(&bytes[at + 2..]) {
             // El separador de antes del `EI` no es parte de los datos.
             let data_end = if at > start { at - 1 } else { at };
-            if holds_samples(dict, &bytes[start..data_end]) {
+            if holds_samples(dict, size, &bytes[start..data_end]) {
                 return Ok((data_end, at + 2));
             }
             rejected.push((data_end, at + 2));
@@ -159,8 +175,8 @@ fn search_end(bytes: &[u8], start: usize, dict: &Dict) -> Result<(usize, usize),
 }
 
 /// Falso solo si se sabe que `data` se queda corto.
-fn holds_samples(dict: &Dict, data: &[u8]) -> bool {
-    let Some(size) = raw_size(dict).filter(|_| dict.get(b"Filter").is_some()) else {
+fn holds_samples(dict: &Dict, size: Option<usize>, data: &[u8]) -> bool {
+    let Some(size) = size.filter(|_| dict.get(b"Filter").is_some()) else {
         return true;
     };
     let decoded = filters::parse(dict, |obj| Ok(obj.clone()))
@@ -177,7 +193,7 @@ fn is_end_operator(bytes: &[u8], at: usize) -> bool {
 }
 
 /// Bytes de las muestras ya sin filtros, si el espacio es conocido.
-fn raw_size(dict: &Dict) -> Option<usize> {
+fn raw_size(dict: &Dict, components: Option<usize>) -> Option<usize> {
     let number = |key: &[u8]| {
         dict.get(key)
             .and_then(Obj::as_i64)
@@ -187,14 +203,7 @@ fn raw_size(dict: &Dict) -> Option<usize> {
     let (components, bits) = if mask {
         (1, 1)
     } else {
-        let components = match dict.get(b"ColorSpace")? {
-            Obj::Name(n) if n.as_ref() == b"DeviceGray" => 1,
-            Obj::Name(n) if n.as_ref() == b"DeviceRGB" => 3,
-            Obj::Name(n) if n.as_ref() == b"DeviceCMYK" => 4,
-            Obj::Array(a) if a.first().and_then(Obj::as_name) == Some(b"Indexed") => 1,
-            _ => return None,
-        };
-        (components, number(b"BitsPerComponent")?)
+        (components?, number(b"BitsPerComponent")?)
     };
     number(b"Width")?
         .checked_mul(components * bits.min(16))?

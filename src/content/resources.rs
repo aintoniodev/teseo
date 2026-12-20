@@ -1,8 +1,11 @@
 //! Lectura de recursos PDF: formularios, patrones, fuentes, estados, imágenes y
 //! espacios de color.
 
+use crate::color::Space;
+use crate::content::pixels;
 use crate::content::state::{
-    ColorSpace, DeviceSpace, clamp_unit, parse_blend_name, parse_line_cap, parse_line_join,
+    ColorSpace, DeviceSpace, SharedSpace, clamp_unit, parse_blend_name, parse_line_cap,
+    parse_line_join,
 };
 use crate::document::Document;
 use crate::error::Error;
@@ -575,26 +578,30 @@ pub fn parse_color_space_obj(doc: &Document, raw: &Obj) -> Result<ColorSpace, Er
             let first_name = first_obj
                 .as_name()
                 .ok_or_else(|| Error::Invalid("ColorSpace no es nombre".into()))?;
-            if first_name == b"Pattern" {
-                let base = if let Some(second) = items.get(1) {
-                    let base_obj = doc.deref(second)?;
-                    let base_name = base_obj
-                        .as_name()
-                        .ok_or_else(|| Error::Invalid("ColorSpace base no es nombre".into()))?;
-                    Some(parse_device_space(base_name)?)
-                } else {
-                    None
-                };
-                Ok(ColorSpace::Pattern(base))
-            } else {
-                Err(Error::Unsupported(format!(
-                    "ColorSpace /{}",
-                    String::from_utf8_lossy(first_name)
-                )))
+            if first_name != b"Pattern" {
+                return parse_special_space(doc, raw);
+            }
+            let Some(base) = items.get(1) else {
+                return Ok(ColorSpace::Pattern(None));
+            };
+            match parse_special_space(doc, base)? {
+                ColorSpace::Device(device) => Ok(ColorSpace::Pattern(Some(device))),
+                ColorSpace::Special(shared) => Ok(ColorSpace::PatternSpecial(shared)),
+                _ => Err(Error::Invalid("ColorSpace base no válido".into())),
             }
         }
         _ => Err(Error::Invalid("ColorSpace no válido".into())),
     }
+}
+
+/// Lee un espacio por su definición; los de dispositivo conservan su variante.
+fn parse_special_space(doc: &Document, raw: &Obj) -> Result<ColorSpace, Error> {
+    Ok(match Space::parse(doc, raw)? {
+        Space::Gray => ColorSpace::Device(DeviceSpace::Gray),
+        Space::Rgb => ColorSpace::Device(DeviceSpace::Rgb),
+        Space::Cmyk => ColorSpace::Device(DeviceSpace::Cmyk),
+        other => ColorSpace::Special(SharedSpace(Arc::new(other))),
+    })
 }
 
 pub fn parse_color_space_name(name: &[u8]) -> Result<ColorSpace, Error> {
@@ -627,6 +634,28 @@ fn predictor_is_identity(doc: &Document, parms: &Dict) -> Result<bool, Error> {
         None => Ok(true),
         Some(v) => Ok(matches!(v, Obj::Int(1))),
     }
+}
+
+fn parse_interpolate(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+    match get_optional(doc, dict, b"Interpolate")? {
+        None => Ok(false),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| Error::Invalid("Interpolate no es booleano".into())),
+    }
+}
+
+/// Componentes de una imagen que se usa tal cual: gris de hasta 8 bits o RGB
+/// de 8, sin DCT ni `/Decode`. `None` si hay que convertirla.
+fn plain_components(doc: &Document, dict: &Dict, bits: i64) -> Result<Option<usize>, Error> {
+    let space = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
+    let components = match (space.as_name(), bits) {
+        (Some(b"DeviceRGB"), 8) => 3,
+        (Some(b"DeviceGray"), 1 | 2 | 4 | 8) => 1,
+        _ => return Ok(None),
+    };
+    let plain = !pixels::is_dct(doc, dict)? && parse_image_decode(doc, dict, components).is_ok();
+    Ok(plain.then_some(components))
 }
 
 fn is_single_flate_without_predictor(doc: &Document, dict: &Dict) -> Result<bool, Error> {
@@ -700,8 +729,21 @@ pub(crate) enum ImageInput<'a> {
 }
 
 impl ImageInput<'_> {
+    /// Los bytes del fichero, aún con sus filtros.
+    pub(crate) fn raw<'a>(&'a self, doc: &'a Document) -> Result<&'a [u8], Error> {
+        match self {
+            ImageInput::Stream(stream) => doc.raw_stream(stream),
+            ImageInput::Inline(data) => Ok(data),
+        }
+    }
+
     /// Los primeros `expected` bytes descomprimidos, que es lo que se usa.
-    fn samples(&self, doc: &Document, dict: &Dict, expected: usize) -> Result<Vec<u8>, Error> {
+    pub(crate) fn samples(
+        &self,
+        doc: &Document,
+        dict: &Dict,
+        expected: usize,
+    ) -> Result<Vec<u8>, Error> {
         let cap = Cap::truncated(expected);
         match self {
             ImageInput::Stream(stream) => doc.stream_data_capped(stream, cap),
@@ -751,42 +793,11 @@ pub(crate) fn parse_image_source(
         None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
         Some(v) => as_integer(&v, "BitsPerComponent")?,
     };
-    if !matches!(bits, 1 | 2 | 4 | 8) {
-        return Err(Error::Unsupported(format!("BitsPerComponent {bits}")));
-    }
-    let cs_obj = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
-    let cs_name = cs_obj
-        .as_name()
-        .ok_or_else(|| Error::Unsupported("Image ColorSpace no admitido".into()))?;
-    let components = match cs_name {
-        b"DeviceRGB" => 3usize,
-        b"DeviceGray" => 1usize,
-        other => {
-            return Err(Error::Unsupported(format!(
-                "Image ColorSpace /{}",
-                String::from_utf8_lossy(other)
-            )));
-        }
-    };
-    if bits != 8 && components != 1 {
-        return Err(Error::Unsupported(format!("BitsPerComponent {bits}")));
-    }
-    parse_image_decode(doc, dict, components)?;
-    let interpolate = match get_optional(doc, dict, b"Interpolate")? {
-        None => false,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| Error::Invalid("Interpolate no es booleano".into()))?,
-    };
-    let lazy = match input {
-        ImageInput::Stream(stream) if components == 3 => {
-            is_single_flate_without_predictor(doc, dict)?.then_some(stream)
-        }
-        _ => None,
-    };
-    let data = match lazy {
-        Some(stream) => flate_range(doc, stream)?,
-        None => load_image(doc, dict, &input, (width, height), components, bits)?,
+    let interpolate = parse_interpolate(doc, dict)?;
+    let size = (width, height);
+    let data = match plain_components(doc, dict, bits)? {
+        Some(components) => plain_data(doc, dict, &input, size, components, bits)?,
+        None => pixels::decode_image(doc, dict, &input, size, bits)?,
     };
     Ok(ImageSource {
         width,
@@ -794,6 +805,28 @@ pub(crate) fn parse_image_source(
         interpolate,
         data,
     })
+}
+
+/// Gris o RGB sin conversión de color. Un flujo RGB que solo lleva Flate se
+/// descomprime al dibujar.
+fn plain_data(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    size: (u32, u32),
+    components: usize,
+    bits: i64,
+) -> Result<ImageData, Error> {
+    let lazy = match input {
+        ImageInput::Stream(stream) if components == 3 => {
+            is_single_flate_without_predictor(doc, dict)?.then_some(stream)
+        }
+        _ => None,
+    };
+    match lazy {
+        Some(stream) => flate_range(doc, stream),
+        None => load_image(doc, dict, input, size, components, bits),
+    }
 }
 
 /// El flujo se queda en el archivo y lo descomprime quien dibuja.

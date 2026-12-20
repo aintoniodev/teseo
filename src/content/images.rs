@@ -1,5 +1,6 @@
 //! Imágenes en línea y plantillas (`ImageMask`) vistas desde el intérprete.
 
+use crate::color::Space;
 use crate::content::builder::Builder;
 use crate::content::inline::{self, Inline};
 use crate::content::interp::{Exec, PaintMode, PathState};
@@ -8,7 +9,7 @@ use crate::content::resources::{ImageInput, ResourceScopeId, parse_image_source}
 use crate::content::stencil;
 use crate::error::Error;
 use crate::scene::{FillRule, Op};
-use crate::syntax::{Dict, Obj, Stream};
+use crate::syntax::{Dict, Stream};
 
 impl Builder<'_> {
     /// Cualquier operador, incluido `BI`, que además consume del flujo.
@@ -41,13 +42,13 @@ impl Builder<'_> {
             return Ok(());
         }
         let rest = lex.rest();
-        let Inline {
-            mut dict,
-            data,
-            end,
-        } = inline::read(rest)?;
+        let scope = exec.scope();
+        let Inline { dict, data, end } =
+            inline::read(rest, |dict| self.resolve_inline_space(scope, dict))?;
         lex.advance(end);
-        self.resolve_inline_space(exec.scope(), &mut dict)?;
+        if exec.hidden() {
+            return Ok(());
+        }
         let data = &rest[data];
         if stencil::is_mask(self.doc, &dict)? {
             let decoded = stencil::inline_samples(self.doc, &dict, data)?;
@@ -65,22 +66,27 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// `/CS` puede nombrar un recurso de la página.
-    fn resolve_inline_space(&self, scope: ResourceScopeId, dict: &mut Dict) -> Result<(), Error> {
-        let Some(name) = dict.get(b"ColorSpace").and_then(Obj::as_name) else {
-            return Ok(());
+    /// `/CS` puede nombrar un recurso de la página. Devuelve las componentes
+    /// del espacio, si se sabe, para medir los datos sin filtro.
+    fn resolve_inline_space(
+        &self,
+        scope: ResourceScopeId,
+        dict: &mut Dict,
+    ) -> Result<Option<usize>, Error> {
+        let Some(value) = dict.get(b"ColorSpace") else {
+            return Ok(None);
         };
-        if name.starts_with(b"Device") {
-            return Ok(());
-        }
-        let Some(spaces) = self.category_dict(scope, b"ColorSpace")? else {
-            return Ok(());
-        };
-        if let Some(space) = spaces.get(name) {
+        if let Some(name) = value.as_name().filter(|n| !n.starts_with(b"Device"))
+            && let Some(spaces) = self.category_dict(scope, b"ColorSpace")?
+            && let Some(space) = spaces.get(name)
+        {
             let space = self.doc.deref(space)?;
             dict.insert(b"ColorSpace".to_vec(), space);
         }
-        Ok(())
+        let space = dict
+            .get(b"ColorSpace")
+            .map(|raw| Space::parse(self.doc, raw));
+        Ok(space.and_then(Result::ok).map(|space| space.components()))
     }
 
     /// Un XObject `ImageMask`.

@@ -147,6 +147,7 @@ impl Builder<'_> {
         {
             return match style.mode {
                 3 | 7 => Ok(()),
+                _ if exec.hidden() => Ok(()),
                 _ => self.paint_type3(exec, type3, glyph, type3.matrix.then(to_node)),
             };
         }
@@ -156,14 +157,15 @@ impl Builder<'_> {
         let Some(path) = style.outline(glyph)?.filter(|p| !p.is_empty()) else {
             return Ok(());
         };
-        if style.mode == 2 || style.mode == 6 {
+        // En una capa oculta no se pinta, pero el recorte se acumula igual.
+        if matches!(style.mode, 2 | 6) && !exec.hidden() {
             check_opaque(exec)?;
         }
-        if matches!(style.mode, 0 | 2 | 4 | 6) {
+        if matches!(style.mode, 0 | 2 | 4 | 6) && Self::shows_fill(exec) {
             let id = self.glyph_path((style.key(), glyph), &path);
             self.fill_glyph(exec, id, to_node)?;
         }
-        if matches!(style.mode, 1 | 2 | 5 | 6) {
+        if matches!(style.mode, 1 | 2 | 5 | 6) && Self::shows_stroke(exec) {
             // El ancho de línea va en unidades de usuario, no de em.
             let placed = self.text.place(&path, to_user)?;
             self.stroke_glyph(exec, placed)?;

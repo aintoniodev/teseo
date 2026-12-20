@@ -322,13 +322,13 @@ fn stream_accepted_with(
             }
         });
         for _ in 0..interpreters.max(1) {
-            let pipeline = &pipeline;
+            let (pipeline, predicted) = (&pipeline, &predicted);
             let pool = pool.clone();
             scope.spawn(move || {
                 while let Some((index, block)) = pipeline.pop_block() {
                     let scene = pool.lock().unwrap().pop().unwrap_or_default();
                     let start = Instant::now();
-                    let (result, block) = run_stream_block(doc, page, block, &predicted, scene);
+                    let (result, block) = run_stream_block(doc, page, block, predicted, scene);
                     add_phase(Phase::Interpret, start);
                     pipeline.recycle(block);
                     BLOCKS.fetch_add(1, Ordering::Relaxed);

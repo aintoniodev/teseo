@@ -189,7 +189,7 @@ fn run_tasks<T: Send>(threads: usize, len: usize, f: impl Fn(usize) -> T + Sync)
     collected.into_iter().map(|(_, v)| v).collect()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Predicted {
     ctm: Matrix,
     fill_space: ColorSpace,
@@ -218,8 +218,8 @@ fn predict_state(doc: &Document, page: &PageInfo, chunks: &[Vec<u8>], total: u64
             };
             Predicted {
                 ctm: state.ctm,
-                fill_space: state.fill_space,
-                stroke_space: state.stroke_space,
+                fill_space: state.fill_space.clone(),
+                stroke_space: state.stroke_space.clone(),
             }
         }
         Err(_) => fallback,
@@ -269,7 +269,8 @@ fn run_spec_chunk_scene(
 ) -> SpecTry {
     let mut builder = Builder::new_seeded(doc, Vec::new(), Vec::new(), scene);
     builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
-    let init = ExecStart::speculative(predicted.ctm, predicted.fill_space, predicted.stroke_space);
+    let p = predicted.clone();
+    let init = ExecStart::speculative(p.ctm, p.fill_space, p.stroke_space);
     let outcome = match builder.execute_range::<true>(
         chunks,
         range.start,
@@ -393,13 +394,13 @@ fn materialize_state(
         s.dash_phase = init.dash_phase;
     }
     if flags & INH_FILL_SPACE != 0 {
-        s.fill_space = init.fill_space;
+        s.fill_space = init.fill_space.clone();
     }
     if flags & INH_FILL_COLOR != 0 {
         s.fill_color = init.fill_color;
     }
     if flags & INH_STROKE_SPACE != 0 {
-        s.stroke_space = init.stroke_space;
+        s.stroke_space = init.stroke_space.clone();
     }
     if flags & INH_STROKE_COLOR != 0 {
         s.stroke_color = init.stroke_color;
@@ -1186,13 +1187,17 @@ pub(crate) fn build_scene_streaming(
     stream::build_scene_streaming(doc, page, raws)
 }
 
-/// Con una imagen en línea no se corta: sus datos binarios no se saben
-/// recorrer desde en medio.
-fn chunk_step(chunks: &[Vec<u8>], options: ParallelOptions) -> u64 {
+/// Un solo trozo con capas, que ningún trozo sabe si empieza dentro de una
+/// oculta, y sin cortes con una imagen en línea, cuyos datos binarios no se
+/// saben recorrer desde en medio.
+fn chunk_step(doc: &Document, chunks: &[Vec<u8>], options: ParallelOptions, total: u64) -> u64 {
     if crate::content::inline::may_contain(chunks) {
-        return u64::MAX;
+        u64::MAX
+    } else if crate::content::optional::is_declared(doc) {
+        total
+    } else {
+        options.chunk_bytes.max(1) as u64
     }
-    options.chunk_bytes.max(1) as u64
 }
 
 pub(crate) fn build_scene_parallel(
@@ -1217,7 +1222,7 @@ pub(crate) fn build_scene_parallel_stats(
         return Ok((scene, ParallelStats::default()));
     }
     let predicted = predict_state(doc, page, &chunks, total);
-    let step = chunk_step(&chunks, options);
+    let step = chunk_step(doc, &chunks, options, total);
     let ranges = if total <= 16 << 20 {
         let index = index::StructuralIndex::new(&chunks);
         index

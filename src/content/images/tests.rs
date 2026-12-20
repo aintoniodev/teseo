@@ -13,8 +13,18 @@ fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
 
 /// Página con `content`, los recursos dados y los objetos `extras` desde el 5.
 fn page(content: &[u8], resources: &str, extras: &[Vec<u8>]) -> Result<Scene, Error> {
+    page_in("", content, resources, extras)
+}
+
+/// Como `page`, con entradas de más en el catálogo.
+fn page_in(
+    catalog: &str,
+    content: &[u8],
+    resources: &str,
+    extras: &[Vec<u8>],
+) -> Result<Scene, Error> {
     let mut objects = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>").into_bytes(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
@@ -216,4 +226,69 @@ fn image_longer_than_its_size_is_cut() {
     let resources = "<< /XObject << /I 5 0 R >> >>";
     let scene = page(b"/I Do", resources, &[image]).unwrap();
     assert_eq!(rgb(&scene, 0), [7, 7, 7]);
+}
+
+#[test]
+fn inline_indexed_images_look_up_their_palette() {
+    // Base y espacio abreviados; 2 bits, filas alineadas a byte.
+    let content = b"BI /W 3 /H 2 /BPC 2 /CS [/I /RGB 2 <FF000000FF000000FF>] \
+                    ID \x18\x90 EI";
+    let scene = page(content, "<< >>", &[]).unwrap();
+    let (red, green, blue) = ([255u8, 0, 0], [0u8, 255, 0], [0u8, 0, 255]);
+    let expected = [red, green, blue, blue, green, red].concat();
+    assert_eq!(rgb(&scene, 0), expected);
+    // El mismo espacio por nombre de recurso, con datos que contienen `EI`.
+    let content = b"BI /W 8 /H 1 /BPC 8 /CS /Cs1 ID \x00 EI Q q EI";
+    let resources = "<< /ColorSpace << /Cs1 [/Separation /Ink /DeviceGray 5 0 R] >> >>";
+    let tint = b"<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>".to_vec();
+    let scene = page(content, resources, &[tint]).unwrap();
+    assert_eq!(rgb(&scene, 0).len(), 8 * 3);
+}
+
+#[test]
+fn hidden_layers_paint_no_inline_image_stencil_or_embedded_glyph() {
+    let catalog = "/OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >>";
+    let resources = "<< /Properties << /Off 5 0 R >> /Font << /F 6 0 R >> >>";
+    let extras = [
+        b"<< /Type /OCG /Name (capa) >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type3 /FontMatrix [1 0 0 1 0 0] /FontBBox [0 0 1 1] \
+          /FirstChar 97 /LastChar 97 /Widths [1] /Encoding << /Differences [97 /a] >> \
+          /CharProcs << /a 7 0 R >> >>"
+            .to_vec(),
+        stream("", b"1 0 d0 0 0 1 1 re f"),
+    ];
+    let marks = "BI /W 1 /H 1 /BPC 8 /CS /G ID \x40 EI \
+                 BI /W 1 /H 1 /IM true ID \x00 EI BT /F 10 Tf (a) Tj ET";
+    let drawn = |content: String| {
+        let scene = page_in(catalog, content.as_bytes(), resources, &extras).unwrap();
+        let ops = &scene.nodes[0].ops;
+        let painted =
+            |op: &&Op| matches!(op, Op::Image { .. } | Op::Fill { .. } | Op::Child { .. });
+        ops.iter().filter(painted).count()
+    };
+    assert_eq!(drawn(marks.to_string()), 3);
+    assert_eq!(drawn(format!("/OC /Off BDC {marks} EMC")), 0);
+    // Tras `EMC` se vuelve a pintar: los datos binarios se consumieron bien.
+    assert_eq!(drawn(format!("/OC /Off BDC {marks} EMC {marks}")), 3);
+}
+
+#[test]
+fn inline_images_take_dct_behind_other_filters() {
+    // JPEG gris de un solo bloque liso, en hexadecimal.
+    let mut jpeg = vec![0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00];
+    jpeg.extend_from_slice(&[1; 64]);
+    jpeg.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+    // Una tabla DC y otra AC con un solo código de 1 bit: diferencia 0 y fin.
+    for class in [0x00, 0x10] {
+        jpeg.extend_from_slice(&[0xff, 0xc4, 0x00, 0x14, class, 1]);
+        jpeg.extend_from_slice(&[0; 15]);
+        jpeg.push(0);
+    }
+    jpeg.extend_from_slice(&[
+        0xff, 0xda, 0x00, 0x08, 1, 1, 0x00, 0, 63, 0, 0x3f, 0xff, 0xd9,
+    ]);
+    let hex: String = jpeg.iter().map(|b| format!("{b:02x}")).collect();
+    let content = format!("BI /W 8 /H 8 /BPC 8 /CS /G /F [/AHx /DCT] ID {hex}> EI");
+    let scene = page(content.as_bytes(), "<< >>", &[]).unwrap();
+    assert_eq!(rgb(&scene, 0), [128u8; 8 * 8 * 3]);
 }

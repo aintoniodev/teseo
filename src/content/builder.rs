@@ -1,6 +1,7 @@
 //! Construcción de la `Scene`, deduplicación de nodos y estado, y caché de
 //! recursos.
 
+use crate::content::optional::{self, OptionalContent};
 use crate::content::resources::{
     ExtGStateDef, FontDef, FormDef, FormResources, PaintType, ParsedPattern, ResourceScopeId,
     SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_extgstate, parse_font,
@@ -106,9 +107,9 @@ impl InheritedKey {
             miter_limit: state.miter_limit.to_bits(),
             dash: state.dash.iter().map(|v| v.to_bits()).collect(),
             dash_phase: state.dash_phase.to_bits(),
-            fill_space: state.fill_space,
+            fill_space: state.fill_space.clone(),
             fill_color: state.fill_color.key(),
-            stroke_space: state.stroke_space,
+            stroke_space: state.stroke_space.clone(),
             stroke_color: state.stroke_color.key(),
             char_spacing: state.char_spacing.to_bits(),
             word_spacing: state.word_spacing.to_bits(),
@@ -149,9 +150,48 @@ enum NodeKey {
     Pattern(PatternNodeKey),
 }
 
+/// Estado inicial de un formulario y su clave de caché. Tiene marco propio para
+/// que los temporales no queden en la pila durante la recursión.
+#[inline(never)]
+fn form_inputs(
+    def: &FormDef,
+    effective_scope: ResourceScopeId,
+    parent_state: &GraphicsState,
+    placement: Matrix,
+) -> (NodeKey, Box<GraphicsState>) {
+    let mut initial = Box::new(parent_state.clone());
+    initial.ctm = Matrix::identity();
+    initial.text_matrix = Matrix::identity();
+    initial.text_line_matrix = Matrix::identity();
+    initial.clip = None;
+    if def.group.is_some() {
+        initial.blend = Blend::Normal;
+        initial.fill_alpha = 1.0;
+        initial.stroke_alpha = 1.0;
+        initial.soft_mask = None;
+    } else if let Some(mask) = &parent_state.soft_mask {
+        if let Some(inverse) = placement.invert() {
+            initial.soft_mask = Some(SoftMask {
+                node: mask.node,
+                to_node: mask.to_node.then(inverse),
+            });
+        } else {
+            initial.soft_mask = None;
+        }
+    }
+    let key = NodeKey::Form(Box::new(FormNodeKey {
+        object: def.object,
+        resources: effective_scope,
+        inherited: InheritedKey::from_state(&initial),
+    }));
+    (key, initial)
+}
+
 pub struct Builder<'d> {
     pub doc: &'d Document,
     pub scene: Scene,
+    /// Capas ocultas, leídas la primera vez que hacen falta.
+    optional_content: Option<OptionalContent>,
     resource_tables: HashMap<ResourceScopeId, ResourceTable>,
     node_cache: HashMap<NodeKey, NodeId>,
     state_cache: HashMap<StateKey, StateId>,
@@ -195,6 +235,7 @@ impl<'d> Builder<'d> {
         Self {
             doc,
             scene,
+            optional_content: None,
             resource_tables: HashMap::new(),
             node_cache: HashMap::new(),
             state_cache: HashMap::new(),
@@ -415,17 +456,37 @@ impl<'d> Builder<'d> {
         Ok(def)
     }
 
+    /// `/OC`: indica si ese grupo o pertenencia está oculto.
+    pub fn is_hidden(&mut self, object: &Obj) -> bool {
+        let doc = self.doc;
+        self.optional_content
+            .get_or_insert_with(|| OptionalContent::load(doc))
+            .is_hidden(doc, object)
+    }
+
+    /// `BDC /OC /nombre`: el nombre se busca en `/Properties`. Si falta, se ve.
+    pub fn hidden_properties(
+        &mut self,
+        scope: ResourceScopeId,
+        name: &[u8],
+    ) -> Result<bool, Error> {
+        let object = self
+            .category_dict(scope, b"Properties")?
+            .and_then(|dict| dict.get(name).cloned());
+        Ok(object.is_some_and(|object| self.is_hidden(&object)))
+    }
+
     pub fn get_colorspace(
         &mut self,
         scope: ResourceScopeId,
         name: &[u8],
     ) -> Result<ColorSpace, Error> {
-        if let Some(&cs) = self
+        if let Some(cs) = self
             .resource_tables
             .get(&scope)
             .and_then(|t| t.colorspaces.get(name))
         {
-            return Ok(cs);
+            return Ok(cs.clone());
         }
         let Some(dict) = self.category_dict(scope, b"ColorSpace")? else {
             return parse_color_space_name(name);
@@ -435,7 +496,7 @@ impl<'d> Builder<'d> {
             None => parse_color_space_name(name)?,
         };
         if let Some(table) = self.resource_tables.get_mut(&scope) {
-            table.colorspaces.insert(name.to_vec(), cs);
+            table.colorspaces.insert(name.to_vec(), cs.clone());
         }
         Ok(cs)
     }
@@ -657,31 +718,7 @@ impl<'d> Builder<'d> {
             }
             FormResources::Inherit => caller_scope,
         };
-        let mut initial = parent_state.clone();
-        initial.ctm = Matrix::identity();
-        initial.text_matrix = Matrix::identity();
-        initial.text_line_matrix = Matrix::identity();
-        initial.clip = None;
-        if def.group.is_some() {
-            initial.blend = Blend::Normal;
-            initial.fill_alpha = 1.0;
-            initial.stroke_alpha = 1.0;
-            initial.soft_mask = None;
-        } else if let Some(mask) = &parent_state.soft_mask {
-            if let Some(inverse) = placement.invert() {
-                initial.soft_mask = Some(SoftMask {
-                    node: mask.node,
-                    to_node: mask.to_node.then(inverse),
-                });
-            } else {
-                initial.soft_mask = None;
-            }
-        }
-        let key = NodeKey::Form(Box::new(FormNodeKey {
-            object: def.object,
-            resources: effective_scope,
-            inherited: InheritedKey::from_state(&initial),
-        }));
+        let (key, initial) = form_inputs(def, effective_scope, parent_state, placement);
         if let Some(&id) = self.node_cache.get(&key) {
             return Ok(id);
         }
@@ -762,7 +799,7 @@ impl<'d> Builder<'d> {
             group: None,
             ops: Vec::new(),
         });
-        let mut initial = GraphicsState::default();
+        let mut initial = Box::new(GraphicsState::default());
         if paint_type == PaintType::Uncolored {
             let chosen = color.expect("color comprobado");
             initial.fill_space = ColorSpace::Device(chosen.space);
@@ -796,7 +833,7 @@ impl<'d> Builder<'d> {
         stream: &Stream,
         decoded: Option<Vec<u8>>,
         scope: ResourceScopeId,
-        initial: GraphicsState,
+        initial: Box<GraphicsState>,
         depth: usize,
     ) -> Result<Vec<Op>, Error> {
         let bytes = match decoded {
@@ -845,7 +882,7 @@ impl<'d> Builder<'d> {
     /// predictor y suficientemente grandes para ir en flujo.
     pub(crate) fn raw_flate_contents<'a>(&'a self, page: &PageInfo) -> Option<Vec<&'a [u8]>> {
         const STREAM_MIN_COMPRESSED: usize = 8 << 20;
-        if page.contents.is_empty() {
+        if page.contents.is_empty() || optional::is_declared(self.doc) {
             return None;
         }
         let mut raws = Vec::with_capacity(page.contents.len());
@@ -951,7 +988,7 @@ impl<'d> Builder<'d> {
         self.scene.nodes[0].bbox = None;
         self.scene.nodes[0].group = page.group;
         let initial = GraphicsState::default();
-        let ops = self.execute_content(&chunks, ResourceScopeId::Page, initial, 0)?;
+        let ops = self.execute_content(&chunks, ResourceScopeId::Page, Box::new(initial), 0)?;
         self.scene.nodes[0].ops = ops;
         self.scene.validate()?;
         Ok(self.scene)

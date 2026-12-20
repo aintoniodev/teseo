@@ -1,0 +1,302 @@
+//! Imágenes en cualquier espacio de color y profundidad, o comprimidas con
+//! DCTDecode: se convierten a RGB de 8 bits al leerlas.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::color::{MAX_COMPONENTS, Space};
+use crate::content::resources::{ImageInput, get_optional, required};
+use crate::document::Document;
+use crate::error::Error;
+use crate::filters::{self, Cap, STREAM_LIMIT};
+use crate::jpeg::{self, Decoder};
+use crate::scene::ImageData;
+use crate::syntax::{Dict, Obj};
+
+/// Colores distintos que se recuerdan de una imagen.
+const CACHE_LIMIT: usize = 1 << 16;
+
+/// Indica si el último filtro de la imagen es DCTDecode.
+pub fn is_dct(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+    let Some(filter) = get_optional(doc, dict, b"Filter")? else {
+        return Ok(false);
+    };
+    let last = match &filter {
+        Obj::Array(items) => match items.last() {
+            Some(item) => doc.deref(item)?,
+            None => return Ok(false),
+        },
+        _ => filter,
+    };
+    Ok(matches!(last.as_name(), Some(b"DCTDecode" | b"DCT")))
+}
+
+/// Lee una imagen de `width` x `height` a RGB.
+pub(crate) fn decode_image(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (width, height): (u32, u32),
+    bits: i64,
+) -> Result<ImageData, Error> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > jpeg::MAX_PIXELS {
+        return Err(Error::Invalid("imagen demasiado grande".into()));
+    }
+    let raw_space = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
+    let space = Space::parse(doc, &raw_space)?;
+    let size = (width as usize, height as usize);
+    let rgb = if is_dct(doc, dict)? {
+        decode_jpeg(doc, dict, input, &space, size)?
+    } else {
+        decode_packed(doc, dict, input, &space, size, bits)?
+    };
+    Ok(ImageData::Rgb(Arc::from(rgb)))
+}
+
+/// Muestras empaquetadas, con cada fila alineada a byte.
+fn decode_packed(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    space: &Space,
+    (width, height): (usize, usize),
+    bits: i64,
+) -> Result<Vec<u8>, Error> {
+    let bits = match bits {
+        1 | 2 | 4 | 8 | 16 => bits as usize,
+        _ => return Err(Error::Invalid(format!("BitsPerComponent {bits}"))),
+    };
+    let mut converter = Converter::new(doc, dict, space, bits as u32)?;
+    let per_row = width * space.components();
+    let row_bytes = (per_row * bits).div_ceil(8);
+    let data = packed_samples(doc, dict, input, (row_bytes, height))?;
+    let mut samples = vec![0u16; per_row];
+    let mut out = Vec::with_capacity(width * height * 3);
+    for row in data.chunks_exact(row_bytes).take(height) {
+        unpack(row, bits, &mut samples);
+        converter.row(&samples, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Las muestras ya sin filtros, todas las que pide la imagen.
+fn packed_samples(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (row_bytes, height): (usize, usize),
+) -> Result<Vec<u8>, Error> {
+    let expected = row_bytes
+        .checked_mul(height)
+        .ok_or_else(|| Error::Invalid("imagen demasiado grande".into()))?;
+    let data = input.samples(doc, dict, expected)?;
+    if data.len() < expected {
+        return Err(Error::Invalid("imagen truncada".into()));
+    }
+    Ok(data)
+}
+
+fn unpack(row: &[u8], bits: usize, samples: &mut [u16]) {
+    match bits {
+        8 => {
+            for (slot, &byte) in samples.iter_mut().zip(row) {
+                *slot = u16::from(byte);
+            }
+        }
+        16 => {
+            for (slot, pair) in samples.iter_mut().zip(row.as_chunks::<2>().0) {
+                *slot = u16::from_be_bytes(*pair);
+            }
+        }
+        _ => {
+            let mask = (1u8 << bits) - 1;
+            for (i, slot) in samples.iter_mut().enumerate() {
+                let shift = 8 - bits - (i * bits) % 8;
+                *slot = u16::from((row[i * bits / 8] >> shift) & mask);
+            }
+        }
+    }
+}
+
+fn decode_jpeg(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    space: &Space,
+    (width, height): (usize, usize),
+) -> Result<Vec<u8>, Error> {
+    let (data, transform) = jpeg_data(doc, dict, input)?;
+    let decoder = Decoder::new(&data)?;
+    if decoder.width() != width || decoder.height() != height {
+        return Err(Error::Invalid(
+            "el JPEG no mide lo que dice la imagen".into(),
+        ));
+    }
+    if decoder.components() != space.components() {
+        return Err(Error::Invalid(
+            "el JPEG no tiene las componentes de su ColorSpace".into(),
+        ));
+    }
+    let mut converter = Converter::new(doc, dict, space, 8)?;
+    let mut samples = vec![0u16; width * space.components()];
+    let mut out = Vec::new();
+    let mut failure = None;
+    decoder.decode(transform, &mut |_, row| {
+        unpack(row, 8, &mut samples);
+        if failure.is_none() {
+            failure = converter.row(&samples, &mut out).err();
+        }
+    })?;
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(out),
+    }
+}
+
+/// Aplica los filtros anteriores a DCT y devuelve el JPEG y `/ColorTransform`.
+fn jpeg_data<'a>(
+    doc: &'a Document,
+    dict: &Dict,
+    input: &'a ImageInput<'_>,
+) -> Result<(Cow<'a, [u8]>, Option<bool>), Error> {
+    let filter = get_optional(doc, dict, b"Filter")?;
+    let prefix: Vec<Obj> = match &filter {
+        Some(Obj::Array(items)) => items[..items.len().saturating_sub(1)].to_vec(),
+        _ => Vec::new(),
+    };
+    let parameters = get_optional(doc, dict, b"DecodeParms")?;
+    let (own, previous) = match &parameters {
+        Some(Obj::Array(items)) => {
+            let own = items.get(prefix.len()).map(|p| doc.deref(p)).transpose()?;
+            let previous = items.iter().take(prefix.len()).cloned().collect();
+            (own, Obj::Array(previous))
+        }
+        other => (other.clone(), Obj::Null),
+    };
+    let transform = match &own {
+        Some(Obj::Dict(own)) => get_optional(doc, own, b"ColorTransform")?
+            .and_then(|v| v.as_f64())
+            .map(|v| v != 0.0),
+        _ => None,
+    };
+    let data = apply_prefix(doc, dict, input.raw(doc)?, prefix, previous)?;
+    Ok((data, transform))
+}
+
+/// Quita a `raw` los filtros `prefix`, los de delante de DCT.
+fn apply_prefix<'a>(
+    doc: &Document,
+    dict: &Dict,
+    raw: &'a [u8],
+    prefix: Vec<Obj>,
+    parameters: Obj,
+) -> Result<Cow<'a, [u8]>, Error> {
+    if prefix.is_empty() {
+        return Ok(Cow::Borrowed(raw));
+    }
+    let mut partial = dict.clone();
+    partial.insert(&b"Filter"[..], Obj::Array(prefix.into()));
+    partial.insert(&b"DecodeParms"[..], parameters);
+    let chain = filters::parse(&partial, |obj| doc.deref(obj))?;
+    Ok(Cow::Owned(filters::decode(
+        &chain,
+        raw,
+        Cap::strict(STREAM_LIMIT),
+    )?))
+}
+
+/// De muestras enteras a RGB pasando por `/Decode` y el espacio de color.
+struct Converter<'s> {
+    space: &'s Space,
+    decode: Vec<(f64, f64)>,
+    max: f64,
+    /// Con un componente, el RGB de cada valor posible ya visto.
+    table: Vec<Option<[u8; 3]>>,
+    cache: HashMap<Vec<u16>, [u8; 3]>,
+}
+
+impl<'s> Converter<'s> {
+    fn new(doc: &Document, dict: &Dict, space: &'s Space, bits: u32) -> Result<Self, Error> {
+        let count = space.components();
+        if count == 0 || count > MAX_COMPONENTS {
+            return Err(Error::Invalid("componentes de imagen no válidas".into()));
+        }
+        let decode = match get_optional(doc, dict, b"Decode")? {
+            None => (0..count).map(|i| space.default_decode(i, bits)).collect(),
+            Some(Obj::Array(items)) if items.len() == count * 2 => items
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[low, high]| Ok((number(doc, low)?, number(doc, high)?)))
+                .collect::<Result<_, Error>>()?,
+            Some(_) => return Err(Error::Invalid("Image /Decode no válido".into())),
+        };
+        let table = if count == 1 {
+            vec![None; 1 << bits]
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            space,
+            decode,
+            max: f64::from((1u32 << bits) - 1),
+            table,
+            cache: HashMap::new(),
+        })
+    }
+
+    fn row(&mut self, samples: &[u16], out: &mut Vec<u8>) -> Result<(), Error> {
+        for pixel in samples.chunks_exact(self.decode.len()) {
+            let rgb = self.pixel(pixel)?;
+            out.extend_from_slice(&rgb);
+        }
+        Ok(())
+    }
+
+    fn pixel(&mut self, pixel: &[u16]) -> Result<[u8; 3], Error> {
+        if let [sample] = pixel {
+            let slot = usize::from(*sample);
+            if let Some(Some(rgb)) = self.table.get(slot) {
+                return Ok(*rgb);
+            }
+            let rgb = self.convert(pixel)?;
+            if let Some(entry) = self.table.get_mut(slot) {
+                *entry = Some(rgb);
+            }
+            return Ok(rgb);
+        }
+        // Los espacios de dispositivo salen baratos: no se recuerdan.
+        if matches!(self.space, Space::Rgb | Space::Cmyk) {
+            return self.convert(pixel);
+        }
+        if let Some(rgb) = self.cache.get(pixel) {
+            return Ok(*rgb);
+        }
+        let rgb = self.convert(pixel)?;
+        if self.cache.len() < CACHE_LIMIT {
+            self.cache.insert(pixel.to_vec(), rgb);
+        }
+        Ok(rgb)
+    }
+
+    fn convert(&self, pixel: &[u16]) -> Result<[u8; 3], Error> {
+        let mut components = [0.0; MAX_COMPONENTS];
+        for ((slot, &sample), &(low, high)) in components.iter_mut().zip(pixel).zip(&self.decode) {
+            *slot = low + f64::from(sample) * (high - low) / self.max;
+        }
+        let rgb = self
+            .space
+            .to_rgb(&components[..pixel.len()])?
+            .ok_or_else(|| Error::Unsupported("Image en un color sin tinta".into()))?;
+        Ok(rgb.map(|v| (v * 255.0 + 0.5) as u8))
+    }
+}
+
+fn number(doc: &Document, object: &Obj) -> Result<f64, Error> {
+    doc.deref(object)?
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| Error::Invalid("Image /Decode no numérico".into()))
+}
