@@ -12,6 +12,7 @@ mod kernels;
 #[cfg(test)]
 mod tests;
 mod trap;
+mod trap_cycle;
 #[cfg(test)]
 mod trap_tests;
 

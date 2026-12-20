@@ -10,6 +10,7 @@
 use crate::function::Op;
 
 use super::compile::{FixedMeta, IrOp, Operand, OuterOp, Template, match_template_mandelbrot};
+use super::trap_cycle::{Cycle, find_cycle, fixed_point_cycle};
 
 /// Carriles que avanzan a la vez.
 const WIDTH: usize = 8;
@@ -20,17 +21,24 @@ const BLOCK_STEPS: u32 = 32;
 const MARGIN_DEGREES: f64 = 0.5;
 /// Ángulo a partir del cual no se usa la cota y se calcula el seno.
 const ANGLE_LIMIT: f64 = 1.0e9;
+/// Cota del estado tras un paso: con `|z| < 2` antes del paso y `c` y `z` de
+/// entrada acotados por `STATE_LIMIT / 4`, `|z|` después no pasa de ella.
+const STATE_LIMIT: f64 = 16.0;
 
 /// Trampa de un paso.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Trap {
-    factor_x: f64,
-    factor_y: f64,
-    threshold: f64,
+    pub(super) factor_x: f64,
+    pub(super) factor_y: f64,
+    pub(super) threshold: f64,
     target: f64,
-    /// Si un ángulo reducido a `[-90, 90]` queda por debajo en valor
-    /// absoluto, su seno no llega al umbral y el producto tampoco.
-    safe_angle: f64,
+    /// `factor / 180`: ángulo en medias vueltas por unidad de estado.
+    unit_x: f64,
+    unit_y: f64,
+    /// Si la parte fraccionaria de las medias vueltas (en `[-0,5, 0,5]`)
+    /// queda por debajo en valor absoluto, el seno no llega al umbral y el
+    /// producto tampoco. Cero: no se descarta nada y se calcula el seno.
+    safe_turns: f64,
 }
 
 /// Tramo puro seguido del tramo con trampa.
@@ -40,7 +48,7 @@ pub(crate) struct TrapPlan {
     trapped: u32,
     trap: Trap,
     /// Nada de lo que se ve depende de `zx` ni `zy` al final: basta con que
-    /// el contador sea exacto (ver `invariant_disk`).
+    /// el contador sea exacto (ver `trap_cycle`).
     state_dead: bool,
 }
 
@@ -95,7 +103,9 @@ fn match_condition(template: &Template, op: Operand, target: f64) -> Option<Trap
         (Some(x), Some(y)) => (x, y),
         _ => (sine_of(template, b, 3)?, sine_of(template, a, 4)?),
     };
-    let safe_angle = if threshold > 0.0 && threshold < 1.0 {
+    // Con ángulos enormes la reducción pierde precisión: no se descarta nada.
+    let small = factor_x.abs().max(factor_y.abs()) * STATE_LIMIT < ANGLE_LIMIT;
+    let safe_angle = if threshold > 0.0 && threshold < 1.0 && small {
         threshold.asin().to_degrees() - MARGIN_DEGREES
     } else {
         0.0
@@ -105,7 +115,9 @@ fn match_condition(template: &Template, op: Operand, target: f64) -> Option<Trap
         factor_y,
         threshold,
         target,
-        safe_angle,
+        unit_x: factor_x / 180.0,
+        unit_y: factor_y / 180.0,
+        safe_turns: safe_angle / 180.0,
     })
 }
 
@@ -343,11 +355,8 @@ pub(crate) struct State {
 impl Trap {
     #[inline]
     fn may_fire(&self, zx: f64, zy: f64) -> bool {
-        let far = |a: f64| {
-            let reduced = a - 180.0 * (a * (1.0 / 180.0)).round_ties_even();
-            (reduced.abs() >= self.safe_angle) | (a.abs() >= ANGLE_LIMIT)
-        };
-        far(zx * self.factor_x) & far(zy * self.factor_y)
+        let far = |turns: f64| (turns - turns.round_ties_even()).abs() >= self.safe_turns;
+        far(zx * self.unit_x) & far(zy * self.unit_y)
     }
 
     /// La misma cuenta que el camino general, bit a bit.
@@ -372,11 +381,13 @@ struct Lanes {
     left: [u32; WIDTH],
     n: [i32; WIDTH],
     in_trap: [bool; WIDTH],
-    /// Disco invariante y sin trampas: centro y radio al cuadrado.
-    disk_x: [f64; WIDTH],
-    disk_y: [f64; WIDTH],
-    disk_r2: [f64; WIDTH],
+    /// Ciclo atractor certificado, si se ha encontrado, y bloques que lleva
+    /// el carril desde que se cargó.
+    cycle: [Option<Cycle>; WIDTH],
+    blocks: [u32; WIDTH],
     point: [usize; WIDTH],
+    /// Todo unos en los carriles con punto y ceros en los vacíos.
+    live: [u64; WIDTH],
 }
 
 impl Lanes {
@@ -393,10 +404,10 @@ impl Lanes {
             left: [0; WIDTH],
             n: [0; WIDTH],
             in_trap: [false; WIDTH],
-            disk_x: [0.0; WIDTH],
-            disk_y: [0.0; WIDTH],
-            disk_r2: [-1.0; WIDTH],
+            cycle: [None; WIDTH],
+            blocks: [0; WIDTH],
             point: [0; WIDTH],
+            live: [0; WIDTH],
         }
     }
 
@@ -410,11 +421,11 @@ impl Lanes {
     /// con trampa.
     fn load(&mut self, l: usize, point: usize, s: State, plan: &TrapPlan, trapping: bool) {
         self.point[l] = point;
+        self.live[l] = u64::MAX;
         (self.cx[l], self.cy[l], self.n[l]) = (s.cx, s.cy, s.n);
         (self.zx[l], self.zy[l]) = (s.zx, s.zy);
-        (self.disk_x[l], self.disk_y[l], self.disk_r2[l]) =
-            plan.certificate(s.cx, s.cy).unwrap_or((0.0, 0.0, -1.0));
         self.in_trap[l] = trapping;
+        (self.cycle[l], self.blocks[l]) = (None, 0);
         self.left[l] = if trapping { plan.trapped } else { plan.plain };
         self.restart_search(l);
     }
@@ -429,32 +440,44 @@ impl Lanes {
         }
     }
 
-    /// Hasta `BLOCK_STEPS` pasos por carril (no más de los que le quedan).
-    /// Un carril que escapa, cae en la trampa o repite el estado guardado
-    /// queda quieto. Devuelve los pasos dados y los carriles que repiten.
+    /// Pasos del próximo bloque: los de los carriles vivos con menos por
+    /// dar, sin pasar de `BLOCK_STEPS`. Así ningún carril necesita máscara
+    /// de límite en el bucle de pasos.
+    fn block_steps(&self) -> u32 {
+        (0..WIDTH)
+            .filter(|&l| self.live[l] != 0)
+            .map(|l| self.left[l])
+            .fold(BLOCK_STEPS, u32::min)
+    }
+
+    /// `steps` pasos por carril vivo. Un carril que escapa o cae en la
+    /// trampa queda quieto. Devuelve los pasos dados por cada carril y los
+    /// carriles cuyo estado final repite el guardado.
     ///
     /// Contadores y máscaras van en 64 bits, como el estado, para que el
     /// bucle se autovectorice.
     #[inline]
-    fn block<const TRAPPING: bool>(&mut self, trap: &Trap) -> ([u64; WIDTH], [bool; WIDTH]) {
+    fn block<const TRAPPING: bool>(
+        &mut self,
+        trap: &Trap,
+        steps: u32,
+    ) -> ([u64; WIDTH], [bool; WIDTH]) {
         let (mut zx, mut zy) = (self.zx, self.zy);
         let (cx, cy) = (self.cx, self.cy);
-        let (saved_x, saved_y) = (self.saved_x, self.saved_y);
-        let limit: [u64; WIDTH] = std::array::from_fn(|l| u64::from(self.left[l]));
-        let mut alive = [u64::MAX; WIDTH];
-        let mut repeat = [0u64; WIDTH];
+        let mut alive = self.live;
         let mut done = [0u64; WIDTH];
-        for i in 0..u64::from(BLOCK_STEPS) {
+        for _ in 0..steps {
             if TRAPPING {
-                let mut suspect = [false; WIDTH];
+                let mut suspect = [0u64; WIDTH];
+                let mut any = 0u64;
                 for l in 0..WIDTH {
-                    suspect[l] = (alive[l] != 0) & (i < limit[l]);
-                    suspect[l] &= trap.may_fire(zx[l], zy[l]);
+                    suspect[l] = alive[l] & mask(trap.may_fire(zx[l], zy[l]));
+                    any |= suspect[l];
                 }
-                if suspect.contains(&true) {
+                if any != 0 {
                     for l in 0..WIDTH {
                         // Con `zx = r` el paso siguiente ya no itera.
-                        if suspect[l] && trap.fires(zx[l], zy[l]) {
+                        if suspect[l] != 0 && trap.fires(zx[l], zy[l]) {
                             zx[l] = trap.target;
                         }
                     }
@@ -464,35 +487,33 @@ impl Lanes {
                 let (x2, y2) = (zx[l] * zx[l], zy[l] * zy[l]);
                 let next_x = (x2 - y2) + cx[l];
                 let next_y = (zx[l] * zy[l]) * 2.0 + cy[l];
-                let go = alive[l] & mask(x2 + y2 < 4.0) & mask(i < limit[l]);
-                zx[l] = if go != 0 { next_x } else { zx[l] };
-                zy[l] = if go != 0 { next_y } else { zy[l] };
-                done[l] += go & 1;
-                let same = go
-                    & mask(next_x.to_bits() == saved_x[l].to_bits())
-                    & mask(next_y.to_bits() == saved_y[l].to_bits());
-                repeat[l] |= same;
-                alive[l] = go & !same;
+                let go = alive[l] & mask(x2 + y2 < 4.0);
+                zx[l] = select(go, next_x, zx[l]);
+                zy[l] = select(go, next_y, zy[l]);
+                done[l] = done[l].wrapping_sub(go);
+                alive[l] = go;
             }
         }
         self.zx = zx;
         self.zy = zy;
-        (done, repeat.map(|m| m != 0))
+        // `go` vale todo unos (-1) en cada paso dado.
+        let repeat = std::array::from_fn(|l| {
+            self.live[l] != 0
+                && zx[l].to_bits() == self.saved_x[l].to_bits()
+                && zy[l].to_bits() == self.saved_y[l].to_bits()
+        });
+        (done, repeat)
     }
 
     /// Cierra un bloque del carril `l` y dice cómo sigue su punto.
-    fn settle(&mut self, l: usize, done: u32, repeat: bool, plan: &TrapPlan) -> Next {
-        // Paró antes de lo que podía sin repetir: escapó o cayó en la trampa.
-        let stopped = !repeat && done < self.left[l].min(BLOCK_STEPS);
+    fn settle(&mut self, l: usize, done: u32, steps: u32, repeat: bool, plan: &TrapPlan) -> Next {
+        // Paró antes de lo que podía: escapó o cayó en la trampa.
+        let stopped = done < steps;
         self.n[l] += done as i32;
         self.left[l] -= done;
         if !stopped {
-            let (dx, dy) = (self.zx[l] - self.disk_x[l], self.zy[l] - self.disk_y[l]);
-            if dx * dx + dy * dy <= self.disk_r2[l] {
-                // La órbita ya no sale del disco: solo queda contar.
-                let rest = if self.in_trap[l] { 0 } else { plan.trapped };
-                self.n[l] += (self.left[l] + rest) as i32;
-                return Next::Finished;
+            if let Some(next) = self.enter_cycle(l, plan) {
+                return next;
             }
             self.search_cycle(l, done, repeat);
             if self.left[l] != 0 {
@@ -505,6 +526,113 @@ impl Lanes {
         } else {
             Next::Trapping
         }
+    }
+
+    /// Carga en el carril `l` el siguiente punto que no se cierre nada más
+    /// cargarlo. Sin más puntos, el carril queda vacío y no vuelve a avanzar.
+    fn refill(
+        &mut self,
+        l: usize,
+        plan: &TrapPlan,
+        trapping: bool,
+        next: &mut impl FnMut() -> Option<(usize, State)>,
+        out: &mut impl FnMut(usize, State, Next),
+    ) -> bool {
+        while let Some((point, s)) = next() {
+            self.load(l, point, s, plan, trapping);
+            match self.finish_at_start(l, plan) {
+                Some(outcome) => out(point, self.state(l), outcome),
+                None => return true,
+            }
+        }
+        (self.left[l], self.live[l]) = (0, 0);
+        false
+    }
+
+    /// Tras cargar un punto: si el punto fijo atractor ya lo decide, lo cierra
+    /// sin dar ningún paso.
+    fn finish_at_start(&mut self, l: usize, plan: &TrapPlan) -> Option<Next> {
+        self.certify(l, plan);
+        let cycle = self.cycle[l]?;
+        if self.in_trap[l] {
+            return self.finish_inside(l, &cycle, plan);
+        }
+        self.will_enter(l, &cycle)
+            .then(|| self.finish_plain(l, &cycle, plan))
+    }
+
+    /// Calendario de los intentos de certificar el ciclo del carril: el punto
+    /// fijo al llegar y, si no sirve, los ciclos de más periodo cuando la
+    /// órbita ya se ha acercado a ellos.
+    fn certify(&mut self, l: usize, plan: &TrapPlan) {
+        if !plan.certifiable() {
+            return;
+        }
+        let blocks = self.blocks[l];
+        let (cx, cy) = (self.cx[l], self.cy[l]);
+        match blocks {
+            0 => self.cycle[l] = fixed_point_cycle(&plan.trap, cx, cy),
+            4 | 10 | 24 if self.cycle[l].is_none() => {
+                self.cycle[l] = find_cycle(&plan.trap, cx, cy, (self.zx[l], self.zy[l]));
+            }
+            _ => {}
+        }
+    }
+
+    /// Si la órbita del carril, que está en el tramo puro, acabará dentro del
+    /// disco del punto fijo cuando termine el tramo.
+    fn will_enter(&self, l: usize, cycle: &Cycle) -> bool {
+        let (x, y) = cycle.center(0);
+        let distance = ((self.zx[l] - x).powi(2) + (self.zy[l] - y).powi(2)).sqrt();
+        cycle.reaches_disk(distance, self.left[l])
+    }
+
+    /// Cierra un punto cuya órbita llegará al disco al acabar el tramo puro:
+    /// ahí la trampa salta en el primer paso o no salta nunca.
+    fn finish_plain(&mut self, l: usize, cycle: &Cycle, plan: &TrapPlan) -> Next {
+        self.n[l] += self.left[l] as i32;
+        self.left[l] = 0;
+        if cycle.steps_to_fire(0).is_none() {
+            self.n[l] += plan.trapped as i32;
+        }
+        (self.zx[l], self.zy[l]) = cycle.center(0);
+        Next::Finished
+    }
+
+    /// Si el carril ha entrado en el sistema de discos de su ciclo, cierra
+    /// su punto: la trampa salta en una fase conocida o no salta nunca.
+    fn enter_cycle(&mut self, l: usize, plan: &TrapPlan) -> Option<Next> {
+        self.blocks[l] += 1;
+        self.certify(l, plan);
+        let cycle = self.cycle[l]?;
+        if !self.in_trap[l] && self.will_enter(l, &cycle) {
+            return Some(self.finish_plain(l, &cycle, plan));
+        }
+        self.finish_inside(l, &cycle, plan)
+    }
+
+    /// Cierra el punto si el carril está ya dentro del sistema de discos.
+    fn finish_inside(&mut self, l: usize, cycle: &Cycle, plan: &TrapPlan) -> Option<Next> {
+        let inside = cycle.locate(self.zx[l], self.zy[l])?;
+        let q = cycle.period as u32;
+        let left = self.left[l];
+        let (phase, span) = if self.in_trap[l] {
+            (inside.phase, left)
+        } else {
+            self.n[l] += left as i32;
+            (
+                (inside.phase + (left % q) as usize) % cycle.period,
+                plan.trapped,
+            )
+        };
+        let taken = match cycle.steps_to_fire(phase) {
+            Some(t) if (t as u32) < span => t as u32,
+            _ => span,
+        };
+        self.n[l] += taken as i32;
+        self.left[l] = 0;
+        (self.zx[l], self.zy[l]) = cycle.center(phase);
+        Some(Next::Finished)
     }
 
     /// Brent: si el estado repite bit a bit el guardado, los pasos dados
@@ -524,6 +652,13 @@ impl Lanes {
             self.since[l] = 0;
         }
     }
+}
+
+/// `then` donde la máscara es todo unos y `otherwise` donde es cero: así el
+/// bucle se vectoriza con una selección por bits.
+#[inline]
+fn select(mask: u64, then: f64, otherwise: f64) -> f64 {
+    f64::from_bits((then.to_bits() & mask) | (otherwise.to_bits() & !mask))
 }
 
 #[inline]
@@ -549,27 +684,21 @@ fn run_pass<const TRAPPING: bool>(
     let mut lanes = Lanes::new();
     let mut active = [false; WIDTH];
     for (l, slot) in active.iter_mut().enumerate() {
-        if let Some((point, s)) = next() {
-            lanes.load(l, point, s, plan, TRAPPING);
-            *slot = true;
-        }
+        *slot = lanes.refill(l, plan, TRAPPING, &mut next, &mut out);
     }
     while active.contains(&true) {
-        let (steps, repeat) = lanes.block::<TRAPPING>(&plan.trap);
+        let steps = lanes.block_steps();
+        let (done, repeat) = lanes.block::<TRAPPING>(&plan.trap, steps);
         for (l, slot) in active.iter_mut().enumerate() {
             if !*slot {
                 continue;
             }
-            let outcome = lanes.settle(l, steps[l] as u32, repeat[l], plan);
+            let outcome = lanes.settle(l, done[l] as u32, steps, repeat[l], plan);
             if matches!(outcome, Next::Running) {
                 continue;
             }
             out(lanes.point[l], lanes.state(l), outcome);
-            match next() {
-                Some((point, s)) => lanes.load(l, point, s, plan, TRAPPING),
-                // Carril vacío: no vuelve a avanzar.
-                None => (*slot, lanes.left[l]) = (false, 0),
-            }
+            *slot = lanes.refill(l, plan, TRAPPING, &mut next, &mut out);
         }
     }
 }
@@ -594,68 +723,21 @@ pub(super) fn run(
     run_pass::<true>(plan, || waiting.next(), |point, s, _| done(point, s));
 }
 
-/// Holgura que cubre el redondeo de un paso y del propio residuo, con
-/// `|z| < 1` y `|c| < 2`.
-const ROUNDING: f64 = 1.0e-14;
-
-/// Disco `D(ẑ, r)` alrededor del punto fijo atractor de `z² + c` que el
-/// paso en coma flotante no abandona y donde la trampa no salta.
-///
-/// Para `z` en `D`: `|f(z) - ẑ| <= |z - ẑ|·|z + ẑ| + |f(ẑ) - ẑ|
-/// <= r·(2|ẑ| + r) + residuo`. Si eso, más el redondeo, no pasa de `r`, el
-/// disco es invariante. Como `|ẑ| + r < 1`, la órbita tampoco escapa.
-fn invariant_disk(trap: &Trap, cx: f64, cy: f64) -> Option<(f64, f64, f64)> {
-    // ẑ = (1 - sqrt(1 - 4c)) / 2, con la raíz principal.
-    let (a, b) = (1.0 - 4.0 * cx, -4.0 * cy);
-    let modulus = a.hypot(b);
-    let root_x = (0.5 * (modulus + a)).max(0.0).sqrt();
-    let root_y = (0.5 * (modulus - a)).max(0.0).sqrt().copysign(b);
-    let (x, y) = (0.5 * (1.0 - root_x), -0.5 * root_y);
-    let slope = 2.0 * x.hypot(y);
-    // Negado para que un NaN también descarte.
-    if slope.is_nan() || slope >= 0.999 {
-        return None;
-    }
-    let next_x = (x * x - y * y) + cx;
-    let next_y = (x * y) * 2.0 + cy;
-    let residual = (next_x - x).hypot(next_y - y) + ROUNDING;
-    let mut r = 0.5 * (1.0 - slope);
-    // Cota de `|sin|` en el intervalo, con el ángulo reducido módulo 180.
-    let bound = |angle: f64, spread: f64| {
-        let reduced = angle - 180.0 * (angle / 180.0).round_ties_even();
-        (reduced.abs() + spread + 1.0e-6)
-            .min(90.0)
-            .to_radians()
-            .sin()
-    };
-    for _ in 0..8 {
-        if r * (slope + r) + residual > r {
-            return None;
-        }
-        let top = bound(x * trap.factor_x, r * trap.factor_x.abs())
-            * bound(y * trap.factor_y, r * trap.factor_y.abs());
-        if top < trap.threshold - 1.0e-9 {
-            return Some((x, y, r * r));
-        }
-        r *= 0.25;
-    }
-    None
-}
-
 impl TrapPlan {
-    fn certificate(&self, cx: f64, cy: f64) -> Option<(f64, f64, f64)> {
+    /// Si se pueden certificar ciclos: la salida final no se ve y los
+    /// ángulos son moderados.
+    fn certifiable(&self) -> bool {
         let small = self.trap.factor_x.abs().max(self.trap.factor_y.abs()) < ANGLE_LIMIT;
-        if !(self.state_dead && small) {
-            return None;
-        }
-        invariant_disk(&self.trap, cx, cy)
+        self.state_dead && small
     }
 
     /// Si el punto admite el bucle propio: estado finito y contador sin
     /// desbordar.
     pub(super) fn accepts(&self, s: &State) -> bool {
         let steps = i64::from(self.plain) + i64::from(self.trapped);
-        [s.cx, s.cy, s.zx, s.zy].iter().all(|v| v.is_finite())
+        [s.cx, s.cy, s.zx, s.zy]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 0.25 * STATE_LIMIT)
             && i64::from(s.n) + steps <= i64::from(i32::MAX)
     }
 }
