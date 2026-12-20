@@ -3,7 +3,7 @@
 
 /// Filas de 5 bits (el bit 4 es la columna izquierda).
 fn glyph(c: char) -> [u8; 7] {
-    match c.to_ascii_uppercase() {
+    match base_letter(c).to_ascii_uppercase() {
         '0' => [14, 17, 19, 21, 25, 17, 14],
         '1' => [4, 12, 4, 4, 4, 4, 14],
         '2' => [14, 17, 1, 2, 4, 8, 31],
@@ -46,7 +46,26 @@ fn glyph(c: char) -> [u8; 7] {
         '+' => [0, 4, 4, 31, 4, 4, 0],
         '-' => [0, 0, 0, 31, 0, 0, 0],
         '_' => [0, 0, 0, 0, 0, 0, 31],
+        '%' => [24, 25, 2, 4, 8, 19, 3],
+        '(' => [2, 4, 8, 8, 8, 4, 2],
+        ')' => [8, 4, 2, 2, 2, 4, 8],
+        '?' => [14, 17, 1, 2, 4, 0, 4],
+        ',' => [0, 0, 0, 0, 12, 4, 8],
         _ => [0; 7],
+    }
+}
+
+/// Letra sin acento: la fuente de mapa de bits solo tiene las de ASCII.
+fn base_letter(c: char) -> char {
+    match c {
+        'á' | 'à' | 'ä' | 'â' | 'Á' | 'À' | 'Ä' | 'Â' => 'A',
+        'é' | 'è' | 'ë' | 'ê' | 'É' | 'È' | 'Ë' | 'Ê' => 'E',
+        'í' | 'ì' | 'ï' | 'î' | 'Í' | 'Ì' | 'Ï' | 'Î' => 'I',
+        'ó' | 'ò' | 'ö' | 'ô' | 'Ó' | 'Ò' | 'Ö' | 'Ô' => 'O',
+        'ú' | 'ù' | 'ü' | 'û' | 'Ú' | 'Ù' | 'Ü' | 'Û' => 'U',
+        'ñ' | 'Ñ' => 'N',
+        'ç' | 'Ç' => 'C',
+        _ => c,
     }
 }
 
@@ -66,6 +85,22 @@ impl Canvas<'_> {
         let y1 = (y + h).clamp(0, self.height as i64) as usize;
         for row in y0..y1 {
             self.pixels[row * self.width + x0..row * self.width + x1.max(x0)].fill(color);
+        }
+    }
+
+    /// Rectángulo que se mezcla con lo que hay debajo; `alpha` va de 0 a 255.
+    pub fn blend(&mut self, x: i64, y: i64, w: i64, h: i64, color: u32, alpha: u32) {
+        let x0 = x.max(0) as usize;
+        let y0 = y.max(0) as usize;
+        let x1 = (x + w).clamp(0, self.width as i64) as usize;
+        let y1 = (y + h).clamp(0, self.height as i64) as usize;
+        let mix = |top: u32, below: u32| (top * alpha + below * (255 - alpha) + 127) / 255;
+        for row in y0..y1 {
+            for pixel in &mut self.pixels[row * self.width + x0..row * self.width + x1.max(x0)] {
+                let channel =
+                    |shift: u32| mix(color >> shift & 255, *pixel >> shift & 255) << shift;
+                *pixel = channel(16) | channel(8) | channel(0);
+            }
         }
     }
 

@@ -13,6 +13,10 @@ pub struct Options {
     pub page: u32,
     /// Zoom como múltiplo del ajuste al ancho.
     pub zoom: f64,
+    /// Texto que se busca con la barra, si se da `--find`.
+    pub find: Option<String>,
+    /// Página visible al empezar a buscar.
+    pub from: u32,
 }
 
 impl Options {
@@ -34,6 +38,8 @@ impl Options {
             sf: number("--sf", 2.0)?,
             page: number("--page", 1.0)? as u32,
             zoom: number("--zoom", 1.0)?,
+            find: value("--find").cloned(),
+            from: number("--from", 1.0)? as u32,
         })
     }
 }
@@ -183,6 +189,15 @@ pub fn run_shot(file: &Path, options: &Options, output: &Path) -> Result<(), Str
             .viewer
             .zoom_by(options.zoom / session.viewer.zoom_multiple());
     }
+    if let Some(query) = &options.find {
+        type_query(&mut session, query)?;
+        let limit = Instant::now() + Duration::from_secs(20);
+        while session.viewer.search_state().searching() && Instant::now() < limit {
+            session.viewer.compose(&mut session.pixels);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("  {}", session.viewer.search_state().status_text());
+    }
     wait_complete(&mut session.viewer, &mut session.pixels)?;
     let rgb = session
         .pixels
@@ -192,5 +207,72 @@ pub fn run_shot(file: &Path, options: &Options, output: &Path) -> Result<(), Str
     let image = teseo::Image::new(w, h, rgb).map_err(|e| e.to_string())?;
     teseo::image::write_ppm(output, &image).map_err(|e| e.to_string())?;
     println!("captura: {}", output.display());
+    Ok(())
+}
+
+/// Abre la barra y teclea `query` letra a letra; compone hasta que aparece la
+/// primera coincidencia (o se acaba el recorrido) y devuelve los milisegundos.
+fn type_query(session: &mut Session, query: &str) -> Result<f64, String> {
+    let t = Instant::now();
+    session.viewer.search_open();
+    for c in query.chars() {
+        session.viewer.search_push(&c.to_string());
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        session.viewer.compose(&mut session.pixels);
+        let state = session.viewer.search_state();
+        if state.results().current().is_some() || !state.searching() {
+            return Ok(t.elapsed().as_secs_f64() * 1e3);
+        }
+        if Instant::now() > deadline {
+            return Err("la búsqueda tarda más de 120 s".into());
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// Mide la búsqueda de `--find` desde `--from`: tiempo hasta la primera
+/// coincidencia y fotogramas con la barra abierta y los resaltes.
+pub fn run_bench_search(file: &Path, options: &Options) -> Result<(), String> {
+    let query = options.find.clone().ok_or("falta --find TEXTO")?;
+    let mut session = start(file, options)?;
+    let (w, h) = options.size;
+    session.viewer.set_cursor(w as f64 / 2.0, h as f64 / 2.0);
+    session.viewer.goto_page(options.from);
+    wait_complete(&mut session.viewer, &mut session.pixels)?;
+    println!("{}", file.display());
+    let first_ms = type_query(&mut session, &query)?;
+    let state = session.viewer.search_state();
+    println!(
+        "  «{query}» desde la página {}: primera coincidencia en {first_ms:.2} ms (página {:?}); {}",
+        options.from,
+        state.results().current().map(|(page, _)| page),
+        state.status_text()
+    );
+    wait_complete(&mut session.viewer, &mut session.pixels)?;
+    let step = 2.0 * options.sf;
+    report(
+        "fotogramas con barra y resaltes (oscilando 2 px)",
+        measure(&mut session, 240, |v, i| {
+            v.scroll(0.0, if i % 2 == 0 { step } else { -step });
+        }),
+    );
+    let t = Instant::now();
+    while session.viewer.search_state().searching() && t.elapsed() < Duration::from_secs(10) {
+        session.viewer.compose(&mut session.pixels);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let state = session.viewer.search_state();
+    println!(
+        "  tras {:.1} s más: {} (recorrido {})",
+        t.elapsed().as_secs_f64(),
+        state.status_text(),
+        if state.searching() {
+            "sin terminar"
+        } else {
+            "terminado"
+        }
+    );
     Ok(())
 }
