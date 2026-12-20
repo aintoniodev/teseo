@@ -20,6 +20,8 @@ const NO_ATTRS: u32 = u32::MAX;
 /// Tamaño máximo de la tabla plana de registros.
 const MAX_INDEX_OBJECTS: u64 = 8_000_000;
 const MAX_LEXER_DEPTH: usize = 256;
+/// Object streams seguidos que recorre un hilo antes de soltar sus páginas.
+const RELEASE_CHUNK: usize = 16;
 const POW10: [f64; 23] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
     1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
@@ -1431,13 +1433,13 @@ fn extract_all(
         .collect();
     let failed = AtomicBool::new(false);
     let started = Instant::now();
-    pool::parallel_chunks(streams.len(), 1, |worker, range| {
+    pool::parallel_chunks(streams.len(), RELEASE_CHUNK, |worker, range| {
         if failed.load(Ordering::Relaxed) {
             return;
         }
         let worker = worker % scratches.len();
         let mut scratch = scratches[worker].lock().unwrap();
-        for &stream_num in &streams[range] {
+        for &stream_num in &streams[range.clone()] {
             let ok = extract_chain_stream(doc, stream_num, chain, incremental, &mut scratch, probe);
             if let Some(probe) = probe {
                 probe.worker_done(worker, started);
@@ -1447,6 +1449,7 @@ fn extract_all(
                 return;
             }
         }
+        doc.release_streams(&streams[range]);
     });
     if failed.into_inner() {
         return None;

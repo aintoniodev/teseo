@@ -70,6 +70,17 @@ impl Source {
         }
     }
 
+    /// Deja de contar `range` como memoria residente; ver `Mmap::release`. En
+    /// memoria no hace nada. Es un ahorro: si el sistema no puede, los bytes
+    /// siguen ahí y no hay nada que corregir.
+    pub fn release(&self, range: Range<usize>) {
+        if let Inner::Mapped(mmap, file) = &*self.inner
+            && let Err(error) = mmap.release(file, range)
+        {
+            debug_assert!(false, "no se soltaron páginas: {error}");
+        }
+    }
+
     /// Da un consejo al sistema sobre un rango. En memoria no hace nada.
     pub fn advise(&self, advice: Advice, range: Range<usize>) -> Result<(), Error> {
         match &*self.inner {
@@ -150,6 +161,24 @@ mod tests {
         assert_eq!(found.len(), source.len());
         assert!(Source::backing_of(&[7u8; 100]).is_none());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn released_pages_read_back_the_same() {
+        let path = path("released");
+        let data: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let source = Source::open(&path).unwrap();
+        assert_eq!(&*source, &data[..]);
+        // Con extremos sin alinear, vacío y más allá del final.
+        for range in [1..100_001, 5..5, 100_000..usize::MAX] {
+            source.release(range);
+            assert_eq!(&*source, &data[..]);
+        }
+        std::fs::remove_file(&path).unwrap();
+        let owned = Source::from(data.clone());
+        owned.release(0..data.len());
+        assert_eq!(&*owned, &data[..]);
     }
 
     #[test]

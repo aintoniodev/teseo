@@ -545,7 +545,6 @@ pub(crate) fn build_scene_streaming(
     let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
     let predicted = predict_state(doc, page, &chunks, total);
     chunks.clear();
-    let preloaded = inflate_raws(raws);
 
     let pipeline = Pipeline::new(SCENE_LIMITS);
     let mut session = Session {
@@ -562,16 +561,11 @@ pub(crate) fn build_scene_streaming(
     };
     let recycled: Mutex<Vec<Scene>> = Mutex::new(Vec::new());
     let mut merger = IncrementalMerge::new();
-    let preloaded_ref = preloaded.as_deref();
     let pipeline_ref = &pipeline;
     let completed = std::thread::scope(|scope| {
-        scope.spawn(move || {
-            if let Some(data) = preloaded_ref {
-                produce_blocks_slice(data, pipeline_ref);
-            } else {
-                produce_blocks(doc.source(), raws, pipeline_ref);
-            }
-        });
+        // En flujo y no inflado entero de antemano: el contenido inflado
+        // sería lo más grande de la memoria y no acorta la página.
+        scope.spawn(move || produce_blocks(doc.source(), raws, pipeline_ref));
         for _ in 0..threads.clamp(1, SCENE_LIMITS.max_ahead) {
             scope.spawn(|| {
                 while let Some((index, block)) = pipeline.pop_block() {

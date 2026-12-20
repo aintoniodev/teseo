@@ -15,6 +15,7 @@ use std::ptr::NonNull;
 
 const PROT_READ: c_int = 0x1;
 const MAP_PRIVATE: c_int = 0x2;
+const MAP_FIXED: c_int = 0x10;
 
 #[cfg(target_os = "macos")]
 const MADV_SEQUENTIAL: c_int = 2;
@@ -137,6 +138,40 @@ impl Mmap {
             return Err(Error::Io(std::io::Error::last_os_error()));
         }
         Ok(Self { ptr, len })
+    }
+
+    /// Saca del proceso las páginas enteras de `range`, que dejan de contar en
+    /// su memoria residente. Vuelve a mapear el mismo trozo de `file`, el
+    /// archivo de este mapeo, encima: los bytes son los mismos y el siguiente
+    /// acceso los trae de la caché del sistema. `madvise` no sirve en macOS
+    /// para páginas de archivo (ni `DONTNEED` ni `FREE` bajan el RSS).
+    pub(crate) fn release(&self, file: &File, range: std::ops::Range<usize>) -> Result<(), Error> {
+        // SAFETY: `getpagesize` no recibe punteros ni tiene precondiciones.
+        let page = usize::try_from(unsafe { getpagesize() }).map_or(4096, |p| p.max(4096));
+        let start = range.start.next_multiple_of(page);
+        let end = range.end.min(self.len) & !(page - 1);
+        if start >= end {
+            return Ok(());
+        }
+        let offset = i64::try_from(start).map_err(|_| Error::Invalid("rango".into()))?;
+        // SAFETY: `[start, end)` son páginas enteras dentro del mapeo vivo, así
+        // que `MAP_FIXED` solo sustituye páginas propias. Se ponen las del mismo
+        // archivo y posición, en solo lectura y en una operación atómica del
+        // núcleo: las referencias vivas siguen viendo los mismos bytes.
+        let ptr = unsafe {
+            mmap(
+                self.ptr.cast::<u8>().add(start).cast::<c_void>(),
+                end - start,
+                PROT_READ,
+                MAP_PRIVATE | MAP_FIXED,
+                file.as_raw_fd(),
+                offset,
+            )
+        };
+        if ptr == usize::MAX as *mut c_void {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     /// Da un consejo al sistema sobre un rango del mapeo. El rango se redondea
