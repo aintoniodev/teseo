@@ -669,6 +669,22 @@ impl VertexRef<'_> {
             Self::Compact(compact) => compact.get(index),
         }
     }
+
+    #[inline(always)]
+    fn get_rc(self, cols: usize, row: usize, col: usize) -> MeshVertex {
+        match self {
+            Self::Compact(compact) => compact.get_rc(row, col),
+            _ => self.get(row * cols + col),
+        }
+    }
+
+    #[inline(always)]
+    fn get_pair_rc(self, cols: usize, row: usize, col: usize) -> (MeshVertex, MeshVertex) {
+        match self {
+            Self::Compact(compact) => compact.get_pair_rc(row, col),
+            _ => self.get_pair(row * cols + col),
+        }
+    }
 }
 
 /// Lo que necesita `color` de cada malla, resuelto una vez.
@@ -717,16 +733,13 @@ impl GeometrySource for SceneGeoms<'_> {
         let second = tri & 1 != 0;
         let cy = cell / cells_x;
         let cx = cell % cells_x;
-        let i00 = cy * cols + cx;
-        let i10 = i00 + 1;
-        let i01 = i00 + cols;
         let v = spec.vertices;
         let (a, b, c) = if second {
-            let (v01, v11) = v.get_pair(i01);
-            (v01, v.get(i10), v11)
+            let (v01, v11) = v.get_pair_rc(cols, cy + 1, cx);
+            (v01, v.get_rc(cols, cy, cx + 1), v11)
         } else {
-            let (v00, v10) = v.get_pair(i00);
-            (v00, v.get(i01), v10)
+            let (v00, v10) = v.get_pair_rc(cols, cy, cx);
+            (v00, v.get_rc(cols, cy + 1, cx), v10)
         };
         let p = spec.inv_device.apply(p_dev);
         let (px, py) = (p.x as f32, p.y as f32);

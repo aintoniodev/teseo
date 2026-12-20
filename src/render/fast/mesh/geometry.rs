@@ -241,66 +241,43 @@ impl DevicePoints for CompactAxisPoints<'_> {
 
     fn for_cells_rev(
         &self,
-        cols: usize,
+        _cols: usize,
         cells_x: usize,
         start: usize,
         end: usize,
         mut f: impl FnMut(usize, CellCorners) -> bool,
     ) {
+        const CHUNK: usize = 32;
         if start >= end {
             return;
         }
-        let full_end = ((cols - 1) / SPAN) * SPAN;
-        let mut r0_buf = [(0u16, 0u16); SPAN + 1];
-        let mut r1_buf = [(0u16, 0u16); SPAN + 1];
-        let mut r0_key = (usize::MAX, usize::MAX);
-        let mut r1_key = (usize::MAX, usize::MAX);
-        let mut fetch = |row: usize, col: usize, is_r1: bool| -> [f32; 2] {
-            let (xr, yr) = if col < full_end {
-                let sp = col / SPAN;
-                let (key, buf) = if is_r1 {
-                    (&mut r1_key, &mut r1_buf)
-                } else {
-                    (&mut r0_key, &mut r0_buf)
-                };
-                if *key != (row, sp) {
-                    self.compact.decode_span_xy(row, sp, buf);
-                    *key = (row, sp);
+        let mut r0 = [[0.0f32; 2]; CHUNK + 1];
+        let mut r1 = [[0.0f32; 2]; CHUNK + 1];
+        let mut cur_end = end;
+        while cur_end > start {
+            let last = cur_end - 1;
+            let cy = last / cells_x;
+            let cx_end = (last % cells_x) + 1;
+            let row_start = cy * cells_x;
+            let seg_start = cur_end.saturating_sub(CHUNK).max(start).max(row_start);
+            let count = cur_end - seg_start;
+            let cx0 = cx_end - count;
+            self.compact
+                .decode_row_xy_f32(cy, cx0, &self.x, &self.y, &mut r0[..count + 1]);
+            self.compact
+                .decode_row_xy_f32(cy + 1, cx0, &self.x, &self.y, &mut r1[..count + 1]);
+            for i in (0..count).rev() {
+                if !f(seg_start + i, [r0[i], r0[i + 1], r1[i], r1[i + 1]]) {
+                    return;
                 }
-                buf[col % SPAN]
-            } else {
-                self.compact.raw_xy_rc(row, col)
-            };
-            [self.x[usize::from(xr)], self.y[usize::from(yr)]]
-        };
-        let last = end - 1;
-        let mut cy = last / cells_x;
-        let mut cx = last % cells_x;
-        let mut right: Option<[[f32; 2]; 2]> = None;
-        for t in (start..end).rev() {
-            let [v10, v11] = match right {
-                Some(points) => points,
-                None => [fetch(cy, cx + 1, false), fetch(cy + 1, cx + 1, true)],
-            };
-            let v00 = fetch(cy, cx, false);
-            let v01 = fetch(cy + 1, cx, true);
-            if !f(t, [v00, v10, v01, v11]) {
-                return;
             }
-            if cx == 0 {
-                cy = cy.wrapping_sub(1);
-                cx = cells_x - 1;
-                right = None;
-            } else {
-                cx -= 1;
-                right = Some([v00, v01]);
-            }
+            cur_end = seg_start;
         }
     }
 }
 
 /// Celdas por bloque base y abanico de la jerarquía lineal de bloques.
-const BLOCK_CELLS: usize = 16;
+const BLOCK_CELLS: usize = 32;
 const BLOCK_FAN: usize = 8;
 /// Lado máximo de las teselas de pantalla y lado efectivo configurable.
 pub(super) const TILE_MAX: usize = 64;

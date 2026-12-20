@@ -440,7 +440,7 @@ fn decode_flate_stream(
     let estimate = raw.len().saturating_mul(13) / 10;
     let builder = compact::CompactBuilder::new(vpr);
     let total_bytes =
-        crate::flate::inflate_chunks_bounded(raw, Some(estimate), 10 << 20, |off, bytes| {
+        crate::flate::inflate_chunks_bounded(raw, Some(estimate), 12 << 20, |off, bytes| {
             builder.push_chunk(off, bytes);
         })? as usize;
     crate::flate::clear_pools();

@@ -126,20 +126,22 @@ fn try_encode_span(src: &[u8], out: &mut [u16; INTERIOR]) -> bool {
     let dr = v1[2] - v0[2];
     let dg = v1[3] - v0[3];
     let db = v1[4] - v0[4];
+    let (mut ax, mut ay, mut ar, mut ag, mut ab) = (dx, dy, dr, dg, db);
     for (idx, slot) in out.iter_mut().enumerate() {
-        let k = (idx + 1) as i32;
         let base = (idx + 1) * PACKED_VERTEX_BYTES;
         let vk = unpack_raw(&src[base..base + PACKED_VERTEX_BYTES]);
-        let ex = vk[0] - (v0[0] + ((k * dx) >> SHIFT));
-        let ey = vk[1] - (v0[1] + ((k * dy) >> SHIFT));
-        let er = vk[2] - (v0[2] + ((k * dr) >> SHIFT));
-        let eg = vk[3] - (v0[3] + ((k * dg) >> SHIFT));
-        let eb = vk[4] - (v0[4] + ((k * db) >> SHIFT));
-        if !(-16..=15).contains(&ex)
-            || !(-16..=15).contains(&ey)
-            || !(-2..=1).contains(&er)
-            || !(-2..=1).contains(&eg)
-            || !(-2..=1).contains(&eb)
+        let ex = vk[0] - (v0[0] + (ax >> SHIFT));
+        let ey = vk[1] - (v0[1] + (ay >> SHIFT));
+        let er = vk[2] - (v0[2] + (ar >> SHIFT));
+        let eg = vk[3] - (v0[3] + (ag >> SHIFT));
+        let eb = vk[4] - (v0[4] + (ab >> SHIFT));
+        if ((ex + 16) | (ey + 16)) as u32 > 31
+            || ((er + 2) | (eg + 2) | (eb + 2)) as u32 > 3
+            || (ex + 16) < 0
+            || (ey + 16) < 0
+            || (er + 2) < 0
+            || (eg + 2) < 0
+            || (eb + 2) < 0
         {
             return false;
         }
@@ -148,6 +150,11 @@ fn try_encode_span(src: &[u8], out: &mut [u16; INTERIOR]) -> bool {
             | (((er + 2) as u16) << 10)
             | (((eg + 2) as u16) << 12)
             | (((eb + 2) as u16) << 14);
+        ax += dx;
+        ay += dy;
+        ar += dr;
+        ag += dg;
+        ab += db;
     }
     true
 }
@@ -271,12 +278,90 @@ impl CompactVertices {
         }
     }
 
-    /// Vértice completo en `index` en tiempo O(1).
+    /// Decodifica un rango contiguo de vértices de `row` (`col0..col0 + out.len()`)
+    /// directamente a posiciones de dispositivo usando las tablas `xt` e `yt`.
+    pub fn decode_row_xy_f32(
+        &self,
+        row: usize,
+        mut col0: usize,
+        xt: &[f32; 65536],
+        yt: &[f32; 65536],
+        out: &mut [[f32; 2]],
+    ) {
+        let slab = &self.inner.slabs[row >> SLAB_SHIFT];
+        let local_row = row & SLAB_MASK;
+        let spans = self.inner.spans_per_row;
+        let full_end = spans * SPAN;
+        let mut dst = 0usize;
+        let end_col = col0 + out.len();
+        while col0 < end_col && col0 < full_end {
+            let sp = col0 >> SHIFT;
+            let k0 = col0 & (SPAN - 1);
+            let k_end = (SPAN + 1).min(k0 + (end_col - col0));
+            let e0 = self.endpoint_slice(slab, local_row, sp);
+            let e1 = self.endpoint_slice(slab, local_row, sp + 1);
+            let (x0, y0) = unpack_xy(e0);
+            let (x1, y1) = unpack_xy(e1);
+            let span_in_slab = local_row * spans + sp;
+            if slab.is_overflow(span_in_slab) {
+                let raw = slab.lookup_overflow(span_in_slab);
+                for k in k0..k_end {
+                    let (xr, yr) = if k == 0 {
+                        (x0 as u16, y0 as u16)
+                    } else if k == SPAN {
+                        (x1 as u16, y1 as u16)
+                    } else {
+                        let base = (k - 1) * PACKED_VERTEX_BYTES;
+                        (
+                            u16::from_be_bytes([raw[base], raw[base + 1]]),
+                            u16::from_be_bytes([raw[base + 2], raw[base + 3]]),
+                        )
+                    };
+                    out[dst] = [xt[usize::from(xr)], yt[usize::from(yr)]];
+                    dst += 1;
+                }
+            } else {
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let res =
+                    &slab.residuals[span_in_slab * INTERIOR..span_in_slab * INTERIOR + INTERIOR];
+                let mut k = k0;
+                if k == 0 {
+                    out[dst] = [xt[x0 as usize], yt[y0 as usize]];
+                    dst += 1;
+                    k = 1;
+                }
+                let mid_end = k_end.min(SPAN);
+                let mut ax = dx * (k as i32);
+                let mut ay = dy * (k as i32);
+                for &p in &res[k - 1..mid_end - 1] {
+                    let xr = (x0 + (ax >> SHIFT) + (i32::from(p & 0x1f) - 16)) as u16;
+                    let yr = (y0 + (ay >> SHIFT) + (i32::from((p >> 5) & 0x1f) - 16)) as u16;
+                    out[dst] = [xt[usize::from(xr)], yt[usize::from(yr)]];
+                    dst += 1;
+                    ax += dx;
+                    ay += dy;
+                }
+                if k_end > SPAN {
+                    out[dst] = [xt[x1 as usize], yt[y1 as usize]];
+                    dst += 1;
+                }
+            }
+            col0 = (sp << SHIFT) + k_end;
+        }
+        while col0 < end_col {
+            let e = self.endpoint_slice(slab, local_row, spans + (col0 - full_end));
+            let xr = u16::from_be_bytes([e[0], e[1]]);
+            let yr = u16::from_be_bytes([e[2], e[3]]);
+            out[dst] = [xt[usize::from(xr)], yt[usize::from(yr)]];
+            dst += 1;
+            col0 += 1;
+        }
+    }
+
+    /// Vértice completo en `(row, col)` sin división por columnas.
     #[inline(always)]
-    pub fn get(&self, index: usize) -> MeshVertex {
-        let cols = self.inner.cols;
-        let row = index / cols;
-        let col = index % cols;
+    pub fn get_rc(&self, row: usize, col: usize) -> MeshVertex {
         let slab = &self.inner.slabs[row >> SLAB_SHIFT];
         let local_row = row & SLAB_MASK;
         let spans = self.inner.spans_per_row;
@@ -306,6 +391,67 @@ impl CompactVertices {
         let v0 = unpack_raw(self.endpoint_slice(slab, local_row, span_in_row));
         let v1 = unpack_raw(self.endpoint_slice(slab, local_row, span_in_row + 1));
         let p = slab.residuals[span_in_slab * INTERIOR + (k - 1)];
+        self.decode_residual_vertex(v0, v1, k, p)
+    }
+
+    /// Par de vértices adyacentes `(row, col)` y `(row, col + 1)` compartiendo
+    /// la lectura de extremos cuando caen en el mismo tramo.
+    #[inline(always)]
+    pub fn get_pair_rc(&self, row: usize, col: usize) -> (MeshVertex, MeshVertex) {
+        let spans = self.inner.spans_per_row;
+        let full_end = spans * SPAN;
+        if col >= full_end {
+            let slab = &self.inner.slabs[row >> SLAB_SHIFT];
+            let local_row = row & SLAB_MASK;
+            let slot = spans + (col - full_end);
+            return (
+                self.tables
+                    .vertex(self.endpoint_slice(slab, local_row, slot)),
+                self.tables
+                    .vertex(self.endpoint_slice(slab, local_row, slot + 1)),
+            );
+        }
+        let slab = &self.inner.slabs[row >> SLAB_SHIFT];
+        let local_row = row & SLAB_MASK;
+        let span_in_row = col >> SHIFT;
+        let k = col & (SPAN - 1);
+        let span_in_slab = local_row * spans + span_in_row;
+        if slab.is_overflow(span_in_slab) {
+            return (self.get_rc(row, col), self.get_rc(row, col + 1));
+        }
+        let e0 = self.endpoint_slice(slab, local_row, span_in_row);
+        let e1 = self.endpoint_slice(slab, local_row, span_in_row + 1);
+        if k == 0 {
+            let v0 = unpack_raw(e0);
+            let v1 = unpack_raw(e1);
+            let p = slab.residuals[span_in_slab * INTERIOR];
+            return (
+                self.tables.vertex(e0),
+                self.decode_residual_vertex(v0, v1, 1, p),
+            );
+        }
+        if k == SPAN - 1 {
+            let v0 = unpack_raw(e0);
+            let v1 = unpack_raw(e1);
+            let p = slab.residuals[span_in_slab * INTERIOR + (SPAN - 2)];
+            return (
+                self.decode_residual_vertex(v0, v1, SPAN - 1, p),
+                self.tables.vertex(e1),
+            );
+        }
+        let v0 = unpack_raw(e0);
+        let v1 = unpack_raw(e1);
+        let base = span_in_slab * INTERIOR + (k - 1);
+        let p0 = slab.residuals[base];
+        let p1 = slab.residuals[base + 1];
+        (
+            self.decode_residual_vertex(v0, v1, k, p0),
+            self.decode_residual_vertex(v0, v1, k + 1, p1),
+        )
+    }
+
+    #[inline(always)]
+    fn decode_residual_vertex(&self, v0: [i32; 5], v1: [i32; 5], k: usize, p: u16) -> MeshVertex {
         let ki = k as i32;
         let x = v0[0] + ((ki * (v1[0] - v0[0])) >> SHIFT) + (i32::from(p & 0x1f) - 16);
         let y = v0[1] + ((ki * (v1[1] - v0[1])) >> SHIFT) + (i32::from((p >> 5) & 0x1f) - 16);
@@ -314,6 +460,13 @@ impl CompactVertices {
         let b = v0[4] + ((ki * (v1[4] - v0[4])) >> SHIFT) + (i32::from((p >> 14) & 0x3) - 2);
         self.tables
             .from_raw(x as u16, y as u16, r as u8, g as u8, b as u8)
+    }
+
+    /// Vértice completo en `index` en tiempo O(1).
+    #[inline(always)]
+    pub fn get(&self, index: usize) -> MeshVertex {
+        let cols = self.inner.cols;
+        self.get_rc(index / cols, index % cols)
     }
 
     /// Calcula la caja de posiciones sin materializar los vértices.
@@ -377,7 +530,7 @@ pub(crate) struct CompactBuilder {
     row_bytes: usize,
     spans_per_row: usize,
     endpoints_per_row: usize,
-    slabs: Mutex<Vec<Option<Slab>>>,
+    slabs: Mutex<Vec<Option<Arc<Mutex<Slab>>>>>,
     boundaries: Mutex<Vec<(u64, Vec<u8>)>>,
 }
 
@@ -410,18 +563,25 @@ impl CompactBuilder {
         while row <= last_row {
             let slab_idx = row >> SLAB_SHIFT;
             let slab_end_row = ((slab_idx + 1) << SLAB_SHIFT).min(last_row + 1);
-            let mut slabs = self.slabs.lock().unwrap();
-            if slabs.len() <= slab_idx {
-                slabs.resize_with(slab_idx + 1, || None);
-            }
-            let slab = slabs[slab_idx]
-                .get_or_insert_with(|| Slab::new(self.spans_per_row, self.endpoints_per_row));
+            let slab_handle = {
+                let mut slabs = self.slabs.lock().unwrap();
+                if slabs.len() <= slab_idx {
+                    slabs.resize_with(slab_idx + 1, || None);
+                }
+                Arc::clone(slabs[slab_idx].get_or_insert_with(|| {
+                    Arc::new(Mutex::new(Slab::new(
+                        self.spans_per_row,
+                        self.endpoints_per_row,
+                    )))
+                }))
+            };
+            let mut slab = slab_handle.lock().unwrap();
             while row < slab_end_row {
                 let row_start = row as u64 * rb;
                 let lo = offset.max(row_start);
                 let hi = end.min(row_start + rb);
                 self.encode_row_into_slab(
-                    slab,
+                    &mut slab,
                     row & SLAB_MASK,
                     row_start,
                     offset,
@@ -520,7 +680,13 @@ impl CompactBuilder {
         }
         let mut slabs: Vec<Slab> = raw_slabs
             .into_iter()
-            .map(|s| s.unwrap_or_else(|| Slab::new(self.spans_per_row, self.endpoints_per_row)))
+            .map(|s| match s {
+                Some(arc) => Arc::try_unwrap(arc)
+                    .expect("sin referencias activas")
+                    .into_inner()
+                    .unwrap(),
+                None => Slab::new(self.spans_per_row, self.endpoints_per_row),
+            })
             .collect();
         let mut boundaries = std::mem::take(&mut *self.boundaries.lock().unwrap());
         boundaries.sort_by_key(|(off, _)| *off);
