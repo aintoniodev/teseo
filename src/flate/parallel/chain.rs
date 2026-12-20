@@ -353,9 +353,13 @@ fn decode_speculative_from(
     } else {
         est_entries
     };
+    let reserve_cap = max_output.saturating_add(128 << 10);
     let (mut out, hist) = match history {
-        Some(h) => (U16Buf::with_history(scratch, est_entries, h)?, HISTORY),
-        None => (U16Buf::new(scratch, est_entries)?, 0),
+        Some(h) => (
+            U16Buf::with_history(scratch, est_entries, reserve_cap, h)?,
+            HISTORY,
+        ),
+        None => (U16Buf::new(scratch, est_entries, reserve_cap)?, 0),
     };
     loop {
         let last = decode_spec_block(&mut bits, &mut tables, &mut out)?;
@@ -1283,12 +1287,12 @@ fn lock<'a, T>(mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {
 
 const DELIVERY_SLICE: usize = 512 << 10;
 
-fn return_u16(pools: &Pools, values: Vec<u16>) {
+fn return_u16_budget(pools: &Pools, values: Vec<u16>, budget: usize) {
     if values.is_empty() {
         return;
     }
     let bytes = values.capacity().saturating_mul(2);
-    if bytes > U16_POOL_BUDGET {
+    if bytes > budget {
         return;
     }
     let mut pool = pools.u16_pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -1296,21 +1300,29 @@ fn return_u16(pools: &Pools, values: Vec<u16>) {
         .iter()
         .map(|buf| buf.capacity().saturating_mul(2))
         .sum();
-    if pool.len() < 16 && used.saturating_add(bytes) <= U16_POOL_BUDGET {
+    if pool.len() < 16 && used.saturating_add(bytes) <= budget {
         pool.push(values);
     }
 }
 
-fn return_u8(pools: &Pools, buf: Vec<u8>) {
+fn return_u16(pools: &Pools, values: Vec<u16>) {
+    return_u16_budget(pools, values, U16_POOL_BUDGET);
+}
+
+fn return_u8_budget(pools: &Pools, buf: Vec<u8>, budget: usize) {
     let bytes = buf.capacity();
-    if bytes > U8_POOL_BUDGET {
+    if bytes > budget {
         return;
     }
     let mut pool = pools.u8_pool.lock().unwrap_or_else(|e| e.into_inner());
     let used: usize = pool.iter().map(|b| b.capacity()).sum();
-    if pool.len() < 16 && used.saturating_add(bytes) <= U8_POOL_BUDGET {
+    if pool.len() < 16 && used.saturating_add(bytes) <= budget {
         pool.push(buf);
     }
+}
+
+fn return_u8(pools: &Pools, buf: Vec<u8>) {
+    return_u8_budget(pools, buf, U8_POOL_BUDGET);
 }
 
 fn deliver_bytes(
@@ -1501,6 +1513,34 @@ fn store_decoded(
     {
         let history = chunk.history.take();
         state.create_continuation(plan_id, plan, chunk.end_bit, history);
+    }
+    if state.payload.len() > HUGE_STREAM
+        && let Outcome::Spec(Ok(Some(chunk))) = &outcome
+    {
+        static CNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static U16_C: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static SPLIT_C: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static PLAIN_C: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match &chunk.body {
+            ChunkBody::U16 { .. } => {
+                U16_C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            ChunkBody::Split { .. } => {
+                SPLIT_C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            ChunkBody::Plain(_) => {
+                PLAIN_C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if n > 0 && n % 1000 == 0 {
+            eprintln!(
+                "BODY_MIX n={n} u16={} split={} plain={}",
+                U16_C.load(std::sync::atomic::Ordering::Relaxed),
+                SPLIT_C.load(std::sync::atomic::Ordering::Relaxed),
+                PLAIN_C.load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
     }
     let bytes = outcome_memory(&outcome);
     state.add_in_flight(bytes);
@@ -1755,6 +1795,7 @@ fn build_shared<'a>(
     storage: Option<&'a mut [u8]>,
 ) -> Shared<'a> {
     let payload_len = payload.len();
+    let huge = payload_len > HUGE_STREAM;
     let plans = segment_plans(payload_len, cfg.chunk_bytes);
     let segments = plans.len();
     let mut decode_queue = VecDeque::with_capacity(segments);
@@ -1784,9 +1825,12 @@ fn build_shared<'a>(
         deliveries_pending: 0,
         active_decodes: 0,
         in_flight_bytes: 0,
-        decode_reserve: decode_reserve(cfg.max_output),
-        in_flight_limit: if payload_len > HUGE_STREAM {
-            HUGE_IN_FLIGHT_BUDGET
+        decode_reserve: decode_reserve(cfg.max_output, huge),
+        in_flight_limit: if huge {
+            std::env::var("T_IF")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(HUGE_IN_FLIGHT_BUDGET)
         } else {
             IN_FLIGHT_BUDGET
         },
@@ -1856,6 +1900,28 @@ fn run_pipeline<'a>(
     }
     if state.expected_adler != Some(adler) {
         return Err(invalid("flate: Adler-32 incorrecto"));
+    }
+    if payload.len() > HUGE_STREAM {
+        let u16_pool_bytes: usize = lock(&pools.u16_pool).iter().map(|b| b.capacity() * 2).sum();
+        let u16_pool_len: usize = lock(&pools.u16_pool).iter().map(|b| b.len() * 2).sum();
+        let u16_pool_cnt = lock(&pools.u16_pool).len();
+        let u8_pool_bytes: usize = lock(&pools.u8_pool).iter().map(|b| b.capacity()).sum();
+        let u8_pool_cnt = lock(&pools.u8_pool).len();
+        eprintln!(
+            "FLATE_STATS chunk={} max_out={} threads={} total_MB={:.1} stats={:?} u16_pool={}({:.1}/{:.1}MiB) u8_pool={}({:.1}MiB) in_flight_lim={:.1}MiB decode_res={:.1}MiB",
+            cfg.chunk_bytes,
+            cfg.max_output,
+            cfg.threads,
+            state.total_len as f64 / (1024.0 * 1024.0),
+            state.stats,
+            u16_pool_cnt,
+            u16_pool_len as f64 / (1024.0 * 1024.0),
+            u16_pool_bytes as f64 / (1024.0 * 1024.0),
+            u8_pool_cnt,
+            u8_pool_bytes as f64 / (1024.0 * 1024.0),
+            state.in_flight_limit as f64 / (1024.0 * 1024.0),
+            state.decode_reserve as f64 / (1024.0 * 1024.0),
+        );
     }
     Ok(RunOutcome::Done(state.total_len, state.stats))
 }

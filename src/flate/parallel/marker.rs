@@ -47,15 +47,20 @@ pub(super) struct U16Buf<'a> {
 const U16_CAPACITY: usize = 8 << 20;
 
 impl<'a> U16Buf<'a> {
-    pub(super) fn new(values: &'a mut Vec<u16>, est_entries: usize) -> Result<Self, Error> {
+    pub(super) fn new(
+        values: &'a mut Vec<u16>,
+        est_entries: usize,
+        reserve_cap: usize,
+    ) -> Result<Self, Error> {
         let initial = est_entries.max(1 << 16);
+        let target_cap = reserve_cap.min(U16_CAPACITY).max(initial);
         // La capacidad se reserva entera desde el principio: solo ocupa lo
         // que se llega a escribir, y un búfer que crece a saltos deja en el
         // asignador de macOS cada bloque soltado (cientos de megas). Si no
         // cabe, se sigue creciendo a saltos.
-        if values.capacity() < U16_CAPACITY
+        if values.capacity() < target_cap
             && values
-                .try_reserve_exact(U16_CAPACITY - values.len())
+                .try_reserve_exact(target_cap - values.len())
                 .is_err()
         {
             values.shrink_to_fit();
@@ -104,10 +109,11 @@ impl<'a> U16Buf<'a> {
     pub(super) fn with_history(
         values: &'a mut Vec<u16>,
         est_entries: usize,
+        reserve_cap: usize,
         history: &[u16],
     ) -> Result<Self, Error> {
         debug_assert_eq!(history.len(), HISTORY);
-        let mut out = Self::new(values, est_entries.saturating_add(HISTORY))?;
+        let mut out = Self::new(values, est_entries.saturating_add(HISTORY), reserve_cap)?;
         out.values[..HISTORY].copy_from_slice(history);
         out.len = HISTORY;
         Ok(out)
@@ -927,16 +933,8 @@ pub(super) fn resolve_adler(
 }
 
 #[inline(always)]
-pub(super) fn resolve_values_into(
-    values: &[u16],
-    window: &[u8],
-    dest: &mut [u8],
-) -> Result<(), Error> {
+fn resolve_values_direct(values: &[u16], window: &[u8], dest: &mut [u8]) -> Result<(), Error> {
     debug_assert_eq!(values.len(), dest.len());
-    if let Some(lut) = ResolveLut::new(window) {
-        lut.resolve(values, dest);
-        return Ok(());
-    }
     let base = HISTORY - window.len();
     for (d, &v) in dest.iter_mut().zip(values.iter()) {
         if v < MARKER_BASE {
@@ -950,6 +948,22 @@ pub(super) fn resolve_values_into(
         }
     }
     Ok(())
+}
+
+#[inline(always)]
+pub(super) fn resolve_values_into(
+    values: &[u16],
+    window: &[u8],
+    dest: &mut [u8],
+) -> Result<(), Error> {
+    debug_assert_eq!(values.len(), dest.len());
+    if values.len() > HISTORY
+        && let Some(lut) = ResolveLut::new(window)
+    {
+        lut.resolve(values, dest);
+        return Ok(());
+    }
+    resolve_values_direct(values, window, dest)
 }
 
 /// Ventana de bytes tras `body`. `window` es la ventana real antes del trozo

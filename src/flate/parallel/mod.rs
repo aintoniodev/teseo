@@ -56,7 +56,11 @@ const MIN_CHUNK_OUTPUT_CAP: usize = 1 << 20;
 /// búferes dentro de los 400 MB de memoria propia.
 pub(super) const IN_FLIGHT_BUDGET: usize = 192 << 20;
 /// El mismo tope en los flujos enormes, donde manda la memoria máxima.
-pub(super) const HUGE_IN_FLIGHT_BUDGET: usize = 96 << 20;
+pub(super) const HUGE_IN_FLIGHT_BUDGET: usize = 24 << 20;
+/// Tamaño de trozo comprimido en los flujos enormes.
+const HUGE_CHUNK_BYTES: usize = 512 << 10;
+/// Salida máxima por trozo en los flujos enormes.
+const HUGE_MAX_OUTPUT: usize = 512 << 10;
 /// Reserva mínima de memoria por decodificación en curso.
 const MIN_DECODE_RESERVE: usize = 4 << 20;
 /// Memoria que conservan los grupos de búferes reutilizables entre llamadas
@@ -69,8 +73,12 @@ pub(super) const U8_POOL_BUDGET: usize = 16 << 20;
 /// `max_output` en su última frontera de bloque y, antes de cambiar a bytes,
 /// su prefijo ocupa dos bytes por valor: tres veces `max_output` cubre el
 /// cuerpo más grande medido antes de cambiar la reserva por el tamaño real.
-pub(super) fn decode_reserve(max_output: usize) -> usize {
-    max_output.saturating_mul(3).max(MIN_DECODE_RESERVE)
+pub(super) fn decode_reserve(max_output: usize, huge: bool) -> usize {
+    if huge {
+        max_output.saturating_mul(2).saturating_add(256 << 10)
+    } else {
+        max_output.saturating_mul(3).max(MIN_DECODE_RESERVE)
+    }
 }
 
 pub(super) fn invalid(what: &'static str) -> Error {
@@ -155,23 +163,26 @@ pub(super) fn default_max_output(threads: usize) -> usize {
 
 pub(super) fn default_config(payload_len: usize) -> Config {
     let threads = crate::pool::thread_count();
-    // Los flujos enormes usan el presupuesto de memoria más estrecho (96 MiB):
-    // trozos de unos 2,7 MiB de salida con 10 hilos dejan reserva para que
-    // todos decodifiquen a la vez y no parten en exceso la cadena, cuyo avance
-    // va con el cerrojo tomado. Con menos bytes en vuelo los hilos esperan a
-    // la cadena. En flujos menores el tope es 192 MiB y compensan
-    // trozos mayores, que ahorran cabeceras y entregas en flujos muy
-    // comprimidos.
-    let max_output = if payload_len > HUGE_STREAM {
-        (MEMORY_BUDGET / threads.max(1).saturating_mul(11).max(1))
-            .clamp(MIN_CHUNK_OUTPUT_CAP, MAX_CHUNK_OUTPUT_CAP)
-    } else {
-        default_max_output(threads)
-    };
+    if payload_len > HUGE_STREAM {
+        let chunk_bytes = std::env::var("T_CHUNK")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(HUGE_CHUNK_BYTES);
+        let max_output = std::env::var("T_MAXOUT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(HUGE_MAX_OUTPUT);
+        return Config {
+            chunk_bytes,
+            threads,
+            max_output,
+            expansion_percent: 250,
+        };
+    }
     Config {
         chunk_bytes: choose_chunk_bytes(payload_len, threads),
         threads,
-        max_output,
+        max_output: default_max_output(threads),
         expansion_percent: EXPANSION_ESTIMATE * 100,
     }
 }

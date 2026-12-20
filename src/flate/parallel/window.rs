@@ -10,7 +10,7 @@ use crate::source::Source;
 const WINDOWED_MIN: usize = 32 << 20;
 /// Entrada que se lee por detrás del límite de un plan, para el bloque que lo
 /// cruza.
-const MARGIN: usize = 256 << 10;
+const MARGIN: usize = 128 << 10;
 /// Tope de una ventana. Los límites muy lejanos solo salen al recuperar en
 /// serie, y allí el trozo para antes por el tope de salida.
 const MAX_WINDOW: usize = 4 << 20;
