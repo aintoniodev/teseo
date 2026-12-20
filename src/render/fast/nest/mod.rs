@@ -8,6 +8,7 @@
 //! píxeles, se calcula una sola celda y se copia.
 
 mod area;
+mod block;
 mod compile;
 mod green;
 mod phase;
@@ -445,40 +446,6 @@ impl Nest {
         tile
     }
 
-    /// Dibuja el bloque `cols × rows` en `out`, fila a fila.
-    fn draw_tile(
-        &self,
-        tile: &Start,
-        cols: std::ops::Range<usize>,
-        rows: std::ops::Range<usize>,
-        phases: Option<&phase::PhaseSet>,
-        scratch: &mut green::Scratch,
-        out: &mut [u8],
-    ) {
-        let linear = tile.map.linear;
-        let origin = tile.map.origin;
-        let quad_area = (linear.a * linear.d - linear.b * linear.c).abs();
-        let span = (cols.end - cols.start) * 3;
-        for (row, line) in rows.zip(out.chunks_exact_mut(span)) {
-            let dy = row as f64 - origin.y;
-            let dx = cols.start as f64 - origin.x;
-            let mut px = linear.a * dx + linear.c * dy;
-            let mut py = linear.b * dx + linear.d * dy;
-            for pixel in line.as_chunks_mut::<3>().0 {
-                let quad = [
-                    (px, py),
-                    (px + linear.a, py + linear.b),
-                    (px + linear.a + linear.c, py + linear.b + linear.d),
-                    (px + linear.c, py + linear.d),
-                ];
-                let rgb = self.pixel_area_green_quad(tile, quad, quad_area, phases, scratch);
-                *pixel = rgb;
-                px += linear.a;
-                py += linear.b;
-            }
-        }
-    }
-
     fn render_periodic_green(&self, period: Period) -> Image {
         let start = self.start_state();
         let layout = tiles::Layout {
@@ -845,6 +812,27 @@ fn uniform_child(cell: &Cell, min_x: f64, max_x: f64, min_y: f64, max_y: f64) ->
         }
     }
     Some(index)
+}
+
+/// Las casillas del rango son todas la misma casilla lisa.
+fn uniform_solid(cell: &Cell, min_x: f64, max_x: f64, min_y: f64, max_y: f64) -> Option<()> {
+    let ix0 = cell.x_index(min_x)?;
+    let ix1 = cell.x_index(max_x)?;
+    let iy0 = cell.y_index(min_y)?;
+    let iy1 = cell.y_index(max_y)?;
+    let nx = cell.xs.len() - 1;
+    let first = *cell.slots.get(iy0 * nx + ix0)?;
+    if !matches!(first, Slot::Solid(_)) {
+        return None;
+    }
+    for iy in iy0..=iy1 {
+        for ix in ix0..=ix1 {
+            if cell.slots.get(iy * nx + ix) != Some(&first) {
+                return None;
+            }
+        }
+    }
+    Some(())
 }
 
 fn fill_periodic_row(dst: &mut [u8], src: &[u8]) {

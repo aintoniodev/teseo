@@ -13,6 +13,10 @@ use super::{Cell, ChildRef, Nest, Slot, StackEntry, TilingGeom};
 use crate::geom::Matrix;
 
 const AREA_EPS: f64 = 1e-14;
+/// Una parte con hijo que ocupa menos de esta fracción del píxel, o más que
+/// su complemento, toma el valor de la tabla de fase del píxel entero: el
+/// error es de esa fracción del contraste. Las partes intermedias se integran.
+const EDGE_TABLE_FRACTION: f64 = 0.1;
 
 const TABLE_RATE: usize = 256;
 const TABLE_PERIODS: f64 = 2.5;
@@ -29,6 +33,8 @@ pub(super) struct Scratch {
     pb: [(f64, f64); MAX_POINTS],
     pc: [(f64, f64); MAX_POINTS],
     pub(super) approx: bool,
+    /// Dibujo por subdivisión en bloques (`block.rs`).
+    pub(super) subdivide: bool,
 }
 
 impl Default for Scratch {
@@ -40,6 +46,7 @@ impl Default for Scratch {
             pb: [(0.0, 0.0); MAX_POINTS],
             pc: [(0.0, 0.0); MAX_POINTS],
             approx: false,
+            subdivide: false,
         }
     }
 }
@@ -534,6 +541,28 @@ impl Nest {
             };
             let Some(slot) = slot else {
                 let poly = local.to_gpoly();
+                if scratch.approx
+                    && let Some(set) = phases.filter(|set| !set.is_empty())
+                    && let Some(value) = self.edge_with_tables(
+                        cell,
+                        &local,
+                        &poly,
+                        poly_area,
+                        set,
+                        [lmin_x, lmin_y, lmax_x, lmax_y],
+                        [
+                            ix,
+                            iy,
+                            cell.x_index_inside(lmax_x),
+                            cell.y_index_inside(lmax_y),
+                        ],
+                        area_scale,
+                        scratch,
+                    )
+                {
+                    acc = value;
+                    break;
+                }
                 if let Some(value) = self.integrate_in_cell(
                     cell, &poly, poly_area, lmin_x, lmin_y, lmax_x, lmax_y, area_scale, scratch,
                 ) {
@@ -582,6 +611,76 @@ impl Nest {
             acc = acc.scaled(factor);
         }
         acc
+    }
+
+    /// Píxel que cruza cortes de la rejilla: las partes lisas se integran
+    /// exactas y cada parte con hijo toma el valor de la tabla de fase del
+    /// píxel entero, ponderado por la fracción de área que le toca.
+    #[allow(clippy::too_many_arguments)]
+    fn edge_with_tables(
+        &self,
+        cell: &Cell,
+        local: &Quad,
+        poly: &GPoly,
+        poly_area: f64,
+        set: &PhaseSet,
+        bounds: [f64; 4],
+        index: [usize; 4],
+        area_scale: f64,
+        scratch: &mut Scratch,
+    ) -> Option<Accum> {
+        let nx = cell.xs.len() - 1;
+        if cell.rects.len() > 64 {
+            return None;
+        }
+        let [min_x, min_y, max_x, max_y] = bounds;
+        let mut mask = 0u64;
+        for iy in index[1]..=index[3] {
+            for ix in index[0]..=index[2] {
+                let id = cell.slot_rect[iy * nx + ix];
+                if id != u16::MAX {
+                    mask |= 1u64 << id;
+                }
+            }
+        }
+        let mut out = Accum::default();
+        while mask != 0 {
+            let rect = &cell.rects[mask.trailing_zeros() as usize];
+            mask &= mask - 1;
+            if rect.x0 >= max_x || rect.x1 <= min_x || rect.y0 >= max_y || rect.y1 <= min_y {
+                continue;
+            }
+            let Scratch { pa, pb, .. } = scratch;
+            let pts = clip_rect_bufs(
+                poly, min_x, min_y, max_x, max_y, rect.x0, rect.y0, rect.x1, rect.y1, pa, pb,
+            );
+            let area = polygon_area(pts);
+            if area <= AREA_EPS {
+                continue;
+            }
+            match rect.slot {
+                Slot::Empty => {}
+                Slot::Solid(color) => out.add(Accum::solid(color, area)),
+                Slot::Child(child_index) => {
+                    let child = cell.children.get(child_index as usize)?;
+                    let fraction = area / poly_area;
+                    if fraction > EDGE_TABLE_FRACTION && fraction < 1.0 - EDGE_TABLE_FRACTION {
+                        self.integrate_one_rect(
+                            cell, poly, poly_area, min_x, min_y, max_x, max_y, rect, area_scale,
+                            scratch, &mut out,
+                        );
+                        continue;
+                    }
+                    let weight = area / poly_area * child.det_abs;
+                    let target = self.cells.get(child.cell as usize)?;
+                    let origin = (target.xs[0], target.ys[0]);
+                    let value = child_table_value(child, local, poly_area, set, origin)?;
+                    out.add(value.scaled(weight));
+                }
+                Slot::Stack(_) => return None,
+            }
+        }
+        Some(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1057,6 +1156,32 @@ impl Nest {
             }
         }
     }
+}
+
+/// Valor de la tabla de fase de un hijo para el píxel entero.
+fn child_table_value(
+    child: &super::ChildRef,
+    local: &Quad,
+    poly_area: f64,
+    set: &PhaseSet,
+    origin: (f64, f64),
+) -> Option<Accum> {
+    let inv = &child.inv;
+    let (px, py) = local.p;
+    let p = (
+        inv.a * px + inv.c * py + inv.e,
+        inv.b * px + inv.d * py + inv.f,
+    );
+    let map = |v: (f64, f64)| (inv.a * v.0 + inv.c * v.1, inv.b * v.0 + inv.d * v.1);
+    let (u, v) = (map(local.u), map(local.v));
+    let entry = set.find(child.cell, &child.geom, u, v)?;
+    Some(phase::lookup(
+        &entry.table,
+        origin,
+        (child.geom.inv_x_step, child.geom.inv_y_step),
+        p,
+        poly_area * child.inv_det_abs,
+    ))
 }
 
 /// Casillas a recorrer como mucho para ver si un píxel que cruza cortes de la

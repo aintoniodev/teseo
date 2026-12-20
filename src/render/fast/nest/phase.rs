@@ -79,6 +79,12 @@ impl PhaseSet {
             .flat_map(|(id, list)| list.iter().map(move |entry| (id as u32, entry)))
     }
 
+    /// No hay ninguna tabla: el dibujo es demasiado pequeño o tiene demasiadas formas.
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
     /// Entrada de la celda con esta forma, si se enumeró.
     #[inline]
     pub(super) fn find(
