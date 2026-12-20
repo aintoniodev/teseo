@@ -2,7 +2,6 @@
 
 use crate::layout::Layout;
 use crate::loader::{self, Loaded};
-use crate::search;
 use crate::viewer::{Status, Viewer};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -144,8 +143,11 @@ impl App {
         if event.state != ElementState::Pressed {
             return;
         }
+        let searching = self.viewer.as_ref().is_some_and(Viewer::search_is_open);
         if self.command_key() {
             self.on_command_key(&event.logical_key, event_loop);
+        } else if searching {
+            self.on_search_key(&event);
         } else if self.viewer.as_ref().is_some_and(Viewer::goto_active) {
             self.on_goto_key(&event.logical_key);
         } else {
@@ -159,10 +161,10 @@ impl App {
         match text.as_str() {
             "o" | "O" => self.pick_file(),
             "q" | "Q" | "w" | "W" => event_loop.exit(),
-            "f" | "F" => {
-                if let Some(viewer) = &mut self.viewer {
-                    search::request(viewer);
-                }
+            "f" | "F" => self.with_viewer(Viewer::search_open),
+            "g" | "G" if self.viewer.as_ref().is_some_and(Viewer::search_is_open) => {
+                let forward = !self.modifiers.shift_key();
+                self.with_viewer(|v| v.search_step(forward));
             }
             "g" | "G" => self.with_viewer(Viewer::goto_start),
             "+" | "=" => self.with_viewer(|v| v.zoom_by(1.25)),
@@ -175,6 +177,28 @@ impl App {
     fn with_viewer(&mut self, action: impl FnOnce(&mut Viewer)) {
         if let Some(viewer) = &mut self.viewer {
             action(viewer);
+        }
+    }
+
+    fn on_search_key(&mut self, event: &KeyEvent) {
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => self.with_viewer(Viewer::search_close),
+            Key::Named(NamedKey::Enter) => {
+                let forward = !self.modifiers.shift_key();
+                self.with_viewer(|v| v.search_step(forward));
+            }
+            Key::Named(NamedKey::Backspace) => self.with_viewer(Viewer::search_pop),
+            _ => {
+                let typed: String = event
+                    .text
+                    .iter()
+                    .flat_map(|t| t.chars())
+                    .filter(|c| !c.is_control())
+                    .collect();
+                if !typed.is_empty() {
+                    self.with_viewer(|v| v.search_push(&typed));
+                }
+            }
         }
     }
 

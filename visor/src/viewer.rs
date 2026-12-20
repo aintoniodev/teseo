@@ -4,6 +4,7 @@
 
 use crate::hud::Canvas;
 use crate::layout::Layout;
+use crate::search::Search;
 use crate::tiles::{Doc, Entry, TILE, Tile, TileCache, TileKey, Workers, page_pixels, preview_key};
 use std::sync::Arc;
 
@@ -68,6 +69,7 @@ pub struct Viewer {
     win: (u32, u32),
     cursor: (f64, f64),
     goto: Option<String>,
+    search: Search,
 }
 
 impl Viewer {
@@ -75,6 +77,7 @@ impl Viewer {
         Self {
             doc: None,
             workers: None,
+            search: Search::new(notify.clone()),
             notify,
             layout: Layout::uniform(0, (1.0, 1.0)),
             cache: TileCache::new(CACHE_BYTES),
@@ -108,6 +111,7 @@ impl Viewer {
             worker_threads(),
             self.notify.clone(),
         ));
+        self.search.set_doc(Some(doc.clone()));
         self.doc = Some(doc);
         self.status = Status::Ready;
         self.fitting = true;
@@ -271,9 +275,65 @@ impl Viewer {
         }
     }
 
+    pub fn search_open(&mut self) {
+        self.goto = None;
+        let page = self.current_page();
+        self.search.open(page);
+    }
+
+    pub fn search_close(&mut self) {
+        self.search.close();
+    }
+
+    pub fn search_is_open(&self) -> bool {
+        self.search.is_open()
+    }
+
+    pub fn search_push(&mut self, text: &str) {
+        let page = self.current_page();
+        self.search.push_str(text, page);
+    }
+
+    pub fn search_pop(&mut self) {
+        let page = self.current_page();
+        self.search.pop(page);
+    }
+
+    pub fn search_step(&mut self, forward: bool) {
+        self.search.step(forward);
+        self.follow_search();
+    }
+
+    pub fn search_state(&self) -> &Search {
+        &self.search
+    }
+
+    /// Lleva la vista a la coincidencia actual si acaba de cambiar.
+    fn follow_search(&mut self) {
+        if let Some((page, rect)) = self.search.take_jump() {
+            self.reveal(page, &rect);
+        }
+    }
+
+    /// Centra en la ventana la caja `rect` (puntos de la página `page`).
+    fn reveal(&mut self, page: u32, rect: &teseo::geom::Rect) {
+        if page == 0 || page > self.layout.count() {
+            return;
+        }
+        let s = self.scale();
+        let (vw, vh) = (self.win.0 as f64 / s, self.win.1 as f64 / s);
+        let cx = -self.layout.size(page).0 / 2.0 + (rect.x0() + rect.x1()) / 2.0;
+        let cy = self.layout.top(page) + (rect.y0() + rect.y1()) / 2.0;
+        self.ox = cx - vw / 2.0;
+        self.oy = cy - vh / 2.0;
+        self.clamp();
+    }
+
     /// Dibuja el fotograma y cuenta lo que falta y lo dibujado.
     pub fn compose(&mut self, pixels: &mut [u32]) -> Frame {
         self.drain();
+        self.search.poll();
+        self.follow_search();
         self.cache.begin_frame();
         let (w, h) = (self.win.0 as usize, self.win.1 as usize);
         let mut canvas = Canvas {
@@ -289,8 +349,17 @@ impl Viewer {
             frame.missing += missing;
             frame.drawn += drawn;
         }
+        let scale = self.scale() as f32 as f64;
+        for spot in &spots {
+            self.search
+                .draw_highlights(&mut canvas, spot.page, spot.x, spot.y, scale);
+        }
         self.request(&spots);
         self.draw_hud(&mut canvas);
+        if self.search.is_open() {
+            let font = self.sf.round().max(1.0) as i64 * 2;
+            self.search.draw_bar(&mut canvas, font);
+        }
         frame
     }
 

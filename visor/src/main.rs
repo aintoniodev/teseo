@@ -15,7 +15,8 @@ use std::time::Instant;
 const USAGE: &str = "uso: teseo-visor [ARCHIVO.pdf]\n       \
     teseo-visor --first-frame ARCHIVO.pdf\n       \
     teseo-visor --bench ARCHIVO.pdf [--size ANCHOxALTO] [--sf FACTOR]\n       \
-    teseo-visor --shot SALIDA.ppm ARCHIVO.pdf [--page N] [--zoom X] [--size ANCHOxALTO] [--sf FACTOR]";
+    teseo-visor --bench-search ARCHIVO.pdf --find TEXTO [--from PAGINA] [--size ANCHOxALTO] [--sf FACTOR]\n       \
+    teseo-visor --shot SALIDA.ppm ARCHIVO.pdf [--page N] [--find TEXTO] [--zoom X] [--size ANCHOxALTO] [--sf FACTOR]";
 
 fn main() {
     let start = Instant::now();
@@ -37,7 +38,9 @@ fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 
 /// Argumentos que no son opciones ni valores de opción.
 fn positional(args: &[String]) -> Vec<&String> {
-    const WITH_VALUE: [&str; 6] = ["--size", "--sf", "--page", "--zoom", "--shot", "--at"];
+    const WITH_VALUE: [&str; 8] = [
+        "--size", "--sf", "--page", "--zoom", "--shot", "--at", "--find", "--from",
+    ];
     let mut out = Vec::new();
     let mut skip = false;
     for arg in args {
@@ -61,6 +64,9 @@ fn run(args: &[String], start: Instant) -> Result<(), String> {
     let bench_options = bench::Options::parse(args)?;
     if args.iter().any(|a| a == "--bench") {
         return bench::run_bench(&file.ok_or(USAGE)?, &bench_options);
+    }
+    if args.iter().any(|a| a == "--bench-search") {
+        return bench::run_bench_search(&file.ok_or(USAGE)?, &bench_options);
     }
     if let Some(output) = flag_value(args, "--shot") {
         return bench::run_shot(&file.ok_or(USAGE)?, &bench_options, output.as_ref());
