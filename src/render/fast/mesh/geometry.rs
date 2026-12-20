@@ -5,7 +5,8 @@ use crate::geom::Matrix;
 use crate::pool;
 use crate::scene::ShadingId;
 use crate::shading::{
-    CoordTable, MeshVertex, PACKED_VERTEX_BYTES, PackedVertices, VertexSource, coord_table, raw_xy,
+    CompactVertices, CoordTable, MeshVertex, PACKED_VERTEX_BYTES, PackedVertices, SPAN,
+    VertexSource, coord_table, raw_xy,
 };
 use std::sync::Mutex;
 
@@ -76,6 +77,44 @@ pub(super) trait DevicePoints: Sync {
             bbox.include(self.point(index));
         }
     }
+
+    /// Recorre las celdas `start..end` en orden inverso con sus cuatro esquinas.
+    fn for_cells_rev(
+        &self,
+        cols: usize,
+        cells_x: usize,
+        start: usize,
+        end: usize,
+        mut f: impl FnMut(usize, CellCorners) -> bool,
+    ) {
+        if start >= end {
+            return;
+        }
+        let last = end - 1;
+        let mut cy = last / cells_x;
+        let mut cx = last % cells_x;
+        let mut right: Option<[[f32; 2]; 2]> = None;
+        for t in (start..end).rev() {
+            let i00 = cy * cols + cx;
+            let [v10, v11] = match right {
+                Some(points) => points,
+                None => [self.point(i00 + 1), self.point(i00 + cols + 1)],
+            };
+            let v00 = self.point(i00);
+            let v01 = self.point(i00 + cols);
+            if !f(t, [v00, v10, v01, v11]) {
+                return;
+            }
+            if cx == 0 {
+                cy = cy.wrapping_sub(1);
+                cx = cells_x - 1;
+                right = None;
+            } else {
+                cx -= 1;
+                right = Some([v00, v01]);
+            }
+        }
+    }
 }
 
 impl DevicePoints for [[f32; 2]] {
@@ -140,8 +179,105 @@ impl DevicePoints for AxisPoints<'_> {
     }
 }
 
+/// Igual que [`AxisPoints`], pero leyendo bloques delta compactos.
+pub(super) struct CompactAxisPoints<'a> {
+    compact: &'a CompactVertices,
+    x: CoordTable,
+    y: CoordTable,
+}
+
+impl<'a> CompactAxisPoints<'a> {
+    pub(super) fn new(compact: &'a CompactVertices, m: &Matrix) -> Option<Self> {
+        if m.b != 0.0 || m.c != 0.0 {
+            return None;
+        }
+        let tables = compact.tables();
+        let x = coord_table(|raw| (m.a * f64::from(tables.x[usize::from(raw)]) + m.e) as f32);
+        let y = coord_table(|raw| (m.d * f64::from(tables.y[usize::from(raw)]) + m.f) as f32);
+        Some(Self { compact, x, y })
+    }
+}
+
+impl DevicePoints for CompactAxisPoints<'_> {
+    #[inline(always)]
+    fn point(&self, index: usize) -> [f32; 2] {
+        let (xr, yr) = self.compact.raw_xy_at(index);
+        [self.x[usize::from(xr)], self.y[usize::from(yr)]]
+    }
+
+    fn include_run(&self, start: usize, count: usize, bbox: &mut BBox) {
+        if count == 0 {
+            return;
+        }
+        let cols = self.compact.cols();
+        let row = start / cols;
+        let mut col = start % cols;
+        let end_col = col + count;
+        let full_end = ((cols - 1) / SPAN) * SPAN;
+        let mut lo = [u16::MAX; 2];
+        let mut hi = [0u16; 2];
+        let mut span_buf = [(0u16, 0u16); SPAN + 1];
+        while col < end_col && col < full_end {
+            let span_in_row = col / SPAN;
+            let k0 = col % SPAN;
+            let k1 = (SPAN + 1).min(k0 + (end_col - col));
+            self.compact.decode_span_xy(row, span_in_row, &mut span_buf);
+            for &(xr, yr) in &span_buf[k0..k1] {
+                lo = [lo[0].min(xr), lo[1].min(yr)];
+                hi = [hi[0].max(xr), hi[1].max(yr)];
+            }
+            col = (span_in_row * SPAN + k1).max(col + 1);
+        }
+        while col < end_col {
+            let (xr, yr) = self.compact.raw_xy_rc(row, col);
+            lo = [lo[0].min(xr), lo[1].min(yr)];
+            hi = [hi[0].max(xr), hi[1].max(yr)];
+            col += 1;
+        }
+        for (xr, yr) in [(lo[0], lo[1]), (hi[0], hi[1])] {
+            bbox.include([self.x[usize::from(xr)], self.y[usize::from(yr)]]);
+        }
+    }
+
+    fn for_cells_rev(
+        &self,
+        _cols: usize,
+        cells_x: usize,
+        start: usize,
+        end: usize,
+        mut f: impl FnMut(usize, CellCorners) -> bool,
+    ) {
+        const CHUNK: usize = 32;
+        if start >= end {
+            return;
+        }
+        let mut r0 = [[0.0f32; 2]; CHUNK + 1];
+        let mut r1 = [[0.0f32; 2]; CHUNK + 1];
+        let mut cur_end = end;
+        while cur_end > start {
+            let last = cur_end - 1;
+            let cy = last / cells_x;
+            let cx_end = (last % cells_x) + 1;
+            let row_start = cy * cells_x;
+            let seg_start = cur_end.saturating_sub(CHUNK).max(start).max(row_start);
+            let count = cur_end - seg_start;
+            let cx0 = cx_end - count;
+            self.compact
+                .decode_row_xy_f32(cy, cx0, &self.x, &self.y, &mut r0[..count + 1]);
+            self.compact
+                .decode_row_xy_f32(cy + 1, cx0, &self.x, &self.y, &mut r1[..count + 1]);
+            for i in (0..count).rev() {
+                if !f(seg_start + i, [r0[i], r0[i + 1], r1[i], r1[i + 1]]) {
+                    return;
+                }
+            }
+            cur_end = seg_start;
+        }
+    }
+}
+
 /// Celdas por bloque base y abanico de la jerarquía lineal de bloques.
-const BLOCK_CELLS: usize = 16;
+const BLOCK_CELLS: usize = 32;
 const BLOCK_FAN: usize = 8;
 /// Lado máximo de las teselas de pantalla y lado efectivo configurable.
 pub(super) const TILE_MAX: usize = 64;
@@ -492,36 +628,9 @@ fn for_cells_rev<D: DevicePoints + ?Sized>(
     device: &D,
     start: usize,
     end: usize,
-    mut f: impl FnMut(usize, CellCorners) -> bool,
+    f: impl FnMut(usize, CellCorners) -> bool,
 ) {
-    if start >= end {
-        return;
-    }
-    let cols = blocks.cols;
-    let last = end - 1;
-    let mut cy = last / blocks.cells_x;
-    let mut cx = last % blocks.cells_x;
-    let mut right: Option<[[f32; 2]; 2]> = None;
-    for t in (start..end).rev() {
-        let i00 = cy * cols + cx;
-        let [v10, v11] = match right {
-            Some(points) => points,
-            None => [device.point(i00 + 1), device.point(i00 + cols + 1)],
-        };
-        let v00 = device.point(i00);
-        let v01 = device.point(i00 + cols);
-        if !f(t, [v00, v10, v01, v11]) {
-            return;
-        }
-        if cx == 0 {
-            cy = cy.wrapping_sub(1);
-            cx = blocks.cells_x - 1;
-            right = None;
-        } else {
-            cx -= 1;
-            right = Some([v00, v01]);
-        }
-    }
+    device.for_cells_rev(blocks.cols, blocks.cells_x, start, end, f);
 }
 
 fn process_cell(

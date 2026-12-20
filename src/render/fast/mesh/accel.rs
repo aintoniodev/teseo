@@ -5,8 +5,8 @@
 //! punto. Los píxeles junto a pliegues se refinan con varias muestras.
 
 use super::geometry::{
-    AxisPoints, GeomSpec, MeshBlocks, RefineScratch, rasterize_corner_tile, refine_tile,
-    transform_into,
+    AxisPoints, CompactAxisPoints, GeomSpec, MeshBlocks, RefineScratch, rasterize_corner_tile,
+    refine_tile, transform_into,
 };
 use super::program::{
     CGroup, CMask, CNode, COp, CShade, CompiledProgram, GeometrySource, RectClip, SampleScratch,
@@ -17,7 +17,9 @@ use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::image::Image;
 use crate::scene::{Blend, ClipId, NodeId, Op, Scene, Segment, ShadingId, SoftMask};
-use crate::shading::{MeshVertex, MeshVertices, PACKED_VERTEX_BYTES, ShadingKind, VertexTables};
+use crate::shading::{
+    CompactVertices, MeshVertex, MeshVertices, PACKED_VERTEX_BYTES, ShadingKind, VertexTables,
+};
 use crate::view::View;
 use std::collections::HashMap;
 
@@ -503,6 +505,7 @@ impl MeshAccel {
 enum DeviceStore<'s> {
     Points(Vec<[f32; 2]>),
     Axis(AxisPoints<'s>),
+    CompactAxis(CompactAxisPoints<'s>),
 }
 
 impl<'s> DeviceStore<'s> {
@@ -511,6 +514,11 @@ impl<'s> DeviceStore<'s> {
             && let Some(axis) = AxisPoints::new(packed, &spec.device)
         {
             return Self::Axis(axis);
+        }
+        if let MeshVertices::Compact(compact) = vertices
+            && let Some(axis) = CompactAxisPoints::new(compact, &spec.device)
+        {
+            return Self::CompactAxis(axis);
         }
         let mut device = vec![[0.0f32; 2]; spec.cols * spec.rows];
         transform_into(vertices, spec.cols, spec.rows, &spec.device, &mut device);
@@ -529,6 +537,7 @@ impl<'s> PreparedGeom<'s> {
         let hierarchy = match &device {
             DeviceStore::Points(points) => MeshBlocks::build(&points[..], spec.cols, spec.rows),
             DeviceStore::Axis(axis) => MeshBlocks::build(axis, spec.cols, spec.rows),
+            DeviceStore::CompactAxis(axis) => MeshBlocks::build(axis, spec.cols, spec.rows),
         };
         Self { device, hierarchy }
     }
@@ -547,6 +556,9 @@ impl<'s> PreparedGeom<'s> {
                 rasterize_corner_tile(blocks, &p[..], tile, width, height, stack, out)
             }
             DeviceStore::Axis(a) => {
+                rasterize_corner_tile(blocks, a, tile, width, height, stack, out)
+            }
+            DeviceStore::CompactAxis(a) => {
                 rasterize_corner_tile(blocks, a, tile, width, height, stack, out)
             }
         }
@@ -570,6 +582,9 @@ impl<'s> PreparedGeom<'s> {
             DeviceStore::Axis(a) => {
                 refine_tile(blocks, a, tile, width, pixels, offsets, scratch, out)
             }
+            DeviceStore::CompactAxis(a) => {
+                refine_tile(blocks, a, tile, width, pixels, offsets, scratch, out)
+            }
         }
     }
 
@@ -577,6 +592,7 @@ impl<'s> PreparedGeom<'s> {
         match &self.device {
             DeviceStore::Points(p) => self.hierarchy.touches_pixel(&p[..], col, row, stack),
             DeviceStore::Axis(a) => self.hierarchy.touches_pixel(a, col, row, stack),
+            DeviceStore::CompactAxis(a) => self.hierarchy.touches_pixel(a, col, row, stack),
         }
     }
 }
@@ -636,14 +652,37 @@ fn refine_offsets(
 enum VertexRef<'a> {
     Decoded(&'a [MeshVertex]),
     Packed(&'a [[u8; PACKED_VERTEX_BYTES]], &'a VertexTables),
+    Compact(&'a CompactVertices),
 }
 
 impl VertexRef<'_> {
+    #[inline(always)]
+    fn get_pair(self, index: usize) -> (MeshVertex, MeshVertex) {
+        (self.get(index), self.get(index + 1))
+    }
+
     #[inline(always)]
     fn get(self, index: usize) -> MeshVertex {
         match self {
             Self::Decoded(vertices) => vertices[index],
             Self::Packed(raw, tables) => tables.vertex(&raw[index]),
+            Self::Compact(compact) => compact.get(index),
+        }
+    }
+
+    #[inline(always)]
+    fn get_rc(self, cols: usize, row: usize, col: usize) -> MeshVertex {
+        match self {
+            Self::Compact(compact) => compact.get_rc(row, col),
+            _ => self.get(row * cols + col),
+        }
+    }
+
+    #[inline(always)]
+    fn get_pair_rc(self, cols: usize, row: usize, col: usize) -> (MeshVertex, MeshVertex) {
+        match self {
+            Self::Compact(compact) => compact.get_pair_rc(row, col),
+            _ => self.get_pair(row * cols + col),
         }
     }
 }
@@ -666,6 +705,7 @@ impl<'a> SceneGeoms<'a> {
             let vertices = match mesh_vertices(scene, spec)? {
                 MeshVertices::Decoded(v) => VertexRef::Decoded(v),
                 MeshVertices::Packed(p) => VertexRef::Packed(p.raw(), p.tables()),
+                MeshVertices::Compact(c) => VertexRef::Compact(c),
             };
             geoms.push(GeomColor {
                 cols: spec.cols,
@@ -693,15 +733,13 @@ impl GeometrySource for SceneGeoms<'_> {
         let second = tri & 1 != 0;
         let cy = cell / cells_x;
         let cx = cell % cells_x;
-        let i00 = cy * cols + cx;
-        let i10 = i00 + 1;
-        let i01 = i00 + cols;
-        let i11 = i01 + 1;
         let v = spec.vertices;
         let (a, b, c) = if second {
-            (v.get(i01), v.get(i10), v.get(i11))
+            let (v01, v11) = v.get_pair_rc(cols, cy + 1, cx);
+            (v01, v.get_rc(cols, cy, cx + 1), v11)
         } else {
-            (v.get(i00), v.get(i01), v.get(i10))
+            let (v00, v10) = v.get_pair_rc(cols, cy, cx);
+            (v00, v.get_rc(cols, cy + 1, cx), v10)
         };
         let p = spec.inv_device.apply(p_dev);
         let (px, py) = (p.x as f32, p.y as f32);

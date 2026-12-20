@@ -31,7 +31,8 @@ mod tests;
 mod window;
 
 pub use chain::{
-    OrderedReader, inflate_chunks, inflate_ordered, inflate_ordered_with_ahead, inflate_parallel,
+    OrderedReader, inflate_chunks, inflate_chunks_bounded, inflate_ordered,
+    inflate_ordered_with_ahead, inflate_parallel,
 };
 
 /// Flujos menores que esto van por el camino en serie.
@@ -116,6 +117,8 @@ pub(super) struct Config {
     /// Salida esperada por cada 100 bytes comprimidos, para la reserva
     /// inicial de cada trozo.
     pub(super) expansion_percent: usize,
+    /// Tope propio de bytes en vuelo, o `None` para usar el general.
+    pub(super) in_flight_limit: Option<usize>,
 }
 
 /// Tope de trozo al escribir en un destino ya reservado. Lo que cada hilo tiene
@@ -175,5 +178,6 @@ pub(super) fn default_config(payload_len: usize) -> Config {
         threads,
         max_output,
         expansion_percent: EXPANSION_ESTIMATE * 100,
+        in_flight_limit: None,
     }
 }

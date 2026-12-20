@@ -341,6 +341,7 @@ pub fn inflate_ordered_with_ahead<T>(
         threads,
         max_output: MAX_OUTPUT,
         expansion_percent: 400,
+        in_flight_limit: None,
     };
     inflate_ordered_with(input, cfg, ahead, consume)
 }

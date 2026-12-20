@@ -401,6 +401,7 @@ fn config(threads: usize, chunk_bytes: usize, max_output: usize) -> Config {
         threads,
         max_output,
         expansion_percent: 300,
+        in_flight_limit: None,
     }
 }
 
