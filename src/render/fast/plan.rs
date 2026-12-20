@@ -762,6 +762,18 @@ fn band_for(batches: &[Option<BatchFunction>], band_height: usize) -> usize {
     }
 }
 
+/// Las tablas de los sombreados de tipo 1, antes de repartir las bandas.
+fn precompute_tables(scene: &Scene, view: &View, batches: &[Option<BatchFunction>]) {
+    let pixels = view.width as usize * view.height as usize;
+    for (shade, batch) in scene.shadings.iter().zip(batches) {
+        if let (crate::shading::ShadingKind::FunctionBased { .. }, Some(batch)) =
+            (&shade.kind, batch)
+        {
+            batch.precompute(pixels, crate::pool::thread_count());
+        }
+    }
+}
+
 pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<Plan, Error> {
     mesh::validate_scene(scene)?;
     let weights = node_weights(scene)?;
@@ -793,6 +805,7 @@ pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<
             crate::shading::ShadingKind::LatticeMesh { .. } => None,
         })
         .collect();
+    precompute_tables(scene, view, &batches);
     let band_height = band_for(&batches, band_height);
     let base_ops: usize = scene.nodes.iter().map(|n| n.ops.len()).sum();
     let reserved = base_ops.min(OP_BUDGET as usize);

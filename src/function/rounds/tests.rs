@@ -136,3 +136,76 @@ fn inputs_must_be_integers() {
             .map_or(true, |f| Rounds::recognize(&f).is_none())
     );
 }
+
+/// Las rondas en la GPU dan, reducidas, lo mismo que en la CPU. Sin GPU no hay
+/// nada que comparar.
+#[test]
+fn gpu_rounds_match_cpu_rounds() {
+    let lanes = 8 * sys::ROUND_LANES;
+    // Número de rondas suelto, para pasar por las que no llenan una vuelta.
+    for (rounds, moduli) in [
+        (101, [4093, 4093]),
+        (5003, [4095, 4095]),
+        (10_001, [64, 64]),
+        (77, [4093, 1009]),
+    ] {
+        let table: Vec<[i32; 4]> = (0..rounds)
+            .map(|i| {
+                let m = moduli[i % 2];
+                let inverse = (((1i64 << 31) + i64::from(m) / 2) / i64::from(m)) as i32;
+                [(key(i) % i64::from(m)) as i32, inverse, m, 0]
+            })
+            .collect();
+        let floats: Vec<[f32; 4]> = table
+            .iter()
+            .map(|&[k, _, m, _]| [k as f32, 1.0 / m as f32, m as f32, 0.0])
+            .collect();
+        let mixed = moduli[0] != moduli[1];
+        let Some(mut gpu) = sys::metal::Gpu::open(&floats, mixed, lanes) else {
+            return;
+        };
+        let mut a: Vec<i32> = (0..lanes as i32).map(|i| i % 1001).collect();
+        let mut b: Vec<i32> = (0..lanes as i32).map(|i| 1000 - i * 7 % 1001).collect();
+        let (mut c, mut d) = (a.clone(), b.clone());
+        assert!(gpu.run(&mut a, &mut b), "la GPU no terminó");
+        sys::modular_rounds(&table, mixed, &mut c, &mut d);
+        let m = table[rounds - 1][2];
+        let reduced = |v: &[i32]| -> Vec<i32> { v.iter().map(|v| v.rem_euclid(m)).collect() };
+        assert_eq!(
+            reduced(&a),
+            reduced(&c),
+            "{rounds} rondas, módulos {moduli:?}"
+        );
+        assert_eq!(
+            reduced(&b),
+            reduced(&d),
+            "{rounds} rondas, módulos {moduli:?}"
+        );
+    }
+}
+
+/// Con la tabla calculada de antemano los colores no cambian, tampoco fuera
+/// del dominio ni con un dominio que no es cuadrado.
+#[test]
+fn precomputed_cells_give_the_same_colors() {
+    let source = program(40_000, standard);
+    let build = || {
+        let mut f = function(&source, 300.0);
+        if let FunctionKind::Type4 { domain, .. } = &mut f.kind {
+            domain[1] = (3.0, 190.0);
+        }
+        Rounds::recognize(&f).expect("se reconoce")
+    };
+    let points: Vec<f64> = (0..2000)
+        .flat_map(|i| [f64::from(i * 37 % 320) - 5.0, f64::from(i * 11 % 200) - 2.5])
+        .collect();
+    let (direct, table) = (build(), build());
+    let cells = 301 * 188;
+    table.precompute(cells, 4);
+    assert!(table.states.get().is_some(), "la tabla se calcula");
+    let mut expected = vec![None; points.len() / 2];
+    let mut got = expected.clone();
+    direct.eval_flat(&points, &mut expected);
+    table.eval_flat(&points, &mut got);
+    assert_eq!(got, expected);
+}

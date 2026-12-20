@@ -1,4 +1,4 @@
-//! Mapeo de archivos en memoria, consejos al sistema, NEON y pool de hilos.
+//! Mapeo de archivos en memoria, consejos al sistema, NEON, GPU y pool de hilos.
 //!
 //! Es el único módulo con `unsafe` (ADR 0004). Los campos son privados para
 //! sostener el invariante: el puntero y la longitud describen un mapeo vivo.
@@ -1110,6 +1110,371 @@ fn rounds_block<const CANONICAL: bool>(
                 r += m;
             }
             (*a, *b) = (*b, r);
+        }
+    }
+}
+
+/// Las rondas de [`modular_rounds`] en la GPU, con Metal cargado al vuelo: el
+/// resto de documentos no paga ni el enlace ni el arranque.
+#[cfg(target_os = "macos")]
+pub(crate) mod metal {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::ptr::{NonNull, null_mut};
+
+    type Id = *mut c_void;
+
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    const RTLD_NOW: c_int = 2;
+    /// Rondas por despacho: ninguno ocupa la GPU más de unos milisegundos.
+    const DISPATCH_ROUNDS: usize = 5000;
+
+    /// Los valores son enteros por debajo de 2^24 y `fma` no redondea, así que
+    /// la aritmética en `float` es exacta. `rint` da un resto en
+    /// `[-0,6 m, 0,6 m]`; con `canonical` se pasa a `[0, m)`.
+    const SOURCE: &CStr = cr"
+#include <metal_stdlib>
+using namespace metal;
+
+// `(x, y) -> (x + y² + k, y)`: el nuevo valor queda en el primer operando.
+#define ROUND(x, y, r) { float4 s = x + fma(y, y, float4(table[r][0])); \
+    x = fma(-rint(s * inverse), float4(m), s); }
+
+kernel void fixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device float4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    device int4 *pa = (device int4 *)a + i, *pb = (device int4 *)b + i;
+    float4 x = float4(*pa), y = float4(*pb);
+    const float inverse = table[0].y, m = table[0].z;
+    uint r = 0;
+    // Ocho rondas por vuelta: la GPU pierde menos en el control del bucle.
+    for (; r + 7 < count; r += 8) {
+        ROUND(x, y, r) ROUND(y, x, r + 1) ROUND(x, y, r + 2) ROUND(y, x, r + 3)
+        ROUND(x, y, r + 4) ROUND(y, x, r + 5) ROUND(x, y, r + 6) ROUND(y, x, r + 7)
+    }
+    for (; r < count; r++) {
+        ROUND(x, y, r)
+        float4 last = x;
+        x = y;
+        y = last;
+    }
+    *pa = int4(x);
+    *pb = int4(y);
+}
+
+kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device float4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    device int4 *pa = (device int4 *)a + i, *pb = (device int4 *)b + i;
+    float4 x = float4(*pa), y = float4(*pb);
+    for (uint r = 0; r < count; r++) {
+        float4 c = table[r];
+        float4 s = x + fma(y, y, float4(c.x));
+        float4 rest = fma(-rint(s * c.y), float4(c.z), s);
+        x = y;
+        y = select(rest, rest + c.z, rest < 0.0);
+    }
+    *pa = int4(x);
+    *pb = int4(y);
+}
+";
+
+    #[repr(C)]
+    struct Size {
+        width: usize,
+        height: usize,
+        depth: usize,
+    }
+
+    /// Envía un mensaje de Objective-C con la firma indicada.
+    macro_rules! send {
+        ($api:expr, $obj:expr, $sel:literal $(, $arg:expr => $ty:ty)* ; $ret:ty) => {{
+            let function: unsafe extern "C" fn(Id, Id $(, $ty)*) -> $ret =
+                std::mem::transmute::<*mut c_void, _>($api.message);
+            function($obj, ($api.selector)($sel.as_ptr()) $(, $arg)*)
+        }};
+    }
+
+    #[derive(Clone, Copy)]
+    struct Api {
+        message: *mut c_void,
+        selector: unsafe extern "C" fn(*const c_char) -> Id,
+        class: unsafe extern "C" fn(*const c_char) -> Id,
+        pool_push: unsafe extern "C" fn() -> *mut c_void,
+        pool_pop: unsafe extern "C" fn(*mut c_void),
+        create_device: unsafe extern "C" fn() -> Id,
+    }
+
+    fn symbol(library: &CStr, name: &CStr) -> Option<NonNull<c_void>> {
+        // SAFETY: las dos cadenas acaban en cero y la biblioteca no se cierra.
+        unsafe {
+            let handle = NonNull::new(dlopen(library.as_ptr(), RTLD_NOW))?;
+            NonNull::new(dlsym(handle.as_ptr(), name.as_ptr()))
+        }
+    }
+
+    impl Api {
+        fn load() -> Option<Self> {
+            let objc = c"/usr/lib/libobjc.A.dylib";
+            let metal = c"/System/Library/Frameworks/Metal.framework/Metal";
+            let device = symbol(metal, c"MTLCreateSystemDefaultDevice")?.as_ptr();
+            let message = symbol(objc, c"objc_msgSend")?.as_ptr();
+            let selector = symbol(objc, c"sel_registerName")?.as_ptr();
+            let class = symbol(objc, c"objc_getClass")?.as_ptr();
+            let push = symbol(objc, c"objc_autoreleasePoolPush")?.as_ptr();
+            let pop = symbol(objc, c"objc_autoreleasePoolPop")?.as_ptr();
+            // SAFETY: cada puntero es la función del nombre pedido y cada tipo
+            // es su firma en las cabeceras del sistema.
+            unsafe {
+                Some(Self {
+                    message,
+                    selector: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*const c_char) -> Id,
+                    >(selector),
+                    class: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn(*const c_char) -> Id,
+                    >(class),
+                    pool_push: std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn() -> *mut c_void,
+                    >(push),
+                    pool_pop: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(
+                        pop,
+                    ),
+                    create_device: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> Id>(
+                        device,
+                    ),
+                })
+            }
+        }
+    }
+
+    /// GPU preparada para una tabla de rondas concreta.
+    pub(crate) struct Gpu {
+        api: Api,
+        device: Id,
+        queue: Id,
+        pipeline: Id,
+        table: Id,
+        a: Id,
+        b: Id,
+        rounds: usize,
+        capacity: usize,
+    }
+
+    impl Drop for Gpu {
+        fn drop(&mut self) {
+            let owned = [
+                self.a,
+                self.b,
+                self.table,
+                self.pipeline,
+                self.queue,
+                self.device,
+            ];
+            // SAFETY: cada objeto se creó con `new…` o `Create…`, así que es
+            // nuestro, y ningún envío sigue en marcha: `run` los espera.
+            unsafe {
+                let api = self.api;
+                for object in owned {
+                    send!(api, object, c"release"; ());
+                }
+            }
+        }
+    }
+
+    // SAFETY: los objetos de Metal se pueden usar desde cualquier hilo, y `Gpu`
+    // solo se usa desde uno a la vez porque `run` pide `&mut self`.
+    unsafe impl Send for Gpu {}
+
+    impl Gpu {
+        /// `table` lleva por ronda `[k, 1 / m, m, 0]`; `capacity` es el máximo
+        /// de carriles de un `run`. `None` si no hay GPU o no compila.
+        pub(crate) fn open(table: &[[f32; 4]], mixed: bool, capacity: usize) -> Option<Self> {
+            let api = Api::load()?;
+            // SAFETY: los selectores y sus firmas son los de `Metal.h`; los
+            // búferes se crean con el tamaño que luego se copia en ellos.
+            unsafe {
+                let pool = (api.pool_push)();
+                let gpu = Self::build(api, table, mixed, capacity);
+                (api.pool_pop)(pool);
+                gpu
+            }
+        }
+
+        /// # Safety
+        /// Necesita un `autoreleasepool` abierto.
+        unsafe fn build(
+            api: Api,
+            table: &[[f32; 4]],
+            mixed: bool,
+            capacity: usize,
+        ) -> Option<Self> {
+            // SAFETY: ver `open`.
+            unsafe {
+                let device = NonNull::new((api.create_device)())?.as_ptr();
+                let pipeline = Self::compile(&api, device, mixed)?;
+                let buffer = |bytes: usize| {
+                    let made = send!(api, device, c"newBufferWithLength:options:",
+                        bytes => usize, 0 => usize; Id);
+                    NonNull::new(made).map(NonNull::as_ptr)
+                };
+                let gpu = Self {
+                    api,
+                    device,
+                    queue: NonNull::new(send!(api, device, c"newCommandQueue"; Id))?.as_ptr(),
+                    pipeline,
+                    table: buffer(std::mem::size_of_val(table))?,
+                    a: buffer(capacity * 4)?,
+                    b: buffer(capacity * 4)?,
+                    rounds: table.len(),
+                    capacity,
+                };
+                let contents = send!(api, gpu.table, c"contents"; *mut [f32; 4]);
+                std::ptr::copy_nonoverlapping(table.as_ptr(), contents, table.len());
+                Some(gpu)
+            }
+        }
+
+        /// # Safety
+        /// `device` es un `MTLDevice` y hay un `autoreleasepool` abierto.
+        unsafe fn compile(api: &Api, device: Id, mixed: bool) -> Option<Id> {
+            // SAFETY: ver `open`.
+            unsafe {
+                let string = |text: &CStr| {
+                    let class = (api.class)(c"NSString".as_ptr());
+                    send!(api, class, c"stringWithUTF8String:", text.as_ptr() => *const c_char; Id)
+                };
+                let class = (api.class)(c"MTLCompileOptions".as_ptr());
+                let options = send!(api, send!(api, class, c"alloc"; Id), c"init"; Id);
+                send!(api, options, c"setFastMathEnabled:", false => bool; ());
+                let library = send!(api, device, c"newLibraryWithSource:options:error:",
+                    string(SOURCE) => Id, options => Id, null_mut() => *mut Id; Id);
+                send!(api, options, c"release"; ());
+                let library = NonNull::new(library)?.as_ptr();
+                let pipeline = Self::pipeline(api, device, library, mixed, &string);
+                send!(api, library, c"release"; ());
+                pipeline
+            }
+        }
+
+        /// # Safety
+        /// Como `compile`, con `library` recién compilada en `device`.
+        unsafe fn pipeline(
+            api: &Api,
+            device: Id,
+            library: Id,
+            mixed: bool,
+            string: &dyn Fn(&CStr) -> Id,
+        ) -> Option<Id> {
+            // SAFETY: ver `open`.
+            unsafe {
+                let name = if mixed {
+                    c"mixed_modulus"
+                } else {
+                    c"fixed_modulus"
+                };
+                let kernel = send!(api, library, c"newFunctionWithName:", string(name) => Id; Id);
+                let kernel = NonNull::new(kernel)?.as_ptr();
+                let pipeline = send!(api, device, c"newComputePipelineStateWithFunction:error:",
+                    kernel => Id, null_mut() => *mut Id; Id);
+                send!(api, kernel, c"release"; ());
+                Some(NonNull::new(pipeline)?.as_ptr())
+            }
+        }
+
+        /// Aplica las rondas en el sitio. Si devuelve `false`, `a` y `b` quedan
+        /// como estaban. Las longitudes son iguales, múltiplos de 4 y no pasan
+        /// de la capacidad.
+        pub(crate) fn run(&mut self, a: &mut [i32], b: &mut [i32]) -> bool {
+            assert_eq!(a.len(), b.len(), "un segundo valor por cada primero");
+            assert!(a.len().is_multiple_of(4) && a.len() <= self.capacity);
+            // SAFETY: los búferes tienen `capacity` enteros y la GPU ha
+            // terminado con ellos cuando se vuelven a leer.
+            unsafe {
+                let api = self.api;
+                let pool = (api.pool_push)();
+                let pa = send!(api, self.a, c"contents"; *mut i32);
+                let pb = send!(api, self.b, c"contents"; *mut i32);
+                std::ptr::copy_nonoverlapping(a.as_ptr(), pa, a.len());
+                std::ptr::copy_nonoverlapping(b.as_ptr(), pb, b.len());
+                let done = self.submit(a.len() / 4);
+                if done {
+                    std::ptr::copy_nonoverlapping(pa, a.as_mut_ptr(), a.len());
+                    std::ptr::copy_nonoverlapping(pb, b.as_mut_ptr(), b.len());
+                }
+                (api.pool_pop)(pool);
+                done
+            }
+        }
+
+        /// # Safety
+        /// Hay un `autoreleasepool` abierto y los búferes tienen `4 * threads`.
+        unsafe fn submit(&self, threads: usize) -> bool {
+            /// `MTLCommandBufferStatusCompleted`.
+            const COMPLETED: usize = 4;
+            // SAFETY: ver `open`.
+            unsafe {
+                let api = self.api;
+                let commands = send!(api, self.queue, c"commandBuffer"; Id);
+                if commands.is_null() {
+                    return false;
+                }
+                let width = send!(api, self.pipeline, c"maxTotalThreadsPerThreadgroup"; usize);
+                for first in (0..self.rounds).step_by(DISPATCH_ROUNDS) {
+                    let count = (self.rounds - first).min(DISPATCH_ROUNDS) as u32;
+                    let encoder = send!(api, commands, c"computeCommandEncoder"; Id);
+                    if encoder.is_null() {
+                        return false;
+                    }
+                    send!(api, encoder, c"setComputePipelineState:", self.pipeline => Id; ());
+                    for (index, buffer, offset) in
+                        [(0, self.a, 0), (1, self.b, 0), (2, self.table, first * 16)]
+                    {
+                        send!(api, encoder, c"setBuffer:offset:atIndex:",
+                            buffer => Id, offset => usize, index => usize; ());
+                    }
+                    send!(api, encoder, c"setBytes:length:atIndex:",
+                        (&raw const count).cast() => *const c_void, 4 => usize, 3 => usize; ());
+                    let grid = Size {
+                        width: threads,
+                        height: 1,
+                        depth: 1,
+                    };
+                    let group = Size {
+                        width,
+                        height: 1,
+                        depth: 1,
+                    };
+                    send!(api, encoder, c"dispatchThreads:threadsPerThreadgroup:",
+                        grid => Size, group => Size; ());
+                    send!(api, encoder, c"endEncoding"; ());
+                }
+                send!(api, commands, c"commit"; ());
+                send!(api, commands, c"waitUntilCompleted"; ());
+                send!(api, commands, c"status"; usize) == COMPLETED
+            }
+        }
+    }
+}
+
+/// Sin Metal no hay GPU: todo va por la CPU.
+#[cfg(not(target_os = "macos"))]
+pub(crate) mod metal {
+    pub(crate) struct Gpu;
+
+    impl Gpu {
+        pub(crate) fn open(_: &[[f32; 4]], _: bool, _: usize) -> Option<Self> {
+            None
+        }
+
+        pub(crate) fn run(&mut self, _: &mut [i32], _: &mut [i32]) -> bool {
+            false
         }
     }
 }

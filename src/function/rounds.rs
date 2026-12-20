@@ -9,8 +9,9 @@
 
 use super::{Function, FunctionKind, Instr, Op, STACK_CAP, Value, finish_type4, run_code};
 use crate::sys;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+mod table;
 #[cfg(test)]
 mod tests;
 
@@ -298,6 +299,8 @@ pub(crate) struct Rounds {
     exit: Vec<Exit>,
     tail: Arc<[Instr]>,
     range: Vec<(f64, f64)>,
+    /// Estado final de todas las celdas de entrada, si se calculó de antemano.
+    states: OnceLock<table::States>,
 }
 
 impl Rounds {
@@ -376,6 +379,7 @@ impl Rounds {
             exit,
             tail: tail.into(),
             range: range.clone(),
+            states: OnceLock::new(),
         })
     }
 
@@ -409,13 +413,19 @@ impl Rounds {
                 cells - 1
             });
         }
-        let used = cells.div_ceil(sys::ROUND_LANES) * sys::ROUND_LANES;
-        sys::modular_rounds(
-            &self.table,
-            self.exact_each_round,
-            &mut a[..used],
-            &mut b[..used],
-        );
+        if let Some(states) = self.states.get() {
+            for (a, b) in a.iter_mut().zip(&mut b).take(cells) {
+                (*a, *b) = states.get(*a, *b);
+            }
+        } else {
+            let used = cells.div_ceil(sys::ROUND_LANES) * sys::ROUND_LANES;
+            sys::modular_rounds(
+                &self.table,
+                self.exact_each_round,
+                &mut a[..used],
+                &mut b[..used],
+            );
+        }
         let m = self.table[self.table.len() - 1][2];
         let mut stack = [Value::Int(0); STACK_CAP];
         let mut colors = [None; POINTS];
