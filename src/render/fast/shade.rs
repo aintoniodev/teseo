@@ -1,4 +1,4 @@
-//! Sombreados de función y radiales: color en el centro del píxel, evaluado
+//! Sombreados de función, axiales y radiales: color en el centro del píxel, evaluado
 //! por lotes grandes con la banda visible entera.
 
 use super::band::BandWorker;
@@ -93,7 +93,7 @@ impl BandWorker<'_> {
                     dctx,
                 )
             }
-            ShadingKind::Radial { .. } => {
+            ShadingKind::Axial { .. } | ShadingKind::Radial { .. } => {
                 if op_to_device.invert().is_none() {
                     return Ok(());
                 }

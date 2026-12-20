@@ -1187,9 +1187,13 @@ pub(crate) fn build_scene_streaming(
     stream::build_scene_streaming(doc, page, raws)
 }
 
-/// Con capas, un solo trozo: ninguno sabe si empieza dentro de una oculta.
-fn chunk_step(doc: &Document, options: ParallelOptions, total: u64) -> u64 {
-    if crate::content::optional::is_declared(doc) {
+/// Un solo trozo con capas, que ningún trozo sabe si empieza dentro de una
+/// oculta, y sin cortes con una imagen en línea, cuyos datos binarios no se
+/// saben recorrer desde en medio.
+fn chunk_step(doc: &Document, chunks: &[Vec<u8>], options: ParallelOptions, total: u64) -> u64 {
+    if crate::content::inline::may_contain(chunks) {
+        u64::MAX
+    } else if crate::content::optional::is_declared(doc) {
         total
     } else {
         options.chunk_bytes.max(1) as u64
@@ -1218,7 +1222,7 @@ pub(crate) fn build_scene_parallel_stats(
         return Ok((scene, ParallelStats::default()));
     }
     let predicted = predict_state(doc, page, &chunks, total);
-    let step = chunk_step(doc, options, total);
+    let step = chunk_step(doc, &chunks, options, total);
     let ranges = if total <= 16 << 20 {
         let index = index::StructuralIndex::new(&chunks);
         index

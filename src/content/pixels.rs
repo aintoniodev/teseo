@@ -1,16 +1,18 @@
 //! Imágenes en cualquier espacio de color y profundidad, o comprimidas con
 //! DCTDecode: se convierten a RGB de 8 bits al leerlas.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::color::{MAX_COMPONENTS, Space};
-use crate::content::resources::{get_optional, required};
+use crate::content::resources::{ImageInput, get_optional, required};
 use crate::document::Document;
 use crate::error::Error;
+use crate::filters::{self, Cap, STREAM_LIMIT};
 use crate::jpeg::{self, Decoder};
 use crate::scene::ImageData;
-use crate::syntax::{Dict, Obj, Stream};
+use crate::syntax::{Dict, Obj};
 
 /// Colores distintos que se recuerdan de una imagen.
 const CACHE_LIMIT: usize = 1 << 16;
@@ -31,25 +33,24 @@ pub fn is_dct(doc: &Document, dict: &Dict) -> Result<bool, Error> {
 }
 
 /// Lee una imagen de `width` x `height` a RGB.
-pub fn decode_image(
+pub(crate) fn decode_image(
     doc: &Document,
-    stream: &Stream,
-    width: u32,
-    height: u32,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (width, height): (u32, u32),
     bits: i64,
 ) -> Result<ImageData, Error> {
     let pixels = u64::from(width) * u64::from(height);
     if pixels > jpeg::MAX_PIXELS {
         return Err(Error::Invalid("imagen demasiado grande".into()));
     }
-    let dict = &stream.dict;
     let raw_space = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
     let space = Space::parse(doc, &raw_space)?;
     let size = (width as usize, height as usize);
     let rgb = if is_dct(doc, dict)? {
-        decode_jpeg(doc, stream, &space, size)?
+        decode_jpeg(doc, dict, input, &space, size)?
     } else {
-        decode_packed(doc, stream, &space, size, bits)?
+        decode_packed(doc, dict, input, &space, size, bits)?
     };
     Ok(ImageData::Rgb(Arc::from(rgb)))
 }
@@ -57,7 +58,8 @@ pub fn decode_image(
 /// Muestras empaquetadas, con cada fila alineada a byte.
 fn decode_packed(
     doc: &Document,
-    stream: &Stream,
+    dict: &Dict,
+    input: &ImageInput<'_>,
     space: &Space,
     (width, height): (usize, usize),
     bits: i64,
@@ -66,13 +68,10 @@ fn decode_packed(
         1 | 2 | 4 | 8 | 16 => bits as usize,
         _ => return Err(Error::Invalid(format!("BitsPerComponent {bits}"))),
     };
-    let mut converter = Converter::new(doc, &stream.dict, space, bits as u32)?;
+    let mut converter = Converter::new(doc, dict, space, bits as u32)?;
     let per_row = width * space.components();
     let row_bytes = (per_row * bits).div_ceil(8);
-    let data = doc.stream_data(stream)?;
-    if (data.len() as u64) < row_bytes as u64 * height as u64 {
-        return Err(Error::Invalid("imagen truncada".into()));
-    }
+    let data = packed_samples(doc, dict, input, (row_bytes, height))?;
     let mut samples = vec![0u16; per_row];
     let mut out = Vec::with_capacity(width * height * 3);
     for row in data.chunks_exact(row_bytes).take(height) {
@@ -80,6 +79,23 @@ fn decode_packed(
         converter.row(&samples, &mut out)?;
     }
     Ok(out)
+}
+
+/// Las muestras ya sin filtros, todas las que pide la imagen.
+fn packed_samples(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (row_bytes, height): (usize, usize),
+) -> Result<Vec<u8>, Error> {
+    let expected = row_bytes
+        .checked_mul(height)
+        .ok_or_else(|| Error::Invalid("imagen demasiado grande".into()))?;
+    let data = input.samples(doc, dict, expected)?;
+    if data.len() < expected {
+        return Err(Error::Invalid("imagen truncada".into()));
+    }
+    Ok(data)
 }
 
 fn unpack(row: &[u8], bits: usize, samples: &mut [u16]) {
@@ -106,11 +122,12 @@ fn unpack(row: &[u8], bits: usize, samples: &mut [u16]) {
 
 fn decode_jpeg(
     doc: &Document,
-    stream: &Stream,
+    dict: &Dict,
+    input: &ImageInput<'_>,
     space: &Space,
     (width, height): (usize, usize),
 ) -> Result<Vec<u8>, Error> {
-    let (data, transform) = jpeg_data(doc, stream)?;
+    let (data, transform) = jpeg_data(doc, dict, input)?;
     let decoder = Decoder::new(&data)?;
     if decoder.width() != width || decoder.height() != height {
         return Err(Error::Invalid(
@@ -122,7 +139,7 @@ fn decode_jpeg(
             "el JPEG no tiene las componentes de su ColorSpace".into(),
         ));
     }
-    let mut converter = Converter::new(doc, &stream.dict, space, 8)?;
+    let mut converter = Converter::new(doc, dict, space, 8)?;
     let mut samples = vec![0u16; width * space.components()];
     let mut out = Vec::new();
     let mut failure = None;
@@ -139,8 +156,11 @@ fn decode_jpeg(
 }
 
 /// Aplica los filtros anteriores a DCT y devuelve el JPEG y `/ColorTransform`.
-fn jpeg_data(doc: &Document, stream: &Stream) -> Result<(Vec<u8>, Option<bool>), Error> {
-    let dict = &stream.dict;
+fn jpeg_data<'a>(
+    doc: &'a Document,
+    dict: &Dict,
+    input: &'a ImageInput<'_>,
+) -> Result<(Cow<'a, [u8]>, Option<bool>), Error> {
     let filter = get_optional(doc, dict, b"Filter")?;
     let prefix: Vec<Obj> = match &filter {
         Some(Obj::Array(items)) => items[..items.len().saturating_sub(1)].to_vec(),
@@ -161,15 +181,30 @@ fn jpeg_data(doc: &Document, stream: &Stream) -> Result<(Vec<u8>, Option<bool>),
             .map(|v| v != 0.0),
         _ => None,
     };
+    let data = apply_prefix(doc, dict, input.raw(doc)?, prefix, previous)?;
+    Ok((data, transform))
+}
+
+/// Quita a `raw` los filtros `prefix`, los de delante de DCT.
+fn apply_prefix<'a>(
+    doc: &Document,
+    dict: &Dict,
+    raw: &'a [u8],
+    prefix: Vec<Obj>,
+    parameters: Obj,
+) -> Result<Cow<'a, [u8]>, Error> {
     if prefix.is_empty() {
-        return Ok((doc.raw_stream(stream)?.to_vec(), transform));
+        return Ok(Cow::Borrowed(raw));
     }
-    let mut partial = stream.clone();
-    partial
-        .dict
-        .insert(&b"Filter"[..], Obj::Array(prefix.into()));
-    partial.dict.insert(&b"DecodeParms"[..], previous);
-    Ok((doc.stream_data_vec(&partial)?, transform))
+    let mut partial = dict.clone();
+    partial.insert(&b"Filter"[..], Obj::Array(prefix.into()));
+    partial.insert(&b"DecodeParms"[..], parameters);
+    let chain = filters::parse(&partial, |obj| doc.deref(obj))?;
+    Ok(Cow::Owned(filters::decode(
+        &chain,
+        raw,
+        Cap::strict(STREAM_LIMIT),
+    )?))
 }
 
 /// De muestras enteras a RGB pasando por `/Decode` y el espacio de color.

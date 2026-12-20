@@ -1362,6 +1362,7 @@ pub(crate) fn render_timed(
         .iter()
         .map(|shading| match &shading.kind {
             crate::shading::ShadingKind::FunctionBased { function, .. }
+            | crate::shading::ShadingKind::Axial { function, .. }
             | crate::shading::ShadingKind::Radial { function, .. } => Some(function.batch_fast()),
             crate::shading::ShadingKind::LatticeMesh { .. } => None,
         })

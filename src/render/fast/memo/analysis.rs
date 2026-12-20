@@ -182,7 +182,9 @@ fn shade_supported(scene: &Scene, shading: ShadingId, to_node: crate::scene::Mat
     };
     match &sh.kind {
         crate::shading::ShadingKind::FunctionBased { matrix, .. } => matrix.invert().is_some(),
-        crate::shading::ShadingKind::Radial { .. } => true,
+        crate::shading::ShadingKind::Axial { .. } | crate::shading::ShadingKind::Radial { .. } => {
+            true
+        }
         crate::shading::ShadingKind::LatticeMesh { .. } => false,
     }
 }

@@ -14,6 +14,7 @@ use crate::content::state::{
 };
 use crate::document::Document;
 use crate::error::Error;
+use crate::filters::{Cap, STREAM_LIMIT};
 use crate::geom::{Matrix, Rect};
 use crate::pages::PageInfo;
 use crate::scene::{
@@ -65,6 +66,7 @@ pub enum PatternInfo {
         effective_scope: ResourceScopeId,
     },
     Shading {
+        ext_gstate: Option<Arc<ExtGStateDef>>,
         shading: ShadingId,
         matrix: Matrix,
     },
@@ -208,7 +210,11 @@ pub struct Builder<'d> {
     image_refs: HashMap<ObjRef, ImageId>,
     prefetched_streams: HashMap<ObjRef, Vec<u8>>,
     prefetched_headers: HashMap<ObjRef, crate::content::resources::PatternHeader>,
+    /// Bytes de contenido descomprimido que se están ejecutando.
+    live_content: usize,
     prefetched_shadings: HashMap<ObjRef, crate::shading::Shading>,
+    /// Texto pintado glifo a glifo: trazados, recorte y topes.
+    pub(crate) text: crate::content::embedded_text::OutlineText,
 }
 
 impl<'d> Builder<'d> {
@@ -248,7 +254,9 @@ impl<'d> Builder<'d> {
             image_refs: HashMap::new(),
             prefetched_streams: HashMap::new(),
             prefetched_headers: HashMap::new(),
+            live_content: 0,
             prefetched_shadings: HashMap::new(),
+            text: Default::default(),
         }
     }
 
@@ -262,7 +270,7 @@ impl<'d> Builder<'d> {
             .or_insert_with(|| ResourceTable::new(dict));
     }
 
-    fn category_dict(
+    pub(crate) fn category_dict(
         &self,
         scope: ResourceScopeId,
         category: &[u8],
@@ -659,21 +667,35 @@ impl<'d> Builder<'d> {
                 });
                 id
             }
-            ParsedPattern::Shading { shading, matrix } => {
-                let shading = self.get_shading_from_obj(&shading)?;
-                if self.scene.shadings[shading.index()].background.is_some() {
-                    return Err(Error::Unsupported(
-                        "patrón de sombreado con /Background".into(),
-                    ));
-                }
-                let id = PatternDefId(self.patterns.len() as u32);
-                self.patterns.push(PatternInfo::Shading { shading, matrix });
-                id
-            }
+            ParsedPattern::Shading {
+                shading,
+                matrix,
+                ext_gstate,
+            } => self.add_shading_pattern(&shading, matrix, ext_gstate)?,
         };
         if let Some(table) = self.resource_tables.get_mut(&scope) {
             table.patterns.push((name.to_vec(), id));
         }
+        Ok(id)
+    }
+
+    fn add_shading_pattern(
+        &mut self,
+        shading: &Obj,
+        matrix: Matrix,
+        ext_gstate: Option<Obj>,
+    ) -> Result<PatternDefId, Error> {
+        let shading = self.get_shading_from_obj(shading)?;
+        let ext_gstate = match ext_gstate {
+            Some(obj) => Some(Arc::new(parse_extgstate(self.doc, &obj)?)),
+            None => None,
+        };
+        let id = PatternDefId(self.patterns.len() as u32);
+        self.patterns.push(PatternInfo::Shading {
+            shading,
+            matrix,
+            ext_gstate,
+        });
         Ok(id)
     }
 
@@ -716,11 +738,7 @@ impl<'d> Builder<'d> {
             ops: Vec::new(),
         });
         self.active.push(def.object);
-        let result = (|| -> Result<Vec<Op>, Error> {
-            let bytes = self.doc.stream_data_vec(&def.stream)?;
-            let chunks = [bytes];
-            self.execute_content(&chunks, effective_scope, initial, depth)
-        })();
+        let result = self.execute_stream(&def.stream, None, effective_scope, initial, depth);
         self.active.pop();
         let ops = result?;
         self.scene.nodes[node_id.index()].ops = ops;
@@ -781,7 +799,7 @@ impl<'d> Builder<'d> {
             group: None,
             ops: Vec::new(),
         });
-        let mut initial = GraphicsState::default();
+        let mut initial = Box::new(GraphicsState::default());
         if paint_type == PaintType::Uncolored {
             let chosen = color.expect("color comprobado");
             initial.fill_space = ColorSpace::Device(chosen.space);
@@ -791,14 +809,7 @@ impl<'d> Builder<'d> {
         }
         self.active.push(object);
         let decoded = self.prefetched_streams.remove(&object);
-        let result = (|| -> Result<Vec<Op>, Error> {
-            let bytes = match decoded {
-                Some(bytes) => bytes,
-                None => self.doc.stream_data_vec(&stream)?,
-            };
-            let chunks = [bytes];
-            self.execute_content(&chunks, effective_scope, Box::new(initial), depth)
-        })();
+        let result = self.execute_stream(&stream, decoded, effective_scope, initial, depth);
         self.active.pop();
         let ops = result?;
         self.scene.nodes[node_id.index()].ops = ops;
@@ -806,14 +817,43 @@ impl<'d> Builder<'d> {
         Ok(node_id)
     }
 
-    fn load_content_chunks(&self, page: &PageInfo) -> Result<Vec<Vec<u8>>, Error> {
+    /// Descomprime un flujo de contenido. Junto con los que aún se están
+    /// ejecutando no puede pasar de `STREAM_LIMIT`, que acota la memoria.
+    fn load_content(&mut self, stream: &Stream) -> Result<Vec<u8>, Error> {
+        let left = STREAM_LIMIT.saturating_sub(self.live_content);
+        let data = self.doc.stream_data_capped(stream, Cap::strict(left))?;
+        self.live_content += data.len();
+        Ok(data)
+    }
+
+    /// Ejecuta el contenido de un formulario o de una celda de patrón, ya
+    /// descomprimido (`decoded`) o por descomprimir.
+    fn execute_stream(
+        &mut self,
+        stream: &Stream,
+        decoded: Option<Vec<u8>>,
+        scope: ResourceScopeId,
+        initial: Box<GraphicsState>,
+        depth: usize,
+    ) -> Result<Vec<Op>, Error> {
+        let bytes = match decoded {
+            Some(bytes) => bytes,
+            None => self.load_content(stream)?,
+        };
+        let len = bytes.len();
+        let ops = self.execute_content(&[bytes], scope, initial, depth);
+        self.live_content = self.live_content.saturating_sub(len);
+        ops
+    }
+
+    fn load_content_chunks(&mut self, page: &PageInfo) -> Result<Vec<Vec<u8>>, Error> {
         let mut chunks = Vec::with_capacity(page.contents.len());
         for reference in &page.contents {
             let resolved = self.doc.resolve(*reference)?;
             let stream = resolved
                 .as_stream()
                 .ok_or_else(|| Error::Invalid("Contents no es un flujo".into()))?;
-            chunks.push(self.doc.stream_data_vec(stream)?);
+            chunks.push(self.load_content(stream)?);
         }
         Ok(chunks)
     }
