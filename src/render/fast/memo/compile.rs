@@ -300,7 +300,7 @@ impl Compiler<'_> {
                 let inv_matrix = matrix.invert().ok_or(())?;
                 inv_to_shade.then(inv_matrix)
             }
-            ShadingKind::Radial { .. } => inv_to_shade,
+            ShadingKind::Axial { .. } | ShadingKind::Radial { .. } => inv_to_shade,
             ShadingKind::LatticeMesh { .. } => return Err(()),
         };
         Ok(ShadeEval {

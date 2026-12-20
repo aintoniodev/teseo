@@ -19,6 +19,7 @@ pub(super) fn build_textures(scene: &Scene, plan: &MemoPlan) -> Result<BuiltText
         .iter()
         .map(|shade| match &shade.kind {
             crate::shading::ShadingKind::FunctionBased { function, .. }
+            | crate::shading::ShadingKind::Axial { function, .. }
             | crate::shading::ShadingKind::Radial { function, .. } => Some(function.batch()),
             crate::shading::ShadingKind::LatticeMesh { .. } => None,
         })

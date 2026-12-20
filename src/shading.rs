@@ -1,4 +1,7 @@
-//! Sombreados PDF de tipos 1, 3 y 5 ya leídos.
+//! Sombreados PDF de tipos 1 a 7 ya leídos.
+//!
+//! Las mallas de tipos 4, 6 y 7 se dividen en triángulos al leerlas (ver
+//! `freeform`) y quedan como [`ShadingKind::LatticeMesh`].
 //!
 //! El tipo 5 se decodifica de un flujo binario. Cada vértice debe ocupar un número
 //! entero de bytes (por ejemplo 12 + 12 + 8·3); si los bits por vértice no son
@@ -22,7 +25,10 @@ use crate::geom::{Matrix, Point, Rect};
 use crate::syntax::{Dict, Obj};
 use std::sync::Arc;
 
+mod axial;
 mod compact;
+mod freeform;
+mod tessellate;
 mod vertices;
 pub use compact::{CompactVertices, SPAN};
 pub use vertices::{
@@ -49,6 +55,13 @@ pub enum ShadingKind {
         domain: [f64; 4],
         matrix: Matrix,
         function: Arc<Function>,
+    },
+    /// Sombreado tipo 2: axial, con los extremos del eje.
+    Axial {
+        coords: [f64; 4],
+        domain: [f64; 2],
+        function: Arc<Function>,
+        extend: [bool; 2],
     },
     /// Sombreado tipo 3: radial, con coordenadas de los dos círculos.
     Radial {
@@ -84,7 +97,7 @@ impl Shading {
         let shading_type = type_obj
             .as_i64()
             .ok_or_else(|| Error::Invalid("ShadingType no es entero".into()))?;
-        if !matches!(shading_type, 1 | 3 | 5) {
+        if !matches!(shading_type, 1..=7) {
             return Err(Error::Unsupported(format!("ShadingType {shading_type}")));
         }
         let cs = parse_color_space(doc, dict)?;
@@ -155,6 +168,8 @@ impl Shading {
                     vertices: mesh.vertices,
                 }
             }
+            2 => axial::parse(doc, dict, cs)?,
+            4 | 6 | 7 => freeform::parse(doc, &resolved, dict, shading_type, cs)?,
             _ => unreachable!(),
         };
         Ok(Shading {
@@ -164,7 +179,26 @@ impl Shading {
         })
     }
 
-    /// Color en un punto para los tipos 1 y 3, o `None` si no se pinta.
+    /// Parámetro `t` de la función en los tipos 2 y 3.
+    fn parameter(&self, p: Point) -> Option<f64> {
+        match &self.kind {
+            ShadingKind::Radial {
+                coords,
+                domain,
+                extend,
+                ..
+            } => radial_parameter(p, *coords, *domain, *extend),
+            ShadingKind::Axial {
+                coords,
+                domain,
+                extend,
+                ..
+            } => axial::parameter(p, *coords, *domain, *extend),
+            ShadingKind::FunctionBased { .. } | ShadingKind::LatticeMesh { .. } => None,
+        }
+    }
+
+    /// Color en un punto para los tipos 1, 2 y 3, o `None` si no se pinta.
     ///
     /// En el tipo 1 el punto está en coordenadas del dominio y se evalúa contra
     /// `Domain`; `Matrix` no se aplica aquí. En el tipo 3 el punto está en
@@ -182,13 +216,8 @@ impl Shading {
                 function.eval(&[p.x, p.y], &mut tmp).ok()?;
                 Some([tmp[0] as f32, tmp[1] as f32, tmp[2] as f32])
             }
-            ShadingKind::Radial {
-                coords,
-                domain,
-                function,
-                extend,
-            } => {
-                let t = radial_parameter(p, *coords, *domain, *extend)?;
+            ShadingKind::Radial { function, .. } | ShadingKind::Axial { function, .. } => {
+                let t = self.parameter(p)?;
                 let mut tmp = [0.0f64; 3];
                 function.eval(&[t], &mut tmp).ok()?;
                 Some([tmp[0] as f32, tmp[1] as f32, tmp[2] as f32])
@@ -238,17 +267,12 @@ impl Shading {
                     out[i] = tmp[k];
                 }
             }
-            ShadingKind::Radial {
-                coords,
-                domain,
-                extend,
-                ..
-            } => {
+            ShadingKind::Radial { .. } | ShadingKind::Axial { .. } => {
                 let mut values = Vec::with_capacity(points.len());
                 let mut indices = Vec::with_capacity(points.len());
                 for (i, p) in points.iter().enumerate() {
                     out[i] = None;
-                    if let Some(t) = radial_parameter(*p, *coords, *domain, *extend) {
+                    if let Some(t) = self.parameter(*p) {
                         indices.push(i);
                         values.push(t);
                     }
@@ -875,5 +899,7 @@ fn parse_shading_function(
     Ok(Arc::new(func))
 }
 
+#[cfg(test)]
+mod mesh_tests;
 #[cfg(test)]
 mod tests;
