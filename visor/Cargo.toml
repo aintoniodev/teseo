@@ -1,0 +1,21 @@
+[package]
+name = "teseo-visor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Visor con ventana para Teseo (ADR 0013)"
+
+[[bin]]
+name = "teseo-visor"
+path = "src/main.rs"
+
+[dependencies]
+teseo = { path = ".." }
+winit = "0.30"
+softbuffer = "0.4"
+rfd = "0.15"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[workspace]

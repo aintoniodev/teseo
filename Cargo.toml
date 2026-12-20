@@ -1,3 +1,8 @@
+[workspace]
+members = ["."]
+exclude = ["visor"]
+resolver = "3"
+
 [package]
 name = "teseo"
 version = "0.1.0"
