@@ -354,6 +354,29 @@ pub struct Exec<'a> {
     marks: MarkedContent,
 }
 
+impl<'a> Exec<'a> {
+    /// Estado de ejecución de un flujo completo. Va en el montón y se monta
+    /// en un marco propio: en la pila se repetiría en cada nivel de anidamiento.
+    #[inline(never)]
+    fn nested(scope: ResourceScopeId, initial: Box<GraphicsState>, depth: usize) -> Box<Self> {
+        Box::new(Exec {
+            scope,
+            depth,
+            state: *initial,
+            saved: Vec::new(),
+            ops: Vec::new(),
+            operands: OperandStack::new(),
+            arena: Vec::new(),
+            path: PathState::new(),
+            bx_depth: 0,
+            spec: None,
+            run_glyphs: Vec::new(),
+            last_font: None,
+            marks: MarkedContent::default(),
+        })
+    }
+}
+
 enum ResolvedPaint {
     Paint(Paint),
     Shading { shading: ShadingId, to_node: Matrix },
@@ -371,24 +394,10 @@ impl<'d> Builder<'d> {
         &mut self,
         chunks: &[Vec<u8>],
         scope: ResourceScopeId,
-        initial: GraphicsState,
+        initial: Box<GraphicsState>,
         depth: usize,
     ) -> Result<Vec<Op>, Error> {
-        let mut exec = Exec {
-            scope,
-            depth,
-            state: initial,
-            saved: Vec::new(),
-            ops: Vec::new(),
-            operands: OperandStack::new(),
-            arena: Vec::new(),
-            path: PathState::new(),
-            bx_depth: 0,
-            spec: None,
-            run_glyphs: Vec::new(),
-            last_font: None,
-            marks: MarkedContent::default(),
-        };
+        let mut exec = Exec::nested(scope, initial, depth);
         let mut lex = Lexer::new(chunks);
         while let Some(tok) = lex.next_common()? {
             match tok.kind {
@@ -423,7 +432,13 @@ impl<'d> Builder<'d> {
                     b"true" | b"false" => exec.operands.push(Operand::Bool),
                     b"null" => exec.operands.push(Operand::Null),
                     _ => {
-                        self.handle_operator::<false>(&mut exec, word, tok.offset)?;
+                        // `Do` no pasa por `handle_operator`: su marco se
+                        // repetiría en cada nivel de formularios anidados.
+                        if word == b"Do" {
+                            self.draw_xobject(&mut exec)?;
+                        } else {
+                            self.handle_operator::<false>(&mut exec, word, tok.offset)?;
+                        }
                         exec.operands.reset();
                         exec.arena.clear();
                     }
@@ -1032,10 +1047,7 @@ impl<'d> Builder<'d> {
                     Self::spec(exec).renounced = true;
                     return Ok(());
                 }
-                exec.operands.require(1, "Do")?;
-                let raw = exec.operands.name(0, "Do")?;
-                let name = decode_name(raw)?;
-                self.paint_xobject(exec, name.as_ref())?;
+                self.draw_xobject(exec)?;
             }
             b"m" => {
                 exec.operands.require(2, "m")?;
@@ -1871,6 +1883,14 @@ impl<'d> Builder<'d> {
             state,
         });
         Ok(())
+    }
+
+    /// El operador `Do` con su operando.
+    fn draw_xobject(&mut self, exec: &mut Exec<'_>) -> Result<(), Error> {
+        exec.operands.require(1, "Do")?;
+        let raw = exec.operands.name(0, "Do")?;
+        let name = decode_name(raw)?;
+        self.paint_xobject(exec, name.as_ref())
     }
 
     /// `Do`, salvo que lo oculte la secuencia marcada o su propio `/OC`.

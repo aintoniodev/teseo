@@ -148,6 +148,43 @@ enum NodeKey {
     Pattern(PatternNodeKey),
 }
 
+/// Estado inicial de un formulario y su clave de caché. Tiene marco propio para
+/// que los temporales no queden en la pila durante la recursión.
+#[inline(never)]
+fn form_inputs(
+    def: &FormDef,
+    effective_scope: ResourceScopeId,
+    parent_state: &GraphicsState,
+    placement: Matrix,
+) -> (NodeKey, Box<GraphicsState>) {
+    let mut initial = Box::new(parent_state.clone());
+    initial.ctm = Matrix::identity();
+    initial.text_matrix = Matrix::identity();
+    initial.text_line_matrix = Matrix::identity();
+    initial.clip = None;
+    if def.group.is_some() {
+        initial.blend = Blend::Normal;
+        initial.fill_alpha = 1.0;
+        initial.stroke_alpha = 1.0;
+        initial.soft_mask = None;
+    } else if let Some(mask) = &parent_state.soft_mask {
+        if let Some(inverse) = placement.invert() {
+            initial.soft_mask = Some(SoftMask {
+                node: mask.node,
+                to_node: mask.to_node.then(inverse),
+            });
+        } else {
+            initial.soft_mask = None;
+        }
+    }
+    let key = NodeKey::Form(Box::new(FormNodeKey {
+        object: def.object,
+        resources: effective_scope,
+        inherited: InheritedKey::from_state(&initial),
+    }));
+    (key, initial)
+}
+
 pub struct Builder<'d> {
     pub doc: &'d Document,
     pub scene: Scene,
@@ -659,31 +696,7 @@ impl<'d> Builder<'d> {
             }
             FormResources::Inherit => caller_scope,
         };
-        let mut initial = parent_state.clone();
-        initial.ctm = Matrix::identity();
-        initial.text_matrix = Matrix::identity();
-        initial.text_line_matrix = Matrix::identity();
-        initial.clip = None;
-        if def.group.is_some() {
-            initial.blend = Blend::Normal;
-            initial.fill_alpha = 1.0;
-            initial.stroke_alpha = 1.0;
-            initial.soft_mask = None;
-        } else if let Some(mask) = &parent_state.soft_mask {
-            if let Some(inverse) = placement.invert() {
-                initial.soft_mask = Some(SoftMask {
-                    node: mask.node,
-                    to_node: mask.to_node.then(inverse),
-                });
-            } else {
-                initial.soft_mask = None;
-            }
-        }
-        let key = NodeKey::Form(Box::new(FormNodeKey {
-            object: def.object,
-            resources: effective_scope,
-            inherited: InheritedKey::from_state(&initial),
-        }));
+        let (key, initial) = form_inputs(def, effective_scope, parent_state, placement);
         if let Some(&id) = self.node_cache.get(&key) {
             return Ok(id);
         }
@@ -784,7 +797,7 @@ impl<'d> Builder<'d> {
                 None => self.doc.stream_data_vec(&stream)?,
             };
             let chunks = [bytes];
-            self.execute_content(&chunks, effective_scope, initial, depth)
+            self.execute_content(&chunks, effective_scope, Box::new(initial), depth)
         })();
         self.active.pop();
         let ops = result?;
@@ -935,7 +948,7 @@ impl<'d> Builder<'d> {
         self.scene.nodes[0].bbox = None;
         self.scene.nodes[0].group = page.group;
         let initial = GraphicsState::default();
-        let ops = self.execute_content(&chunks, ResourceScopeId::Page, initial, 0)?;
+        let ops = self.execute_content(&chunks, ResourceScopeId::Page, Box::new(initial), 0)?;
         self.scene.nodes[0].ops = ops;
         self.scene.validate()?;
         Ok(self.scene)
