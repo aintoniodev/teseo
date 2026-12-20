@@ -9,6 +9,10 @@
 - `gigapixel`: inflar en la GPU es una prueba, sin garantía de que gane. Los bytes inflados son idénticos a los de la CPU y la imagen, la misma byte a byte.
 - Sin GPU, con `TESEO_GPU=0`, con `TESEO_THREADS=1` o si Metal falla a mitad, todo va por la CPU con un dibujo correcto.
 
+## Resultado de la prueba de `gigapixel`
+
+Inflar en la GPU **no gana** (cifras en `docs/medidas/gigagpu1.md`). Un hilo por bloque Deflate, sin ventana y con marcas, da bytes idénticos a los de la CPU pero rinde unos 2 GB/s de salida (la CPU entera, 6,5 GB/s) y el 93 % de la salida son marcas que hay que guardar en `u16`. Hacen falta 10,7 GB/s para 0,6 s y 39 GB/s para 164 ms. `gigapixel` sigue en la CPU y no hay camino con GPU en `src/`. La sonda (`examples/gpu_inflate_probe.rs` y el envoltorio `sys::metal::Compute`) no se fusionó: está en la rama `feat/gigagpu-1`, commit 19fa2d3.
+
 ## Opciones descartadas
 
 - Solo CPU. Las ideas que quedan (dos flujos Huffman intercalados por hilo, NEON en el refinado) se estiman en un 30 %, lejos de 10×.
