@@ -508,16 +508,7 @@ fn eval_chunk(
                     allow_interior_shortcut,
                 );
             }
-            OuterOp::Trapped {
-                dest,
-                input_vars,
-                plan,
-            } => {
-                let (prefix, rest) = values.split_at_mut(*dest as usize);
-                let input_refs: Vec<&ChunkBuf> =
-                    input_vars.iter().map(|&v| &prefix[v as usize]).collect();
-                run_trapped(plan, &input_refs, &mut rest[..5], m, &mut fallback);
-            }
+            OuterOp::Trapped { .. } => run_trapped_op(op, &mut values, m, &mut fallback),
         }
     }
 
@@ -571,6 +562,21 @@ fn outer_var(op: Operand) -> u32 {
         Operand::Node(v) => v,
         Operand::Slot(_) => unreachable!("ranura en el programa exterior"),
     }
+}
+
+/// Separa entradas y salidas del tramo con trampa y lo ejecuta.
+fn run_trapped_op(op: &OuterOp, values: &mut [ChunkBuf], m: usize, fallback: &mut [ArrBool]) {
+    let OuterOp::Trapped {
+        dest,
+        input_vars,
+        plan,
+    } = op
+    else {
+        return;
+    };
+    let (prefix, rest) = values.split_at_mut(*dest as usize);
+    let input_refs: Vec<&ChunkBuf> = input_vars.iter().map(|&v| &prefix[v as usize]).collect();
+    run_trapped(plan, &input_refs, &mut rest[..5], m, fallback);
 }
 
 /// Lee el estado de cada carril limpio, lo lleva al final y lo escribe en

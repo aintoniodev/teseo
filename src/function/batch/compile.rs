@@ -415,6 +415,14 @@ fn too_large(program: &Program) -> bool {
     program.forms.iter().map(Vec::len).sum::<usize>() > MAX_CODE
 }
 
+/// Funde los tramos con trampa y marca los estados que nadie lee.
+fn prepare_traps(ops: &mut Vec<OuterOp>, vars: usize, output_vars: &[u32], options: Options) {
+    if options.fixed_point && options.cycles {
+        trap::fuse_loops(ops);
+    }
+    trap::mark_dead_state(ops, vars, output_vars);
+}
+
 fn compile_type4(
     program: &Program,
     inputs: usize,
@@ -523,10 +531,7 @@ fn compile_type4(
             return Err(Unsupported);
         }
     }
-    if options.fixed_point && options.cycles {
-        trap::fuse_loops(&mut out.ops);
-    }
-    trap::mark_dead_state(&mut out.ops, out.vars.len(), &output_vars);
+    prepare_traps(&mut out.ops, out.vars.len(), &output_vars, options);
     let mandelbrot = detect_mandelbrot_plan(
         &out.ops,
         &out.vars,
@@ -1141,6 +1146,14 @@ fn fuse_template(t: &mut Template) {
     }
 }
 
+/// Trampa del cuerpo, solo si se admiten puntos fijos.
+fn trap_body(template: &Template, options: Options) -> Option<Trap> {
+    options
+        .fixed_point
+        .then(|| trap::match_body(template))
+        .flatten()
+}
+
 fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopBody {
     let mandelbrot = options.fixed_point
         && if let Some(f) = template.fixed.as_ref() {
@@ -1148,11 +1161,7 @@ fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopB
         } else {
             false
         };
-    let trap = if options.fixed_point {
-        trap::match_body(&template)
-    } else {
-        None
-    };
+    let trap = trap_body(&template, options);
     if options.fuse {
         fuse_template(&mut template);
     }
