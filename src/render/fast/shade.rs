@@ -272,8 +272,18 @@ impl BandWorker<'_> {
             alpha_base,
             blend,
         };
-        // Las filas se evalúan en lotes pequeños: el resultado es el mismo y
-        // la memoria de la evaluación no crece con la franja ni el ancho.
+        self.paint_shade_slabs(&paint, bounds, grid, clip, mask)
+    }
+    /// Evalúa el sombreado por lotes: el resultado es el mismo y la memoria
+    /// de la evaluación no crece con la franja ni con el ancho.
+    fn paint_shade_slabs(
+        &mut self,
+        paint: &ShadePaint,
+        bounds: Region,
+        grid: usize,
+        clip: &super::clip::ClipMask,
+        mask: Option<&std::sync::Arc<MaskData>>,
+    ) -> Result<(), Error> {
         let per_pixel = grid * grid;
         let per_row = bounds.width() as usize * per_pixel;
         if per_row <= BATCH_POINTS {
@@ -285,7 +295,7 @@ impl BandWorker<'_> {
                     y1: top.saturating_add(rows).min(bounds.y1),
                     ..bounds
                 };
-                self.paint_shade_rows(&paint, slab, grid, clip, mask)?;
+                self.paint_shade_rows(paint, slab, grid, clip, mask)?;
                 top = slab.y1;
             }
         } else {
@@ -299,7 +309,7 @@ impl BandWorker<'_> {
                         y0: row,
                         y1: row + 1,
                     };
-                    self.paint_shade_rows(&paint, slab, grid, clip, mask)?;
+                    self.paint_shade_rows(paint, slab, grid, clip, mask)?;
                     left = slab.x1;
                 }
             }
