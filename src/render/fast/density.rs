@@ -1,5 +1,12 @@
 //! Cobertura por densidad para rellenos no nulos de muchísimas agujas finas.
 //!
+//! El trazado se descompone antes en los lazos que de verdad pintan: un tramo
+//! seguido de su inverso exacto (un puente de ida y vuelta) no cambia el número
+//! de vueltas de ningún punto y se cancela, y una Bézier con los controles en
+//! sus extremos es un segmento (ISO 32000, 8.5.3.2). Cancelar valdría también
+//! con la regla par-impar (el punto cruza el tramo dos veces), pero el modelo
+//! de solapamiento no, así que solo se admite la regla no nula.
+//!
 //! Cada aguja reparte su área, con un DDA sobre su eje, en celdas de dos
 //! píxeles a lo largo de ese eje; la cobertura de un píxel es
 //! `1 − exp(−k·área)`, un modelo de Poisson con la tolerancia de la arena
@@ -9,10 +16,13 @@
 use crate::geom::{Matrix, Point};
 use crate::image::Image;
 use crate::pool;
-use crate::scene::{Blend, FillRule, Op, Paint, PathRef, Scene, VERB_CLOSE, VERB_LINE, VERB_MOVE};
+use crate::scene::{
+    Blend, FillRule, Op, Paint, PathRef, Scene, VERB_CLOSE, VERB_CUBIC, VERB_LINE, VERB_MOVE,
+};
 use crate::view::View;
 use std::ops::Range;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Mínimo de agujas: con pocas, el modelo estadístico no tiene sentido.
 const MIN_NEEDLES: usize = 4096;
@@ -38,8 +48,8 @@ const UNIT: f32 = 16384.0;
 const COARSE: usize = 2;
 // Con celdas de dos píxeles los pesos de interpolación son cuartos exactos.
 const _: () = assert!(COARSE == 2);
-/// Triángulos por tanda de trabajo.
-const CHUNK: usize = 2048;
+/// Verbos por tanda de trabajo, redondeados al subtrazado siguiente.
+const JOB: usize = 8192;
 /// Huecos para las rejillas de los hilos.
 const SLOTS: usize = 64;
 
@@ -69,25 +79,23 @@ struct Worker {
     sign: i8,
     octants: [u32; 8],
     needles: usize,
+    triangles: usize,
+    /// Camino abierto de la descomposición, reutilizado entre subtrazados.
+    stack: Vec<Point>,
 }
 
-/// Cómo encontrar los tres vértices de cada triángulo dentro del trazado.
-enum Layout {
-    /// Todos son `m l l h`: el triángulo `i` empieza en el punto `3i`.
-    Regular,
-    /// Primer punto de cada triángulo.
-    Indexed(Vec<u32>),
+/// Una tanda de subtrazados enteros: dónde empieza en verbos y en puntos.
+#[derive(Clone, Copy)]
+struct Job {
+    verb: usize,
+    point: usize,
 }
 
 /// Reconoce la forma de la escena. Devuelve `None` para el camino general.
 pub fn recognize(scene: &Scene, view: &View) -> Option<Density> {
     let (path_ref, matrix, color) = single_fill(scene, view)?;
-    let layout = layout(&path_ref)?;
-    let count = match &layout {
-        Layout::Regular => path_ref.points.len() / 3,
-        Layout::Indexed(starts) => starts.len(),
-    };
-    if count < MIN_NEEDLES {
+    // Cada triángulo necesita al menos tres puntos.
+    if path_ref.points.len() < 3 * MIN_NEEDLES {
         return None;
     }
     if view.width as usize * view.height as usize > MAX_PIXELS {
@@ -97,7 +105,7 @@ pub fn recognize(scene: &Scene, view: &View) -> Option<Density> {
         width: view.width as usize,
         height: view.height as usize,
     };
-    let sheets = accumulate(path_ref.points, &layout, count, &matrix, grid)?;
+    let sheets = accumulate(&path_ref, &matrix, grid)?;
     Some(Density {
         width: view.width,
         height: view.height,
@@ -148,53 +156,40 @@ fn single_fill<'a>(scene: &'a Scene, view: &View) -> Option<(PathRef<'a>, Matrix
     Some((path_ref, matrix, rgb.map(|v| v.clamp(0.0, 1.0))))
 }
 
-/// Comprueba que todos los subtrazados son triángulos y dónde empiezan.
-fn layout(path: &PathRef<'_>) -> Option<Layout> {
-    const TRIANGLE: [u8; 4] = [VERB_MOVE, VERB_LINE, VERB_LINE, VERB_CLOSE];
-    let (verbs, points) = (path.verbs, path.points);
-    if verbs.len() % 4 == 0
-        && points.len() == verbs.len() / 4 * 3
-        && verbs.as_chunks::<4>().0.iter().all(|v| *v == TRIANGLE)
-    {
-        return Some(Layout::Regular);
+/// Reparte el trazado en tandas de subtrazados enteros. La última entrada es
+/// el final. `None` si hay un verbo desconocido o no empieza con un `m`.
+fn jobs(verbs: &[u8]) -> Option<Vec<Job>> {
+    if verbs.first() != Some(&VERB_MOVE) {
+        return None;
     }
-    let mut starts = Vec::new();
-    let (mut vi, mut pi) = (0, 0);
-    while vi < verbs.len() {
-        if verbs[vi] != VERB_MOVE {
-            return None;
+    let mut jobs = vec![Job { verb: 0, point: 0 }];
+    let (mut point, mut next) = (0, JOB);
+    for (verb, &kind) in verbs.iter().enumerate() {
+        if kind == VERB_MOVE && verb >= next {
+            jobs.push(Job { verb, point });
+            next = verb + JOB;
         }
-        let lines = verbs[vi + 1..]
-            .iter()
-            .take_while(|&&v| v == VERB_LINE)
-            .count();
-        // Tres vértices, o cuatro si el último repite el primero.
-        let closed = lines == 3 && points.get(pi) == points.get(pi + 3);
-        if lines != 2 && !closed {
-            return None;
-        }
-        starts.push(u32::try_from(pi).ok()?);
-        pi += lines + 1;
-        vi += lines + 1;
-        if verbs.get(vi) == Some(&VERB_CLOSE) {
-            vi += 1;
-        }
+        point += match kind {
+            VERB_MOVE | VERB_LINE => 1,
+            VERB_CUBIC => 3,
+            VERB_CLOSE => 0,
+            _ => return None,
+        };
     }
-    Some(Layout::Indexed(starts))
+    jobs.push(Job {
+        verb: verbs.len(),
+        point,
+    });
+    Some(jobs)
 }
 
-/// Deposita todas las agujas. `None` si alguna no encaja en el modelo.
-fn accumulate(
-    points: &[Point],
-    layout: &Layout,
-    count: usize,
-    matrix: &Matrix,
-    grid: Grid,
-) -> Option<Vec<Sheets>> {
+/// Deposita todas las agujas. `None` si el trazado no se descompone en agujas
+/// que encajen en el modelo.
+fn accumulate(path: &PathRef<'_>, matrix: &Matrix, grid: Grid) -> Option<Vec<Sheets>> {
+    let jobs = jobs(path.verbs)?;
     let slots: Vec<Mutex<Option<Worker>>> = (0..SLOTS).map(|_| Mutex::new(None)).collect();
-    let failed = std::sync::atomic::AtomicBool::new(false);
-    pool::parallel_chunks(count, CHUNK, |index, range| {
-        use std::sync::atomic::Ordering::Relaxed;
+    let failed = AtomicBool::new(false);
+    pool::parallel_chunks(jobs.len() - 1, 1, |index, range| {
         if failed.load(Relaxed) {
             return;
         }
@@ -202,22 +197,12 @@ fn accumulate(
             failed.store(true, Relaxed);
             return;
         };
-        let worker = slot.get_or_insert_with(|| Worker {
-            sheets: Sheets {
-                flat: vec![0; grid.width.div_ceil(COARSE) * grid.height],
-                tall: vec![0; grid.height.div_ceil(COARSE) * grid.width],
-            },
-            sign: 0,
-            octants: [0; 8],
-            needles: 0,
-        });
+        let worker = slot.get_or_insert_with(|| Worker::new(grid));
         for i in range {
-            let first = match layout {
-                Layout::Regular => 3 * i,
-                Layout::Indexed(starts) => starts[i] as usize,
-            };
-            let triangle = [first, first + 1, first + 2].map(|k| matrix.apply(points[k]));
-            if worker.add(triangle, grid).is_none() {
+            let (from, to) = (jobs[i], jobs[i + 1]);
+            let verbs = &path.verbs[from.verb..to.verb];
+            let points = &path.points[from.point..to.point];
+            if worker.decompose(verbs, points, matrix, grid).is_none() {
                 failed.store(true, Relaxed);
                 return;
             }
@@ -235,6 +220,9 @@ fn accumulate(
 
 /// Exige un solo sentido y direcciones variadas.
 fn merge(workers: Vec<Worker>) -> Option<Vec<Sheets>> {
+    if workers.iter().map(|w| w.triangles).sum::<usize>() < MIN_NEEDLES {
+        return None;
+    }
     let sign = workers.iter().map(|w| w.sign).find(|&s| s != 0)?;
     if workers.iter().any(|w| w.sign != 0 && w.sign != sign) {
         return None;
@@ -252,6 +240,95 @@ fn merge(workers: Vec<Worker>) -> Option<Vec<Sheets>> {
 }
 
 impl Worker {
+    fn new(grid: Grid) -> Self {
+        Worker {
+            sheets: Sheets {
+                flat: vec![0; grid.width.div_ceil(COARSE) * grid.height],
+                tall: vec![0; grid.height.div_ceil(COARSE) * grid.width],
+            },
+            sign: 0,
+            octants: [0; 8],
+            needles: 0,
+            triangles: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    /// Descompone los subtrazados de `verbs` y deposita sus triángulos. `None`
+    /// si queda algo que no sea un lazo de tres lados o una ida y vuelta.
+    fn decompose(
+        &mut self,
+        verbs: &[u8],
+        points: &[Point],
+        matrix: &Matrix,
+        grid: Grid,
+    ) -> Option<()> {
+        let mut next = 0;
+        let mut start = *points.first()?;
+        self.stack.clear();
+        for &verb in verbs {
+            match verb {
+                VERB_MOVE => {
+                    self.finish(start, matrix, grid)?;
+                    start = *points.get(next)?;
+                    self.stack.push(start);
+                    next += 1;
+                }
+                VERB_LINE => {
+                    self.visit(*points.get(next)?, matrix, grid)?;
+                    next += 1;
+                }
+                VERB_CUBIC => {
+                    let &[c1, c2, end] = points.get(next..next + 3)? else {
+                        return None;
+                    };
+                    let from = *self.stack.last()?;
+                    let straight = |c: Point| c == from || c == end;
+                    if !straight(c1) || !straight(c2) {
+                        return None;
+                    }
+                    self.visit(end, matrix, grid)?;
+                    next += 3;
+                }
+                // Tras `h` solo puede venir otro `m`.
+                _ => self.finish(start, matrix, grid)?,
+            }
+        }
+        self.finish(start, matrix, grid)
+    }
+
+    /// Cierra el subtrazado abierto, si lo hay, y exige que no sobre nada.
+    fn finish(&mut self, start: Point, matrix: &Matrix, grid: Grid) -> Option<()> {
+        if self.stack.is_empty() {
+            return Some(());
+        }
+        self.visit(start, matrix, grid)?;
+        let closed = self.stack.len() == 1;
+        self.stack.clear();
+        closed.then_some(())
+    }
+
+    /// Añade el tramo hasta `to`. El último vértice de la pila es el actual:
+    /// volver al anterior cancela una ida y vuelta, y volver al de antes cierra
+    /// un triángulo, que se deposita.
+    #[inline]
+    fn visit(&mut self, to: Point, matrix: &Matrix, grid: Grid) -> Option<()> {
+        match *self.stack.as_slice() {
+            [] => return None,
+            [.., last] if last == to => {}
+            [.., back, _] if back == to => {
+                self.stack.pop();
+            }
+            [.., a, b, c] if a == to => {
+                self.stack.truncate(self.stack.len() - 2);
+                self.triangles += 1;
+                self.add([a, b, c].map(|p| matrix.apply(p)), grid)?;
+            }
+            _ => self.stack.push(to),
+        }
+        Some(())
+    }
+
     fn add(&mut self, p: [Point; 3], grid: Grid) -> Option<()> {
         let cross = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x);
         if !cross.is_finite() {
