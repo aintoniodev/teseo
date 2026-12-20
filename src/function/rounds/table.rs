@@ -7,13 +7,14 @@
 
 use super::Rounds;
 use crate::sys::{self, metal::Gpu};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 /// Celdas que toma de una vez un hilo de la CPU.
 const CPU_CELLS: usize = 4 * sys::ROUND_LANES;
 /// Celdas por envío a la GPU, como máximo y como mínimo.
-const GPU_CELLS: usize = 512 * CPU_CELLS;
+const GPU_CELLS: usize = 1024 * CPU_CELLS;
 const GPU_LEAST: usize = 64 * CPU_CELLS;
 /// Con más celdas la tabla ocupa demasiado.
 const MAX_CELLS: usize = 1 << 22;
@@ -21,6 +22,47 @@ const MAX_CELLS: usize = 1 << 22;
 const MIN_WORK: u64 = 1 << 31;
 /// Módulo mínimo con el que el cociente en `float` de la GPU es fiable.
 const GPU_MIN_MODULUS: i32 = 64;
+/// Núcleos que se dejan libres mientras arranca la GPU. Compilar el kernel pasa en
+/// otro proceso, que sin núcleos libres tarda más del doble.
+const GPU_SPARED: usize = 2;
+
+/// Fallos de la GPU que las pruebas provocan.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Fault {
+    /// No hay dispositivo o el kernel no compila.
+    Open,
+    /// Un envío termina con error.
+    Run,
+}
+
+/// Retiene a los hilos apartados hasta que la GPU está lista o ya no importa.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn open(&self) {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self) {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(self.changed.wait_while(open, |open| !*open));
+    }
+}
+
+/// Abre la puerta al soltarse, también si preparar la GPU falla.
+struct Opener(Arc<Gate>);
+
+impl Drop for Opener {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
 
 /// Par final, ya en `[0, m)`, de cada par inicial.
 pub(super) struct States {
@@ -106,9 +148,14 @@ impl Rounds {
 
     /// Prepara la GPU en un hilo aparte: puede tardar cientos de milisegundos
     /// la primera vez y la CPU no la espera. Con un solo hilo no se usa.
-    fn open_gpu(&self, threads: usize) -> Option<Receiver<Gpu>> {
+    /// `gate` se abre cuando termina de prepararla, bien o mal.
+    fn open_gpu(&self, threads: usize, gate: &Arc<Gate>) -> Option<Receiver<Gpu>> {
         let off = std::env::var_os("TESEO_GPU").is_some_and(|v| v == "0");
         if off || threads < 2 || self.table.iter().any(|r| r[2] < GPU_MIN_MODULUS) {
+            return None;
+        }
+        #[cfg(test)]
+        if self.fault == Some(Fault::Open) {
             return None;
         }
         let table: Vec<[f32; 4]> = self
@@ -118,29 +165,47 @@ impl Rounds {
             .collect();
         let mixed = self.exact_each_round;
         let (sender, receiver) = channel();
+        let opener = Opener(Arc::clone(gate));
         std::thread::Builder::new()
             .spawn(move || {
                 if let Some(gpu) = Gpu::open(&table, mixed, GPU_CELLS) {
                     // Si nadie escucha es que la CPU ya ha terminado.
                     sender.send(gpu).ok();
                 }
+                drop(opener);
             })
             .ok()?;
         Some(receiver)
     }
 
     fn run(&self, a: &mut [i32], b: &mut [i32], threads: usize) {
+        let gate = Arc::new(Gate::default());
+        let Some(gpu) = self.open_gpu(threads, &gate) else {
+            return self.run_cpu(a, b, threads);
+        };
         let queue: Queue<'_> = Mutex::new((a, b));
-        let gpu = self.open_gpu(threads);
-        // El hilo que lleva la GPU duerme casi siempre: va de más.
-        let extra = usize::from(gpu.is_some());
-        let gpu = Mutex::new(gpu);
+        let gpu = Mutex::new(Some(gpu));
+        // Los primeros en llegar calculan ya; el resto espera a la GPU.
+        let busy = threads.saturating_sub(GPU_SPARED).max(2);
+        let arrived = AtomicUsize::new(0);
         let job = |_: usize| {
             let driver = gpu.lock().unwrap_or_else(PoisonError::into_inner).take();
-            self.drain(&queue, driver);
+            if arrived.fetch_add(1, Ordering::Relaxed) >= busy {
+                gate.wait();
+            }
+            self.drain(&queue, driver, threads);
+            // Sin celdas por repartir no hay nada que esperar.
+            gate.open();
         };
+        // El hilo que lleva la GPU duerme casi siempre: va de más.
+        sys::threads::scoped(threads, sys::threads::Latecomers::Revoke, &job, || job(0));
+    }
+
+    fn run_cpu(&self, a: &mut [i32], b: &mut [i32], threads: usize) {
+        let queue: Queue<'_> = Mutex::new((a, b));
+        let job = |_: usize| self.drain(&queue, None, threads);
         sys::threads::scoped(
-            threads - 1 + extra,
+            threads.saturating_sub(1),
             sys::threads::Latecomers::Revoke,
             &job,
             || job(0),
@@ -148,11 +213,9 @@ impl Rounds {
     }
 
     /// Calcula bloques hasta vaciar la cola. Quien tiene `driver` pasa a usar
-    /// la GPU en cuanto está lista.
-    fn drain(&self, queue: &Queue<'_>, driver: Option<Receiver<Gpu>>) {
-        let cpu = |a: &mut [i32], b: &mut [i32]| {
-            sys::modular_rounds(&self.table, self.exact_each_round, a, b);
-        };
+    /// la GPU en cuanto está lista; si un envío falla, rehace sus celdas en la
+    /// CPU con `threads` hilos y no la vuelve a usar.
+    fn drain(&self, queue: &Queue<'_>, driver: Option<Receiver<Gpu>>, threads: usize) {
         let mut gpu = None;
         loop {
             if gpu.is_none() {
@@ -162,7 +225,7 @@ impl Rounds {
                 let Some((a, b)) = take(queue, false, |_| CPU_CELLS) else {
                     return;
                 };
-                cpu(a, b);
+                sys::modular_rounds(&self.table, self.exact_each_round, a, b);
                 continue;
             };
             // La mitad de lo que queda: la CPU sigue con el resto y los dos
@@ -175,10 +238,75 @@ impl Rounds {
             let Some((a, b)) = take(queue, true, half) else {
                 return;
             };
-            if !device.run(a, b) {
-                cpu(a, b);
+            if !self.submit(device, a, b) {
+                self.run_cpu(a, b, threads);
                 gpu = None;
             }
         }
+    }
+
+    /// Un envío a la GPU; `false` deja las celdas como estaban.
+    fn submit(&self, device: &mut Gpu, a: &mut [i32], b: &mut [i32]) -> bool {
+        #[cfg(test)]
+        if self.fault == Some(Fault::Run) {
+            return false;
+        }
+        device.run(a, b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::function::rounds::tests::{function, program, standard};
+
+    const CELLS: usize = 4 * GPU_LEAST;
+
+    fn rounds(fault: Option<Fault>) -> Rounds {
+        let source = program(2_000, standard);
+        let mut rounds = Rounds::recognize(&function(&source, 300.0)).expect("se reconoce");
+        rounds.fault = fault;
+        rounds
+    }
+
+    fn inputs() -> (Vec<i32>, Vec<i32>) {
+        let a = (0..CELLS as i32).map(|i| i % 301).collect();
+        let b = (0..CELLS as i32).map(|i| i / 301 % 301).collect();
+        (a, b)
+    }
+
+    fn reduced(rounds: &Rounds, (a, b): (Vec<i32>, Vec<i32>)) -> Vec<i32> {
+        let m = rounds.table[rounds.table.len() - 1][2];
+        a.iter().chain(&b).map(|v| v.rem_euclid(m)).collect()
+    }
+
+    fn expected() -> Vec<i32> {
+        let rounds = rounds(None);
+        let (mut a, mut b) = inputs();
+        rounds.run_cpu(&mut a, &mut b, 1);
+        reduced(&rounds, (a, b))
+    }
+
+    #[test]
+    fn without_a_gpu_every_cell_is_computed_on_the_cpu() {
+        let rounds = rounds(Some(Fault::Open));
+        let (mut a, mut b) = inputs();
+        rounds.run(&mut a, &mut b, 4);
+        assert_eq!(reduced(&rounds, (a, b)), expected());
+    }
+
+    /// La GPU ya está lista y falla en su primer envío. Sin GPU en la máquina
+    /// no hay envío que hacer fallar, pero el resultado es el mismo.
+    #[test]
+    fn a_failed_submission_is_redone_on_the_cpu() {
+        let rounds = rounds(Some(Fault::Run));
+        let gate = Arc::new(Gate::default());
+        let gpu = self::rounds(None).open_gpu(4, &gate);
+        if gpu.is_some() {
+            gate.wait();
+        }
+        let (mut a, mut b) = inputs();
+        rounds.drain(&Mutex::new((&mut a, &mut b)), gpu, 4);
+        assert_eq!(reduced(&rounds, (a, b)), expected());
     }
 }

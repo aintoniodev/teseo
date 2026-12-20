@@ -1205,7 +1205,7 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
         class: unsafe extern "C" fn(*const c_char) -> Id,
         pool_push: unsafe extern "C" fn() -> *mut c_void,
         pool_pop: unsafe extern "C" fn(*mut c_void),
-        create_device: unsafe extern "C" fn() -> Id,
+        copy_devices: unsafe extern "C" fn() -> Id,
     }
 
     fn symbol(library: &CStr, name: &CStr) -> Option<NonNull<c_void>> {
@@ -1220,7 +1220,7 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
         fn load() -> Option<Self> {
             let objc = c"/usr/lib/libobjc.A.dylib";
             let metal = c"/System/Library/Frameworks/Metal.framework/Metal";
-            let device = symbol(metal, c"MTLCreateSystemDefaultDevice")?.as_ptr();
+            let devices = symbol(metal, c"MTLCopyAllDevices")?.as_ptr();
             let message = symbol(objc, c"objc_msgSend")?.as_ptr();
             let selector = symbol(objc, c"sel_registerName")?.as_ptr();
             let class = symbol(objc, c"objc_getClass")?.as_ptr();
@@ -1246,8 +1246,8 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
                     pool_pop: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(
                         pop,
                     ),
-                    create_device: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> Id>(
-                        device,
+                    copy_devices: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> Id>(
+                        devices,
                     ),
                 })
             }
@@ -1317,7 +1317,7 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
         ) -> Option<Self> {
             // SAFETY: ver `open`.
             unsafe {
-                let device = NonNull::new((api.create_device)())?.as_ptr();
+                let device = Self::first_device(&api)?;
                 let pipeline = Self::compile(&api, device, mixed)?;
                 let buffer = |bytes: usize| {
                     let made = send!(api, device, c"newBufferWithLength:options:",
@@ -1338,6 +1338,28 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
                 let contents = send!(api, gpu.table, c"contents"; *mut [f32; 4]);
                 std::ptr::copy_nonoverlapping(table.as_ptr(), contents, table.len());
                 Some(gpu)
+            }
+        }
+
+        /// El primer dispositivo, propiedad de quien llama. `MTLCopyAllDevices`
+        /// tarda una quinta parte que `MTLCreateSystemDefaultDevice`, que
+        /// además pregunta por la pantalla.
+        ///
+        /// # Safety
+        /// Como `build`.
+        unsafe fn first_device(api: &Api) -> Option<Id> {
+            // SAFETY: ver `open`; la matriz es nuestra y el dispositivo se
+            // retiene antes de soltarla.
+            unsafe {
+                let devices = NonNull::new((api.copy_devices)())?.as_ptr();
+                let device = if send!(api, devices, c"count"; usize) == 0 {
+                    None
+                } else {
+                    let first = send!(api, devices, c"objectAtIndex:", 0 => usize; Id);
+                    NonNull::new(send!(api, first, c"retain"; Id)).map(NonNull::as_ptr)
+                };
+                send!(api, devices, c"release"; ());
+                device
             }
         }
 

@@ -301,6 +301,8 @@ pub(crate) struct Rounds {
     range: Vec<(f64, f64)>,
     /// Estado final de todas las celdas de entrada, si se calculó de antemano.
     states: OnceLock<table::States>,
+    #[cfg(test)]
+    fault: Option<table::Fault>,
 }
 
 impl Rounds {
@@ -380,6 +382,8 @@ impl Rounds {
             tail: tail.into(),
             range: range.clone(),
             states: OnceLock::new(),
+            #[cfg(test)]
+            fault: None,
         })
     }
 

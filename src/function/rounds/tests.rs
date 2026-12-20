@@ -17,16 +17,16 @@ fn key(i: usize) -> i64 {
     (i as i64 * 1_237 + 911) % 4093
 }
 
-fn program(rounds: usize, form: impl Fn(usize) -> String) -> String {
+pub(super) fn program(rounds: usize, form: impl Fn(usize) -> String) -> String {
     let body: Vec<String> = (0..rounds).map(form).collect();
     format!("{{ {OPENING} {} {CLOSING} }}", body.join(" "))
 }
 
-fn standard(i: usize) -> String {
+pub(super) fn standard(i: usize) -> String {
     FORMS[i % FORMS.len()].replace('K', &key(i).to_string())
 }
 
-fn function(source: &str, top: f64) -> Function {
+pub(super) fn function(source: &str, top: f64) -> Function {
     Function::from_type4(source.as_bytes(), &[[0.0, top]; 2], &[[0.0, 1.0]; 3]).unwrap()
 }
 
