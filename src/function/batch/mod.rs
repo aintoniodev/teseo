@@ -80,6 +80,14 @@ impl BatchFunction {
         self.rounds.is_some()
     }
 
+    /// Calcula de una vez las celdas de unas rondas reconocidas, si la página
+    /// de `pixels` píxeles puede llegar a verlas casi todas.
+    pub(crate) fn precompute(&self, pixels: usize, threads: usize) {
+        if let Some(rounds) = &self.rounds {
+            rounds.precompute(pixels, threads);
+        }
+    }
+
     /// Parámetros si la función entera es el Mandelbrot reconocido del oráculo.
     pub(crate) fn mandelbrot_plan(&self) -> Option<&MandelbrotPlan> {
         self.compiled.as_ref()?.mandelbrot.as_ref()
