@@ -400,6 +400,12 @@ pub(crate) fn compile(function: &Function, options: Options) -> Result<Compiled,
     compile_type4(program, *inputs, *outputs, domain, range, options)
 }
 
+/// Cada nodo lleva su propio bloque de carriles: un programa enorme sin
+/// repeticiones gastaría gigabytes. Ese se evalúa punto a punto.
+fn too_large(program: &Program) -> bool {
+    program.forms.iter().map(Vec::len).sum::<usize>() > MAX_CODE
+}
+
 fn compile_type4(
     program: &Program,
     inputs: usize,
@@ -408,9 +414,7 @@ fn compile_type4(
     range: &[(f64, f64)],
     options: Options,
 ) -> Result<Compiled, Unsupported> {
-    // Cada nodo lleva su propio bloque de carriles: un programa enorme sin
-    // repeticiones gastaría gigabytes. Ese se evalúa punto a punto.
-    if program.forms.iter().map(Vec::len).sum::<usize>() > MAX_CODE {
+    if too_large(program) {
         return Err(Unsupported);
     }
     let mut interner = Interner::new();
