@@ -24,14 +24,11 @@ use crate::flate::{Decoder, adler32_update, parse_zlib_header};
 /// 1 MiB de salida.
 const CHUNK_BYTES: usize = 384 << 10;
 /// Tope de salida por plan.
-const MAX_OUTPUT: usize = 2 << 20;
+const MAX_OUTPUT: usize = 1 << 20;
 /// Tope de bytes inflados sin consumir, contando las decodificaciones en curso.
-/// Con menos de 16 MiB los hilos se quedan parados; con más solo sube la
-/// memoria.
-const AHEAD: usize = 16 << 20;
-/// Reserva por decodificación en curso. La general, de tres veces el tope de
-/// salida, dejaba a un solo hilo dentro de un tope tan corto.
-const DECODE_RESERVE: usize = 3 << 20;
+const AHEAD: usize = 8 << 20;
+/// Reserva por decodificación en curso.
+const DECODE_RESERVE: usize = 1536 << 10;
 /// Hilos que inflan mientras el consumidor interpreta.
 const WORKERS: usize = 3;
 

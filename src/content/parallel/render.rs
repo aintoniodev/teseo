@@ -154,7 +154,7 @@ pub(crate) fn return_scene(pool: &ScenePool, mut scene: Scene) {
         scene.nodes[0].ops = Vec::new();
     }
     let mut pool = pool.lock().unwrap();
-    if pool.len() < 8 {
+    if pool.len() < 4 {
         pool.push(scene);
     }
 }
