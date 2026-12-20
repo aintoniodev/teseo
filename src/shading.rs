@@ -30,6 +30,7 @@ mod compact;
 mod freeform;
 mod tessellate;
 mod vertices;
+pub(crate) use compact::{CompactShape, SlabView};
 pub use compact::{CompactVertices, SPAN};
 pub use vertices::{
     CoordTable, MeshVertices, PACKED_VERTEX_BYTES, PackedVertices, VertexSource, VertexTables,
@@ -440,6 +441,21 @@ fn plain_flate(doc: &Document, dict: &Dict) -> bool {
 
 /// Infla en paralelo una malla del camino rápido y la guarda empaquetada.
 /// Devuelve `None` si no es aplicable y hay que seguir el camino general.
+/// Para las pruebas: la malla compacta de un flujo ya inflado.
+#[cfg(test)]
+pub(crate) fn compact_vertices(bytes: &[u8], params: &MeshParams) -> Option<MeshVertices> {
+    let cols = params.vertices_per_row as usize;
+    let builder = compact::CompactBuilder::new(cols);
+    builder.push_chunk(0, bytes);
+    let rows = bytes.len() / PACKED_VERTEX_BYTES / cols;
+    let tables = VertexTables::new(&params.decode);
+    let compact = builder.finish(rows * cols * PACKED_VERTEX_BYTES, rows, tables);
+    compact.ok().flatten().map(MeshVertices::Compact)
+}
+
+/// Mallas comprimidas de este tamaño o más despiertan la GPU mientras se inflan.
+const GPU_WARM_BYTES: usize = 4 << 20;
+
 fn decode_flate_stream(
     doc: &Document,
     stream: &crate::syntax::Stream,
@@ -462,6 +478,9 @@ fn decode_flate_stream(
     let raw = doc.raw_stream(stream)?;
     let vpr = params.vertices_per_row as usize;
     let estimate = raw.len().saturating_mul(13) / 10;
+    if raw.len() >= GPU_WARM_BYTES {
+        crate::render::fast::warm_up_gpu();
+    }
     let builder = compact::CompactBuilder::new(vpr);
     let total_bytes =
         crate::flate::inflate_chunks_bounded(raw, Some(estimate), 12 << 20, |off, bytes| {

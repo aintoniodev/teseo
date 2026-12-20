@@ -159,7 +159,48 @@ fn try_encode_span(src: &[u8], out: &mut [u16; INTERIOR]) -> bool {
     true
 }
 
+/// Una losa tal como la lee la GPU: cada tabla con su tamaño completo.
+pub(crate) struct SlabView<'a> {
+    pub endpoints: &'a [u8],
+    pub residuals: &'a [u16],
+    pub overflow_bits: &'a [u64],
+    pub overflows: &'a [(u32, [u8; RAW_INTERIOR_BYTES])],
+}
+
+/// Forma de un almacén compacto para reproducir su lectura en la GPU.
+#[derive(Clone, Copy)]
+pub(crate) struct CompactShape {
+    pub cols: usize,
+    pub rows: usize,
+    pub spans_per_row: usize,
+    pub endpoints_per_row: usize,
+    pub slab_rows: usize,
+}
+
 impl CompactVertices {
+    pub(crate) fn shape(&self) -> CompactShape {
+        CompactShape {
+            cols: self.inner.cols,
+            rows: self.inner.rows,
+            spans_per_row: self.inner.spans_per_row,
+            endpoints_per_row: self.inner.endpoints_per_row,
+            slab_rows: SLAB_ROWS,
+        }
+    }
+
+    pub(crate) fn slab_views(&self) -> Vec<SlabView<'_>> {
+        self.inner
+            .slabs
+            .iter()
+            .map(|slab| SlabView {
+                endpoints: &slab.endpoints,
+                residuals: &slab.residuals,
+                overflow_bits: &slab.overflow_bits,
+                overflows: &slab.overflows,
+            })
+            .collect()
+    }
+
     #[inline(always)]
     pub fn cols(&self) -> usize {
         self.inner.cols
