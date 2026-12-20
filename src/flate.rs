@@ -10,7 +10,9 @@ use std::io::Read;
 
 mod parallel;
 pub(crate) use parallel::clear_pools;
-pub use parallel::{OrderedReader, inflate_chunks, inflate_ordered, inflate_parallel};
+pub use parallel::{
+    OrderedReader, inflate_chunks, inflate_ordered, inflate_ordered_with_ahead, inflate_parallel,
+};
 
 /// Ventana de historia que exige DEFLATE.
 const HISTORY_SIZE: usize = 1 << 15;
