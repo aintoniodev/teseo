@@ -167,7 +167,7 @@ pub(super) fn run_block(
                     exec.operator(w)?;
                     exec.operands.clear();
                     exec.arena.clear();
-                    if matches!(w, b"m" | b"l") {
+                    if matches!(w, b"m" | b"l" | b"c" | b"v" | b"y") {
                         exec.line_run(&mut scanner);
                     }
                 }
@@ -357,6 +357,7 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
                 self.close_path();
                 Ok(())
             }
+            [b'c' | b'v' | b'y'] => self.curve(word),
             [b'f'] => self.paint(true, false, FillRule::NonZero),
             [b'r', b'e'] => self.rect(),
             [b'r', b'g'] => self.set_device(true, DeviceSpace::Rgb),
@@ -635,20 +636,49 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
         Ok(())
     }
 
-    /// Tramos `l` seguidos, sin pasar por la pila de operandos. Solo tras un
-    /// `m` o un `l`: el trazado ya está empezado y la matriz no cambia.
+    /// Tramos `l` y curvas seguidos, sin pasar por la pila de operandos. Solo
+    /// tras un tramo o un `m`: el trazado ya está empezado, hay punto actual y
+    /// la matriz no cambia.
     #[inline]
     fn line_run(&mut self, scanner: &mut Scanner<'a>) {
-        while let Some((x, y)) = scanner.next_line_to() {
-            let p = Point::new(x, y);
-            self.path.builder.line_to(p);
-            self.path.current = Some(p);
+        let mut a = [0.0; 6];
+        while let Some(op) = scanner.next_segment(&mut a) {
+            let path = &mut self.path;
+            let point = |i: usize| Point::new(a[i], a[i + 1]);
+            let end = match op {
+                b'l' => {
+                    let p = point(0);
+                    path.builder.line_to(p);
+                    p
+                }
+                b'c' => {
+                    path.builder.curve_to(point(0), point(2), point(4));
+                    point(4)
+                }
+                b'v' => {
+                    let from = path.current.unwrap_or(Point::new(f64::NAN, f64::NAN));
+                    path.builder.curve_to(from, point(0), point(2));
+                    point(2)
+                }
+                _ => {
+                    path.builder.curve_to(point(0), point(2), point(2));
+                    point(2)
+                }
+            };
+            path.current = Some(end);
         }
     }
 
     fn curve(&mut self, word: &[u8]) -> Result<(), Fail> {
         let current = self.path.current;
-        if current.is_none() && (!self.path.prefix || word == b"v") {
+        // Un `v` al principio de un bloque toma por primer control un punto
+        // que está en el bloque anterior: se marca y lo pone `append_path`.
+        // Tras cerrar el trazado heredado ese punto es otro, y no se admite.
+        if current.is_none()
+            && (!self.path.prefix
+                || (word == b"v" && !self.path.builder.verbs.is_empty())
+                || (word == b"v" && self.path.leading_close))
+        {
             return Err(Fail::Unsupported);
         }
         let (c1, c2, p) = match word {
@@ -660,7 +690,7 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
             b"v" => {
                 let p = self.pair()?;
                 let c2 = Point::new(self.num(3)?, self.num(2)?);
-                (current.ok_or(Fail::Unsupported)?, c2, p)
+                (current.unwrap_or(Point::new(f64::NAN, f64::NAN)), c2, p)
             }
             _ => {
                 let p = self.pair()?;
@@ -668,7 +698,7 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
             }
         };
         self.start_path();
-        self.path.builder.cubic_to(c1, c2, p);
+        self.path.builder.curve_to(c1, c2, p);
         self.path.current = Some(p);
         Ok(())
     }
