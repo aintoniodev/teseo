@@ -9,7 +9,7 @@ use super::kernels::{self, ArrBool, ArrF64, ArrI32, BLOCK, Dst, Src};
 use super::trap::{self, TrapPlan};
 
 /// Puntos que se procesan de una vez en el programa exterior.
-const CHUNK: usize = 131_072;
+const CHUNK: usize = 512;
 
 /// Máscara vacía compartida.
 static NO_FLAGS: ArrBool = [false; BLOCK];

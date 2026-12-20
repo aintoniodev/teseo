@@ -9,6 +9,7 @@ use crate::error::Error;
 use std::io::Read;
 
 mod parallel;
+pub(crate) use parallel::clear_pools;
 pub use parallel::{OrderedReader, inflate_chunks, inflate_ordered, inflate_parallel};
 
 /// Ventana de historia que exige DEFLATE.

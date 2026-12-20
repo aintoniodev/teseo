@@ -51,13 +51,13 @@ impl Default for Batch {
 }
 
 impl Batch {
-    fn ensure(&mut self, len: usize) {
+    pub(super) fn ensure(&mut self, len: usize) {
         if self.buf.len() < len {
             self.buf.resize(len, 0.0);
         }
     }
 
-    fn ensure_multi(&mut self, len: usize) {
+    pub(super) fn ensure_multi(&mut self, len: usize) {
         if self.color_buf.len() < len * 3 {
             self.color_buf.resize(len * 3, 0.0);
         }
@@ -105,6 +105,7 @@ pub(super) struct BandState {
     pub base: Vec<f32>,
     pub base_flag: Vec<u8>,
     pub ink_sub: Vec<f32>,
+    pub base_ready: bool,
     pub multi_cells: Vec<u64>,
     pub multi_broken: bool,
 }
@@ -131,8 +132,26 @@ impl Default for BandState {
             base: Vec::new(),
             base_flag: Vec::new(),
             ink_sub: Vec::new(),
+            base_ready: false,
             multi_cells: Vec::new(),
             multi_broken: false,
+        }
+    }
+}
+
+impl BandState {
+    /// Reserva y limpia bajo demanda los búferes de tinta y base de la banda.
+    #[inline]
+    pub(super) fn ensure_base(&mut self, pixels: usize) {
+        if !self.base_ready || self.base_flag.len() < pixels {
+            if self.base_flag.len() < pixels {
+                self.base_flag.resize(pixels, 0);
+                self.base.resize(pixels * 4, 0.0);
+                self.ink_sub.resize(pixels * 4, 0.0);
+            }
+            self.base_flag[..pixels].fill(0);
+            self.ink_sub[..pixels * 4].fill(0.0);
+            self.base_ready = true;
         }
     }
 }
@@ -508,35 +527,21 @@ fn run_band(
     band_index: usize,
     st: &mut BandState,
     base: Option<&[f32]>,
-) -> Result<Vec<u8>, Error> {
+    out_rgb: &mut [u8],
+) -> Result<(), Error> {
     let band_h = (view.height as usize)
         .saturating_sub(band_index * plan.band_height)
         .min(plan.band_height);
     if base.is_none() && plan.bands[band_index].is_empty() {
         // Una franja sin pasos ni fondo queda transparente sobre blanco.
-        return Ok(vec![255u8; view.width as usize * band_h * 3]);
+        out_rgb.fill(255);
+        return Ok(());
     }
     st.clip_cache.clear();
     st.mask_cache.clear();
     st.batch.reset();
-    st.batch.ensure((view.width as usize) * plan.band_height);
-    st.batch
-        .ensure_multi((view.width as usize) * plan.band_height);
-    let pixels = (view.width as usize) * plan.band_height;
-    if st.base_flag.len() < pixels {
-        st.base_flag.resize(pixels, 0);
-        st.base.resize(pixels * 4, 0.0);
-        st.ink_sub.resize(pixels * 4, 0.0);
-    }
-    st.base_flag[..pixels].fill(0);
-    st.ink_sub[..pixels * 4].fill(0.0);
+    st.base_ready = false;
     st.multi_broken = false;
-    let word_rows = plan.band_height * 8;
-    let words_per_row = (view.width as usize * 8).div_ceil(64);
-    let cells_len = word_rows * words_per_row;
-    if st.multi_cells.len() < cells_len {
-        st.multi_cells.resize(cells_len, 0);
-    }
     while let Some(layer) = st.stack.pop() {
         st.free.push(layer);
     }
@@ -547,7 +552,7 @@ fn run_band(
         x1: view.width as i32,
         y1: band_top + band_h as i32,
     };
-    let result = (|| -> Result<Vec<u8>, Error> {
+    let result = (|| -> Result<(), Error> {
         let mut root = st.free.pop().unwrap_or_default();
         root.init_isolated(band_region);
         if let Some(base) = base {
@@ -597,7 +602,8 @@ fn run_band(
         let mut out = Vec::with_capacity((view.width as usize) * band_h * 3);
         super::canvas::band_to_rgb(&root, band_top, view.width as usize, band_h, &mut out);
         st.free.push(root);
-        Ok(out)
+        out_rgb.copy_from_slice(&out);
+        Ok(())
     })();
     while let Some(layer) = st.stack.pop() {
         st.free.push(layer);
@@ -615,11 +621,14 @@ pub(super) fn render_bands(
     if band_count == 0 {
         return Image::new(view.width, view.height, Vec::new());
     }
-    let slots: Vec<Mutex<BandState>> = (0..band_count)
+    let workers = pool::thread_count().min(band_count).max(1);
+    let slots: Vec<Mutex<BandState>> = (0..workers)
         .map(|_| Mutex::new(BandState::default()))
         .collect();
-    type BandResult = Mutex<Option<Result<Vec<u8>, Error>>>;
-    let results: Vec<BandResult> = (0..band_count).map(|_| Mutex::new(None)).collect();
+    let stride = (view.width as usize) * plan.band_height * 3;
+    let mut rgb = vec![0u8; (view.width as usize) * (view.height as usize) * 3];
+    let band_slices: Vec<Mutex<&mut [u8]>> = rgb.chunks_mut(stride).map(Mutex::new).collect();
+    let errors: Vec<Mutex<Option<Error>>> = (0..band_count).map(|_| Mutex::new(None)).collect();
     // Sin pasos en ninguna franja no merece la pena arrancar hilos.
     let chunk = if base.is_none() && plan.bands.iter().all(|steps| steps.is_empty()) {
         band_count
@@ -629,14 +638,17 @@ pub(super) fn render_bands(
     pool::parallel_chunks(band_count, chunk, |worker, range| {
         for band in range {
             let mut st = slots[worker].lock().unwrap();
-            let res = run_band(scene, plan, view, band, &mut st, base);
-            *results[band].lock().unwrap() = Some(res);
+            let mut out = band_slices[band].lock().unwrap();
+            if let Err(err) = run_band(scene, plan, view, band, &mut st, base, &mut out) {
+                *errors[band].lock().unwrap() = Some(err);
+            }
         }
     });
-    let mut rgb = Vec::with_capacity((view.width as usize) * (view.height as usize) * 3);
-    for slot in &results {
-        let value = slot.lock().unwrap().take().expect("resultado de banda");
-        rgb.extend_from_slice(&value?);
+    drop(band_slices);
+    for slot in &errors {
+        if let Some(err) = slot.lock().unwrap().take() {
+            return Err(err);
+        }
     }
     Image::new(view.width, view.height, rgb)
 }

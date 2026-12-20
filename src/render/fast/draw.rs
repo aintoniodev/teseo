@@ -182,7 +182,10 @@ impl<'a> BandWorker<'a> {
         if self.st.stack.len() != 1 {
             return false;
         }
+        let pixels = self.width * self.plan.band_height;
+        self.st.ensure_base(pixels);
         let batch = &mut self.st.batch;
+        batch.ensure(pixels);
         batch.active = true;
         batch.multi = false;
         batch.subpixel_ink = false;
@@ -211,7 +214,10 @@ impl<'a> BandWorker<'a> {
         if self.st.stack.len() != 1 {
             return false;
         }
+        let pixels = self.width * self.plan.band_height;
+        self.st.ensure_base(pixels);
         let batch = &mut self.st.batch;
+        batch.ensure(pixels);
         batch.active = true;
         batch.multi = false;
         batch.subpixel_ink = true;
@@ -230,13 +236,23 @@ impl<'a> BandWorker<'a> {
         if self.st.stack.len() != 1 {
             return false;
         }
+        let pixels = self.width * self.plan.band_height;
+        self.st.ensure_base(pixels);
         let batch = &mut self.st.batch;
+        batch.ensure(pixels);
+        batch.ensure_multi(pixels);
         batch.active = true;
         batch.multi = true;
         batch.subpixel_ink = false;
         batch.blend = Blend::Normal;
         batch.alpha = 1.0;
-        self.st.multi_cells.fill(0);
+        let word_rows = self.plan.band_height * 8;
+        let words_per_row = (self.width * 8).div_ceil(64);
+        let cells_len = word_rows * words_per_row;
+        if self.st.multi_cells.len() < cells_len {
+            self.st.multi_cells.resize(cells_len, 0);
+        }
+        self.st.multi_cells[..cells_len].fill(0);
         true
     }
 
@@ -315,6 +331,8 @@ impl<'a> BandWorker<'a> {
 
     #[inline]
     fn note_base(&mut self, idx: usize) {
+        let pixels = self.width * self.plan.band_height;
+        self.st.ensure_base(pixels);
         if self.st.base_flag[idx] == 0 {
             self.st.base_flag[idx] = 1;
             let base = idx * 4;
@@ -532,6 +550,8 @@ impl<'a> BandWorker<'a> {
                     }
                     if let Some(cells) = polygon_coverage(data, &m, rule, region) {
                         self.flush_batch();
+                        let pixels = self.width * self.plan.band_height;
+                        self.st.ensure_base(pixels);
                         let layer = self.st.stack.last_mut().expect("capa");
                         let lw = layer.width() as usize;
                         let lx = layer.rect.x0;
