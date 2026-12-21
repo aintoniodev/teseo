@@ -31,6 +31,8 @@ use crate::handoff::{SPIN, Signal};
 mod ordered;
 #[cfg(test)]
 mod ordered_tests;
+#[cfg(test)]
+mod wake_tests;
 
 pub use ordered::{OrderedReader, inflate_ordered, inflate_ordered_with_ahead};
 

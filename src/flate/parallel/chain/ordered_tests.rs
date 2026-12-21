@@ -164,3 +164,38 @@ fn dropping_the_reader_early_stops_the_workers() {
     });
     assert_eq!(first.expect("lectura"), [0; 4]);
 }
+
+#[test]
+fn consumer_inflates_alone_when_no_helper_runs() {
+    let (stream, want) = zeros_64mb_stream();
+    let got = with_timeout("consumidor solo", move || {
+        // Sin hilos auxiliares, el consumidor decodifica y entrega él mismo.
+        let cfg = config_with_cap(0, 2048, 256 << 10);
+        inflate_ordered_with(&stream, cfg, 4 << 20, |r| {
+            let mut total = 0usize;
+            loop {
+                let n = r.next_slice(1 << 20).expect("lectura").len();
+                if n == 0 {
+                    return total;
+                }
+                total += n;
+            }
+        })
+    });
+    assert_eq!(got, want);
+}
+
+#[test]
+fn consumer_inflates_alone_a_corrupt_stream_like_serial() {
+    let (mut stream, _) = stored_blocks_stream(40);
+    let mid = stream.len() / 2;
+    stream[mid] ^= 0xFF;
+    let (want, want_err) = serial(&stream);
+    let (got, err) = with_timeout("consumidor solo corrupto", move || {
+        let cfg = config_with_cap(0, 97, 64 << 10);
+        inflate_ordered_with(&stream, cfg, 1 << 20, |r| drain(r))
+    });
+    assert_eq!(err, want_err);
+    let common = got.len().min(want.len());
+    assert!(got[..common] == want[..common]);
+}

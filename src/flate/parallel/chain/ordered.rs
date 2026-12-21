@@ -17,9 +17,9 @@ use super::{
     Delivery, Shared, adler32_combine, build_shared, delivery_buffer, guarded_worker, lock,
     perform_delivery, return_u8, run_work,
 };
-use crate::handoff::{SPIN, Signal};
 use crate::error::Error;
 use crate::flate::{Decoder, adler32_update, parse_zlib_header};
+use crate::handoff::{SPIN, Signal};
 
 /// Trozo comprimido de cada plan: con la expansión habitual, poco más de
 /// 1 MiB de salida.
@@ -393,18 +393,23 @@ pub(super) fn inflate_ordered_with<T>(
     let work = || guarded_worker(&feed, &shared, &cv, pools);
     // Los hilos del pool inflan y este hilo consume, y ayuda si espera. Un hilo
     // que aún no ha empezado cuando acaba el consumidor se retira.
-    let helpers = cfg.threads.max(1);
-    crate::pool::scoped(helpers, crate::pool::Latecomers::Revoke, &|_| work(), || {
-        let chain = Chain {
-            shared: &shared,
-            cv: &cv,
-            feed: &feed,
-            window: Window::default(),
-            next: 0,
-            adler: 1,
-        };
-        // El lector se suelta antes de esperar a los hilos, y los para.
-        let mut reader = OrderedReader::new(input, Some(chain));
-        consume(&mut reader)
-    })
+    let helpers = cfg.threads;
+    crate::pool::scoped(
+        helpers,
+        crate::pool::Latecomers::Revoke,
+        &|_| work(),
+        || {
+            let chain = Chain {
+                shared: &shared,
+                cv: &cv,
+                feed: &feed,
+                window: Window::default(),
+                next: 0,
+                adler: 1,
+            };
+            // El lector se suelta antes de esperar a los hilos, y los para.
+            let mut reader = OrderedReader::new(input, Some(chain));
+            consume(&mut reader)
+        },
+    )
 }
