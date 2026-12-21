@@ -762,7 +762,7 @@ fn image_rejects_invalid_flate_and_paints_enlarged_interpolated() {
 
     // `/Interpolate` es una sugerencia: ampliada mucho, se pinta igual.
     let scene = image_scene(1, 1, vec![0, 0, 0], true, Matrix::scale(1000.0, 1000.0));
-    assert!(fast(&scene, 1, 1).is_ok());
+    assert_eq!(pixel(&fast(&scene, 1, 1).unwrap(), 0, 0), [0, 0, 0]);
 }
 
 #[test]

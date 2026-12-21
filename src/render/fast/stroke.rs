@@ -2071,7 +2071,7 @@ mod tests {
                 &mut out,
             )
         };
-        assert!(matches!(
+        assert!(
             check(&style(
                 0.0,
                 LineCap::Butt,
@@ -2079,9 +2079,9 @@ mod tests {
                 10.0,
                 vec![],
                 0.0
-            )),
-            Err(Error::Unsupported(_))
-        ));
+            ))
+            .is_ok()
+        );
         assert!(matches!(
             check(&style(
                 -1.0,
@@ -2115,7 +2115,7 @@ mod tests {
             )),
             Err(Error::Invalid(_))
         ));
-        assert!(matches!(
+        assert!(
             check(&style(
                 1.0,
                 LineCap::Round,
@@ -2123,9 +2123,9 @@ mod tests {
                 10.0,
                 vec![0.0, 2.0],
                 0.0
-            )),
-            Err(Error::Unsupported(_))
-        ));
+            ))
+            .is_ok()
+        );
         assert!(
             check(&style(
                 2.0,
