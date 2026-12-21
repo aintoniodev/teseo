@@ -50,6 +50,10 @@ pub(super) enum Under<'a> {
 /// Menor distancia al blanco del canal que fija la cobertura de un tono.
 const MIN_TONE_GAP: f32 = 64.0;
 
+/// Holgura de la cobertura por el redondeo del tono a ocho bits (medio nivel
+/// de `MIN_TONE_GAP`).
+const EDGE_COVER: f32 = 0.5 / MIN_TONE_GAP + 1e-4;
+
 /// Cobertura de cada píxel de `image`, dibujada con `tone` sobre blanco.
 /// `None` si el tono es tan claro que no la distingue del papel.
 fn tone_cover(tone: [f32; 3], image: &Image) -> Option<Vec<f32>> {
@@ -81,6 +85,7 @@ impl Mesh {
         under: Under,
     ) -> Result<Option<Image>, Error> {
         let normal = self.0.is_normal();
+        let affine = normal || self.0.single_shade();
         let mut draw = |color: Option<[f32; 3]>| {
             self.0.set_backdrop(color);
             self.0.render(scene, view).map(|(image, _)| image)
@@ -93,8 +98,17 @@ impl Mesh {
                     return Ok(None);
                 };
                 // Con un solo tono, el resultado es afín en la cobertura de lo
-                // de debajo en cualquier modo de mezcla: se interpola entre
-                // el dibujo sin fondo y el dibujo con el tono opaco.
+                // de debajo si se mezcla una sola vez (o siempre en modo
+                // normal): se interpola entre el dibujo sin fondo y el dibujo
+                // con el tono opaco. Con dos mezclas seguidas deja de serlo, y
+                // solo valen los píxeles cubiertos del todo o nada.
+                if !affine
+                    && cover
+                        .iter()
+                        .any(|&t| t > EDGE_COVER && t < 1.0 - EDGE_COVER)
+                {
+                    return Ok(None);
+                }
                 let mut out = draw(None)?;
                 let solid = draw(Some(color))?;
                 let pixels = out.rgb.as_chunks_mut::<3>().0.iter_mut();

@@ -1,6 +1,7 @@
 //! Cada reconocedor como núcleo, con piezas debajo y encima, frente al camino
 //! general.
 
+use super::pieces::open;
 use super::*;
 use crate::function::Function;
 use crate::geom::Point;
@@ -251,7 +252,8 @@ fn translucent_background_under_a_blending_mesh_is_not_an_opaque_tint() {
             &[(PAGE.0, PAGE.1, PAGE.2, PAGE.3, [0.9, 0.1, 0.1], 0.5)],
             blend,
         );
-        never_wrong(&scene);
+        let drawn = never_wrong(&scene);
+        assert!(drawn || blend != Blend::Normal, "sin capas sobre un dibujo");
     }
 }
 
@@ -260,7 +262,8 @@ fn lighter_tint_beside_a_tint_is_not_a_blend_weight() {
     let red = (0.0, 0.0, 32.0, 64.0, [0.9, 0.1, 0.1], 1.0);
     let pink = (32.0, 0.0, 64.0, 64.0, [1.0, 0.7, 0.7], 1.0);
     for blend in [Blend::Hue, Blend::Normal, Blend::Screen] {
-        never_wrong(&mesh_over(&[red, pink], blend));
+        let drawn = never_wrong(&mesh_over(&[red, pink], blend));
+        assert!(drawn || blend != Blend::Normal, "sin capas sobre un dibujo");
     }
 }
 
@@ -269,7 +272,8 @@ fn several_tones_under_a_blending_mesh_stay_correct() {
     let a = (0.0, 0.0, 40.0, 64.0, [0.9, 0.1, 0.1], 1.0);
     let b = (20.0, 10.0, 64.0, 50.0, [0.1, 0.2, 0.9], 1.0);
     for blend in [Blend::Hue, Blend::Multiply, Blend::Normal] {
-        never_wrong(&mesh_over(&[a, b], blend));
+        let drawn = never_wrong(&mesh_over(&[a, b], blend));
+        assert!(drawn || blend != Blend::Normal, "sin capas sobre un dibujo");
     }
 }
 
@@ -305,4 +309,60 @@ fn two_tones_under_a_blending_mesh_are_not_layered_as_one() {
     let a = (0.0, 0.0, 40.0, 64.0, [0.9, 0.1, 0.1], 1.0);
     let b = (20.0, 10.0, 64.0, 50.0, [0.1, 0.2, 0.9], 1.0);
     assert!(!never_wrong(&mesh_over(&[a, b], Blend::Hue)));
+}
+
+#[test]
+fn stacked_blends_over_a_half_covered_tone_are_not_interpolated() {
+    // Con dos mezclas seguidas el color deja de ser afín en la cobertura.
+    let scene_over = |tile| {
+        let mut scene = mesh_over(&[tile], Blend::Difference);
+        mesh_with(&mut scene, Blend::Difference, 1.0);
+        scene
+    };
+    let half = scene_over((10.5, 10.5, 40.5, 40.5, [0.9, 0.1, 0.1], 1.0));
+    let drawn = render(&half, &view()).expect("sin error");
+    assert!(drawn.is_none(), "bordes a medias: camino general");
+    let whole = scene_over((10.0, 10.0, 40.0, 40.0, [0.9, 0.1, 0.1], 1.0));
+    let drawn = render(&whole, &view()).expect("sin error");
+    // Frente al modo exacto: en el borde de la malla el camino general mezcla
+    // por cobertura del píxel, y dos mezclas seguidas ahí no son exactas.
+    let mode = crate::render::Mode::Exact {
+        samples: 256,
+        seed: 1,
+    };
+    let exact = crate::render::render(&whole, &view(), &crate::render::Options { mode });
+    close(
+        &drawn.expect("bordes enteros: por capas"),
+        &exact.expect("exacto"),
+    );
+}
+
+#[test]
+fn bow_tie_clip_over_a_mesh_is_not_a_rectangle() {
+    for (corners, rectangle) in [
+        ([(4.0, 4.0), (60.0, 4.0), (4.0, 60.0), (60.0, 60.0)], false),
+        ([(4.0, 4.0), (60.0, 4.0), (60.0, 60.0), (4.0, 60.0)], true),
+    ] {
+        let mut scene = Scene::new();
+        mesh_with(&mut scene, Blend::Normal, 1.0);
+        let path = open(&mut scene, &corners, true);
+        let clip = scene.add_clip(crate::scene::Clip {
+            parent: None,
+            path,
+            to_node: Matrix::identity(),
+            rule: crate::scene::FillRule::NonZero,
+        });
+        let state = scene.add_state(plain(Some(clip)));
+        let root = scene.root.index();
+        let Some(Op::Shade { state: slot, .. }) = scene.nodes[root].ops.last_mut() else {
+            panic!("falta la malla");
+        };
+        *slot = state;
+        // Sola, por la ruta de mallas, y con una pieza encima, por capas.
+        let mesh =
+            crate::render::fast::mesh::recognize_ops(&scene, &scene.nodes[root].ops, &view());
+        assert_eq!(mesh.expect("sin error").is_some(), rectangle);
+        piece(&mut scene, (30.0, 30.5, 61.2, 61.7), [0.9, 0.1, 0.6]);
+        assert_eq!(never_wrong(&scene), rectangle);
+    }
 }

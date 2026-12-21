@@ -100,7 +100,7 @@ fn normal_piece_with_alpha_is_drawn_by_layers() {
     assert!(never_wrong(&scene));
 }
 
-fn open(scene: &mut Scene, points: &[(f64, f64)], close: bool) -> PathId {
+pub(super) fn open(scene: &mut Scene, points: &[(f64, f64)], close: bool) -> PathId {
     let mut builder = PathBuilder::new();
     for (i, &(x, y)) in points.iter().enumerate() {
         let p = Point::new(x, y);
@@ -272,8 +272,8 @@ fn deep_chain_with_moved_clips_keeps_the_intersection() {
     composed_matches_general(&scene);
 }
 
-#[test]
-fn very_long_mixed_chain_is_copied_without_recursion_and_in_linear_time() {
+/// Cadena de recortes en la que son rombos los que dice `is_diamond`.
+fn long_chain_is_copied(is_diamond: impl Fn(usize) -> bool) {
     const LENGTH: usize = 100_000;
     let mut scene = Scene::new();
     let big = rect(&mut scene, 0.0, 0.0, 64.0, 64.0);
@@ -284,7 +284,7 @@ fn very_long_mixed_chain_is_copied_without_recursion_and_in_linear_time() {
     );
     let mut parent = None;
     for i in 0..LENGTH {
-        let path = if i % 7 == 3 { diamond } else { big };
+        let path = if is_diamond(i) { diamond } else { big };
         parent = Some(scene.add_clip(Clip {
             parent,
             path,
@@ -318,4 +318,16 @@ fn very_long_mixed_chain_is_copied_without_recursion_and_in_linear_time() {
         started.elapsed()
     );
     assert_eq!(piece.scene.clips.len(), LENGTH);
+}
+
+#[test]
+fn very_long_mixed_chain_is_copied_without_recursion_and_in_linear_time() {
+    long_chain_is_copied(|i| i % 7 == 3);
+}
+
+/// Solo el recorte de más afuera no es un rectángulo: buscar el siguiente
+/// recorte no rectangular desde cada eslabón recorrería toda la cadena.
+#[test]
+fn very_long_rectangle_chain_under_a_diamond_is_copied_in_linear_time() {
+    long_chain_is_copied(|i| i == 0);
 }

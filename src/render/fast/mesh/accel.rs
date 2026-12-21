@@ -113,6 +113,10 @@ impl MeshAccel {
         self.program.is_normal()
     }
 
+    pub(super) fn single_shade(&self) -> bool {
+        self.program.single_shade()
+    }
+
     /// Pone un fondo opaco bajo la página (o lo quita).
     pub(super) fn set_backdrop(&mut self, backdrop: Option<[f32; 3]>) {
         self.program.backdrop = backdrop;
@@ -421,7 +425,8 @@ fn rectangle_path(scene: &Scene, path: crate::scene::PathId) -> Option<Rect> {
     let scale = 1.0 + max_x.abs().max(max_y.abs());
     let eps = 1e-9 * scale;
     let mut matched = [false; 4];
-    for point in points {
+    let mut corners = [0usize; 4];
+    for (point, slot) in points.into_iter().zip(&mut corners) {
         let x_ok = (point.x - min_x).abs() <= eps || (point.x - max_x).abs() <= eps;
         let y_ok = (point.y - min_y).abs() <= eps || (point.y - max_y).abs() <= eps;
         if !x_ok || !y_ok {
@@ -434,6 +439,12 @@ fn rectangle_path(scene: &Scene, path: crate::scene::PathId) -> Option<Rect> {
             return None;
         }
         matched[corner] = true;
+        *slot = corner;
+    }
+    // Las cuatro esquinas en cruz (una pajarita) no son un rectángulo: la
+    // primera y la tercera tienen que ser opuestas.
+    if corners[0] ^ corners[2] != 3 {
+        return None;
     }
     Some(Rect::new(min_x, min_y, max_x, max_y))
 }

@@ -76,6 +76,18 @@ impl CompiledProgram {
         }
         normal(&self.root)
     }
+
+    /// Un solo sombreado en toda la página: lo de debajo se mezcla una vez.
+    pub fn single_shade(&self) -> bool {
+        fn count(node: &CNode) -> usize {
+            let shades = node.ops.iter().map(|op| match op {
+                COp::Shade(_) => 1,
+                COp::Group(group) => count(&group.child),
+            });
+            shades.sum()
+        }
+        count(&self.root) <= 1
+    }
 }
 
 /// Fuente del color de un triángulo visible en un punto de dispositivo.

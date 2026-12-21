@@ -19,7 +19,7 @@ Rama `feat/capas-1` (segunda vuelta en `feat/capas-1c`), base `4f816f5`; la segu
 | densidad, ovillo, oráculo | lineal | papel por píxel dentro del modelo, una sola pasada |
 | recortes estrechos | lineal | papel por banda; banda lisa = su color; si no, blanco y negro y `out = bajo·(B−N)/255 + N` |
 | tramas | lineal | dos pasadas: color real (W) y tinta negra (T, fracción libre); `out = W − T + bajo·T/255` |
-| malla | **no lineal** (lee el fondo) | lo de debajo se describe por lo que pintan las operaciones: un único relleno opaco de la página entera (fondo liso, también blanco) o rectángulos opacos de **un solo tono** (afín en la cobertura: se dibuja sin fondo y con el tono opaco, y se interpola); con mezcla normal sobre un dibujo cualquiera, dos dibujos (negro y blanco); lo demás, camino general |
+| malla | **no lineal** (lee el fondo) | lo de debajo se describe por lo que pintan las operaciones: un único relleno opaco de la página entera (fondo liso, también blanco) o rectángulos opacos de **un solo tono** (afín en la cobertura si la malla tiene un solo sombreado o mezcla normal: se dibuja sin fondo y con el tono opaco, y se interpola; con varias mezclas seguidas, solo si ningún píxel queda cubierto a medias); con mezcla normal sobre un dibujo cualquiera, dos dibujos (negro y blanco); lo demás, camino general |
 
 ## Lo que no llega
 
