@@ -197,7 +197,7 @@ fn accumulate(
     path: &PathRef<'_>,
     matrix: &Matrix,
     grid: Grid,
-) -> Option<(Vec<Sheets>, Vec<check::Samples>)> {
+) -> Option<(Vec<Sheets>, check::Samples)> {
     let jobs = jobs(path.verbs)?;
     let slots: Vec<Mutex<Option<Worker>>> = (0..SLOTS).map(|_| Mutex::new(None)).collect();
     let failed = AtomicBool::new(false);
@@ -231,7 +231,7 @@ fn accumulate(
 }
 
 /// Exige un solo sentido y direcciones variadas.
-fn merge(workers: Vec<Worker>) -> Option<(Vec<Sheets>, Vec<check::Samples>)> {
+fn merge(workers: Vec<Worker>) -> Option<(Vec<Sheets>, check::Samples)> {
     if workers.iter().map(|w| w.triangles).sum::<usize>() < MIN_NEEDLES {
         return None;
     }
@@ -247,12 +247,16 @@ fn merge(workers: Vec<Worker>) -> Option<(Vec<Sheets>, Vec<check::Samples>)> {
     }
     let needles: usize = workers.iter().map(|w| w.needles).sum();
     let dominant = octants.into_iter().max().unwrap_or(0);
-    if dominant as f64 > MAX_DOMINANCE * needles as f64
-        || workers.iter().any(|w| w.samples.overflowed())
-    {
+    if dominant as f64 > MAX_DOMINANCE * needles as f64 {
         return None;
     }
-    Some(workers.into_iter().map(|w| (w.sheets, w.samples)).unzip())
+    let mut samples = check::Samples::default();
+    let mut sheets = Vec::with_capacity(workers.len());
+    for worker in workers {
+        samples.merge(&worker.samples);
+        sheets.push(worker.sheets);
+    }
+    Some((sheets, samples))
 }
 
 impl Worker {
