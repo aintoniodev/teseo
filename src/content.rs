@@ -9,7 +9,7 @@ mod inline;
 mod interp;
 mod lexer;
 mod operands;
-mod optional;
+pub(crate) mod optional;
 pub(crate) mod parallel;
 mod pixels;
 mod prefetch;

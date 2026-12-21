@@ -37,9 +37,11 @@ fn zlib(data: &[u8]) -> Vec<u8> {
     out
 }
 
+const OCG: &str = "/OCProperties << /OCGs [11 0 R] /D << /OFF [11 0 R] >> >>";
+
 /// Página de 200 × 200 con dos TrueType simples distintas (`/F1`, `/F2`) y
 /// una Type0 Identity-H (`/T0`).
-fn pdf(content: &str) -> Vec<u8> {
+fn pdf(content: &str, layers: bool) -> Vec<u8> {
     let program = |gids| truetype(&[(3, 1, cmap_abc(gids))]);
     let simple = |file: u32, widths: &str| {
         format!(
@@ -50,10 +52,16 @@ fn pdf(content: &str) -> Vec<u8> {
         .into_bytes()
     };
     let objects = [
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        // La capa 11 está apagada.
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R {} >>",
+            if layers { OCG } else { "" }
+        )
+        .into_bytes(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources \
-          << /Font << /F1 5 0 R /F2 6 0 R /T0 7 0 R >> >> >>"
+          << /Font << /F1 5 0 R /F2 6 0 R /T0 7 0 R >> /Properties << /capa 11 0 R >> \
+          /ExtGState << /Mul << /BM /Difference >> >> >> >>"
             .to_vec(),
         stream("/Filter /FlateDecode", &zlib(content.as_bytes())),
         simple(9, "400 800 900"),
@@ -67,6 +75,7 @@ fn pdf(content: &str) -> Vec<u8> {
             .to_vec(),
         stream("", &program([1, 2, 3])),
         stream("", &program([2, 3, 1])),
+        b"<< /Type /OCG /Name (capa) >>".to_vec(),
     ];
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
@@ -87,9 +96,10 @@ fn pdf(content: &str) -> Vec<u8> {
     out
 }
 
-/// El dibujo en flujo, que debe salir del directo, contra la escena entera.
-fn assert_direct_like_general(content: &str) {
-    let doc = Document::from_bytes(pdf(content)).unwrap();
+/// El dibujo en flujo contra la escena entera, con varios cortes e hilos; el
+/// intérprete del que sale debe ser el dicho.
+fn assert_like_general(content: &str, layers: bool, from_direct: bool) {
+    let doc = Document::from_bytes(pdf(content, layers)).unwrap();
     let page = PageTree::open(&doc).unwrap().page(&doc, 1).unwrap();
     let view = View::new(&page, SIDE);
     let scene = crate::content::build_scene(&doc, &page).unwrap();
@@ -109,10 +119,18 @@ fn assert_direct_like_general(content: &str) {
             };
             let (image, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
             let label = format!("bloques de {block}, {threads} hilos");
-            assert!(direct, "{label}: no salió del directo");
-            assert_close(&image.unwrap(), &expected, &label);
+            assert_eq!(direct, from_direct, "{label}");
+            assert!(image.is_some() || !from_direct, "{label}: sin imagen");
+            // Sin flujo, el dibujo lo hace la escena entera: la referencia.
+            if let Some(image) = image {
+                assert_close(&image, &expected, &label);
+            }
         }
     }
+}
+
+fn assert_direct_like_general(content: &str) {
+    assert_like_general(content, false, true);
 }
 
 fn assert_close(got: &Image, expected: &Image, label: &str) {
@@ -144,5 +162,46 @@ fn a_type0_and_clip_tail_is_painted_over_the_direct_part() {
          q 1 1 1 rg 40 30 100 100 re f q 50 40 60.5 50.5 re W n 0.6 0 0.2 rg \
          BT /T0 40 Tf 45 70 Td <000100020003> Tj 0 -30 Td <000200010003> Tj ET Q \
          0 0 0 rg BT /T0 1 Tf 28 28 -28 28 100 100 Tm <0001> Tj ET Q",
+    );
+}
+
+#[test]
+fn hidden_layers_are_not_painted_by_the_direct_reader() {
+    assert_like_general(
+        "BT /F1 60 Tf 10 140 Td (AB) Tj ET /OC /capa BDC BT /F1 60 Tf 10 70 Td (CAB) Tj ET EMC",
+        true,
+        false,
+    );
+    // Con lo que obligaría a cortar un final dentro de la capa apagada.
+    assert_like_general(
+        "0 g 5 150 50 40 re f /OC /capa BDC q BT /T0 60 Tf 10 70 Td <00010002> Tj ET Q EMC",
+        true,
+        false,
+    );
+}
+
+#[test]
+fn a_tail_inside_marked_content_is_painted_whole() {
+    assert_direct_like_general(
+        "/Span BMC 0 g 5 150 50 40 re f q 40 30 100 100 re W n BT /T0 60 Tf 45 70 Td \
+         <00010002> Tj ET EMC Q EMC /P BMC",
+    );
+}
+
+#[test]
+fn the_tail_starts_with_the_current_font() {
+    assert_direct_like_general(
+        "BT /F1 60 Tf 10 140 Td (AB) Tj ET /F2 50 Tf \
+         q 0 0 190 190 re W n BT 10 70 Td (CAB) Tj ET Q",
+    );
+}
+
+#[test]
+fn a_tail_with_blending_goes_to_the_general_reader() {
+    // `gs` con /BM no lo sabe el directo, y su mezcla no se pega encima.
+    assert_like_general(
+        "1 0 0 rg 10 10 150 150 re f q /Mul gs 0 1 1 rg 60 60 120 120 re f Q",
+        false,
+        false,
     );
 }

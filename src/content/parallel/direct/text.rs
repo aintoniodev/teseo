@@ -291,7 +291,9 @@ impl<'a> Exec<'a, '_, '_> {
         let mut local_x = run.local_x;
         for &code in bytes {
             let (glyph, width) = codes[usize::from(code)];
-            if let Some(glyph) = glyph.filter(|_| render_text) {
+            if let Some(glyph) = glyph.filter(|_| render_text)
+                && self.has_ink(glyph)
+            {
                 let x = if scale_x == 0.0 {
                     0.0
                 } else {
@@ -308,7 +310,18 @@ impl<'a> Exec<'a, '_, '_> {
         run.local_x = local_x;
     }
 
+    /// Un glifo que no se puede preparar anula el bloque al acabar la serie.
+    fn has_ink(&mut self, glyph: GlyphId) -> bool {
+        self.res.inked(glyph).unwrap_or_else(|_| {
+            self.glyph_refused = true;
+            false
+        })
+    }
+
     fn finish_run(&mut self, run: Run) -> Result<(), Fail> {
+        if self.glyph_refused {
+            return Err(Fail::Unsupported);
+        }
         let to_node = run.to_node();
         let mut glyphs = run.glyphs;
         if !glyphs.is_empty() {

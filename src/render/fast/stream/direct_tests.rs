@@ -611,7 +611,8 @@ fn the_direct_reader_draws_embedded_truetype_but_not_substitutes() {
     let fonts = [
         ("/Type1 /BaseFont /Helvetica", true),
         ("/Type1 /BaseFont /Times-BoldItalic", false),
-        // Incrustada: se dibuja con sus contornos (véase `embedded_tests`).
+        // Incrustada: la dibuja el directo con sus contornos, no con los de la
+        // Helvetica incluida, diga lo que diga su nombre.
         ("/TrueType /BaseFont /Helvetica /FontDescriptor 6 0 R", true),
     ];
     for (font, expected) in fonts {
