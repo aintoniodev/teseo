@@ -143,15 +143,27 @@ fn render_fast_with(hatch: &Hatch, force_threads: Option<usize>) -> Image {
     let width = hatch.width as usize;
     let height = hatch.height as usize;
     let rgb = vec![0u8; width * height * 3];
+    if width == 0 || height == 0 {
+        return image_of(hatch, rgb);
+    }
     let plan = Plan::Fast(build_fast_data(hatch));
     draw_plan(hatch, &plan, force_threads, rgb)
 }
 
 /// Dibuja la trama por el centro de cada píxel.
 pub(super) fn render_center(hatch: &Hatch) -> Image {
+    center_with(hatch, None)
+}
+
+#[cfg(test)]
+pub(super) fn render_center_single(hatch: &Hatch) -> Image {
+    center_with(hatch, Some(1))
+}
+
+fn center_with(hatch: &Hatch, force_threads: Option<usize>) -> Image {
     let rgb = vec![0u8; hatch.width as usize * hatch.height as usize * 3];
     let plan = Plan::Center(super::center::Center::new(hatch));
-    draw_plan(hatch, &plan, None, rgb)
+    draw_plan(hatch, &plan, force_threads, rgb)
 }
 
 fn draw_plan(hatch: &Hatch, plan: &Plan, force_threads: Option<usize>, mut rgb: Vec<u8>) -> Image {
