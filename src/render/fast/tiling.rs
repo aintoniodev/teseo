@@ -103,7 +103,7 @@ pub(super) fn cell_offset(index: i64, step: f64) -> f64 {
 
 impl BandWorker<'_> {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn paint_tiling_coverage(
+    pub(super) fn paint_tiling_cells(
         &mut self,
         tiling_id: TilingId,
         shape_cov: Coverage,
@@ -115,18 +115,6 @@ impl BandWorker<'_> {
         clip: &ClipMask,
         mask: Option<&Arc<MaskData>>,
     ) -> Result<(), Error> {
-        if self.paint_nest(
-            tiling_id,
-            &shape_cov,
-            &shape_region,
-            alpha_base,
-            blend,
-            node_to_device,
-            clip,
-            mask,
-        )? {
-            return Ok(());
-        }
         let scene: &Scene = self.scene;
         let tiling = &scene.tilings[tiling_id.index()];
         let cell_node_id = tiling.cell;

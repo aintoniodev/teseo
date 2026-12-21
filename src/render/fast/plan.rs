@@ -638,12 +638,9 @@ fn check_tilings(
         let Step::Draw { op, ctx, .. } = plan.steps[step_index as usize] else {
             continue;
         };
-        let Some(tid) = op_is_tiling(scene, &op) else {
+        let Some(tid) = op_is_tiling(scene, &op).filter(|t| plan.nest.root(*t).is_none()) else {
             continue;
         };
-        if plan.nest.root(tid).is_some() {
-            continue;
-        }
         let context = &plan.contexts[ctx as usize];
         let cells = tiling_cell_count(scene, context, tid, plan.boxes[step_index as usize])?;
         total_cells = total_cells.saturating_add(cells);

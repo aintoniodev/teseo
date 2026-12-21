@@ -3,6 +3,7 @@
 use super::eval::{Block, Instance};
 use super::model::{STRIP_ROWS, Strips};
 use crate::error::Error;
+use crate::geom::Matrix;
 use crate::render::fast::band::BandWorker;
 use crate::render::fast::clip::ClipMask;
 use crate::render::fast::coverage::Coverage;
@@ -15,17 +16,56 @@ use std::sync::Arc;
 const BLOCK_WIDTH: i32 = 16;
 
 impl BandWorker<'_> {
+    /// Pinta la cobertura de un relleno de mosaico: con el mosaico anidado si
+    /// se compiló y, si no, celda a celda.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::render::fast) fn paint_tiling_coverage(
+        &mut self,
+        tiling_id: TilingId,
+        shape_cov: Coverage,
+        shape_region: Region,
+        alpha_base: f32,
+        blend: Blend,
+        node_to_device: Matrix,
+        depth: usize,
+        clip: &ClipMask,
+        mask: Option<&Arc<MaskData>>,
+    ) -> Result<(), Error> {
+        let args = (&shape_cov, &shape_region);
+        if self.paint_nest(
+            tiling_id,
+            args,
+            alpha_base,
+            blend,
+            node_to_device,
+            clip,
+            mask,
+        )? {
+            return Ok(());
+        }
+        self.paint_tiling_cells(
+            tiling_id,
+            shape_cov,
+            shape_region,
+            alpha_base,
+            blend,
+            node_to_device,
+            depth,
+            clip,
+            mask,
+        )
+    }
+
     /// Pinta la cobertura de un relleno con el mosaico anidado `tiling_id`.
     /// Devuelve `false` (sin dibujar nada) si ese mosaico no se compiló.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::render::fast) fn paint_nest(
         &mut self,
         tiling_id: TilingId,
-        shape: &Coverage,
-        region: &Region,
+        (shape, region): (&Coverage, &Region),
         alpha_base: f32,
         blend: Blend,
-        node_to_device: crate::geom::Matrix,
+        node_to_device: Matrix,
         clip: &ClipMask,
         mask: Option<&Arc<MaskData>>,
     ) -> Result<bool, Error> {
