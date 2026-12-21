@@ -1617,7 +1617,7 @@ pub(crate) mod metal {
 /// y las regiones pueden anidarse sin bloquearse.
 pub(crate) mod threads {
     use std::any::Any;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
     use std::thread::Builder;
     use std::time::{Duration, Instant};
@@ -1799,6 +1799,33 @@ pub(crate) mod threads {
     /// de vez en cuando, para no quitarle el núcleo al hilo que sí tiene
     /// trabajo.
     fn spin_until(budget: Duration, rousable: bool, ready: impl Fn() -> bool) -> bool {
+        // Relaxed: es un simple contador de cupo, no ordena otros datos.
+        let taken = SPINNING.fetch_add(1, Ordering::Relaxed);
+        let found = if taken < spin_cap() {
+            spin_loop_until(budget, rousable, &ready)
+        } else {
+            ready()
+        };
+        SPINNING.fetch_sub(1, Ordering::Relaxed);
+        found
+    }
+
+    /// Hilos girando ahora mismo. Con más hilos que núcleos, los que giran
+    /// de más le quitan el núcleo al que sí trabaja (medido con 20 hilos en
+    /// 10 núcleos: `babel` p2 un 39 % más lento).
+    static SPINNING: AtomicUsize = AtomicUsize::new(0);
+
+    /// Cuántos hilos pueden girar a la vez: uno menos que núcleos, porque el
+    /// que lanza la región también trabaja.
+    fn spin_cap() -> usize {
+        static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *CAP.get_or_init(|| {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            cores.saturating_sub(1).max(1)
+        })
+    }
+
+    fn spin_loop_until(budget: Duration, rousable: bool, ready: &impl Fn() -> bool) -> bool {
         let start = nanos_since(base());
         let budget = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
         let mut rounds = 0u32;
