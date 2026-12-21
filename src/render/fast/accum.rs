@@ -130,19 +130,19 @@ impl Accum {
                 (line.x0 - dx, line.y0 - dy),
             )
         };
-        let dxdy = (p1.0 - p0.0) / (p1.1 - p0.1);
-        let mut x = p0.0;
+        // El x de cada fila sale del inicio del tramo en f64, sin acumular
+        // el redondeo de f32 fila a fila.
+        let dxdy = (f64::from(p1.0) - f64::from(p0.0)) / (f64::from(p1.1) - f64::from(p0.1));
         let first = p0.1.max(0.0) as usize;
         let last = (p1.1.ceil() as usize).min(self.height);
+        let at = |y: f32| (f64::from(p0.0) + dxdy * (f64::from(y) - f64::from(p0.1))) as f32;
         for row in first..last {
             let top = row as f32;
-            let dyr = (top + 1.0).min(p1.1) - p0.1.max(top);
-            if dyr <= 0.0 {
+            let (y_in, y_out) = (p0.1.max(top), (top + 1.0).min(p1.1));
+            if y_out - y_in <= 0.0 {
                 continue;
             }
-            let xn = x + dxdy * dyr;
-            self.row_span(row, x, xn, dyr * dir);
-            x = xn;
+            self.row_span(row, at(y_in), at(y_out), (y_out - y_in) * dir);
         }
     }
 
@@ -999,6 +999,28 @@ mod tests {
         let stats = check_both(&[square.clone(), needle_a.clone()], (30, 26));
         assert!(stats.resolved > 0);
         check_both(&[square, needle_a, needle_b], (30, 26));
+    }
+
+    /// Un borde casi vertical de un solo tramo en una banda de 128 filas: el
+    /// x de cada fila no puede arrastrar el redondeo de `f32` de la anterior.
+    #[test]
+    fn near_vertical_edge_far_from_the_origin_in_a_tall_band() {
+        for base in [1500.0, 3000.0, 30000.0] {
+            let slope = 1.0 / 16384.0;
+            let mut contour: Contour = Vec::new();
+            for i in 0..12 {
+                contour.push((base - 40.0 + 40.0 * f64::from(i) / 12.0, 0.0));
+            }
+            contour.push((base, 0.0));
+            contour.push((base + 128.0 * slope, 128.0));
+            for i in 0..12 {
+                contour.push((base - 40.0 * f64::from(i) / 12.0, 128.0));
+            }
+            let width = base as i32 + 8;
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                assert!(check(&[contour.clone()], rule, (width, 128)), "{base}");
+            }
+        }
     }
 
     /// Generador congruencial fijo para los polígonos al azar.

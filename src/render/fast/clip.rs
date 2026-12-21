@@ -360,6 +360,29 @@ impl BandWorker<'_> {
         Some(ClipMask::Frac { bounds, rect: dev })
     }
 
+    /// Rasteriza un recorte (trazado o rectángulo) sobre `region` y deja su
+    /// cobertura en `self.st.coverage`.
+    fn rasterize_clip(&mut self, rc: &ResolvedClip, region: &Region) -> Result<(), Error> {
+        match rc.source {
+            ClipSource::Path(path) => {
+                let Some(data) = self.scene.paths.get(path) else {
+                    return Err(Error::Invalid("trazado de recorte inexistente".into()));
+                };
+                flatten::flatten(data, &rc.to_device, region, &mut self.st.lines);
+                let (lines, coverage) = (&self.st.lines, &mut self.st.coverage);
+                self.st.rasterizer.fill(lines, rc.rule, region, coverage);
+            }
+            ClipSource::Rect(rect) => {
+                flatten_rect_edges(&rect, &rc.to_device, region, &mut self.st.lines);
+                let (lines, coverage) = (&self.st.lines, &mut self.st.coverage);
+                self.st
+                    .rasterizer
+                    .fill(lines, FillRule::NonZero, region, coverage);
+            }
+        }
+        Ok(())
+    }
+
     fn compute_clip_mask(&mut self, clips: &[ResolvedClip]) -> Result<ClipMask, Error> {
         if let Some(mask) = self.frac_rect_mask(clips) {
             return Ok(mask);
@@ -368,7 +391,6 @@ impl BandWorker<'_> {
         let width = self.width;
         let band_top = self.band_top;
         let band_h = self.band_h;
-        let height = self.height;
         let mut region = band;
         let mut dense: Option<Arc<Vec<f32>>> = None;
         for rc in clips {
@@ -380,29 +402,7 @@ impl BandWorker<'_> {
                 region = intersect(region, rect);
                 continue;
             }
-            match rc.source {
-                ClipSource::Path(path) => {
-                    let Some(data) = self.scene.paths.get(path) else {
-                        return Err(Error::Invalid("trazado de recorte inexistente".into()));
-                    };
-                    flatten::flatten(data, &rc.to_device, &region, &mut self.st.lines);
-                    self.st.rasterizer.fill(
-                        &self.st.lines,
-                        rc.rule,
-                        &region,
-                        &mut self.st.coverage,
-                    );
-                }
-                ClipSource::Rect(rect) => {
-                    flatten_rect_edges(&rect, &rc.to_device, &region, &mut self.st.lines);
-                    self.st.rasterizer.fill(
-                        &self.st.lines,
-                        FillRule::NonZero,
-                        &region,
-                        &mut self.st.coverage,
-                    );
-                }
-            }
+            self.rasterize_clip(rc, &region)?;
             if self.st.coverage.is_empty() {
                 return Ok(ClipMask::Empty);
             }
@@ -454,7 +454,6 @@ impl BandWorker<'_> {
                     y1: max_y,
                 },
             );
-            let _ = height;
         }
         Ok(match dense {
             Some(cov) => ClipMask::Mask {
