@@ -12,6 +12,8 @@ use crate::geom::{Matrix, Point};
 use crate::scene::{LineCap, LineJoin, PathRef, Segment, StrokeStyle};
 
 /// Tolerancia radial de los arcos redondos, en píxeles de dispositivo.
+mod overlap;
+
 const ARC_TOLERANCE: f64 = 0.004;
 /// Error máximo de aplanado de una cúbica de trazo, en píxeles de dispositivo.
 const STROKE_TOLERANCE: f64 = super::flatten::FLATTEN_TOLERANCE * 0.25;
@@ -1379,9 +1381,9 @@ pub struct Tone(pub f32);
 
 /// Traza un camino con el estilo dado y añade a `out` los tramos del contorno
 /// del trazo, ya transformados y recortados a la región. Devuelve el factor de
-/// opacidad con el que hay que pintarlo: 1, salvo en los guiones tan finos que
-/// no caben en el límite de guiones, que se dibujan como un trazo continuo
-/// con la proporción de guion como tono (el modelo de `ref_guiones` en
+/// opacidad con el que hay que pintarlo: 1, salvo en los guiones de periodo de
+/// 1/16 de píxel o menos, que se dibujan como un trazo continuo con la
+/// proporción de guion como tono (el modelo de `ref_guiones` en
 /// `medir/referencia.py` de pdf-arena).
 pub fn stroke(
     path: PathRef<'_>,
@@ -1519,8 +1521,13 @@ fn draw_subpaths(
             stroke_solid(&mut ctx, subpaths, frame.style);
         }
         // Se decide por el periodo, antes de contar: todas las bandas de un
-        // mismo trazo hacen lo mismo.
-        BuiltPattern::Dashed(pattern) if pattern.period * frame.dash_scale <= FINE_PERIOD => {
+        // mismo trazo hacen lo mismo. Con subtrazados solapados el tono se
+        // queda corto y se cortan los guiones de verdad. Límite conocido: un
+        // solo subtrazado que vuelve sobre sí mismo sí lleva tono.
+        BuiltPattern::Dashed(pattern)
+            if pattern.period * frame.dash_scale <= FINE_PERIOD
+                && !subpaths_overlap(frame, subpaths) =>
+        {
             stroke_solid(&mut ctx, subpaths, frame.style);
             let r = frame.r * frame.max_scale / frame.dash_scale;
             let tone = dash_tone(pattern, frame.style.cap, r);
@@ -1540,6 +1547,26 @@ fn draw_subpaths(
         }
     }
     Ok(Tone(1.0))
+}
+
+/// ¿Hay subtrazados cuyas cajas de tinta se pisan?
+fn subpaths_overlap(frame: &Frame<'_>, subpaths: &[Subpath]) -> bool {
+    let pad = frame.r * frame.max_scale;
+    let mut boxes: Vec<overlap::Bounds> = subpaths
+        .iter()
+        .filter(|sub| !sub.pieces.is_empty())
+        .map(|sub| {
+            let mut b = [f64::INFINITY, f64::INFINITY, -f64::INFINITY, -f64::INFINITY];
+            for piece in &sub.pieces {
+                for p in [piece.a, piece.b] {
+                    let p = frame.to_device.apply(p);
+                    b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
+                }
+            }
+            [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
+        })
+        .collect();
+    overlap::any_overlap(&mut boxes)
 }
 
 /// Caja de dispositivo que decide qué guiones merece la pena construir.
@@ -2530,6 +2557,40 @@ mod tests {
             y1: 16,
         };
         assert!(render_stroke(&b, &st, &Matrix::identity(), &region).is_err());
+    }
+
+    #[test]
+    fn overlapping_subpaths_give_up_the_tone() {
+        let st = style(
+            1.0,
+            LineCap::Butt,
+            LineJoin::Miter,
+            10.0,
+            vec![1.0 / 40.0, 1.0 / 40.0],
+            0.0,
+        );
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 64,
+            y1: 64,
+        };
+        let tone = |starts: &[(f64, f64)]| {
+            let mut b = PathBuilder::new();
+            for &(x, y) in starts {
+                b.move_to(Point::new(x, y));
+                b.line_to(Point::new(x + 40.0, y));
+            }
+            let mut store = PathStore::new();
+            let id = store.add(b.finish());
+            let path = store.get(id).unwrap();
+            let mut out = Vec::new();
+            let Tone(tone) = stroke(path, &st, &Matrix::identity(), &region, &mut out).unwrap();
+            tone
+        };
+        assert!((tone(&[(4.0, 8.0), (4.0, 20.0)]) - 0.5).abs() < 1e-6);
+        // Desfasados un cuarto de periodo, uno encima del otro.
+        assert_eq!(tone(&[(4.0, 8.0), (4.0125, 8.0)]), 1.0);
     }
 
     #[test]
