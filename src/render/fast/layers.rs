@@ -108,6 +108,7 @@ impl Core<'_> {
         scene: &Scene,
         view: &View,
         under: Option<&Image>,
+        flat: Option<[f32; 3]>,
     ) -> Result<Option<Image>, Error> {
         let paper = under.map_or(Paper::WHITE, Paper::of);
         Ok(match self {
@@ -122,7 +123,14 @@ impl Core<'_> {
                 None => hatch.render(),
                 Some(under) => hatch.render_over(under),
             }),
-            Core::Mesh(mut mesh) => mesh.render(scene, view, under)?,
+            Core::Mesh(mut mesh) => {
+                let under = match (under, flat) {
+                    (None, _) => mesh::Under::Clear,
+                    (Some(_), Some(color)) => mesh::Under::Solid(color),
+                    (Some(image), None) => mesh::Under::Over(image),
+                };
+                mesh.render(scene, view, under)?
+            }
         })
     }
 }
@@ -194,7 +202,13 @@ fn try_core(
     let Some(below) = draw_below(scene, view, under)? else {
         return Ok(None);
     };
-    let Some(mut image) = found.render(scene, view, below.as_ref())? else {
+    // Lo de debajo, descrito por las operaciones: un único relleno opaco de la
+    // página entera es un fondo liso exacto, también si es blanco.
+    let flat = match under {
+        [op] => page_fill(scene, op, view),
+        _ => None,
+    };
+    let Some(mut image) = found.render(scene, view, below.as_ref(), flat)? else {
         return Ok(None);
     };
     if let Some(rect) = clip {
@@ -324,9 +338,14 @@ fn solid_rect(scene: &Scene, op: &Op, view: &View) -> Option<(DeviceRect, [f32; 
 
 /// El color de un relleno que cubre toda la página.
 fn page_color(scene: &Scene, op: &Op, view: &View) -> Option<[u8; 3]> {
+    page_fill(scene, op, view).map(|rgb| rgb.map(|c| (c * 255.0).round() as u8))
+}
+
+/// Como `page_color`, con el color sin redondear.
+fn page_fill(scene: &Scene, op: &Op, view: &View) -> Option<[f32; 3]> {
     let ((x0, y0, x1, y1), rgb) = solid_rect(scene, op, view)?;
     (x0 <= 0.0 && y0 <= 0.0 && x1 >= f64::from(view.width) && y1 >= f64::from(view.height))
-        .then(|| rgb.map(|c| (c * 255.0).round() as u8))
+        .then_some(rgb)
 }
 
 /// Prueba cada reconocedor sobre el tramo, del más barato al más caro. Con
@@ -399,30 +418,38 @@ fn clip_rect(scene: &Scene, id: ClipId, to: Matrix) -> Option<DeviceRect> {
     path_rect(scene, clip.path, clip.to_node.then(to))
 }
 
-/// Caja de un trazado que es un rectángulo alineado con los ejes, tras `to_pixel`.
+/// Caja de un trazado que es un rectángulo alineado con los ejes, tras
+/// `to_pixel`: un solo subtrazado de cuatro esquinas (cerrado o que vuelve al
+/// punto de partida) cuyos lados son alternativamente horizontales y verticales.
 fn path_rect(scene: &Scene, path: PathId, to_pixel: Matrix) -> Option<DeviceRect> {
-    let mut corners = Vec::with_capacity(4);
-    for segment in scene.paths.get(path)?.segments() {
-        match segment {
-            Segment::Move(p) | Segment::Line(p) if corners.len() < 4 => {
-                corners.push(to_pixel.apply(p))
-            }
-            Segment::Close => {}
+    let mut corners = Vec::with_capacity(5);
+    let mut closed = false;
+    for (index, segment) in scene.paths.get(path)?.segments().enumerate() {
+        match (segment, index) {
+            (Segment::Move(p), 0) => corners.push(to_pixel.apply(p)),
+            (Segment::Line(p), 1..) if !closed => corners.push(to_pixel.apply(p)),
+            (Segment::Close, 1..) if !closed => closed = true,
             _ => return None,
         }
     }
-    if corners.len() != 4 {
-        return None;
-    }
-    let min = |f: fn(&Point) -> f64| corners.iter().map(f).fold(f64::INFINITY, f64::min);
-    let max = |f: fn(&Point) -> f64| corners.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
-    let (x0, y0, x1, y1) = (min(|p| p.x), min(|p| p.y), max(|p| p.x), max(|p| p.y));
     const EDGE: f64 = 1e-6;
-    let on_edges = corners.iter().all(|p| {
-        ((p.x - x0).abs() < EDGE || (p.x - x1).abs() < EDGE)
-            && ((p.y - y0).abs() < EDGE || (p.y - y1).abs() < EDGE)
-    });
-    (on_edges && [x0, y0, x1, y1].iter().all(|v| v.is_finite())).then_some((x0, y0, x1, y1))
+    let same = |a: f64, b: f64| (a - b).abs() < EDGE;
+    if corners.len() == 5 {
+        let (first, last) = (corners[0], corners[4]);
+        if !same(first.x, last.x) || !same(first.y, last.y) {
+            return None;
+        }
+        corners.pop();
+    }
+    let [c0, c1, c2, c3] = corners[..] else {
+        return None;
+    };
+    let across = same(c0.y, c1.y) && same(c1.x, c2.x) && same(c2.y, c3.y) && same(c3.x, c0.x);
+    let upright = same(c0.x, c1.x) && same(c1.y, c2.y) && same(c2.x, c3.x) && same(c3.y, c0.y);
+    let (x0, x1) = (c0.x.min(c2.x), c0.x.max(c2.x));
+    let (y0, y1) = (c0.y.min(c2.y), c0.y.max(c2.y));
+    ((across || upright) && [x0, y0, x1, y1].iter().all(|v| v.is_finite()))
+        .then_some((x0, y0, x1, y1))
 }
 
 /// Deja en `image` lo dibujado solo dentro del rectángulo, y lo de debajo
@@ -462,11 +489,13 @@ fn is_piece(scene: &Scene, op: &Op) -> bool {
         _ => return false,
     };
     let plain = paint.is_none_or(|id| matches!(scene.paints.get(id.index()), Some(Paint::Rgb(_))));
+    // Solo la mezcla normal: `draw_over` parte de una base opaca, y cualquier
+    // otro modo lee la opacidad de lo de debajo.
     plain
         && scene
             .states
             .get(state.index())
-            .is_some_and(|state| state.soft_mask.is_none())
+            .is_some_and(|state| state.soft_mask.is_none() && state.blend == Blend::Normal)
 }
 
 /// Dibuja las operaciones de la escena `piece` por el camino general, sobre
@@ -550,6 +579,8 @@ fn piece_scene(src: &Scene, ops: &[Op], to_pixel: Matrix) -> Option<Piece> {
         states: HashMap::new(),
         matrices: HashMap::new(),
         paints: HashMap::new(),
+        clips: HashMap::new(),
+        infos: HashMap::new(),
         area: None,
         bounded: true,
         to_pixel,
@@ -570,6 +601,19 @@ fn piece_scene(src: &Scene, ops: &[Op], to_pixel: Matrix) -> Option<Piece> {
     })
 }
 
+/// Lo que se sabe de la cadena de recortes que acaba en un recorte.
+#[derive(Clone, Copy)]
+struct ClipInfo {
+    depth: usize,
+    /// Intersección de toda la cadena, si todos son rectángulos.
+    rect: Option<DeviceRect>,
+}
+
+/// Intersección de dos cajas; vacía si no se tocan.
+fn intersect(a: DeviceRect, b: DeviceRect) -> DeviceRect {
+    (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3))
+}
+
 struct Cloner<'a> {
     src: &'a Scene,
     dst: Scene,
@@ -577,6 +621,8 @@ struct Cloner<'a> {
     states: HashMap<u32, StateId>,
     matrices: HashMap<u32, crate::scene::MatrixId>,
     paints: HashMap<u32, PaintId>,
+    clips: HashMap<u32, ClipId>,
+    infos: HashMap<u32, ClipInfo>,
     area: Option<Rect>,
     bounded: bool,
     to_pixel: Matrix,
@@ -630,49 +676,80 @@ impl Cloner<'_> {
         Some(new)
     }
 
-    /// Copia la cadena de recortes, del más viejo al más nuevo.
-    fn clip(&mut self, id: crate::scene::ClipId) -> Option<crate::scene::ClipId> {
-        if let Some(rect) = self.deep_rect(id) {
-            return Some(self.rect_clip(rect));
-        }
-        let old = self.src.clips.get(id.index())?;
-        let parent = match old.parent {
-            Some(parent) => Some(self.clip(parent)?),
-            None => None,
-        };
-        let path = self.path(old.path)?;
-        let mut clip = old.clone();
-        clip.parent = parent;
-        clip.path = path;
-        Some(self.dst.add_clip(clip))
-    }
-
-    /// Una cadena de recortes muy larga, toda de rectángulos alineados con los
-    /// ejes, vale lo que su intersección: se copia como un solo rectángulo.
-    fn deep_rect(&self, id: ClipId) -> Option<DeviceRect> {
-        let mut depth = 0;
+    /// Copia la cadena de recortes, del más viejo al más nuevo. Sin recursión
+    /// y con memoria por recorte: cada uno se mira y se copia una sola vez.
+    fn clip(&mut self, id: ClipId) -> Option<ClipId> {
+        self.describe(id)?;
+        // Se sube hasta un recorte ya copiado o que se copia como un rectángulo.
+        let mut pending = Vec::new();
+        let mut base = None;
         let mut at = Some(id);
         while let Some(clip) = at {
-            depth += 1;
-            at = self.src.clips.get(clip.index())?.parent;
-            if depth > DEEP_CLIPS {
+            if let Some(&done) = self.clips.get(&clip.0) {
+                base = Some(done);
                 break;
             }
-        }
-        if depth <= DEEP_CLIPS {
-            return None;
-        }
-        let mut sum = (f64::MIN, f64::MIN, f64::MAX, f64::MAX);
-        let mut at = Some(id);
-        while let Some(clip) = at {
-            let (x0, y0, x1, y1) = clip_rect(self.src, clip, Matrix::identity())?;
-            sum = (sum.0.max(x0), sum.1.max(y0), sum.2.min(x1), sum.3.min(y1));
+            let info = *self.infos.get(&clip.0)?;
+            if let (true, Some(rect)) = (info.depth > DEEP_CLIPS, info.rect) {
+                let new = self.rect_clip(rect);
+                self.clips.insert(clip.0, new);
+                base = Some(new);
+                break;
+            }
+            pending.push(clip);
             at = self.src.clips.get(clip.index())?.parent;
         }
-        Some(sum)
+        for clip in pending.into_iter().rev() {
+            let old = self.src.clips.get(clip.index())?;
+            let path = self.path(old.path)?;
+            let mut copy = old.clone();
+            copy.parent = base;
+            copy.path = path;
+            let new = self.dst.add_clip(copy);
+            self.clips.insert(clip.0, new);
+            base = Some(new);
+        }
+        base
     }
 
-    fn rect_clip(&mut self, (x0, y0, x1, y1): DeviceRect) -> ClipId {
+    /// Anota, de la raíz de la cadena hacia `id`, el largo de cada cadena y la
+    /// intersección de sus recortes si todos son rectángulos alineados con los
+    /// ejes. Cada recorte se anota una sola vez.
+    fn describe(&mut self, id: ClipId) -> Option<()> {
+        let mut chain = Vec::new();
+        let mut at = Some(id);
+        while let Some(clip) = at {
+            if self.infos.contains_key(&clip.0) {
+                break;
+            }
+            chain.push(clip);
+            at = self.src.clips.get(clip.index())?.parent;
+        }
+        for clip in chain.into_iter().rev() {
+            let parent = self.src.clips.get(clip.index())?.parent;
+            let above = match parent {
+                Some(parent) => Some(*self.infos.get(&parent.0)?),
+                None => None,
+            };
+            let own = clip_rect(self.src, clip, Matrix::identity());
+            let rect = match (above, own) {
+                (None, own) => own,
+                (Some(above), Some(own)) => above.rect.map(|r| intersect(r, own)),
+                _ => None,
+            };
+            let depth = above.map_or(0, |info| info.depth) + 1;
+            self.infos.insert(clip.0, ClipInfo { depth, rect });
+        }
+        Some(())
+    }
+
+    fn rect_clip(&mut self, rect: DeviceRect) -> ClipId {
+        // Una intersección vacía es un recorte vacío, no un rectángulo al revés.
+        let (x0, y0, x1, y1) = if rect.0 < rect.2 && rect.1 < rect.3 {
+            rect
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
         let mut b = crate::scene::PathBuilder::new();
         b.move_to(Point::new(x0, y0));
         b.line_to(Point::new(x1, y0));

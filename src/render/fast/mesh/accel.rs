@@ -108,6 +108,11 @@ fn recognize_in(
 }
 
 impl MeshAccel {
+    /// Toda la mezcla del programa es normal.
+    pub(super) fn is_normal(&self) -> bool {
+        self.program.is_normal()
+    }
+
     /// Pone un fondo opaco bajo la página (o lo quita).
     pub(super) fn set_backdrop(&mut self, backdrop: Option<[f32; 3]>) {
         self.program.backdrop = backdrop;

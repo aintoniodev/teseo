@@ -65,6 +65,19 @@ pub(super) struct CompiledProgram {
     pub backdrop: Option<[f32; 3]>,
 }
 
+impl CompiledProgram {
+    /// Ninguna operación ni grupo mezcla con un modo que no sea normal.
+    pub fn is_normal(&self) -> bool {
+        fn normal(node: &CNode) -> bool {
+            node.ops.iter().all(|op| match op {
+                COp::Shade(shade) => shade.blend == Blend::Normal,
+                COp::Group(group) => group.blend == Blend::Normal && normal(&group.child),
+            })
+        }
+        normal(&self.root)
+    }
+}
+
 /// Fuente del color de un triángulo visible en un punto de dispositivo.
 pub(super) trait GeometrySource: Sync {
     fn color(
