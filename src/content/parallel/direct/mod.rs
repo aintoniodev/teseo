@@ -134,7 +134,9 @@ pub(crate) fn stream_direct(
     });
     let work = |index: usize, block: Vec<u8>| {
         let start = Instant::now();
+        let span = crate::trace::span("interp", index);
         let result = run_block(&res, &block, take_scene(pool), None);
+        drop(span);
         add_phase(Phase::Interpret, start);
         count_block();
         let tried = Tried {
@@ -150,7 +152,10 @@ pub(crate) fn stream_direct(
         let res = &res;
         scope.spawn(move || produce_blocks(doc.source(), raws, pipeline, work));
         for _ in 0..interpreters.max(1) {
-            scope.spawn(move || pipeline.serve(work));
+            scope.spawn(move || {
+                crate::trace::role("interp");
+                pipeline.serve(work)
+            });
         }
         let _guard = pipeline.abort_on_panic();
         let mut session = Session::new();
@@ -159,7 +164,9 @@ pub(crate) fn stream_direct(
             match take_next(pipeline, expected) {
                 Wait::Result(mut tried) => {
                     let result = std::mem::replace(&mut tried.result, Err(Fail::NotReady));
+                    let span = crate::trace::span("deliver", expected);
                     let end = deliver(res, &mut session, &tried, result, pool, &mut on_chunk);
+                    drop(span);
                     pipeline.recycle(tried.block);
                     if end != DirectEnd::Completed {
                         pipeline.fail();

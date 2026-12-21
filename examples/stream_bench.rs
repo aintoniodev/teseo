@@ -41,7 +41,9 @@ fn main() {
     let mut prepares = Vec::new();
     let mut draws = Vec::new();
     let mut phases = Vec::new();
+    let trace_path = std::env::var("TESEO_TRACE_OUT").ok();
     for _ in 0..reps {
+        let origin = teseo::trace::mark();
         let start = Instant::now();
         if mode == "escena" {
             let scene = build_scene(&doc, &page).expect("escena");
@@ -57,6 +59,10 @@ fn main() {
             phases.push(last_stream_phases());
         }
         totals.push(start.elapsed());
+        let events = teseo::trace::take(origin);
+        if let Some(path) = &trace_path {
+            std::fs::write(format!("{path}.{}", totals.len()), events).expect("trace");
+        }
     }
     summary("total", totals);
     if mode == "escena" {

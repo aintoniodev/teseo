@@ -105,7 +105,9 @@ pub(super) struct Pipeline<R = SpecTry> {
 const SPARE_BLOCKS: usize = 8;
 
 impl<R> Pipeline<R> {
-    pub(super) fn new(limits: PipelineLimits) -> Self {
+    pub(super) fn new(mut limits: PipelineLimits) -> Self {
+        limits.max_queue_bytes = crate::trace::knob("QMB", limits.max_queue_bytes >> 20) << 20;
+        limits.max_ahead = crate::trace::knob("AHEADBLK", limits.max_ahead);
         Self {
             state: Mutex::new(QueueState::default()),
             work: Signal::default(),
@@ -225,7 +227,11 @@ impl<R> Pipeline<R> {
     /// quedan.
     pub(super) fn serve(&self, work: &dyn Fn(usize, Vec<u8>)) {
         let _guard = self.abort_on_panic();
-        while let Some((index, block)) = self.pop_block() {
+        loop {
+            let span = crate::trace::span("wait_block", 0);
+            let taken = self.pop_block();
+            drop(span);
+            let Some((index, block)) = taken else { break };
             work(index, block);
         }
     }
@@ -278,7 +284,9 @@ pub(super) fn take_next<R>(pipeline: &Pipeline<R>, expected: usize) -> Wait<R> {
         if st.finished && st.queue.is_empty() && st.active == 0 && expected >= st.produced {
             return Wait::Done;
         }
+        let span = crate::trace::span("wait_result", expected);
         st = pipeline.results.wait(&pipeline.state, st, SPIN);
+        drop(span);
     }
 }
 
@@ -337,6 +345,7 @@ pub(super) struct Feeder<'a, R> {
 
 impl<R> BlockSink for Feeder<'_, R> {
     fn push(&mut self, block: Vec<u8>) -> bool {
+        let _span = crate::trace::span("push", 0);
         self.pipeline.push_block(block, self.help);
         !self.pipeline.aborted()
     }
@@ -462,11 +471,14 @@ fn pump_ordered<S: BlockSink>(
 ) -> bool {
     loop {
         let start = std::time::Instant::now();
+        let span = crate::trace::span("inflate_wait", 0);
         let step = reader.next_slice(PIECE);
+        drop(span);
         super::render::add_phase(super::render::Phase::Inflate, start);
         match step {
             Ok([]) => return true,
             Ok(piece) => {
+                let _feed = crate::trace::span("feed", 0);
                 if !chunker.feed(piece) {
                     return false;
                 }
@@ -523,6 +535,7 @@ pub(super) fn produce_blocks<R>(
     pipeline: &Pipeline<R>,
     help: &dyn Fn(usize, Vec<u8>),
 ) {
+    crate::trace::role("producer");
     let _guard = pipeline.abort_on_panic();
     let limits = pipeline.limits;
     let sink = Feeder { pipeline, help };

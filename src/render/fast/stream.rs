@@ -32,7 +32,11 @@ mod direct_tests;
 
 const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
 /// Bloques preparados que puede tener en cola cada hilo de bandas.
-const QUEUE_PER_WORKER: usize = 4;
+const QUEUE_DEFAULT: usize = 16;
+fn queue_per_worker() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| crate::trace::knob("Q", QUEUE_DEFAULT))
+}
 /// Lo que gira un hilo de bandas sin trabajo antes de dormir, además de lo
 /// que cuesta despertar.
 const SPIN: Duration = Duration::ZERO;
@@ -93,7 +97,8 @@ impl Inbox {
 fn push_all(inboxes: &[Arc<Inbox>], chunk: &Arc<PreparedChunk>) -> bool {
     for inbox in inboxes {
         let mut st = inbox.state.lock().unwrap();
-        while st.queue.len() >= QUEUE_PER_WORKER && !st.aborted {
+        while st.queue.len() >= queue_per_worker() && !st.aborted {
+            let _span = crate::trace::span("space_wait", 0);
             st = inbox.space.wait(&inbox.state, st, SPIN);
         }
         if st.aborted {
@@ -395,8 +400,8 @@ fn split_threads(threads: usize) -> Splits {
         };
     }
     let work = threads - 2;
-    let interpreters = (work / 2).max(1);
-    let band_workers = (work - interpreters).max(1);
+    let interpreters = crate::trace::knob("INT", work / 2).max(1);
+    let band_workers = crate::trace::knob("BANDS", work - interpreters).max(1);
     Splits {
         interpreters,
         band_workers,
@@ -405,6 +410,7 @@ fn split_threads(threads: usize) -> Splits {
 
 fn finish_bands(bands: StreamBands) -> BandResults {
     let start = Instant::now();
+    let _span = crate::trace::span("finish", 0);
     let out = bands.finish();
     add_phase(Phase::Finish, start);
     out
@@ -420,11 +426,14 @@ fn run_band_worker(
     band_height: usize,
     glyph_bbox: &GlyphBBoxes,
 ) -> Option<BandResults> {
+    crate::trace::role("bands");
     let _guard = AbortOnPanic(inboxes);
     let stride = inboxes.len();
     let mut bands = StreamBands::new(view, first, end, stride, band_height);
     let inbox = &inboxes[worker_id];
+    let mut drawn = 0usize;
     loop {
+        let wait = crate::trace::span("wait_chunk", 0);
         let chunk = {
             let mut st = inbox.state.lock().unwrap();
             loop {
@@ -434,7 +443,7 @@ fn run_band_worker(
                 if let Some(chunk) = st.queue.pop_front() {
                     // A la mitad, no con cada bloque: quien reparte trabaja
                     // de una tirada en vez de despertar una vez por bloque.
-                    if st.queue.len() <= QUEUE_PER_WORKER / 2 {
+                    if st.queue.len() <= queue_per_worker() / 2 {
                         inbox.space.notify();
                     }
                     break Some(chunk);
@@ -445,12 +454,16 @@ fn run_band_worker(
                 st = inbox.work.wait(&inbox.state, st, SPIN);
             }
         };
+        drop(wait);
         // Sin el cerrojo de la cola: un pánico al terminar no lo envenena.
         let Some(chunk) = chunk else {
             return Some(finish_bands(bands));
         };
         let start = Instant::now();
+        let span = crate::trace::span("draw", drawn);
+        drawn += 1;
         let ok = draw_prepared(&mut bands, &chunk, glyph_bbox, view);
+        drop(span);
         add_phase(Phase::Draw, start);
         if !ok {
             abort_all(inboxes);
@@ -925,7 +938,9 @@ fn render_parallel(
                 .expect("no se pudo crear un hilo de bandas");
             handles.push(handle);
         }
+        crate::trace::role("main");
         let _guard = AbortOnPanic(&inboxes);
+        let mut delivered = 0usize;
         let mut progress = Progress::new(run.tuning);
         let mut spill = PathSpill::default();
         let read = read_parallel(
@@ -939,11 +954,15 @@ fn render_parallel(
                 let Some(prefix) = spill.ended(&chunk, &open) else {
                     return false;
                 };
-                let Some(prepared) = prepare_timed(chunk, glyph_bbox, view, layout, &pool, prefix)
-                else {
+                let span = crate::trace::span("prepare", delivered);
+                let prepared = prepare_timed(chunk, glyph_bbox, view, layout, &pool, prefix);
+                drop(span);
+                let Some(prepared) = prepared else {
                     return false;
                 };
                 let ok = progress.add(prepared.ops.len()) && spill.absorb(open, view);
+                let _span = crate::trace::span("push_bands", delivered);
+                delivered += 1;
                 ok && push_all(&inboxes, &Arc::new(prepared))
             },
         );
@@ -994,7 +1013,7 @@ mod inbox_tests {
         loop {
             if st.queue.pop_front().is_some() {
                 taken += 1;
-                if st.queue.len() <= QUEUE_PER_WORKER / 2 {
+                if st.queue.len() <= queue_per_worker() / 2 {
                     inbox.space.notify();
                 }
             } else if st.done || st.aborted {

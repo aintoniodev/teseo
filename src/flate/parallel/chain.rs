@@ -1634,7 +1634,9 @@ fn redo_fed(
 fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools: &Pools) {
     let mut window = Window::default();
     let mut preferred: Option<usize> = None;
+    crate::trace::role("inflate");
     loop {
+        let wait = crate::trace::span("wait_work", 0);
         let work = {
             let mut state = lock(shared);
             loop {
@@ -1647,6 +1649,7 @@ fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools:
                 state = crate::sys::threads::wait(cv, state).unwrap_or_else(|e| e.into_inner());
             }
         };
+        drop(wait);
         let Some(work) = work else { return };
         match work {
             Work::Decode {
@@ -1661,7 +1664,9 @@ fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools:
                     }
                     state.cfg
                 };
+                let span = crate::trace::span("decode", plan_id);
                 let outcome = decode_plan_fed(feed, &mut window, cfg, &plan, history, pools);
+                drop(span);
                 store_decoded(shared, cv, plan_id, plan, outcome);
                 preferred = Some(plan_id);
             }
@@ -1674,11 +1679,14 @@ fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools:
                     }
                     state.cfg
                 };
+                let span = crate::trace::span("redo", plan_id);
                 let result = redo_fed(feed, &mut window, cfg, &req, pools);
+                drop(span);
                 store_redo(shared, cv, plan_id, result);
                 preferred = Some(plan_id);
             }
             Work::Deliver(delivery, None) if delivery.dest.is_none() => {
+                let _span = crate::trace::span("resolve", delivery.order);
                 ordered::deliver(shared, cv, delivery, pools);
             }
             Work::Deliver(delivery, callback) => {

@@ -326,7 +326,7 @@ pub fn inflate_ordered<T>(
     input: &[u8],
     consume: impl FnOnce(&mut OrderedReader<'_, '_>) -> T,
 ) -> T {
-    inflate_ordered_with_ahead(input, AHEAD, consume)
+    inflate_ordered_with_ahead(input, crate::trace::knob("AHEAD", AHEAD >> 20) << 20, consume)
 }
 
 /// Igual que `inflate_ordered`, con un tope propio de bytes por delante.
@@ -335,7 +335,7 @@ pub fn inflate_ordered_with_ahead<T>(
     ahead: usize,
     consume: impl FnOnce(&mut OrderedReader<'_, '_>) -> T,
 ) -> T {
-    let threads = crate::pool::thread_count().min(WORKERS);
+    let threads = crate::pool::thread_count().min(crate::trace::knob("WORKERS", WORKERS));
     let cfg = Config {
         chunk_bytes: CHUNK_BYTES,
         threads,

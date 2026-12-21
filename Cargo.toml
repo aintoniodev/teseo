@@ -28,6 +28,9 @@ path = "src/bin/teseo-verify.rs"
 # Solo para medir: retrasa cada despertar de hilo lo que diga
 # `TESEO_WAKE_DELAY_US`. No se usa en la arena.
 slow-wake = []
+# Solo para medir: anota la línea de tiempo de cada hilo del camino en flujo
+# (`teseo::trace`).
+trace = []
 
 [lints.rust]
 unsafe_code = "deny"
