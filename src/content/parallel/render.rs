@@ -312,30 +312,29 @@ fn stream_accepted_with(
 ) -> bool {
     let pipeline = Pipeline::new(STREAM_LIMITS);
     let pipeline_ref = &pipeline;
+    let work = |index: usize, block: Vec<u8>| {
+        let scene = pool.lock().unwrap().pop().unwrap_or_default();
+        let start = Instant::now();
+        let (result, block) = run_stream_block(doc, page, block, &predicted, scene);
+        add_phase(Phase::Interpret, start);
+        pipeline_ref.recycle(block);
+        BLOCKS.fetch_add(1, Ordering::Relaxed);
+        pipeline_ref.put_result(index, result);
+    };
+    let work = &work;
     thread::scope(|scope| {
         let preloaded_ref = preloaded.as_deref();
         scope.spawn(move || {
             if let Some(data) = preloaded_ref {
-                produce_blocks_slice(data, pipeline_ref);
+                produce_blocks_slice(data, pipeline_ref, work);
             } else {
-                produce_blocks(doc.source(), raws, pipeline_ref);
+                produce_blocks(doc.source(), raws, pipeline_ref, work);
             }
         });
         for _ in 0..interpreters.max(1) {
-            let (pipeline, predicted) = (&pipeline, &predicted);
-            let pool = pool.clone();
-            scope.spawn(move || {
-                while let Some((index, block)) = pipeline.pop_block() {
-                    let scene = pool.lock().unwrap().pop().unwrap_or_default();
-                    let start = Instant::now();
-                    let (result, block) = run_stream_block(doc, page, block, predicted, scene);
-                    add_phase(Phase::Interpret, start);
-                    pipeline.recycle(block);
-                    BLOCKS.fetch_add(1, Ordering::Relaxed);
-                    pipeline.put_result(index, result);
-                }
-            });
+            scope.spawn(move || pipeline_ref.serve(work));
         }
+        let _guard = pipeline.abort_on_panic();
         let mut session = new_session();
         let mut expected = 0usize;
         loop {
