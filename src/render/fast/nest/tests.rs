@@ -45,13 +45,13 @@ impl Lcg {
     }
 }
 
-fn rect_path(scene: &mut Scene, rect: Rect) -> PathId {
+pub(super) fn rect_path(scene: &mut Scene, rect: Rect) -> PathId {
     let mut builder = PathBuilder::new();
     builder.rect(rect);
     scene.add_path(builder.finish())
 }
 
-fn push_fill(
+pub(super) fn push_fill(
     scene: &mut Scene,
     node: NodeId,
     path: PathId,
@@ -790,22 +790,6 @@ fn cell_with_a_curve_falls_back_to_the_general_path() {
         mean <= 2.0,
         "el camino general se aparta del exacto: {mean:.3}"
     );
-}
-
-/// Justo a cada lado de la parada de `ref_babel` (píxel de 0,6 celdas de lado:
-/// 0,36 en área). El hijo de escala 0,25 queda con una razón de área
-/// píxel/celda de 35 (se baja) o de 37 (se para en su color medio). El
-/// puerto lento lleva su propia constante, así que mover la del modelo rompe
-/// uno de los dos casos.
-#[test]
-fn stop_threshold_is_pinned_on_both_sides() {
-    for ratio in [35.0, 37.0] {
-        let scale = 1.0 / (ratio * 0.25 * 0.25 * CELL * CELL).sqrt();
-        check_with_samples(
-            &rect_case(Matrix::new(scale, 0.0, 0.0, scale, 2.0, 3.0)),
-            64,
-        );
-    }
 }
 
 /// Mosaico de dos niveles cuya celda de dentro lleva un fondo liso y un

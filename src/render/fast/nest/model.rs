@@ -134,7 +134,7 @@ pub struct Model {
     roots: HashMap<usize, u32>,
     /// Franjas ya evaluadas de los mosaicos de periodo entero en píxeles.
     strips: Mutex<HashMap<StripKey, Arc<Strips>>>,
-    /// Tablas de los niveles cuyos hijos ya paran.
+    /// Tablas por fase ya pedidas, por celda y huella.
     pub(super) tables: Mutex<HashMap<TableKey, Arc<Table>>>,
 }
 

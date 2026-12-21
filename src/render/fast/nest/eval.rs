@@ -8,12 +8,12 @@
 //!
 //! Un bloque de píxeles baja de golpe por los niveles mientras su cuadrado caiga
 //! entero en una casilla. Si es lisa, o ya pasó del umbral, el bloque tiene un
-//! solo color. Donde los hijos ya paran, cada píxel sale de una tabla
-//! (`leaf.rs`). Un píxel a caballo de varias casillas por encima de ese nivel se
-//! integra por líneas (`line.rs`): exacto a lo largo de cada una.
+//! solo color. Un píxel a caballo de varias casillas sale de una tabla por fase
+//! (`leaf.rs`) si su huella mide al menos 1/16 de celda de ancho y, si es más
+//! estrecha, se integra por líneas (`line.rs`): exacto a lo largo de cada una.
 
-use super::leaf::{self, MAX_TABLES, MIN_FOOTPRINT, Table, TableKey};
-use super::line::Walk;
+use super::leaf::{self, MAX_TABLES, MIN_WIDTH, Table, TableKey};
+use super::line::{Walk, walkable};
 use super::model::{Cell, Model, STOP_AREA, Slot};
 use crate::geom::Matrix;
 use std::sync::Arc;
@@ -21,9 +21,11 @@ use std::sync::Arc;
 /// Margen del cuadrado, por cada lado, al probar si cae en una sola casilla:
 /// un borde que lo roce no lo parte.
 const HULL_MARGIN: f64 = 1.0 / 256.0;
-/// Líneas al integrar un píxel o un nodo de tabla, por celda de lado que mida
-/// (16 como poco; con el umbral de 6 celdas, 96 como mucho).
+/// Líneas al integrar un píxel o un nodo de tabla, por celda que mida el lado
+/// que reparten (16 como poco).
 const LINES: f64 = 16.0;
+/// Tablas que un bloque tiene a mano.
+const BLOCK_TABLES: usize = 32;
 
 /// Mapa afín del dispositivo a una celda: `p = L * (d - origen) + t`.
 #[derive(Clone, Copy)]
@@ -166,17 +168,22 @@ impl<'a> Instance<'a> {
         }
     }
 
-    /// Tabla de la celda de `frame` para un píxel, si la huella no es tan fina
-    /// que la rejilla no la resuelva.
+    /// Tabla de la celda de `frame` para un píxel, si la huella no es tan
+    /// estrecha que la rejilla la emborrone.
     fn table(&self, frame: &Frame, tables: &mut Tables) -> Option<Arc<Table>> {
         let cell = &self.cells[frame.cell as usize];
-        if frame.area < MIN_FOOTPRINT * cell.area {
+        let footprint = [frame.a, frame.b, frame.c, frame.d];
+        if leaf::width_squared(cell, footprint) < MIN_WIDTH * MIN_WIDTH {
             return None;
         }
-        let footprint = [frame.a, frame.b, frame.c, frame.d];
-        tables.get(self.model, leaf::key(frame.cell, cell, footprint), || {
-            Table::new(footprint, leaf::grid_for(frame.area / cell.area))
-        })
+        let key = leaf::key(frame.cell, cell, footprint);
+        Some(tables.get(self.model, key, || {
+            let footprint = leaf::footprint_of(key, cell);
+            Table::new(
+                footprint,
+                leaf::grid_for(leaf::width_squared(cell, footprint)),
+            )
+        }))
     }
 
     /// Casilla única que contiene el rectángulo de esquina `(ux, uy)`, con el
@@ -232,7 +239,11 @@ impl<'a> Instance<'a> {
         let mut frame = *frame;
         loop {
             let cell = &self.cells[frame.cell as usize];
-            if frame.area > STOP_AREA * cell.area {
+            // El bloque de un píxel no recorre nada: los lados se miran aquí.
+            if frame.area > STOP_AREA * cell.area
+                || !walkable(cell, (0.0, 0.0), (frame.a, frame.b))
+                || !walkable(cell, (0.0, 0.0), (frame.c, frame.d))
+            {
                 return cell.mean.map(f64::from);
             }
             match self.uniform(cell, &frame, at, (1.0, 1.0)) {
@@ -246,34 +257,51 @@ impl<'a> Instance<'a> {
         let center = frame.point(at.0 + 0.5, at.1 + 0.5);
         if let Some(table) = self.table(&frame, tables) {
             let cell = &self.cells[frame.cell as usize];
-            return self.tabulated(&table, cell, &frame, center).map(f64::from);
+            return self
+                .tabulated(&table, cell, frame.cell, center)
+                .map(f64::from);
         }
-        self.integrate(&frame, center, [frame.a, frame.b, frame.c, frame.d])
+        let footprint = [frame.a, frame.b, frame.c, frame.d];
+        self.integrate(frame.cell, frame.area, center, footprint)
     }
 
-    /// Media de la celda de `frame` sobre el paralelogramo de lados `(a, b)` y
+    /// Media de la celda `index` sobre el paralelogramo de lados `(a, b)` y
     /// `(c, d)` centrado en `(x, y)`, por líneas paralelas al primero y exacta
     /// a lo largo de cada una.
-    fn integrate(&self, frame: &Frame, (x, y): (f64, f64), [a, b, c, d]: [f64; 4]) -> [f64; 3] {
+    fn integrate(
+        &self,
+        index: u32,
+        area: f64,
+        (x, y): (f64, f64),
+        [a, b, c, d]: [f64; 4],
+    ) -> [f64; 3] {
         let mut walk = Walk {
             cells: self.cells,
             sum: [0.0; 3],
         };
-        let cell_area = self.cells[frame.cell as usize].area;
-        let count = (LINES * (frame.area / cell_area).sqrt()).ceil().max(LINES) as usize;
+        let cell = &self.cells[index as usize];
+        if !walkable(cell, (x, y), (c, d)) {
+            return cell.mean.map(f64::from);
+        }
+        // Las líneas se reparten a lo largo de `(c, d)`. El margen evita que un
+        // lado de una celda justa pida una línea de más.
+        let (w, h) = (c * cell.inv_step_x, d * cell.inv_step_y);
+        let side = (w * w + h * h).sqrt();
+        let count = (LINES * side - 1e-6).ceil().max(LINES) as usize;
         for line in 0..count {
             let v = (line as f64 + 0.5) / count as f64 - 0.5;
             let from = (x - 0.5 * a + c * v, y - 0.5 * b + d * v);
-            walk.segment(frame.cell, frame.area, from, (a, b), 1.0 / count as f64);
+            walk.segment(index, area, from, (a, b), 1.0 / count as f64);
         }
         walk.sum
     }
 
-    /// Valor de la tabla en `center`.
+    /// Valor de la tabla de la celda `index` en `center`.
     #[inline(always)]
-    fn tabulated(&self, table: &Table, cell: &Cell, frame: &Frame, center: (f64, f64)) -> [f32; 3] {
+    fn tabulated(&self, table: &Table, cell: &Cell, index: u32, center: (f64, f64)) -> [f32; 3] {
         table.color(cell, center, |at, footprint| {
-            self.integrate(frame, at, footprint)
+            let [a, b, c, d] = footprint;
+            self.integrate(index, (a * d - b * c).abs(), at, footprint)
         })
     }
 }
@@ -283,22 +311,29 @@ impl<'a> Instance<'a> {
 struct Tables(Vec<(TableKey, Arc<Table>)>);
 
 impl Tables {
-    fn get(
-        &mut self,
-        model: &Model,
-        key: TableKey,
-        make: impl FnOnce() -> Table,
-    ) -> Option<Arc<Table>> {
+    /// Las `MAX_TABLES` primeras claves se comparten en el modelo; las demás
+    /// van en tablas del bloque. Dan los mismos valores, así que el dibujo no
+    /// depende de qué hilo llegó antes.
+    fn get(&mut self, model: &Model, key: TableKey, make: impl FnOnce() -> Table) -> Arc<Table> {
         if let Some((_, table)) = self.0.iter().find(|(seen, _)| *seen == key) {
-            return Some(Arc::clone(table));
+            return Arc::clone(table);
         }
         let mut shared = model.tables.lock().unwrap_or_else(|e| e.into_inner());
-        if shared.len() >= MAX_TABLES && !shared.contains_key(&key) {
-            return None;
+        let table = match shared.get(&key) {
+            Some(table) => Arc::clone(table),
+            None => {
+                let table = Arc::new(make());
+                if shared.len() < MAX_TABLES {
+                    shared.insert(key, Arc::clone(&table));
+                }
+                table
+            }
+        };
+        if self.0.len() >= BLOCK_TABLES {
+            self.0.clear();
         }
-        let table = Arc::clone(shared.entry(key).or_insert_with(|| Arc::new(make())));
         self.0.push((key, Arc::clone(&table)));
-        Some(table)
+        table
     }
 }
 

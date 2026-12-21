@@ -4,7 +4,7 @@ La referencia de la arena pasa a 16×16 muestras por píxel y `corte` 600. En ve
 de copiar ese muestreo, `nest` calcula la cobertura:
 
 - un bloque o píxel dentro de una sola casilla baja de nivel o se rellena;
-- si la huella del píxel mide al menos 1/16 de celda de lado, sale de una tabla
+- si la huella del píxel mide al menos 1/16 de celda de ancho, sale de una tabla
   periódica por fase (`leaf.rs`), de 64 a 128 nodos por lado, interpolada;
 - si es más fina, se integra con 16 líneas, exactas a lo largo de cada una
   (`line.rs`);
@@ -35,6 +35,17 @@ con LTO.
 | 48–96 nodos, 16 líneas | 0,28 / 0,22 | 0,30 G / 2,6 G |
 | 48–96 nodos, 8 líneas | 0,35 / 0,27 | 0,22 G / 1,5 G |
 
-La variante fina es `MIN_FOOTPRINT = 1/50` en `leaf.rs`. El coste que queda está
+La variante fina es usar la tabla solo con huellas de 1/7 de celda o más. El coste que queda está
 en integrar los píxeles de borde y en los nodos de las tablas del nivel donde
 la celda mide unos 10 px.
+
+## Babel 12: huellas alargadas y hostiles
+
+- Un lado de huella de más de 64 celdas, o coordenadas a más de 10^12 baldosas,
+  dan el color medio: antes una `/Matrix` hostil colgaba el dibujo.
+- El número de líneas sale del lado que reparten, y la tabla exige ancho (no
+  área) de 1/16 de celda.
+- El valor de una tabla depende solo de su clave: con más de 256, el dibujo ya
+  no cambia según el orden de los hilos.
+- En `out186` la dif contra la referencia vieja (4×4, `corte` 60) es 1,52 (p1) y
+  1,38 (p2); `40eed53` daba 0. Viene del modelo nuevo de Babel 11.
