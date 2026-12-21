@@ -8,6 +8,8 @@
 //! emiten de una vez. Lo que no cabe en la rejilla vuelve al rasterizador
 //! exacto de `coverage.rs`.
 
+mod cell;
+
 use super::coverage::Coverage;
 use super::flatten::{Line, Region};
 use crate::scene::FillRule;
@@ -44,12 +46,41 @@ pub(super) struct Accum {
     /// tirada: se dibujan con el rasterizador exacto.
     dirty: Vec<bool>,
     dirty_rows: usize,
+    /// Celdas tocadas por más de una tirada de tramos, resueltas sueltas.
+    entries: Vec<Entry>,
+    /// Tope de celdas sueltas superado: la figura va entera al exacto.
+    too_many: bool,
     /// Tramos que tocan una franja de filas sucias, para el exacto.
     strip: Vec<Line>,
     /// Figuras resueltas por acumulación y figuras rechazadas, para las pruebas.
     pub(super) accepted: u64,
     pub(super) rejected: u64,
+    /// Celdas resueltas sueltas y filas que acabaron en el exacto.
+    pub(super) resolved: u64,
+    pub(super) exact_rows: u64,
 }
+
+/// Celda con tramos de varias tiradas: sus tiradas, para resolverla sola.
+struct Entry {
+    runs: [(u32, u32); MAX_RUNS],
+    runs_n: u8,
+    lines: u8,
+    /// Demasiados tramos o tiradas: su fila va al rasterizador exacto.
+    dead: bool,
+}
+
+/// Tiradas por celda que se resuelven sueltas como máximo.
+const MAX_RUNS: usize = 4;
+
+/// Celdas sueltas por figura como máximo; más y no compensa.
+const MAX_ENTRIES: usize = 2048;
+
+/// Marca en `last`: la celda tiene una entrada (el resto es su índice).
+const ENTRY: u32 = 1 << 31;
+
+/// Marca en `last`: el último tramo cerró la cadena sobre el primero; en
+/// `first` queda el último tramo de la tirada anterior.
+const CLOSED: u32 = 1 << 30;
 
 /// Rasteriza una franja de filas `[r0, r1)` con el rasterizador exacto y
 /// añade su cobertura (con las filas ya desplazadas) a la de salida.
@@ -180,13 +211,96 @@ impl Accum {
                 self.last[i] = k;
             } else if l.wrapping_add(1) == k && self.current_linked {
                 self.last[i] = k;
-            } else if self.current_closes != NONE && self.first[i] == self.current_closes {
-                // Cierre de la cadena: el último tramo enlaza con el primero.
-                self.last[i] = k;
-            } else if !self.dirty[row] {
-                self.dirty[row] = true;
-                self.dirty_rows += 1;
+            } else {
+                self.conflict(row, i, k);
             }
+        }
+    }
+
+    /// El tramo `k` toca una celda que ya tenía otros que no lo preceden.
+    #[inline(never)]
+    fn conflict(&mut self, row: usize, i: usize, k: u32) {
+        let l = self.last[i];
+        if l & ENTRY != 0 {
+            self.push_run(l & !ENTRY, row, k);
+        } else if l & CLOSED != 0 {
+            if l & !CLOSED != k {
+                self.open_entry(row, i, k);
+            }
+        } else if self.current_closes != NONE && self.first[i] == self.current_closes {
+            // Cierre de la cadena: el último tramo enlaza con el primero.
+            self.first[i] = l;
+            self.last[i] = k | CLOSED;
+        } else {
+            self.open_entry(row, i, k);
+        }
+    }
+
+    /// Abre la entrada de una celda con las tiradas que ya tenía y la nueva.
+    fn open_entry(&mut self, row: usize, i: usize, k: u32) {
+        let l = self.last[i];
+        let mut runs = [(0, 0); MAX_RUNS];
+        let mut n = 0;
+        if l & CLOSED != 0 {
+            let end = l & !CLOSED;
+            runs[0] = (self.closes[end as usize], self.first[i]);
+            runs[1] = (end, end);
+            n = 2;
+        } else {
+            runs[0] = (self.first[i], l);
+            n += 1;
+        }
+        runs[n] = (k, k);
+        n += 1;
+        let lines: u32 = runs[..n].iter().map(|&(a, b)| b - a + 1).sum();
+        if self.entries.len() >= MAX_ENTRIES {
+            self.too_many = true;
+            return;
+        }
+        self.last[i] = ENTRY | self.entries.len() as u32;
+        self.entries.push(Entry {
+            runs,
+            runs_n: n as u8,
+            lines: lines.min(255) as u8,
+            dead: false,
+        });
+        if lines as usize > cell::MAX_LINES {
+            self.kill(row, self.entries.len() - 1);
+        }
+    }
+
+    /// Añade el tramo `k` a la entrada `id`.
+    fn push_run(&mut self, id: u32, row: usize, k: u32) {
+        let linked = self.current_linked;
+        let entry = &mut self.entries[id as usize];
+        if entry.dead {
+            return;
+        }
+        let n = entry.runs_n as usize;
+        if entry.runs[n - 1].1 == k {
+            return;
+        }
+        if entry.runs[n - 1].1 + 1 == k && linked {
+            entry.runs[n - 1].1 = k;
+        } else if n == MAX_RUNS {
+            self.kill(row, id as usize);
+            return;
+        } else {
+            entry.runs[n] = (k, k);
+            entry.runs_n += 1;
+        }
+        entry.lines = entry.lines.saturating_add(1);
+        if entry.lines as usize > cell::MAX_LINES {
+            self.kill(row, id as usize);
+        }
+    }
+
+    /// La celda no se resuelve suelta: su fila va al rasterizador exacto.
+    fn kill(&mut self, row: usize, id: usize) {
+        self.entries[id].dead = true;
+        if !self.dirty[row] {
+            self.dirty[row] = true;
+            self.dirty_rows += 1;
         }
     }
 
@@ -272,7 +386,9 @@ impl Accum {
             if let Some((r0, r1)) = run.take() {
                 self.exact_strip(ctx, r0, r1);
             }
-            self.emit_row(row, ctx, x0, y);
+            if !self.emit_row(row, ctx, x0, y) {
+                run = Some((y, y + 1));
+            }
         }
         if let Some((r0, r1)) = run {
             self.exact_strip(ctx, r0, r1);
@@ -294,6 +410,7 @@ impl Accum {
     }
 
     fn exact_strip(&mut self, ctx: &mut Emit<'_, '_>, r0: u32, r1: u32) {
+        self.exact_rows += u64::from(r1 - r0);
         self.strip.clear();
         let (top, bottom) = (r0 as f32, r1 as f32);
         for l in ctx.lines {
@@ -309,9 +426,11 @@ impl Accum {
         (ctx.exact)(&self.strip, ctx.rule, r0, r1, ctx.out);
     }
 
-    fn emit_row(&mut self, row: usize, ctx: &mut Emit<'_, '_>, x0: u32, y: u32) {
+    /// Emite una fila. Devuelve `false` si una celda suelta no se pudo
+    /// resolver: la fila queda sin emitir y debe ir al rasterizador exacto.
+    fn emit_row(&mut self, row: usize, ctx: &mut Emit<'_, '_>, x0: u32, y: u32) -> bool {
         let (rule, right) = (ctx.rule, ctx.right);
-        let out = &mut *ctx.out;
+        let mark = ctx.out.mark();
         let base = row * self.stride;
         let mut sum = 0.0f32;
         let mut prev = 0usize;
@@ -320,23 +439,32 @@ impl Accum {
             while bits != 0 {
                 let col = (w << 6) + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
+                let owner = std::mem::replace(&mut self.last[base + col], NONE);
                 self.first[base + col] = NONE;
-                self.last[base + col] = NONE;
                 if x0 + col as u32 >= right {
                     self.cells[base + col] = 0.0;
                     continue;
                 }
                 if col > prev {
-                    out.push_alpha_repeat(
-                        y,
-                        x0 + prev as u32,
-                        (col - prev) as u32,
-                        alpha(sum, rule),
-                    );
+                    let a = alpha(sum, rule);
+                    ctx.out
+                        .push_alpha_repeat(y, x0 + prev as u32, (col - prev) as u32, a);
                 }
                 sum += self.cells[base + col];
                 self.cells[base + col] = 0.0;
-                out.push_alpha(y, x0 + col as u32, alpha(sum, rule));
+                let a = if owner != NONE && owner & ENTRY != 0 {
+                    match self.resolve(owner & !ENTRY, ctx, (x0 + col as u32, y), sum) {
+                        Some(a) => a,
+                        None => {
+                            self.reset_rest(row, w, bits);
+                            ctx.out.rewind(mark);
+                            return false;
+                        }
+                    }
+                } else {
+                    alpha(sum, rule)
+                };
+                ctx.out.push_alpha(y, x0 + col as u32, a);
                 prev = col + 1;
             }
         }
@@ -345,7 +473,35 @@ impl Accum {
         let tail = alpha(sum, rule);
         let start = x0 + prev as u32;
         if tail != 0 && right > start {
-            out.push_alpha_repeat(y, start, right - start, tail);
+            ctx.out.push_alpha_repeat(y, start, right - start, tail);
+        }
+        true
+    }
+
+    /// Cobertura de una celda suelta, con `sum` el promedio de vueltas.
+    fn resolve(&mut self, id: u32, ctx: &Emit<'_, '_>, cell: (u32, u32), sum: f32) -> Option<u16> {
+        let entry = &self.entries[id as usize];
+        let runs = &entry.runs[..entry.runs_n as usize];
+        let origin = (f64::from(cell.0), f64::from(cell.1));
+        let covered = cell::coverage(ctx.lines, runs, origin, sum, ctx.rule)?;
+        self.resolved += 1;
+        Some(snap(covered))
+    }
+
+    /// Deja a cero las celdas de una fila que aún no se han recorrido.
+    fn reset_rest(&mut self, row: usize, word: usize, mut bits: u64) {
+        let base = row * self.stride;
+        for w in word..self.words {
+            if w > word {
+                bits = std::mem::take(&mut self.touched[row * self.words + w]);
+            }
+            while bits != 0 {
+                let col = (w << 6) + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                self.cells[base + col] = 0.0;
+                self.first[base + col] = NONE;
+                self.last[base + col] = NONE;
+            }
         }
     }
 }
@@ -370,6 +526,12 @@ fn alpha(sum: f32, rule: FillRule) -> u16 {
             if f > 1.0 { 2.0 - f } else { f }
         }
     };
+    snap(c)
+}
+
+/// Cobertura en `0..=1` a la escala de 16 bits, ajustando el ruido.
+#[inline]
+fn snap(c: f32) -> u16 {
     if c >= 1.0 - SNAP {
         super::coverage::FULL_ALPHA
     } else if c <= SNAP {
@@ -426,12 +588,14 @@ impl Accum {
         self.dirty.clear();
         self.dirty.resize(self.height, false);
         self.dirty_rows = 0;
+        self.entries.clear();
+        self.too_many = false;
         for (k, l) in lines.iter().enumerate() {
             self.current = k as u32;
             self.current_linked = self.linked[k];
             self.current_closes = self.closes[k];
             self.line(l, x0, y0);
-            if self.dirty_rows * 5 > self.height * 3 {
+            if self.dirty_rows * 5 > self.height * 3 || self.too_many {
                 self.discard();
                 self.rejected += 1;
                 return false;

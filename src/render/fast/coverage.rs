@@ -63,6 +63,17 @@ impl Coverage {
         self.spans.is_empty()
     }
 
+    /// Posición actual, para deshacer lo emitido después con `rewind`.
+    pub(super) fn mark(&self) -> (usize, usize) {
+        (self.spans.len(), self.alphas.len())
+    }
+
+    /// Descarta lo emitido desde `mark`.
+    pub(super) fn rewind(&mut self, mark: (usize, usize)) {
+        self.spans.truncate(mark.0);
+        self.alphas.truncate(mark.1);
+    }
+
     /// Añade al final la cobertura `other` con sus filas desplazadas `dy`.
     pub(super) fn append_shifted(&mut self, other: &Coverage, dy: u32) {
         let offset = self.alphas.len() as u32;
