@@ -21,10 +21,11 @@ pub(crate) use sys::threads::{Latecomers, scoped};
 
 /// Crea de antemano los hilos del pool, fuera de cualquier reloj.
 pub fn warm_up() {
-    // Antes de crear hilos: lo que cueste despertar decide si el pool gira.
-    sys::threads::calibrate_wake();
     let threads = thread_count();
     if threads > 1 {
+        // Antes de crear hilos: lo que cueste despertar decide si el pool
+        // gira. Con un solo hilo nadie espera a nadie y no se mide.
+        sys::threads::calibrate_wake();
         sys::threads::reserve(threads);
     }
 }

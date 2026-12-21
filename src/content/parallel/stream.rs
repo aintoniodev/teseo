@@ -20,7 +20,7 @@ use crate::scene::Scene;
 use crate::source::Source;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// Tamaño de bloque del contenido ya inflado en paralelo.
@@ -176,7 +176,9 @@ impl<R> Pipeline<R> {
     }
 
     pub(super) fn fail(&self) {
-        let mut st = self.state.lock().unwrap();
+        // Se llama también mientras un hilo muere por un pánico: un cerrojo
+        // envenenado no puede provocar otro, que abortaría el proceso.
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.aborted = true;
         self.notify_all();
     }

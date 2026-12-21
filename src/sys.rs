@@ -1917,7 +1917,12 @@ pub(crate) mod threads {
         let dwell = Duration::from_millis(2);
         if let Some(ns) = measure_wake(dwell, 7, CALIBRATION_LIMIT) {
             MEASURED_NS.store(ns.max(1), Ordering::Relaxed);
-            WAKE_COST_NS.store(ns.max(1), Ordering::Relaxed);
+            // Lo que pasa del tope de giro no es el coste de despertar sino
+            // una máquina sin núcleos libres: girar allí estorba. El coste se
+            // queda sin saber y lo fijan los despertares reales.
+            if Duration::from_nanos(ns) < MAX_SPIN {
+                WAKE_COST_NS.store(ns.max(1), Ordering::Relaxed);
+            }
         }
     }
 
@@ -2183,6 +2188,13 @@ pub(crate) mod threads {
         if spin_budget().is_zero() {
             return true;
         }
+        // Con más hilos libres que cupo de giro, los que sobran vuelven a
+        // dormirse enseguida: esperarlos sería despertarlos una y otra vez
+        // hasta agotar el plazo.
+        if lock(&IDLE).len() > spin_cap() {
+            rouse();
+            return false;
+        }
         let deadline = Instant::now() + limit;
         loop {
             rouse();
@@ -2313,47 +2325,79 @@ pub(crate) mod threads {
         /// Las pruebas que fijan el coste a mano no corren a la vez.
         static COST: Mutex<()> = Mutex::new(());
 
+        /// Fija el coste mientras vive; al soltarse devuelve el que había,
+        /// para no dejar girando a las demás pruebas del proceso.
+        struct FixedCost(u64);
+
+        impl FixedCost {
+            fn new(ns: u64) -> Self {
+                let old = WAKE_COST_NS.load(Ordering::Relaxed);
+                set_wake_cost_for_tests(ns);
+                Self(old)
+            }
+        }
+
+        impl Drop for FixedCost {
+            fn drop(&mut self) {
+                WAKE_COST_NS.store(self.0, Ordering::Relaxed);
+                unfreeze_for_tests();
+            }
+        }
+
         #[test]
-        fn calibration_ends_within_its_limit() {
+        fn calibration_ends_even_under_load() {
             let _own = COST.lock().unwrap_or_else(PoisonError::into_inner);
             let start = Instant::now();
             calibrate_wake();
-            assert!(start.elapsed() < CALIBRATION_LIMIT + Duration::from_millis(100));
-            assert!(wake_cost() > Duration::ZERO);
-            assert!(measured_wake_us() < 60_000);
+            // El plazo es de 60 ms; el margen es para una máquina cargada,
+            // donde dormir 2 ms puede tardar mucho más. Lo que se comprueba
+            // es que no se queda esperando al hilo.
+            assert!(start.elapsed() < CALIBRATION_LIMIT + Duration::from_secs(5));
+            assert!(MEASURED_NS.load(Ordering::Relaxed) > 0);
         }
 
         #[test]
         fn cheap_cost_means_no_spinning() {
             let _own = COST.lock().unwrap_or_else(PoisonError::into_inner);
-            set_wake_cost_for_tests(50_000);
+            let _cost = FixedCost::new(50_000);
             assert!(spin_budget().is_zero());
-            let start = Instant::now();
-            assert!(!spin_wait(|| false));
+            // Sin presupuesto no se gira ni se despierta a nadie: `ready` se
+            // mira una sola vez.
+            let looks = AtomicUsize::new(0);
+            let found = spin_wait(|| {
+                looks.fetch_add(1, Ordering::Relaxed);
+                false
+            });
+            assert!(!found);
+            assert_eq!(looks.load(Ordering::Relaxed), 1);
             assert!(rouse_and_wait(Duration::from_secs(1)));
             rouse();
-            let spent = start.elapsed();
-            unfreeze_for_tests();
-            assert!(spent < Duration::from_millis(20), "{spent:?}");
         }
 
         #[test]
         fn expensive_cost_spins_twice_the_cost() {
             let _own = COST.lock().unwrap_or_else(PoisonError::into_inner);
-            set_wake_cost_for_tests(3_000_000);
+            let cost = FixedCost::new(3_000_000);
             assert_eq!(spin_budget(), Duration::from_millis(6));
-            // Nunca se cumple: gira el presupuesto entero. El cupo de giro
-            // puede acortarlo si otras pruebas giran a la vez: se reintenta.
-            let spun = (0..20).any(|_| {
+            // Nunca se cumple: gira el presupuesto entero. Solo lo acorta el
+            // detector de expulsiones (máquina cargada): entonces se espera a
+            // que pase el apagado y se reintenta.
+            for _ in 0..40 {
+                let from = nanos_since(base());
                 let start = Instant::now();
-                spin_wait(|| false);
-                start.elapsed() >= Duration::from_millis(5)
-            });
-            set_wake_cost_for_tests(10_000_000_000);
-            let capped = spin_budget();
-            unfreeze_for_tests();
-            assert!(spun, "con el coste caro el pool no giró");
-            assert_eq!(capped, MAX_SPIN);
+                assert!(!spin_loop_until(spin_budget(), false, &|| false));
+                if start.elapsed() >= Duration::from_millis(5) {
+                    break;
+                }
+                assert!(
+                    CONGESTED_UNTIL_NS.load(Ordering::Relaxed) > from,
+                    "giró menos que el presupuesto sin que hubiera congestión"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            drop(cost);
+            let _capped = FixedCost::new(10_000_000_000);
+            assert_eq!(spin_budget(), MAX_SPIN);
         }
 
         /// Cuánto cuesta despertar según cuánto lleva dormido el hilo:

@@ -23,7 +23,7 @@ use crate::pages::PageInfo;
 use crate::scene::{Blend, Op, Paint, PathData, PathId, Scene, VERB_CUBIC, VERB_MOVE};
 use crate::view::View;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -119,7 +119,9 @@ impl Drop for AbortOnPanic<'_> {
 
 fn abort_all(inboxes: &[Arc<Inbox>]) {
     for inbox in inboxes {
-        let mut st = inbox.state.lock().unwrap();
+        // Se llama también mientras un hilo muere por un pánico: un cerrojo
+        // envenenado no puede provocar otro, que abortaría el proceso.
+        let mut st = inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.aborted = true;
         inbox.work.notify();
         inbox.space.notify();
@@ -354,6 +356,13 @@ fn split_threads(threads: usize) -> Splits {
     }
 }
 
+fn finish_bands(bands: StreamBands) -> BandResults {
+    let start = Instant::now();
+    let out = bands.finish();
+    add_phase(Phase::Finish, start);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_band_worker(
     worker_id: usize,
@@ -381,16 +390,17 @@ fn run_band_worker(
                     if st.queue.len() <= QUEUE_PER_WORKER / 2 {
                         inbox.space.notify();
                     }
-                    break chunk;
+                    break Some(chunk);
                 }
                 if st.done {
-                    let start = Instant::now();
-                    let out = bands.finish();
-                    add_phase(Phase::Finish, start);
-                    return Some(out);
+                    break None;
                 }
                 st = inbox.work.wait(&inbox.state, st, SPIN);
             }
+        };
+        // Sin el cerrojo de la cola: un pánico al terminar no lo envenena.
+        let Some(chunk) = chunk else {
+            return Some(finish_bands(bands));
         };
         let start = Instant::now();
         let ok = draw_prepared(&mut bands, &chunk, glyph_bbox, view);
@@ -963,6 +973,29 @@ mod inbox_tests {
             })
         });
         assert_eq!(taken, QUEUE_PER_WORKER * 50);
+    }
+
+    #[test]
+    fn a_thread_dying_with_the_queue_locked_still_aborts_the_others() {
+        let inboxes = vec![Arc::new(Inbox::new())];
+        let died = thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = AbortOnPanic(&inboxes);
+                    let _st = inboxes[0].state.lock().unwrap();
+                    panic!("muere con el cerrojo de la cola tomado");
+                })
+                .join()
+                .is_err()
+        });
+        assert!(died);
+        // El guardián abortó la cola con el cerrojo ya envenenado, sin un
+        // segundo pánico (que habría abortado el proceso).
+        let st = inboxes[0]
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(st.aborted);
     }
 
     #[test]
