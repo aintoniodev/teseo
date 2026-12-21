@@ -342,7 +342,7 @@ fn copy_long_u16(values: &mut [u16], start: usize, dist: usize, length: usize) {
 }
 
 #[inline(always)]
-fn copy_combined_match(
+fn copy_combined_match<const PAIRS: bool>(
     values: &mut [u16],
     start: usize,
     dist: usize,
@@ -354,7 +354,7 @@ fn copy_combined_match(
     if dist > start {
         copy_markers_u16(values, start, dist, length);
     } else if dist.wrapping_sub(1) >= literals as usize && length <= U16_SHORT_COPY {
-        copy_short_or_literal_u16(values, start, dist, literals);
+        copy_short_or_literal_u16::<PAIRS>(values, start, dist, literals);
     } else if length <= 16 {
         copy_overlap_u16(values, start, dist, length);
     } else {
@@ -366,7 +366,12 @@ fn copy_combined_match(
 /// sin solape, siempre todos: lo que pasa de la longitud cae en la
 /// holgura y lo pisa el símbolo siguiente.
 #[inline(always)]
-fn copy_short_or_literal_u16(values: &mut [u16], start: usize, dist: usize, literals: u64) {
+fn copy_short_or_literal_u16<const PAIRS: bool>(
+    values: &mut [u16],
+    start: usize,
+    dist: usize,
+    literals: u64,
+) {
     // Origen y destino en un solo tramo de `dist + U16_SHORT_COPY` valores: así
     // el compilador ve que ambos caben sin más comprobaciones.
     let region = &mut values[start - dist..start + U16_SHORT_COPY];
@@ -379,7 +384,11 @@ fn copy_short_or_literal_u16(values: &mut [u16], start: usize, dist: usize, lite
         | u64::from(src[3]) << 48;
     // Un literal ocupa el primer valor y una pareja los dos primeros; los
     // siguientes los pisa el próximo símbolo.
-    let pair = (literals & 0xFF) | (literals & 0xFF00) << 8;
+    let pair = if PAIRS {
+        (literals | literals << 8) & 0x00FF_00FF
+    } else {
+        literals & 0xFF
+    };
     let head = if dist == 0 { pair } else { head };
     let Some(dst) = region[dist..].first_chunk_mut::<U16_SHORT_COPY>() else {
         return;
@@ -398,7 +407,7 @@ const U16_SHORT_COPY: usize = 16;
 /// vuelta y consulta el símbolo siguiente antes de hacer la copia. El búfer se
 /// agranda por tandas para que el bucle interior no relea el `Vec`.
 #[inline(never)]
-fn decode_marker_combined(
+fn decode_marker_combined<const PAIRS: bool>(
     input: &[u8],
     tables: &DecodeTables,
     out: &mut U16Buf,
@@ -426,7 +435,7 @@ fn decode_marker_combined(
     loop {
         out.len = state.len;
         out.ensure(MARKER_BATCH_ROOM)?;
-        let step = marker_batch(input, tables, out.values, &mut state, entry);
+        let step = marker_batch::<PAIRS>(input, tables, out.values, &mut state, entry);
         out.len = state.len;
         match step {
             BatchEnd::Room(next) => entry = next,
@@ -478,7 +487,7 @@ enum BatchEnd {
 
 /// Decodifica símbolos de la tabla combinada mientras quepan en `values`.
 #[inline(always)]
-fn marker_batch(
+fn marker_batch<const PAIRS: bool>(
     input: &[u8],
     tables: &DecodeTables,
     values: &mut [u16],
@@ -525,7 +534,7 @@ fn marker_batch(
         entry = table[(bitbuf & MASK) as usize];
         // La tabla combinada solo guarda distancias de 0 (literales) a 32768.
         debug_assert!(dist <= HISTORY);
-        copy_combined_match(values, len, dist, length, literals);
+        copy_combined_match::<PAIRS>(values, len, dist, length, literals);
         len += length;
     };
     state.in_pos = in_pos;
@@ -676,7 +685,12 @@ pub(super) fn decode_marker_huffman(
 ) -> Result<(), Error> {
     if bits.input.len() >= 8 {
         let (new_pos, new_buf, new_count, eob) = if tables.use_combined {
-            decode_marker_combined(
+            let decode = if tables.has_pairs {
+                decode_marker_combined::<true>
+            } else {
+                decode_marker_combined::<false>
+            };
+            decode(
                 bits.input,
                 tables,
                 out,

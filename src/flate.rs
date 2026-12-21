@@ -236,6 +236,8 @@ pub(crate) struct DecodeTables {
     pub(crate) combined: [u64; COMBINED_SIZE],
     /// Si la tabla combinada está construida y conviene usarla en este bloque.
     pub(crate) use_combined: bool,
+    /// Si la tabla combinada trae entradas de dos literales.
+    pub(crate) has_pairs: bool,
 }
 
 impl Default for DecodeTables {
@@ -248,6 +250,7 @@ impl Default for DecodeTables {
             dist_sub: [INVALID; DIST_SUB_SIZE],
             combined: [FALLBACK_ENTRY; COMBINED_SIZE],
             use_combined: false,
+            has_pairs: false,
         }
     }
 }
@@ -445,11 +448,24 @@ pub(crate) fn build_table(
     Ok(())
 }
 
+/// Una distancia cuyo código cabe junto a uno de longitud en el índice de la
+/// tabla combinada.
+#[derive(Clone, Copy, Default)]
+struct ShortDist {
+    /// Parte de la entrada combinada que aporta la distancia: bits que gasta
+    /// su código con los extras (bits 0..5) y solo el código (bits 6..9),
+    /// máscara de los extras y base. Se suma a la parte de la longitud.
+    part: u64,
+    /// Bits de su código.
+    len: u8,
+    /// Código invertido.
+    rev: u32,
+}
+
 /// Distancias cuyo código cabe junto a uno de longitud en el índice de la
-/// tabla combinada, ordenadas por longitud de código: (símbolo, longitud,
-/// código invertido).
+/// tabla combinada, ordenadas por longitud de código.
 struct ShortDists {
-    items: [(u8, u8, u32); 30],
+    items: [ShortDist; 30],
     /// `ends[n]`: cuántas tienen código de `n` bits o menos.
     ends: [usize; COMBINED_BITS as usize],
 }
@@ -457,14 +473,22 @@ struct ShortDists {
 impl ShortDists {
     fn new(dist_lens: &[u8], dl_rev: &[u32; 32]) -> Self {
         let mut out = Self {
-            items: [(0, 0, 0); 30],
+            items: [ShortDist::default(); 30],
             ends: [0; COMBINED_BITS as usize],
         };
         let mut count = 0;
         for len in 1..COMBINED_BITS as u8 {
             for (dsym, &dlen) in dist_lens.iter().enumerate().take(30) {
                 if dlen == len {
-                    out.items[count] = (dsym as u8, dlen, dl_rev[dsym]);
+                    let extra = DIST_EXTRA[dsym] as u32;
+                    out.items[count] = ShortDist {
+                        part: u64::from(len as u32 + extra)
+                            | u64::from(len) << 6
+                            | ((1u64 << extra) - 1) << 10
+                            | u64::from(DIST_BASE[dsym]) << 23,
+                        len,
+                        rev: dl_rev[dsym],
+                    };
                     count += 1;
                 }
             }
@@ -474,7 +498,7 @@ impl ShortDists {
     }
 
     /// Las que tienen código de `bits` bits o menos.
-    fn fitting(&self, bits: u32) -> &[(u8, u8, u32)] {
+    fn fitting(&self, bits: u32) -> &[ShortDist] {
         &self.items[..self.ends[bits as usize]]
     }
 }
@@ -515,6 +539,10 @@ impl DecodeTables {
         canonical_reversed(litlen_lens, &mut ll_rev);
         canonical_reversed(dist_lens, &mut dl_rev);
         let dists = ShortDists::new(dist_lens, &dl_rev);
+        // Huecos del índice que abre un literal: casi la fracción de consultas
+        // que da uno, ya que el código de cada símbolo es proporcional a su
+        // frecuencia.
+        let mut literal_slots = 0;
         for sym in 0..litlen_lens.len().min(288) {
             let clen = litlen_lens[sym] as u32;
             if clen == 0 || clen > COMBINED_BITS {
@@ -522,38 +550,61 @@ impl DecodeTables {
             }
             if sym < 256 {
                 self.fill_literal_entries(sym, clen, ll_rev[sym]);
+                literal_slots += COMBINED_SIZE >> clen;
             } else if (257..=285).contains(&sym) {
                 self.fill_length_entries(sym, clen, ll_rev[sym], &dists);
             }
         }
-        self.pair_literals();
+        // Una pareja solo se da tras un literal seguido de otro: con menos de
+        // la mitad de consultas literales, la tabla de parejas no compensa lo
+        // que cuesta construirla en cada bloque.
+        self.has_pairs = 2 * literal_slots > COMBINED_SIZE;
+        if self.has_pairs {
+            self.pair_literals(litlen_lens, &ll_rev);
+        }
     }
 
     /// Une en una sola entrada los literales cuyos dos códigos caben juntos en
-    /// el índice. Va de arriba abajo para que el segundo símbolo, que vive en
-    /// un índice menor, siga siendo la entrada de un solo literal. Un fin de
-    /// bloque o una longitud tras el primer literal no forman pareja: el
-    /// primero queda solo y el siguiente símbolo se resuelve en su consulta.
-    fn pair_literals(&mut self) {
-        const LEN_MASK: u64 = 0x1FF;
-        let is_literal = |entry: u64| {
-            entry & FALLBACK_ENTRY == 0 && (entry >> COMBINED_LEN_SHIFT) & LEN_MASK == 1
-        };
-        for idx in (0..COMBINED_SIZE).rev() {
-            let first = self.combined[idx];
-            if !is_literal(first) {
-                continue;
+    /// el índice. Un fin de bloque o una longitud tras el primer literal no
+    /// forman pareja: el primero queda solo y el siguiente símbolo se resuelve
+    /// en su consulta. Recorre solo las parejas que caben (a lo sumo una por
+    /// hueco de la tabla), no los 4096 índices.
+    fn pair_literals(&mut self, litlen_lens: &[u8], ll_rev: &[u32; 288]) {
+        const MAX_LEN: usize = COMBINED_BITS as usize;
+        // Orden por longitud de código (ordenación por conteo); `ends[n]` es el
+        // final del grupo de longitud `n`.
+        let mut ends = [0usize; MAX_LEN + 1];
+        for &clen in litlen_lens.iter().take(256) {
+            ends[(clen as usize).min(MAX_LEN)] += 1;
+        }
+        let mut starts = [0usize; MAX_LEN + 1];
+        let mut count = 0;
+        for len in 1..MAX_LEN {
+            starts[len] = count;
+            count += ends[len];
+            ends[len] = count;
+        }
+        let mut lits = [(0u8, 0u8); 256];
+        for (sym, &clen) in litlen_lens.iter().enumerate().take(256) {
+            if (1..MAX_LEN as u8).contains(&clen) {
+                lits[starts[clen as usize]] = (sym as u8, clen);
+                starts[clen as usize] += 1;
             }
-            let first_len = (first & 0x3F) as u32;
-            let second = self.combined[idx >> first_len];
-            let second_len = (second & 0x3F) as u32;
-            if !is_literal(second) || first_len + second_len > COMBINED_BITS {
-                continue;
+        }
+        for &(first, first_len) in &lits[..count] {
+            let room = MAX_LEN - first_len as usize;
+            for &(second, second_len) in &lits[..ends[room]] {
+                let total = u32::from(first_len) + u32::from(second_len);
+                let rev = ll_rev[first as usize] | ll_rev[second as usize] << first_len;
+                let entry = u64::from(total)
+                    | (2 << COMBINED_LEN_SHIFT)
+                    | (u64::from(first) | u64::from(second) << 8) << COMBINED_LIT_SHIFT;
+                let mut idx = rev as usize;
+                while idx < COMBINED_SIZE {
+                    self.combined[idx] = entry;
+                    idx += 1 << total;
+                }
             }
-            let literals = (first >> COMBINED_LIT_SHIFT) | (second >> COMBINED_LIT_SHIFT) << 8;
-            self.combined[idx] = u64::from(first_len + second_len)
-                | (2 << COMBINED_LEN_SHIFT)
-                | (literals << COMBINED_LIT_SHIFT);
         }
     }
 
@@ -589,19 +640,15 @@ impl DecodeTables {
                 self.combined[idx] = only;
                 idx += 1 << total_l;
             }
-            for &(dsym, dlen, drev) in fitting {
-                let (dsym, dlen) = (dsym as usize, dlen as u32);
-                let extra_d = DIST_EXTRA[dsym] as u32;
-                let prefix = total_l + dlen;
-                let total = prefix + extra_d;
-                let entry = (total as u64)
-                    | ((prefix as u64) << 6)
-                    | (((1u64 << extra_d) - 1) << 10)
-                    | ((DIST_BASE[dsym] as u64) << 23)
-                    | ((length as u64) << COMBINED_LEN_SHIFT)
-                    | (short_copy_limit(length) << COMBINED_LIT_SHIFT);
-                let step = 1usize << prefix;
-                let mut idx = (lit_bits | (drev << total_l)) as usize;
+            // Los campos de la longitud y de la distancia no se pisan: la
+            // entrada completa es la suma de las dos partes.
+            let length_part = u64::from(total_l) * 0x41
+                | (length as u64) << COMBINED_LEN_SHIFT
+                | short_copy_limit(length) << COMBINED_LIT_SHIFT;
+            for dist in fitting {
+                let entry = length_part + dist.part;
+                let step = 1usize << (total_l + u32::from(dist.len));
+                let mut idx = (lit_bits | (dist.rev << total_l)) as usize;
                 while idx < COMBINED_SIZE {
                     self.combined[idx] = entry;
                     idx += step;
