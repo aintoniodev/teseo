@@ -17,9 +17,14 @@ Semilla 270419836 (`outn2`), contra la referencia de 16×16:
 | | dif p1 | dif p2 | instr. p1 | instr. p2 |
 | --- | --- | --- | --- | --- |
 | `main` | 1,50 | 1,30 | 0,11 G | 0,68 G |
-| esta rama | 0,25 | 0,19 | 0,36 G | 3,3 G |
+| esta rama | 0,24 | 0,18 | 0,39 G | 3,6 G |
+
+Semilla 551203977 (`outn1`), rama: dif 0,26 (p1) y 0,14 (p2), con 0,49 G y
+2,8 G. Conformidad: 42/52, como la base.
 
 **No se cumplen** el coste (el doble de `main`) ni dif ≤ 0,2 en la página 1.
+Sin comprobar: una tercera semilla, el despertar lento, `out186` y los tiempos
+con LTO.
 
 ## Lo medido antes de elegir
 
