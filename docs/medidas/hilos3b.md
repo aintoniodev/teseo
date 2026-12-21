@@ -54,10 +54,11 @@ tocado: con la máquina vacía no he podido comprobar el criterio.
 - Con el detector de expulsiones activo tampoco giran las esperas de las
   tuberías (`spin_budget` da cero).
 
-Comprobado con carga de 15 a 50: 641 pruebas tres veces seguidas, los 15
+Comprobado con carga de 15 a 50: 642 pruebas tres veces seguidas, los 15
 dibujos idénticos con todos los hilos y con uno (semilla 186718383),
-conformidad 33/33, estabilidad 26/26, fuzz 150/150, y 192 ejecuciones con 0, 2 y
-5 ms de retraso sin ningún cuelgue ni fallo.
+conformidad 33/33, estabilidad 26/26, fuzz 150/150, y 216 ejecuciones con 0, 2 y
+5 ms de retraso (ocho sesiones, y el `abismo` de la semilla 836952754) sin
+ningún cuelgue ni fallo.
 
 ## Lo que queda por medir con la máquina vacía
 
