@@ -40,97 +40,47 @@ impl BandWorker<'_> {
         };
         let key = (root, pattern_to_device_bits(&pattern_to_device));
         let colors = match instance.period(&pattern_to_device) {
-            Some(period) => {
-                self.nest_colors_periodic(&instance, plan.nest.strips(key, period), shape, region)
-            }
-            None => self.nest_colors(&instance, shape, region),
+            Some(period) => Colors::Periodic {
+                instance: &instance,
+                strips: plan.nest.strips(key, period),
+            },
+            None => Colors::Band {
+                bytes: self.nest_colors(&instance, shape, region),
+                width: self.width,
+                band_top: self.band_top,
+            },
         };
         let (width, band_top) = (self.width, self.band_top);
         let layer = self.st.stack.last_mut().expect("capa");
         let lut: [f32; 256] = std::array::from_fn(|v| v as f32 / 255.0);
         let opaque = alpha_base >= 1.0 && blend == Blend::Normal && mask.is_none();
+        let direct = opaque && matches!(clip, ClipMask::Full);
         for span in shape.spans() {
             let row_abs = region.y0 + span.y as i32;
             let col0 = region.x0 + span.x as i32;
-            let row = (row_abs - band_top) as usize * width;
-            if opaque && span.is_full() && matches!(clip, ClipMask::Full) && col0 >= 0 {
-                let from = (row + col0 as usize) * 3;
-                let to = from + span.len as usize * 3;
-                if to <= colors.len()
-                    && layer.paint_opaque_run(col0, row_abs, &colors[from..to], &lut)
-                {
-                    continue;
+            let full = direct && span.is_full();
+            colors.runs(row_abs, col0, span.len as usize, |start, bytes| {
+                if full && layer.paint_opaque_run(start, row_abs, bytes, &lut) {
+                    return;
                 }
-            }
-            for i in 0..span.len {
-                let col = col0 + i as i32;
-                let clip_a = clip.alpha_at(col, row_abs, band_top, width);
-                let cov_a = shape.alpha_of(span, i) as f32 / 65535.0;
-                let mask_a = mask.map_or(1.0, |m| m.at(col, row_abs));
-                let alpha = cov_a * alpha_base * clip_a * mask_a;
-                if alpha > 0.0 {
-                    let at = (row + col as usize) * 3;
-                    let color =
-                        [colors[at], colors[at + 1], colors[at + 2]].map(|v| f32::from(v) / 255.0);
-                    if alpha >= 1.0 && blend == Blend::Normal {
-                        layer.paint_opaque(col, row_abs, color);
-                    } else {
-                        layer.composite(col, row_abs, color, alpha, blend);
+                for (k, rgb) in bytes.as_chunks::<3>().0.iter().enumerate() {
+                    let col = start + k as i32;
+                    let clip_a = clip.alpha_at(col, row_abs, band_top, width);
+                    let cov_a = shape.alpha_of(span, (col - col0) as u32) as f32 / 65535.0;
+                    let mask_a = mask.map_or(1.0, |m| m.at(col, row_abs));
+                    let alpha = cov_a * alpha_base * clip_a * mask_a;
+                    if alpha > 0.0 {
+                        let color = rgb.map(|v| lut[usize::from(v)]);
+                        if alpha >= 1.0 && blend == Blend::Normal {
+                            layer.paint_opaque(col, row_abs, color);
+                        } else {
+                            layer.composite(col, row_abs, color, alpha, blend);
+                        }
                     }
                 }
-            }
+            });
         }
         Ok(true)
-    }
-
-    /// Colores de la banda copiados de las franjas del periodo.
-    fn nest_colors_periodic(
-        &self,
-        instance: &Instance<'_>,
-        strips: Arc<Strips>,
-        shape: &Coverage,
-        region: &Region,
-    ) -> Vec<u8> {
-        let width = self.width;
-        let (px, py) = strips.period;
-        let needed = self.needed_columns(shape, region);
-        let mut colors = vec![0u8; width * self.band_h * 3];
-        for (row, dst) in colors.chunks_exact_mut(width * 3).enumerate() {
-            let ty = (self.band_top + row as i32).rem_euclid(py as i32) as usize;
-            let strip = strips.rows[ty / STRIP_ROWS].get_or_init(|| {
-                let y0 = (ty / STRIP_ROWS * STRIP_ROWS) as i32;
-                let y1 = (y0 + STRIP_ROWS as i32).min(py as i32);
-                let mut out = vec![0u8; px * (y1 - y0) as usize * 3];
-                let mut block = Block {
-                    out: &mut out,
-                    stride: px,
-                    x_base: 0,
-                    y_base: y0,
-                };
-                for x0 in (0..px as i32).step_by(BLOCK_WIDTH as usize) {
-                    instance.render_block(
-                        &mut block,
-                        x0,
-                        y0,
-                        (x0 + BLOCK_WIDTH).min(px as i32),
-                        y1,
-                    );
-                }
-                out
-            });
-            let line = &strip[(ty % STRIP_ROWS) * px * 3..][..px * 3];
-            for (column, _) in needed.iter().enumerate().filter(|(_, need)| **need) {
-                let mut x = column * BLOCK_WIDTH as usize;
-                let end = (x + BLOCK_WIDTH as usize).min(width);
-                while x < end {
-                    let tx = x % px;
-                    let run = (end - x).min(px - tx);
-                    dst[x * 3..(x + run) * 3].copy_from_slice(&line[tx * 3..(tx + run) * 3]);
-                    x += run;
-                }
-            }
-        }
-        colors
     }
 
     /// Columnas de bloques que toca la cobertura.
@@ -173,4 +123,70 @@ impl BandWorker<'_> {
 
 fn pattern_to_device_bits(m: &crate::geom::Matrix) -> [u64; 6] {
     [m.a, m.b, m.c, m.d, m.e, m.f].map(f64::to_bits)
+}
+
+/// De dónde salen los colores de los píxeles de una fila.
+enum Colors<'a> {
+    /// Banda ya evaluada, con `width` píxeles por fila.
+    Band {
+        bytes: Vec<u8>,
+        width: usize,
+        band_top: i32,
+    },
+    /// Franjas de un periodo entero en píxeles, que se evalúan al pedirlas.
+    Periodic {
+        instance: &'a Instance<'a>,
+        strips: Arc<Strips>,
+    },
+}
+
+impl Colors<'_> {
+    /// Entrega en tramos contiguos los `len` píxeles de la fila `row` desde
+    /// `col0`: `f(columna, rgb)`.
+    fn runs(&self, row: i32, col0: i32, len: usize, mut f: impl FnMut(i32, &[u8])) {
+        match self {
+            Colors::Band {
+                bytes,
+                width,
+                band_top,
+            } => {
+                let at = ((row - band_top) as usize * width + col0 as usize) * 3;
+                f(col0, &bytes[at..at + len * 3]);
+            }
+            Colors::Periodic { instance, strips } => {
+                let (px, py) = strips.period;
+                let ty = row.rem_euclid(py as i32) as usize;
+                let strip = strip_of(instance, strips, ty);
+                let line = &strip[(ty % STRIP_ROWS) * px * 3..][..px * 3];
+                let (mut x, end) = (col0, col0 + len as i32);
+                while x < end {
+                    let tx = x.rem_euclid(px as i32) as usize;
+                    let run = ((end - x) as usize).min(px - tx);
+                    f(x, &line[tx * 3..(tx + run) * 3]);
+                    x += run as i32;
+                }
+            }
+        }
+    }
+}
+
+/// Franja del periodo que contiene la fila `ty`, evaluada la primera vez.
+fn strip_of<'s>(instance: &Instance<'_>, strips: &'s Strips, ty: usize) -> &'s [u8] {
+    let (px, py) = strips.period;
+    strips.rows[ty / STRIP_ROWS].get_or_init(|| {
+        let y0 = (ty / STRIP_ROWS * STRIP_ROWS) as i32;
+        let y1 = (y0 + STRIP_ROWS as i32).min(py as i32);
+        let mut out = vec![0u8; px * (y1 - y0) as usize * 3];
+        let mut block = Block {
+            out: &mut out,
+            stride: px,
+            x_base: 0,
+            y_base: y0,
+        };
+        for x0 in (0..px as i32).step_by(BLOCK_WIDTH as usize) {
+            let x1 = (x0 + BLOCK_WIDTH).min(px as i32);
+            instance.render_block(&mut block, x0, y0, x1, y1);
+        }
+        out
+    })
 }
