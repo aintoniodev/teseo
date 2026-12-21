@@ -25,6 +25,9 @@ struct Graph {
     hashes: Vec<u64>,
     buckets: HashMap<u64, Vec<u32>>,
     exact_zero: bool,
+    /// Condiciones de los `Select` que se han fundido: ya no las lee nadie,
+    /// pero sus errores se tienen que seguir viendo.
+    dropped: Vec<Operand>,
 }
 
 impl Graph {
@@ -144,7 +147,14 @@ impl Graph {
                 let two = self.intern(two, two_ty, None);
                 IrOp::Binary(Op::Mul, a, two)
             }
-            IrOp::Select { then_v, else_v, .. } if then_v == else_v => return then_v,
+            IrOp::Select {
+                cond,
+                then_v,
+                else_v,
+            } if then_v == else_v => {
+                self.dropped.push(cond);
+                return then_v;
+            }
             other => other,
         };
         let op = match op {
@@ -251,6 +261,11 @@ pub(crate) fn canonicalize(t: Template, exact_zero: bool) -> Template {
             orphans.push(new);
         }
         map.push(new);
+    }
+    for id in order(&graph.nodes, graph.dropped.iter().copied()) {
+        if graph.nodes[id as usize].can_error {
+            orphans.push(Operand::Node(id));
+        }
     }
     orphans.sort_by_key(|&o| graph.hash_of(o));
     rebuild(t, graph, &map, orphans)

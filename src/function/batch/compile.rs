@@ -250,6 +250,19 @@ pub(crate) struct Compiled {
     pub mandelbrot: Option<MandelbrotPlan>,
 }
 
+impl Compiled {
+    /// El bucle es una iteración de escape (Mandelbrot, con o sin trampas):
+    /// miles de pasos por muestra y un dibujo sin escala mínima, donde
+    /// sobremuestrear una franja cuesta cien veces más sin converger.
+    pub(crate) fn is_escape_iteration(&self) -> bool {
+        self.ops.iter().any(|op| match op {
+            OuterOp::Trapped { .. } => true,
+            OuterOp::Loop { body, .. } => body.mandelbrot,
+            OuterOp::Node { .. } => false,
+        })
+    }
+}
+
 /// El programa usa algo que el compilador por lotes no admite: se evalúa con
 /// `Function::eval` punto a punto.
 #[derive(Debug)]

@@ -77,6 +77,12 @@ impl BatchFunction {
 
     /// Cada punto cuesta miles de veces más que en una función corriente:
     /// quien reparte el trabajo debe hacerlo en trozos pequeños.
+    pub(crate) fn is_escape_iteration(&self) -> bool {
+        self.compiled
+            .as_ref()
+            .is_some_and(Compiled::is_escape_iteration)
+    }
+
     pub(crate) fn is_costly(&self) -> bool {
         self.rounds.is_some()
     }
