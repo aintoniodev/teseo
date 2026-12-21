@@ -301,10 +301,12 @@ fn draw_below(scene: &Scene, view: &View, under: &[Op]) -> Result<Option<Option<
     let (mut image, rest) = match page_color(scene, first, view) {
         Some(color) => {
             let pixels = view.width as usize * view.height as usize;
+            let mut rgb = vec![0u8; pixels * 3];
+            rgb.as_chunks_mut::<3>().0.fill(color);
             let image = Image {
                 width: view.width,
                 height: view.height,
-                rgb: color.iter().copied().cycle().take(pixels * 3).collect(),
+                rgb,
             };
             (Some(image), &under[1..])
         }
