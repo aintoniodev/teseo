@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::super::{
     BitReader, DecodeTables, HUFFMAN_SLACK, adler32_update, decode_huffman_block, parse_zlib_header,
@@ -26,6 +26,7 @@ use super::{
     SERIAL_THRESHOLD, U8_POOL_BUDGET, U16_POOL_BUDGET, decode_reserve, default_config, invalid,
 };
 use crate::error::Error;
+use crate::handoff::{SPIN, Signal};
 
 mod ordered;
 #[cfg(test)]
@@ -1220,6 +1221,31 @@ impl<'a> Shared<'a> {
         }
     }
 
+    /// Si a quien duerme le conviene despertar ahora. Con la cola de bytes en
+    /// vuelo llena, los productores no despiertan hasta que baja a la mitad:
+    /// mientras tanto trabajan los que están despiertos, que tienen esa mitad
+    /// de margen, y un despertar lento no los deja sin trabajo.
+    fn sleepers_have_work(&self) -> bool {
+        if self.abort || self.stream_finished {
+            return true;
+        }
+        if !self.deliveries.is_empty() || self.pending_redo.is_some() {
+            return true;
+        }
+        if self.cursor.is_none() {
+            return false;
+        }
+        let used = self
+            .in_flight_bytes
+            .saturating_add(self.active_decodes.saturating_mul(self.decode_reserve))
+            .saturating_add(self.decode_reserve);
+        let starved = !self.ordered || (self.ready.is_empty() && self.deliveries_pending == 0);
+        if (used <= self.in_flight_limit || starved) && self.chain_needed_plan().is_some() {
+            return true;
+        }
+        used <= self.in_flight_limit / 2 && !self.decode_queue.is_empty()
+    }
+
     fn select_work(&mut self, preferred: Option<usize>) -> Option<Work<'a>> {
         if let Some(plan_id) = preferred
             && let Some(pos) = self
@@ -1274,6 +1300,13 @@ impl<'a> Shared<'a> {
             return Some(self.issue_decode(plan_id));
         }
         None
+    }
+}
+
+/// Avisa a los que duermen solo si hay algo que puedan hacer.
+fn wake(cv: &Signal, state: &MutexGuard<'_, Shared<'_>>) {
+    if state.sleepers_have_work() {
+        cv.notify_all(state);
     }
 }
 
@@ -1479,7 +1512,7 @@ fn perform_delivery(
 
 fn store_decoded(
     shared: &Mutex<Shared<'_>>,
-    cv: &Condvar,
+    cv: &Signal,
     plan_id: usize,
     plan: Plan,
     mut outcome: Outcome,
@@ -1488,12 +1521,12 @@ fn store_decoded(
     state.active_decodes = state.active_decodes.saturating_sub(1);
     if state.abort {
         recycle_outcome(outcome, state.pools);
-        cv.notify_all();
+        wake(cv, &state);
         return;
     }
     if state.stream_finished || state.plans[plan_id].cancelled {
         recycle_outcome(outcome, state.pools);
-        cv.notify_all();
+        wake(cv, &state);
         return;
     }
     if let Outcome::Exact(Ok(chunk)) | Outcome::Spec(Ok(Some(chunk))) = &mut outcome
@@ -1508,12 +1541,12 @@ fn store_decoded(
     if let Some(req) = state.advance() {
         state.pending_redo = Some(req);
     }
-    cv.notify_all();
+    wake(cv, &state);
 }
 
 fn store_redo(
     shared: &Mutex<Shared<'_>>,
-    cv: &Condvar,
+    cv: &Signal,
     plan_id: usize,
     result: Result<DecodedChunk, Error>,
 ) {
@@ -1522,13 +1555,13 @@ fn store_redo(
     if state.abort {
         state.redo_plan = None;
         recycle_outcome(outcome, state.pools);
-        cv.notify_all();
+        wake(cv, &state);
         return;
     }
     if state.plans[plan_id].cancelled {
         state.redo_plan = None;
         recycle_outcome(outcome, state.pools);
-        cv.notify_all();
+        wake(cv, &state);
         return;
     }
     let bytes = outcome_memory(&outcome);
@@ -1538,7 +1571,7 @@ fn store_redo(
     if let Some(req) = state.advance() {
         state.pending_redo = Some(req);
     }
-    cv.notify_all();
+    wake(cv, &state);
 }
 
 /// Decodifica un plan: la continuación con la historia de su trozo anterior,
@@ -1631,7 +1664,7 @@ fn redo_fed(
     )
 }
 
-fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools: &Pools) {
+fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Signal, pools: &Pools) {
     let mut window = Window::default();
     let mut preferred: Option<usize> = None;
     loop {
@@ -1642,69 +1675,82 @@ fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools:
                     return;
                 }
                 if let Some(work) = state.select_work(preferred.take()) {
-                    break Some(work);
+                    break work;
                 }
-                state = crate::sys::threads::wait(cv, state).unwrap_or_else(|e| e.into_inner());
+                state = cv.wait(shared, state, SPIN);
             }
         };
-        let Some(work) = work else { return };
-        match work {
-            Work::Decode {
-                plan_id,
-                plan,
-                history,
-            } => {
-                let cfg = {
-                    let state = lock(shared);
-                    if state.abort {
-                        return;
-                    }
-                    state.cfg
-                };
-                let outcome = decode_plan_fed(feed, &mut window, cfg, &plan, history, pools);
-                store_decoded(shared, cv, plan_id, plan, outcome);
-                preferred = Some(plan_id);
-            }
-            Work::Redo(req) => {
-                let plan_id = req.plan_id;
-                let cfg = {
-                    let state = lock(shared);
-                    if state.abort {
-                        return;
-                    }
-                    state.cfg
-                };
-                let result = redo_fed(feed, &mut window, cfg, &req, pools);
-                store_redo(shared, cv, plan_id, result);
-                preferred = Some(plan_id);
-            }
-            Work::Deliver(delivery, None) if delivery.dest.is_none() => {
-                ordered::deliver(shared, cv, delivery, pools);
-            }
-            Work::Deliver(delivery, callback) => {
-                let order = delivery.order;
-                let mem_bytes = delivery.mem_bytes;
-                let result = perform_delivery(delivery, callback, pools);
-                let mut state = lock(shared);
-                if state.abort {
-                    return;
-                }
-                match result {
-                    Ok(adler) => {
-                        state.delivery_adlers[order] = Some(adler);
-                        state.deliveries_pending -= 1;
-                        state.drop_in_flight(mem_bytes);
-                    }
-                    Err(e) => state.fail(e),
-                }
-                cv.notify_all();
-            }
+        if !run_work(feed, shared, cv, pools, &mut window, work, &mut preferred) {
+            return;
         }
     }
 }
 
+/// Hace un trabajo ya elegido. Falso si hay que parar porque otro hilo falló.
+fn run_work(
+    feed: &Feed<'_>,
+    shared: &Mutex<Shared<'_>>,
+    cv: &Signal,
+    pools: &Pools,
+    window: &mut Window,
+    work: Work<'_>,
+    preferred: &mut Option<usize>,
+) -> bool {
+    match work {
+        Work::Decode {
+            plan_id,
+            plan,
+            history,
+        } => {
+            let state = lock(shared);
+            if state.abort {
+                return false;
+            }
+            let cfg = state.cfg;
+            drop(state);
+            let outcome = decode_plan_fed(feed, window, cfg, &plan, history, pools);
+            store_decoded(shared, cv, plan_id, plan, outcome);
+            *preferred = Some(plan_id);
+        }
+        Work::Redo(req) => {
+            let plan_id = req.plan_id;
+            let state = lock(shared);
+            if state.abort {
+                return false;
+            }
+            let cfg = state.cfg;
+            drop(state);
+            let result = redo_fed(feed, window, cfg, &req, pools);
+            store_redo(shared, cv, plan_id, result);
+            *preferred = Some(plan_id);
+        }
+        Work::Deliver(delivery, None) if delivery.dest.is_none() => {
+            ordered::deliver(shared, cv, delivery, pools);
+        }
+        Work::Deliver(delivery, callback) => {
+            let order = delivery.order;
+            let mem_bytes = delivery.mem_bytes;
+            let result = perform_delivery(delivery, callback, pools);
+            let mut state = lock(shared);
+            if state.abort {
+                return false;
+            }
+            match result {
+                Ok(adler) => {
+                    state.delivery_adlers[order] = Some(adler);
+                    state.deliveries_pending -= 1;
+                    state.drop_in_flight(mem_bytes);
+                }
+                Err(e) => state.fail(e),
+            }
+            wake(cv, &state);
+        }
+    }
+    true
+}
+
 /// `worker_loop` que, si entra en pánico, lo guarda y para a los demás.
-fn guarded_worker(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools: &Pools) {
+fn guarded_worker(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Signal, pools: &Pools) {
     let result = catch_unwind(AssertUnwindSafe(|| {
         worker_loop(feed, shared, cv, pools);
     }));
@@ -1714,7 +1760,7 @@ fn guarded_worker(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, poo
             state.panic = Some(payload);
         }
         state.abort = true;
-        cv.notify_all();
+        wake(cv, &state);
     }
 }
 
@@ -1816,28 +1862,13 @@ fn run_pipeline<'a>(
     storage: Option<&'a mut [u8]>,
 ) -> Result<RunOutcome, Error> {
     let shared = Mutex::new(build_shared(payload, cfg, callback, storage));
-    let cv = Condvar::new();
+    let cv = Signal::new();
     let pools = super::global_pools();
     let feed = Feed::new(payload);
     let work = || guarded_worker(&feed, &shared, &cv, pools);
-    let workers = cfg.threads.max(1);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
-        for _ in 1..workers {
-            handles.push(scope.spawn(work));
-        }
-        work();
-        for handle in handles {
-            if let Err(payload) = handle.join() {
-                let mut state = lock(&shared);
-                if state.panic.is_none() {
-                    state.panic = Some(payload);
-                }
-                state.abort = true;
-                cv.notify_all();
-            }
-        }
-    });
+    // Hilos del pool, no nuevos por página. `guarded_worker` guarda su propio
+    // pánico, así que `run_workers` nunca ve uno.
+    crate::pool::run_workers(cfg.threads.max(1), &work);
     let mut state = lock(&shared);
     if let Some(payload) = state.panic.take() {
         std::panic::resume_unwind(payload);

@@ -8,15 +8,16 @@
 //! son los de `Decoder`.
 
 use std::io::Read;
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
 
 use super::super::marker::ChunkBody;
-use super::super::window::Feed;
+use super::super::window::{Feed, Window};
 use super::super::{Config, Pools};
 use super::{
     Delivery, Shared, adler32_combine, build_shared, delivery_buffer, guarded_worker, lock,
-    perform_delivery, return_u8,
+    perform_delivery, return_u8, run_work,
 };
+use crate::handoff::{SPIN, Signal};
 use crate::error::Error;
 use crate::flate::{Decoder, adler32_update, parse_zlib_header};
 
@@ -91,7 +92,7 @@ fn resolve(delivery: Delivery<'_>, pools: &Pools) -> Result<(Piece, u32), Error>
 /// Parte de un hilo en una entrega del modo en orden.
 pub(super) fn deliver(
     shared: &Mutex<Shared<'_>>,
-    cv: &Condvar,
+    cv: &Signal,
     delivery: Delivery<'_>,
     pools: &Pools,
 ) {
@@ -112,7 +113,7 @@ pub(super) fn deliver(
         }
         Err(e) => state.fail(e),
     }
-    cv.notify_all();
+    cv.notify_all(&state);
 }
 
 enum Step {
@@ -124,13 +125,17 @@ enum Step {
 /// El lado consumidor de la cadena.
 struct Chain<'s, 'a> {
     shared: &'s Mutex<Shared<'a>>,
-    cv: &'s Condvar,
+    cv: &'s Signal,
+    feed: &'s Feed<'a>,
+    /// Ventana propia, por si el consumidor ayuda a inflar.
+    window: Window,
     next: usize,
     adler: u32,
 }
 
 impl Chain<'_, '_> {
     fn take(&mut self) -> Step {
+        let pools = super::super::global_pools();
         let mut state = lock(self.shared);
         loop {
             if let Some(piece) = state.ready.remove(&self.next) {
@@ -149,7 +154,26 @@ impl Chain<'_, '_> {
                     Step::Failed
                 };
             }
-            state = crate::sys::threads::wait(self.cv, state).unwrap_or_else(|e| e.into_inner());
+            // Quien espera el siguiente trozo lo ayuda a salir en vez de dormir.
+            if let Some(work) = state.select_work(None) {
+                drop(state);
+                let mut preferred = None;
+                let go = run_work(
+                    self.feed,
+                    self.shared,
+                    self.cv,
+                    pools,
+                    &mut self.window,
+                    work,
+                    &mut preferred,
+                );
+                state = lock(self.shared);
+                if !go {
+                    return Step::Failed;
+                }
+                continue;
+            }
+            state = self.cv.wait(self.shared, state, SPIN);
         }
     }
 
@@ -157,13 +181,15 @@ impl Chain<'_, '_> {
         let bytes = piece.head.len() + piece.tail.len();
         return_u8(pools, piece.head);
         return_u8(pools, piece.tail);
-        lock(self.shared).drop_in_flight(bytes);
-        self.cv.notify_all();
+        let mut state = lock(self.shared);
+        state.drop_in_flight(bytes);
+        super::wake(self.cv, &state);
     }
 
     fn stop(&self) {
-        lock(self.shared).abort = true;
-        self.cv.notify_all();
+        let mut state = lock(self.shared);
+        state.abort = true;
+        self.cv.notify_all(&state);
     }
 }
 
@@ -361,16 +387,19 @@ pub(super) fn inflate_ordered_with<T>(
     state.in_flight_limit = ahead;
     state.decode_reserve = DECODE_RESERVE;
     let shared = Mutex::new(state);
-    let cv = Condvar::new();
+    let cv = Signal::new();
     let feed = Feed::new(payload);
     let pools = super::super::global_pools();
-    std::thread::scope(|scope| {
-        for _ in 0..cfg.threads.max(1) {
-            scope.spawn(|| guarded_worker(&feed, &shared, &cv, pools));
-        }
+    let work = || guarded_worker(&feed, &shared, &cv, pools);
+    // Los hilos del pool inflan y este hilo consume, y ayuda si espera. Un hilo
+    // que aún no ha empezado cuando acaba el consumidor se retira.
+    let helpers = cfg.threads.max(1);
+    crate::pool::scoped(helpers, crate::pool::Latecomers::Revoke, &|_| work(), || {
         let chain = Chain {
             shared: &shared,
             cv: &cv,
+            feed: &feed,
+            window: Window::default(),
             next: 0,
             adler: 1,
         };
