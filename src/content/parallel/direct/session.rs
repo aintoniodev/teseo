@@ -30,7 +30,7 @@ fn same_field(bit: u32, real: &GraphicsState, guess: &GraphicsState) -> bool {
         INH_MITER_LIMIT => eq(real.miter_limit, guess.miter_limit),
         INH_DASH => {
             real.dash.len() == guess.dash.len()
-                && real.dash.iter().zip(&guess.dash).all(|(a, b)| eq(*a, *b))
+                && real.dash.iter().zip(guess.dash.iter()).all(|(a, b)| eq(*a, *b))
                 && eq(real.dash_phase, guess.dash_phase)
         }
         INH_FILL_SPACE => real.fill_space == guess.fill_space,

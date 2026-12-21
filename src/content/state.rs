@@ -279,7 +279,9 @@ pub struct GraphicsState {
     pub line_cap: LineCap,
     pub line_join: LineJoin,
     pub miter_limit: f64,
-    pub dash: Vec<f64>,
+    /// Compartido por referencia: `q` lo copia sin duplicar guiones de miles de
+    /// números. Se reemplaza entero, nunca se edita en sitio.
+    pub dash: Arc<[f64]>,
     pub dash_phase: f64,
     pub fill_space: ColorSpace,
     pub fill_color: ColorValue,
@@ -310,7 +312,7 @@ impl Default for GraphicsState {
             line_cap: LineCap::Butt,
             line_join: LineJoin::Miter,
             miter_limit: 10.0,
-            dash: Vec::new(),
+            dash: Arc::from([]),
             dash_phase: 0.0,
             fill_space: ColorSpace::Device(DeviceSpace::Gray),
             fill_color: ColorValue::Rgb([0.0, 0.0, 0.0]),
@@ -352,7 +354,7 @@ impl GraphicsState {
             cap: self.line_cap,
             join: self.line_join,
             miter_limit: self.miter_limit,
-            dash: self.dash.clone(),
+            dash: self.dash.to_vec(),
             dash_phase: self.dash_phase,
         }
     }

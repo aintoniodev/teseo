@@ -5,6 +5,11 @@
 //! por píxeles con un DDA. Donde el modelo de familias puede saturarse
 //! (suma de áreas alta), calcula la unión con un barrido horizontal exacto
 //! sobre las agujas de ese píxel.
+//!
+//! Procedencia: el modelo de familias parte de la cobertura de agujas al azar
+//! de `ref_ovillo` (`medir/referencia.py` de pdf-arena, `1 − exp(−área)`),
+//! que aquí se combina por familias de dirección; el barrido exacto, el DDA y
+//! los umbrales son propios.
 
 use crate::geom::{Matrix, Point};
 use crate::image::Image;

@@ -1083,7 +1083,7 @@ fn extgstate_fields_and_blend_array() {
     assert_eq!(st.cap, LineCap::Round);
     assert_eq!(st.join, LineJoin::Bevel);
     assert_eq!(st.miter_limit, 4.0);
-    assert_eq!(st.dash, vec![5.0, 2.0]);
+    assert_eq!(&*st.dash, [5.0, 2.0]);
     assert_eq!(st.dash_phase, 1.0);
     let sc = &s.states[state.index()];
     assert_eq!(sc.fill_alpha, 0.4);

@@ -19,6 +19,7 @@ use crate::scene::{
     PathId, RunGlyph, State, StateId, StrokeId, StrokeStyle, Tiling,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 mod shading_pattern;
 
@@ -729,13 +730,13 @@ impl<'d> Builder<'d> {
                 {
                     return Err(Error::Invalid("d espera números en el array".into()));
                 }
-                // Se reutiliza la memoria del guion anterior.
-                let dash = &mut exec.state.dash;
-                dash.clear();
-                dash.extend(items.iter().filter_map(|item| match item {
-                    ArrayItem::Number(v) => Some(*v),
-                    _ => None,
-                }));
+                exec.state.dash = items
+                    .iter()
+                    .filter_map(|item| match item {
+                        ArrayItem::Number(v) => Some(*v),
+                        _ => None,
+                    })
+                    .collect();
                 exec.state.dash_phase = phase;
                 if SPEC {
                     Self::spec(exec).flags &= !INH_DASH;
@@ -1549,7 +1550,7 @@ impl<'d> Builder<'d> {
             exec.state.miter_limit = v;
         }
         if let Some((dash, phase)) = &def.dash {
-            exec.state.dash = dash.clone();
+            exec.state.dash = Arc::from(dash.as_slice());
             exec.state.dash_phase = *phase;
         }
         if let Some(v) = def.fill_alpha {
