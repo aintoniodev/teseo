@@ -86,7 +86,10 @@ fn bold_thickens_evenly_and_italic_leans() {
         "/Subtype /TrueType /BaseFont /Verdana \
          /FontDescriptor << /Flags 32 /FontWeight 700 >>",
     );
-    assert_eq!(glyph(&heavy, b'l').1, bold);
+    // Verdana no es de las 14 y no trae anchuras: engorda igual, sin estirarse.
+    let heavy = glyph(&heavy, b'l').1;
+    let widths = stretch * (heavy.x1() - heavy.x0()) - (bold.x1() - bold.x0());
+    assert!(widths.abs() < 1e-9);
 }
 
 #[test]
