@@ -1,0 +1,11 @@
+[package]
+name = "pliego-motor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Motor de restauración de escaneos, sin dependencias"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "deny"
