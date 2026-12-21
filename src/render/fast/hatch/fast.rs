@@ -46,6 +46,12 @@ struct Band {
     horizontal: Option<u32>,
 }
 
+/// Lo que dibujan los hilos: el modelo de coberturas o el del centro de píxel.
+enum Plan {
+    Fast(FastData),
+    Center(super::center::Center),
+}
+
 struct FastData {
     width: usize,
     transitions: Vec<Vec<Transition>>,
@@ -136,18 +142,31 @@ pub(super) fn render_fast_single(hatch: &Hatch) -> Image {
 fn render_fast_with(hatch: &Hatch, force_threads: Option<usize>) -> Image {
     let width = hatch.width as usize;
     let height = hatch.height as usize;
-    let mut rgb = vec![0u8; width * height * 3];
+    let rgb = vec![0u8; width * height * 3];
+    let plan = Plan::Fast(build_fast_data(hatch));
+    draw_plan(hatch, &plan, force_threads, rgb)
+}
+
+/// Dibuja la trama por el centro de cada píxel.
+pub(super) fn render_center(hatch: &Hatch) -> Image {
+    let rgb = vec![0u8; hatch.width as usize * hatch.height as usize * 3];
+    let plan = Plan::Center(super::center::Center::new(hatch));
+    draw_plan(hatch, &plan, None, rgb)
+}
+
+fn draw_plan(hatch: &Hatch, plan: &Plan, force_threads: Option<usize>, mut rgb: Vec<u8>) -> Image {
+    let width = hatch.width as usize;
+    let height = hatch.height as usize;
     if width == 0 || height == 0 {
         return image_of(hatch, rgb);
     }
-    let data = build_fast_data(hatch);
     let threads = force_threads.unwrap_or_else(pool::thread_count);
     if threads <= 1 || height <= 8 {
-        render_rows_single(&data, height, &mut rgb);
+        render_rows_single(plan, width, &mut rgb);
         return image_of(hatch, rgb);
     }
     let bands = Bands::new(&mut rgb, width, height, threads);
-    pool::run_workers(bands.workers(threads), &|| bands.render(&data));
+    pool::run_workers(bands.workers(threads), &|| bands.render(plan));
     image_of(hatch, rgb)
 }
 
@@ -159,11 +178,37 @@ fn image_of(hatch: &Hatch, rgb: Vec<u8>) -> Image {
     }
 }
 
-fn render_rows_single(data: &FastData, height: usize, rgb: &mut [u8]) {
-    let row_bytes = data.width * 3;
-    let mut worker = Worker::new(data.width);
-    for (row, slice) in rgb.chunks_exact_mut(row_bytes).take(height).enumerate() {
-        worker.render_row(data, row, slice);
+fn render_rows_single(plan: &Plan, width: usize, rgb: &mut [u8]) {
+    let mut rows = RowPainter::new(plan, width);
+    for (row, slice) in rgb.chunks_exact_mut(width * 3).enumerate() {
+        rows.paint(row, slice);
+    }
+}
+
+/// Pinta filas con el modelo del plan, con el estado propio de cada hilo.
+struct RowPainter<'a> {
+    plan: &'a Plan,
+    width: usize,
+    worker: Option<Worker>,
+}
+
+impl<'a> RowPainter<'a> {
+    fn new(plan: &'a Plan, width: usize) -> Self {
+        Self {
+            plan,
+            width,
+            worker: None,
+        }
+    }
+
+    fn paint(&mut self, row: usize, out: &mut [u8]) {
+        match self.plan {
+            Plan::Fast(data) => self
+                .worker
+                .get_or_insert_with(|| Worker::new(self.width))
+                .render_row(data, row, out),
+            Plan::Center(center) => center.render_row(row, out),
+        }
     }
 }
 
@@ -196,10 +241,16 @@ pub(super) fn render_recognizing(
         let guard = GateGuard(&gate);
         let hatch = recognize();
         let outcome = match hatch {
+            Some(hatch) if hatch.center => {
+                let plan = std::sync::Arc::new(Plan::Center(super::center::Center::new(&hatch)));
+                gate.open(Some(plan.clone()));
+                bands.render(&plan);
+                None
+            }
             Some(hatch) if hatch.fast && phases_synchronized(&hatch) => {
-                let data = std::sync::Arc::new(build_fast_data(&hatch));
-                gate.open(Some(data.clone()));
-                bands.render(&data);
+                let plan = std::sync::Arc::new(Plan::Fast(build_fast_data(&hatch)));
+                gate.open(Some(plan.clone()));
+                bands.render(&plan);
                 None
             }
             other => Some(other),
@@ -250,9 +301,9 @@ impl<'a> Bands<'a> {
         threads.min(self.slots.len())
     }
 
-    fn render(&self, data: &FastData) {
+    fn render(&self, plan: &Plan) {
         let row_bytes = self.width * 3;
-        let mut worker = Worker::new(self.width);
+        let mut rows = RowPainter::new(plan, self.width);
         loop {
             let index = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(slot) = self.slots.get(index) else {
@@ -263,7 +314,7 @@ impl<'a> Bands<'a> {
             };
             let start_row = index * self.band_rows;
             for (row, slice) in chunk.chunks_exact_mut(row_bytes).enumerate() {
-                worker.render_row(data, start_row + row, slice);
+                rows.paint(start_row + row, slice);
             }
         }
     }
@@ -273,12 +324,12 @@ impl<'a> Bands<'a> {
 /// el aviso de que no hay nada que dibujar.
 #[derive(Default)]
 struct Gate {
-    state: std::sync::Mutex<Option<Option<std::sync::Arc<FastData>>>>,
+    state: std::sync::Mutex<Option<Option<std::sync::Arc<Plan>>>>,
     opened: std::sync::Condvar,
 }
 
 impl Gate {
-    fn open(&self, data: Option<std::sync::Arc<FastData>>) {
+    fn open(&self, data: Option<std::sync::Arc<Plan>>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.is_none() {
             *state = Some(data);
@@ -286,7 +337,7 @@ impl Gate {
         }
     }
 
-    fn wait(&self) -> Option<std::sync::Arc<FastData>> {
+    fn wait(&self) -> Option<std::sync::Arc<Plan>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(data) = state.as_ref() {

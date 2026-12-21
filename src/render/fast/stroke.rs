@@ -1336,18 +1336,22 @@ fn extract_dash_pieces(
 }
 
 /// Traza un camino con el estilo dado y añade a `out` los tramos del contorno
-/// del trazo, ya transformados y recortados a la región.
+/// del trazo, ya transformados y recortados a la región. Devuelve el factor de
+/// opacidad con el que hay que pintarlo: 1, salvo en los guiones tan finos que
+/// no caben en el límite de guiones, que se dibujan como un trazo continuo
+/// con la proporción de guion como tono (el modelo de `ref_guiones` en
+/// `medir/referencia.py` de pdf-arena).
 pub fn stroke(
     path: PathRef<'_>,
     style: &StrokeStyle,
     to_device: &Matrix,
     region: &Region,
     out: &mut Vec<Line>,
-) -> Result<(), Error> {
+) -> Result<f32, Error> {
     out.clear();
     let built = build_pattern(style)?;
     if region.is_empty() {
-        return Ok(());
+        return Ok(1.0);
     }
     let r = style.width * 0.5;
     let max_scale = matrix_max_scale(to_device);
@@ -1372,23 +1376,12 @@ pub fn stroke(
         extra: Vec::new(),
     };
 
-    match built {
+    let tone = match built {
         BuiltPattern::Solid => {
-            for subpath in &subpaths {
-                if subpath.pieces.is_empty() {
-                    if subpath.drawn && style.cap == LineCap::Round {
-                        ctx.stroke_dot(subpath.start);
-                    }
-                    continue;
-                }
-                if subpath.closed {
-                    ctx.stroke_closed(&subpath.pieces);
-                } else {
-                    ctx.stroke_open(&subpath.pieces);
-                }
-            }
+            stroke_solid(&mut ctx, &subpaths, style);
+            1.0
         }
-        BuiltPattern::Dashed(pattern) => {
+        BuiltPattern::Dashed(pattern) => 'dashed: {
             let mut dash_pieces: Vec<Piece> = Vec::new();
             let mut cumulative: Vec<f64> = Vec::new();
             let mut candidates: Vec<(f64, f64)> = Vec::new();
@@ -1484,7 +1477,7 @@ pub fn stroke(
                     upper_total = upper_total
                         .saturating_add(periods.saturating_mul(pattern.on.len() as u128));
                     if upper_total > MAX_DASHES as u128 * 2 {
-                        return Err(Error::Unsupported("guiones más finos que el píxel".into()));
+                        break 'dashed too_fine(&mut ctx, &subpaths, style, &pattern);
                     }
                     for k in k_min..=k_max {
                         let offset = k as f64 * period;
@@ -1506,7 +1499,7 @@ pub fn stroke(
                 dash_ranges.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
                 total_dashes += dash_ranges.len();
                 if total_dashes > MAX_DASHES {
-                    return Err(Error::Unsupported("guiones más finos que el píxel".into()));
+                    break 'dashed too_fine(&mut ctx, &subpaths, style, &pattern);
                 }
                 // Si el guion cruza el cierre, las dos partes son un solo guion unido
                 // con la unión normal en el vértice de cierre, sin extremos.
@@ -1555,9 +1548,48 @@ pub fn stroke(
                     }
                 }
             }
+            1.0
+        }
+    };
+    Ok(tone)
+}
+
+/// Pasa por el trazo de cada subtrazado como si no tuviera guiones.
+fn stroke_solid(ctx: &mut StrokeContext<'_>, subpaths: &[Subpath], style: &StrokeStyle) {
+    for subpath in subpaths {
+        if subpath.pieces.is_empty() {
+            if subpath.drawn && style.cap == LineCap::Round {
+                ctx.stroke_dot(subpath.start);
+            }
+            continue;
+        }
+        if subpath.closed {
+            ctx.stroke_closed(&subpath.pieces);
+        } else {
+            ctx.stroke_open(&subpath.pieces);
         }
     }
-    Ok(())
+}
+
+/// Guiones más finos que el píxel, demasiados para trazarlos uno a uno: se
+/// descarta lo trazado y se dibuja el trazo continuo; el tono es la
+/// proporción de guion (con sus extremos si no son planos).
+fn too_fine(
+    ctx: &mut StrokeContext<'_>,
+    subpaths: &[Subpath],
+    style: &StrokeStyle,
+    pattern: &DashPattern,
+) -> f32 {
+    ctx.out.clear();
+    stroke_solid(ctx, subpaths, style);
+    let on: f64 = pattern.on.iter().map(|&(a, b)| b - a).sum();
+    let cap = match style.cap {
+        LineCap::Butt => 0.0,
+        LineCap::Square => style.width,
+        LineCap::Round => std::f64::consts::FRAC_PI_4 * style.width,
+    };
+    let ink = (on + pattern.on.len() as f64 * cap) / pattern.period;
+    ink.clamp(0.0, 1.0) as f32
 }
 
 #[cfg(test)]
@@ -2041,7 +2073,7 @@ mod tests {
         let grid = render_stroke(&b, &st, &Matrix::identity(), &region).expect("culling");
         assert!(grid.iter().any(|&v| v > 0));
         // Un patrón más fino que el píxel con millones de guiones dentro de la
-        // región devuelve Unsupported.
+        // región se dibuja como un trazo continuo con el tono del guion.
         let mut dense = PathBuilder::new();
         dense.move_to(Point::new(0.0, 2.0));
         dense.line_to(Point::new(200_000.0, 2.0));
@@ -2063,8 +2095,20 @@ mod tests {
             y1: 4,
         };
         let mut out = Vec::new();
-        let result = stroke(path, &tiny, &Matrix::identity(), &wide, &mut out);
-        assert!(matches!(result, Err(Error::Unsupported(_))));
+        let tone = stroke(path, &tiny, &Matrix::identity(), &wide, &mut out).unwrap();
+        assert!((tone - 0.5).abs() < 1e-6, "{tone}");
+        assert!(!out.is_empty());
+        // Con extremos cuadrados cada guion suma su ancho: todo queda cubierto.
+        let square = style(
+            0.5,
+            LineCap::Square,
+            LineJoin::Miter,
+            10.0,
+            vec![0.01, 0.01],
+            0.0,
+        );
+        let tone = stroke(path, &square, &Matrix::identity(), &wide, &mut out).unwrap();
+        assert_eq!(tone, 1.0);
     }
 
     #[test]
