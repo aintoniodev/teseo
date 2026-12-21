@@ -41,6 +41,8 @@ mod tiny;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod validos_tests;
 
 use crate::error::Error;
 use crate::image::Image;

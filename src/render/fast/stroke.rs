@@ -501,6 +501,9 @@ struct DashPattern {
     period: f64,
     phase: f64,
     on: Vec<(f64, f64)>,
+    /// Posiciones de los guiones de longitud cero dentro del periodo, ya
+    /// desplazadas como `on`. Solo hay alguno con extremo redondo o cuadrado.
+    dots: Vec<f64>,
 }
 
 impl DashPattern {
@@ -581,9 +584,6 @@ enum BuiltPattern {
 
 fn build_pattern(style: &StrokeStyle) -> Result<BuiltPattern, Error> {
     let width = style.width;
-    if width == 0.0 {
-        return Err(Error::Unsupported("trazo de ancho cero".into()));
-    }
     if !width.is_finite() || width < 0.0 {
         return Err(Error::Invalid("ancho de trazo no válido".into()));
     }
@@ -612,11 +612,7 @@ fn build_pattern(style: &StrokeStyle) -> Result<BuiltPattern, Error> {
     if !period.is_finite() || period <= 0.0 {
         return Err(Error::Invalid("periodo de guiones no válido".into()));
     }
-    if style.cap != LineCap::Butt && values.as_chunks::<2>().0.iter().any(|pair| pair[0] == 0.0) {
-        return Err(Error::Unsupported(
-            "guion de longitud cero con extremo redondo o cuadrado".into(),
-        ));
-    }
+    let mut raw_dots: Vec<f64> = Vec::new();
     let mut intervals: Vec<(f64, f64)> = Vec::new();
     let mut cursor = 0.0f64;
     let mut on_start: Option<f64> = None;
@@ -630,6 +626,8 @@ fn build_pattern(style: &StrokeStyle) -> Result<BuiltPattern, Error> {
                 on_start = Some(cursor);
             }
             cursor += on;
+        } else if style.cap != LineCap::Butt {
+            raw_dots.push(cursor);
         }
         if off > 0.0 {
             if let Some(start) = on_start.take() {
@@ -675,10 +673,17 @@ fn build_pattern(style: &StrokeStyle) -> Result<BuiltPattern, Error> {
         }
     }
     let phase = (style.dash_phase - base).rem_euclid(period);
+    let mut dots: Vec<f64> = raw_dots
+        .into_iter()
+        .map(|c| (c - base).rem_euclid(period))
+        .collect();
+    dots.sort_by(f64::total_cmp);
+    dots.dedup();
     Ok(BuiltPattern::Dashed(DashPattern {
         period,
         phase,
         on: merged,
+        dots,
     }))
 }
 
@@ -1206,6 +1211,21 @@ impl<'a> StrokeContext<'a> {
         self.extra = extras;
     }
 
+    /// Cuadrado del ancho del trazo con un lado paralelo a `dir`, con el mismo
+    /// sentido que los contornos de `stroke_open`.
+    fn stroke_square(&mut self, center: Point, dir: Point) {
+        let n = Point::new(-dir.y * self.r, dir.x * self.r);
+        let d = Point::new(dir.x * self.r, dir.y * self.r);
+        self.poly.clear();
+        for (sn, sd) in [(1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            self.poly.push(Point::new(
+                center.x + sn * n.x + sd * d.x,
+                center.y + sn * n.y + sd * d.y,
+            ));
+        }
+        emit_polygon(&self.poly, self.to_device, self.region, self.out);
+    }
+
     fn stroke_dot(&mut self, center: Point) {
         emit_circle(
             center,
@@ -1335,6 +1355,15 @@ fn extract_dash_pieces(
     }
 }
 
+/// Lo que comparten todos los pasos de un trazo ya reducido a subtrazados.
+struct Frame<'a> {
+    style: &'a StrokeStyle,
+    to_device: &'a Matrix,
+    region: &'a Region,
+    r: f64,
+    max_scale: f64,
+}
+
 /// Traza un camino con el estilo dado y añade a `out` los tramos del contorno
 /// del trazo, ya transformados y recortados a la región.
 pub fn stroke(
@@ -1349,34 +1378,128 @@ pub fn stroke(
     if region.is_empty() {
         return Ok(());
     }
-    let r = style.width * 0.5;
     let max_scale = matrix_max_scale(to_device);
-    let arc = ArcConfig {
-        r,
-        tol: ARC_TOLERANCE / max_scale,
-    };
+    if style.width == 0.0 {
+        return stroke_hairline(path, style, &built, to_device, region, out);
+    }
+    let r = style.width * 0.5;
     let local_margin = r * style.miter_limit.abs().max(2.0)
         + STROKE_TOLERANCE / max_scale.max(f64::MIN_POSITIVE)
         + 1e-9;
     let subpaths = build_subpaths(path, r, max_scale, to_device, region, local_margin);
-    let mut ctx = StrokeContext {
+    let frame = Frame {
         style,
         to_device,
         region,
         r,
-        arc,
+        max_scale,
+    };
+    draw_subpaths(&frame, &subpaths, &built, out)
+}
+
+/// Dirección unitaria de un vector, o `None` si es nulo o no finito.
+fn unit_vector(v: Point) -> Option<Point> {
+    unit_from(Point::new(0.0, 0.0), v)
+}
+
+/// Lleva un tramo al dispositivo conservando su longitud de espacio de usuario,
+/// que es la que mide los guiones.
+fn piece_to_device(piece: &Piece, m: &Matrix) -> Option<Piece> {
+    let a = m.apply(piece.a);
+    let b = m.apply(piece.b);
+    if a == b {
+        return None;
+    }
+    Some(Piece {
+        a,
+        b,
+        dir: unit_vector(m.apply_vector(piece.dir))?,
+        start_dir: unit_vector(m.apply_vector(piece.start_dir))?,
+        end_dir: unit_vector(m.apply_vector(piece.end_dir))?,
+        len: piece.len,
+        curve_next: piece.curve_next,
+    })
+}
+
+/// Trazo de ancho cero: un píxel de dispositivo en cualquier dirección
+/// (ISO 32000-1, 8.4.3.2). El contorno se construye ya en el dispositivo, con
+/// radio medio píxel, y los guiones siguen medidos en el espacio de usuario.
+fn stroke_hairline(
+    path: PathRef<'_>,
+    style: &StrokeStyle,
+    built: &BuiltPattern,
+    to_device: &Matrix,
+    region: &Region,
+    out: &mut Vec<Line>,
+) -> Result<(), Error> {
+    let max_scale = matrix_max_scale(to_device);
+    if !max_scale.is_finite() || max_scale <= 0.0 {
+        return Ok(());
+    }
+    let miter = if style.miter_limit.is_finite() {
+        style.miter_limit.abs().clamp(2.0, 1e4)
+    } else {
+        1e4
+    };
+    let pad = (0.5 * miter).ceil() as i32 + 2;
+    let wide = Region {
+        x0: region.x0.saturating_sub(pad),
+        y0: region.y0.saturating_sub(pad),
+        x1: region.x1.saturating_add(pad),
+        y1: region.y1.saturating_add(pad),
+    };
+    let margin = STROKE_TOLERANCE / max_scale + 1e-9;
+    let user = build_subpaths(path, 0.5 / max_scale, max_scale, to_device, &wide, margin);
+    let device: Vec<Subpath> = user
+        .iter()
+        .map(|sub| Subpath {
+            start: to_device.apply(sub.start),
+            pieces: sub
+                .pieces
+                .iter()
+                .filter_map(|piece| piece_to_device(piece, to_device))
+                .collect(),
+            closed: sub.closed,
+            drawn: sub.drawn,
+        })
+        .collect();
+    let identity = Matrix::identity();
+    let frame = Frame {
+        style,
+        to_device: &identity,
+        region,
+        r: 0.5,
+        max_scale: 1.0,
+    };
+    draw_subpaths(&frame, &device, built, out)
+}
+
+fn draw_subpaths(
+    frame: &Frame<'_>,
+    subpaths: &[Subpath],
+    built: &BuiltPattern,
+    out: &mut Vec<Line>,
+) -> Result<(), Error> {
+    let mut ctx = StrokeContext {
+        style: frame.style,
+        to_device: frame.to_device,
+        region: frame.region,
+        r: frame.r,
+        arc: ArcConfig {
+            r: frame.r,
+            tol: ARC_TOLERANCE / frame.max_scale,
+        },
         out,
         poly: Vec::new(),
         side_a: Vec::new(),
         side_b: Vec::new(),
         extra: Vec::new(),
     };
-
     match built {
         BuiltPattern::Solid => {
-            for subpath in &subpaths {
+            for subpath in subpaths {
                 if subpath.pieces.is_empty() {
-                    if subpath.drawn && style.cap == LineCap::Round {
+                    if subpath.drawn && frame.style.cap == LineCap::Round {
                         ctx.stroke_dot(subpath.start);
                     }
                     continue;
@@ -1387,177 +1510,317 @@ pub fn stroke(
                     ctx.stroke_open(&subpath.pieces);
                 }
             }
+            Ok(())
         }
         BuiltPattern::Dashed(pattern) => {
-            let mut dash_pieces: Vec<Piece> = Vec::new();
-            let mut cumulative: Vec<f64> = Vec::new();
-            let mut candidates: Vec<(f64, f64)> = Vec::new();
-            let mut dash_ranges: Vec<(f64, f64)> = Vec::new();
-            let mut total_dashes = 0usize;
-            let miter_margin = if style.miter_limit.is_finite() {
-                style.miter_limit.max(1.0)
-            } else {
-                f64::INFINITY
+            let mut dasher = Dasher {
+                bounds: DashBounds::new(frame),
+                ctx: &mut ctx,
+                frame,
+                pattern,
+                scratch: DashScratch::default(),
             };
-            let margin = if miter_margin.is_finite() {
-                r * max_scale * miter_margin + super::flatten::FLATTEN_TOLERANCE + 2.0
-            } else {
-                f64::INFINITY
-            };
-            let region_left = f64::from(region.x0) - margin;
-            let region_top = f64::from(region.y0) - margin;
-            let region_right = f64::from(region.x1) + margin;
-            let region_bottom = f64::from(region.y1) + margin;
+            for subpath in subpaths {
+                dasher.subpath(subpath)?;
+            }
+            Ok(())
+        }
+    }
+}
 
-            for subpath in &subpaths {
-                if subpath.pieces.is_empty() {
-                    if subpath.drawn && style.cap == LineCap::Round && pattern.is_on(0.0) {
-                        ctx.stroke_dot(subpath.start);
-                    }
-                    continue;
-                }
-                cumulative.clear();
-                cumulative.push(0.0);
-                let mut total = 0.0;
-                for piece in &subpath.pieces {
-                    total += piece.len;
-                    cumulative.push(total);
-                }
-                if total <= 0.0 {
-                    continue;
-                }
-                // Un solo guion que cubre todo el perímetro se traza como cerrado.
-                if subpath.closed && pattern.is_on(0.0) && pattern.on_remaining(0.0) >= total {
-                    ctx.stroke_closed(&subpath.pieces);
-                    continue;
-                }
-                candidates.clear();
-                if !margin.is_finite() {
-                    candidates.push((0.0, total));
-                } else {
-                    for (i, piece) in subpath.pieces.iter().enumerate() {
-                        let a = to_device.apply(piece.a);
-                        let b = to_device.apply(piece.b);
-                        if let Some((t0, t1)) = clip_segment_params(
-                            a.x,
-                            a.y,
-                            b.x,
-                            b.y,
-                            region_left,
-                            region_top,
-                            region_right,
-                            region_bottom,
-                        ) {
-                            let base = cumulative[i];
-                            let lo = (base + t0 * piece.len).max(0.0);
-                            let hi = (base + t1 * piece.len).min(total);
-                            if hi >= lo {
-                                candidates.push((lo, hi));
-                            }
-                        }
-                    }
-                }
-                if candidates.is_empty() {
-                    continue;
-                }
-                candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let mut merged_candidates: Vec<(f64, f64)> = Vec::new();
-                for (a, b) in candidates.drain(..) {
-                    if let Some(last) = merged_candidates.last_mut()
-                        && a <= last.1 + 1e-12
-                    {
-                        if b > last.1 {
-                            last.1 = b;
-                        }
-                    } else {
-                        merged_candidates.push((a, b));
-                    }
-                }
-                dash_ranges.clear();
-                let phase = pattern.phase;
-                let period = pattern.period;
-                let mut upper_total: u128 = 0;
-                for &(lo, hi) in &merged_candidates {
-                    let k_min = ((lo + phase - period) / period).floor() as i64 - 1;
-                    let k_max = ((hi + phase) / period).ceil() as i64 + 1;
-                    let periods = (k_max - k_min + 1).max(0) as u128;
-                    upper_total = upper_total
-                        .saturating_add(periods.saturating_mul(pattern.on.len() as u128));
-                    if upper_total > MAX_DASHES as u128 * 2 {
-                        return Err(Error::Unsupported("guiones más finos que el píxel".into()));
-                    }
-                    for k in k_min..=k_max {
-                        let offset = k as f64 * period;
-                        for &(a, b) in &pattern.on {
-                            let s0 = a - phase + offset;
-                            let s1 = b - phase + offset;
-                            if s1 <= lo || s0 >= hi {
-                                continue;
-                            }
-                            let c0 = s0.max(0.0);
-                            let c1 = s1.min(total);
-                            if c1 > c0 {
-                                dash_ranges.push((c0, c1));
-                            }
-                        }
-                    }
-                }
-                dash_ranges.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
-                dash_ranges.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-                total_dashes += dash_ranges.len();
-                if total_dashes > MAX_DASHES {
-                    return Err(Error::Unsupported("guiones más finos que el píxel".into()));
-                }
-                // Si el guion cruza el cierre, las dos partes son un solo guion unido
-                // con la unión normal en el vértice de cierre, sin extremos.
-                let head_end = pattern.on_remaining(0.0);
-                let tail_start = total - pattern.on_elapsed(total);
-                let wrap = subpath.closed
-                    && pattern.is_on(0.0)
-                    && pattern.state_left(total)
-                    && tail_start > 0.0
-                    && tail_start < total
-                    && head_end > 0.0
-                    && head_end < total;
-                for &(s0, s1) in &dash_ranges {
-                    if wrap && (s0 <= 0.0 || s1 >= total) {
-                        continue;
-                    }
-                    dash_pieces.clear();
-                    extract_dash_pieces(&subpath.pieces, &cumulative, s0, s1, &mut dash_pieces);
-                    if !dash_pieces.is_empty() {
-                        ctx.stroke_open(&dash_pieces);
-                    }
-                }
-                if wrap {
-                    let visible = merged_candidates
-                        .iter()
-                        .any(|&(a, b)| (b > tail_start && a < total) || (b > 0.0 && a < head_end));
-                    if visible {
-                        dash_pieces.clear();
-                        extract_dash_pieces(
-                            &subpath.pieces,
-                            &cumulative,
-                            tail_start,
-                            total,
-                            &mut dash_pieces,
-                        );
-                        extract_dash_pieces(
-                            &subpath.pieces,
-                            &cumulative,
-                            0.0,
-                            head_end,
-                            &mut dash_pieces,
-                        );
-                        if !dash_pieces.is_empty() {
-                            ctx.stroke_open(&dash_pieces);
-                        }
+/// Caja de dispositivo que decide qué guiones merece la pena construir.
+struct DashBounds {
+    margin: f64,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl DashBounds {
+    fn new(frame: &Frame<'_>) -> Self {
+        let miter_margin = if frame.style.miter_limit.is_finite() {
+            frame.style.miter_limit.max(1.0)
+        } else {
+            f64::INFINITY
+        };
+        let margin = if miter_margin.is_finite() {
+            frame.r * frame.max_scale * miter_margin + super::flatten::FLATTEN_TOLERANCE + 2.0
+        } else {
+            f64::INFINITY
+        };
+        Self {
+            margin,
+            left: f64::from(frame.region.x0) - margin,
+            top: f64::from(frame.region.y0) - margin,
+            right: f64::from(frame.region.x1) + margin,
+            bottom: f64::from(frame.region.y1) + margin,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DashScratch {
+    pieces: Vec<Piece>,
+    cumulative: Vec<f64>,
+    candidates: Vec<(f64, f64)>,
+    merged: Vec<(f64, f64)>,
+    ranges: Vec<(f64, f64)>,
+    dots: Vec<f64>,
+    total_dashes: usize,
+}
+
+struct Dasher<'a, 'b> {
+    ctx: &'b mut StrokeContext<'a>,
+    frame: &'b Frame<'a>,
+    pattern: &'b DashPattern,
+    bounds: DashBounds,
+    scratch: DashScratch,
+}
+
+impl Dasher<'_, '_> {
+    fn subpath(&mut self, subpath: &Subpath) -> Result<(), Error> {
+        let style = self.frame.style;
+        if subpath.pieces.is_empty() {
+            if subpath.drawn && style.cap == LineCap::Round && self.pattern.is_on(0.0) {
+                self.ctx.stroke_dot(subpath.start);
+            }
+            return Ok(());
+        }
+        let cumulative = &mut self.scratch.cumulative;
+        cumulative.clear();
+        cumulative.push(0.0);
+        let mut total = 0.0;
+        for piece in &subpath.pieces {
+            total += piece.len;
+            cumulative.push(total);
+        }
+        if total <= 0.0 {
+            return Ok(());
+        }
+        // Un solo guion que cubre todo el perímetro se traza como cerrado.
+        if subpath.closed && self.pattern.is_on(0.0) && self.pattern.on_remaining(0.0) >= total {
+            self.ctx.stroke_closed(&subpath.pieces);
+            return Ok(());
+        }
+        if !self.find_visible(subpath, total) {
+            return Ok(());
+        }
+        self.collect_ranges(total)?;
+        self.collect_dots(total, subpath.closed)?;
+        self.emit_dashes(subpath, total);
+        for k in 0..self.scratch.dots.len() {
+            self.emit_dot(subpath, self.scratch.dots[k]);
+        }
+        Ok(())
+    }
+
+    /// Rellena `merged` con los tramos de arco que tocan la región; falso si no hay.
+    fn find_visible(&mut self, subpath: &Subpath, total: f64) -> bool {
+        let to_device = self.frame.to_device;
+        let bounds = &self.bounds;
+        let scratch = &mut self.scratch;
+        scratch.candidates.clear();
+        if !bounds.margin.is_finite() {
+            scratch.candidates.push((0.0, total));
+        } else {
+            for (i, piece) in subpath.pieces.iter().enumerate() {
+                let a = to_device.apply(piece.a);
+                let b = to_device.apply(piece.b);
+                if let Some((t0, t1)) = clip_segment_params(
+                    a.x,
+                    a.y,
+                    b.x,
+                    b.y,
+                    bounds.left,
+                    bounds.top,
+                    bounds.right,
+                    bounds.bottom,
+                ) {
+                    let base = scratch.cumulative[i];
+                    let lo = (base + t0 * piece.len).max(0.0);
+                    let hi = (base + t1 * piece.len).min(total);
+                    if hi >= lo {
+                        scratch.candidates.push((lo, hi));
                     }
                 }
             }
         }
+        if scratch.candidates.is_empty() {
+            return false;
+        }
+        scratch.candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        scratch.merged.clear();
+        for &(a, b) in &scratch.candidates {
+            if let Some(last) = scratch.merged.last_mut()
+                && a <= last.1 + 1e-12
+            {
+                if b > last.1 {
+                    last.1 = b;
+                }
+            } else {
+                scratch.merged.push((a, b));
+            }
+        }
+        true
     }
-    Ok(())
+
+    /// Guiones de longitud positiva, como rangos de arco dentro de `[0, total]`.
+    fn collect_ranges(&mut self, total: f64) -> Result<(), Error> {
+        let pattern = self.pattern;
+        let scratch = &mut self.scratch;
+        scratch.ranges.clear();
+        let phase = pattern.phase;
+        let period = pattern.period;
+        let mut upper_total: u128 = 0;
+        for &(lo, hi) in &scratch.merged {
+            let k_min = ((lo + phase - period) / period).floor() as i64 - 1;
+            let k_max = ((hi + phase) / period).ceil() as i64 + 1;
+            let periods = (k_max - k_min + 1).max(0) as u128;
+            upper_total =
+                upper_total.saturating_add(periods.saturating_mul(pattern.on.len() as u128));
+            if upper_total > MAX_DASHES as u128 * 2 {
+                return Err(Error::Unsupported("guiones más finos que el píxel".into()));
+            }
+            for k in k_min..=k_max {
+                let offset = k as f64 * period;
+                for &(a, b) in &pattern.on {
+                    let s0 = a - phase + offset;
+                    let s1 = b - phase + offset;
+                    if s1 <= lo || s0 >= hi {
+                        continue;
+                    }
+                    let c0 = s0.max(0.0);
+                    let c1 = s1.min(total);
+                    if c1 > c0 {
+                        scratch.ranges.push((c0, c1));
+                    }
+                }
+            }
+        }
+        scratch
+            .ranges
+            .sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
+        scratch.ranges.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        scratch.total_dashes += scratch.ranges.len();
+        if scratch.total_dashes > MAX_DASHES {
+            return Err(Error::Unsupported("guiones más finos que el píxel".into()));
+        }
+        Ok(())
+    }
+
+    /// Guiones de longitud cero: posiciones de arco visibles. En un subtrazado
+    /// cerrado el final coincide con el principio y no se repite.
+    fn collect_dots(&mut self, total: f64, closed: bool) -> Result<(), Error> {
+        let pattern = self.pattern;
+        let scratch = &mut self.scratch;
+        scratch.dots.clear();
+        if pattern.dots.is_empty() {
+            return Ok(());
+        }
+        let (phase, period) = (pattern.phase, pattern.period);
+        for &(lo, hi) in &scratch.merged {
+            let k_min = ((lo + phase - period) / period).floor() as i64 - 1;
+            let k_max = ((hi + phase) / period).ceil() as i64 + 1;
+            let periods = (k_max - k_min + 1).max(0) as u128;
+            let count = periods.saturating_mul(pattern.dots.len() as u128);
+            if count.saturating_add(scratch.total_dashes as u128) > MAX_DASHES as u128 {
+                return Err(Error::Unsupported("guiones más finos que el píxel".into()));
+            }
+            for k in k_min..=k_max {
+                for &p in &pattern.dots {
+                    let s = p - phase + k as f64 * period;
+                    let inside = s >= 0.0 && (s < total || (!closed && s == total));
+                    if inside && s >= lo && s <= hi {
+                        scratch.dots.push(s);
+                    }
+                }
+            }
+        }
+        scratch.dots.sort_by(f64::total_cmp);
+        scratch.dots.dedup();
+        scratch.total_dashes += scratch.dots.len();
+        if scratch.total_dashes > MAX_DASHES {
+            return Err(Error::Unsupported("guiones más finos que el píxel".into()));
+        }
+        Ok(())
+    }
+
+    fn emit_dashes(&mut self, subpath: &Subpath, total: f64) {
+        let pattern = self.pattern;
+        // Si el guion cruza el cierre, las dos partes son un solo guion unido
+        // con la unión normal en el vértice de cierre, sin extremos.
+        let head_end = pattern.on_remaining(0.0);
+        let tail_start = total - pattern.on_elapsed(total);
+        let wrap = subpath.closed
+            && pattern.is_on(0.0)
+            && pattern.state_left(total)
+            && tail_start > 0.0
+            && tail_start < total
+            && head_end > 0.0
+            && head_end < total;
+        let scratch = &mut self.scratch;
+        for &(s0, s1) in &scratch.ranges {
+            if wrap && (s0 <= 0.0 || s1 >= total) {
+                continue;
+            }
+            scratch.pieces.clear();
+            extract_dash_pieces(
+                &subpath.pieces,
+                &scratch.cumulative,
+                s0,
+                s1,
+                &mut scratch.pieces,
+            );
+            if !scratch.pieces.is_empty() {
+                self.ctx.stroke_open(&scratch.pieces);
+            }
+        }
+        if wrap {
+            let visible = scratch
+                .merged
+                .iter()
+                .any(|&(a, b)| (b > tail_start && a < total) || (b > 0.0 && a < head_end));
+            if visible {
+                scratch.pieces.clear();
+                let cumulative = &scratch.cumulative;
+                let joined = &mut scratch.pieces;
+                extract_dash_pieces(&subpath.pieces, cumulative, tail_start, total, joined);
+                extract_dash_pieces(&subpath.pieces, cumulative, 0.0, head_end, joined);
+                if !joined.is_empty() {
+                    self.ctx.stroke_open(joined);
+                }
+            }
+        }
+    }
+
+    /// Un guion de longitud cero en el arco `s`: un círculo o un cuadrado del
+    /// ancho del trazo, este orientado por la tangente (ISO 32000-1, 8.4.3.5).
+    fn emit_dot(&mut self, subpath: &Subpath, s: f64) {
+        let cumulative = &self.scratch.cumulative;
+        let index = cumulative
+            .partition_point(|&c| c <= s)
+            .saturating_sub(1)
+            .min(subpath.pieces.len() - 1);
+        let piece = &subpath.pieces[index];
+        let t = ((s - cumulative[index]) / piece.len).clamp(0.0, 1.0);
+        let center = Point::new(
+            piece.a.x + (piece.b.x - piece.a.x) * t,
+            piece.a.y + (piece.b.y - piece.a.y) * t,
+        );
+        match self.frame.style.cap {
+            LineCap::Round => self.ctx.stroke_dot(center),
+            LineCap::Square => self.ctx.stroke_square(center, blend_dir(piece, t)),
+            LineCap::Butt => {}
+        }
+    }
+}
+
+/// Tangente del tramo en el parámetro `t`, interpolada entre sus dos extremos.
+fn blend_dir(piece: &Piece, t: f64) -> Point {
+    let x = piece.start_dir.x + (piece.end_dir.x - piece.start_dir.x) * t;
+    let y = piece.start_dir.y + (piece.end_dir.y - piece.start_dir.y) * t;
+    unit_vector(Point::new(x, y)).unwrap_or(piece.start_dir)
 }
 
 #[cfg(test)]

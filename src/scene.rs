@@ -655,18 +655,6 @@ impl ImageSource {
         }
         Ok((rgb, alpha))
     }
-
-    /// Indica si, con `scale` unidades de imagen por píxel, se amplía una
-    /// imagen o una máscara que pide `/Interpolate`.
-    pub(crate) fn magnifies_interpolated(&self, scale: f64) -> bool {
-        let small = |width: u32, height: u32| scale * f64::from(width.max(height)) < 1.0;
-        let mask = match &self.data {
-            ImageData::Masked { alpha, .. } => Some(alpha),
-            _ => None,
-        };
-        (self.interpolate && small(self.width, self.height))
-            || mask.is_some_and(|m| m.interpolate && small(m.width, m.height))
-    }
 }
 
 /// Grafo sin ciclos que describe una página.

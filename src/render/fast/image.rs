@@ -277,13 +277,6 @@ impl BandWorker<'_> {
         let Some(inv) = op_to_device.invert() else {
             return Ok(());
         };
-        let scale = inv
-            .apply_vector(Point::new(1.0, 0.0))
-            .x
-            .hypot(inv.apply_vector(Point::new(1.0, 0.0)).y);
-        if image.magnifies_interpolated(scale) {
-            return Err(Error::Unsupported("imagen interpolada ampliada".into()));
-        }
         let (bytes, own) = image.decoded()?;
         let width = image.width as usize;
         let height = image.height as usize;

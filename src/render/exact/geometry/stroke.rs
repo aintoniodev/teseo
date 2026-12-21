@@ -4,9 +4,11 @@ use super::index::BoxIndex;
 use super::path::{flatten_cubic_points, flatten_tolerance, path_bbox};
 use super::{Run, Scratch, cross, dot};
 use crate::error::Error;
-use crate::geom::{Point, Rect};
+use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{LineCap, LineJoin, Segment, StrokeStyle};
 use std::ops::Range;
+
+mod cut;
 
 /// Puntos de control de una unión o extremo cuadrangular; el máximo es 4.
 #[derive(Debug, Clone, Copy)]
@@ -490,6 +492,22 @@ fn build_solid(
     join: LineJoin,
     miter_limit: f64,
 ) -> (Vec<Primitive>, BoxIndex) {
+    index_primitives(solid_primitives(subpaths, r, cap, join, miter_limit))
+}
+
+fn index_primitives(primitives: Vec<Primitive>) -> (Vec<Primitive>, BoxIndex) {
+    let boxes: Vec<Rect> = primitives.iter().map(Primitive::bbox).collect();
+    let index = BoxIndex::new(&boxes);
+    (primitives, index)
+}
+
+fn solid_primitives(
+    subpaths: &[RawSubpath],
+    r: f64,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f64,
+) -> Vec<Primitive> {
     let mut primitives: Vec<Primitive> = Vec::new();
     for subpath in subpaths {
         if subpath.pieces.is_empty() {
@@ -547,9 +565,7 @@ fn build_solid(
             add_cap(&mut primitives, last.b, last.dir, r, cap);
         }
     }
-    let boxes: Vec<Rect> = primitives.iter().map(Primitive::bbox).collect();
-    let index = BoxIndex::new(&boxes);
-    (primitives, index)
+    primitives
 }
 
 /// Reduce `x` módulo `period` al intervalo `[0, period)`.
@@ -583,6 +599,9 @@ struct DashPattern {
     period: f64,
     offset: f64,
     on: Vec<(f64, f64)>,
+    /// Guiones de longitud cero con extremo redondo o cuadrado, en el mismo
+    /// marco que `on`.
+    dots: Vec<f64>,
     starts: Vec<f64>,
     ends: Vec<f64>,
 }
@@ -594,10 +613,7 @@ enum PatternBuild {
 
 fn build_pattern(style: &StrokeStyle) -> Result<PatternBuild, Error> {
     let width = style.width;
-    if width == 0.0 {
-        return Err(Error::Unsupported("trazo de ancho cero".into()));
-    }
-    if !width.is_finite() || width <= 0.0 {
+    if !width.is_finite() || width < 0.0 {
         return Err(Error::Invalid("ancho de trazo no válido".into()));
     }
     let raw = &style.dash;
@@ -625,11 +641,7 @@ fn build_pattern(style: &StrokeStyle) -> Result<PatternBuild, Error> {
     if !period.is_finite() || period <= 0.0 {
         return Err(Error::Invalid("periodo de guiones no válido".into()));
     }
-    if style.cap != LineCap::Butt && values.as_chunks::<2>().0.iter().any(|pair| pair[0] == 0.0) {
-        return Err(Error::Unsupported(
-            "guion de longitud cero con extremo redondo o cuadrado".into(),
-        ));
-    }
+    let mut raw_dots: Vec<f64> = Vec::new();
     let mut intervals: Vec<(f64, f64)> = Vec::new();
     let mut cursor = 0.0;
     let mut on_start: Option<f64> = None;
@@ -642,6 +654,8 @@ fn build_pattern(style: &StrokeStyle) -> Result<PatternBuild, Error> {
                 on_start = Some(cursor);
             }
             cursor += on;
+        } else if style.cap != LineCap::Butt {
+            raw_dots.push(cursor);
         }
         if off > 0.0 {
             if let Some(a) = on_start.take() {
@@ -702,10 +716,17 @@ fn build_pattern(style: &StrokeStyle) -> Result<PatternBuild, Error> {
     starts.sort_by(|x, y| x.total_cmp(y));
     ends.sort_by(|x, y| x.total_cmp(y));
     let offset = reduce_mod(reduce_mod(style.dash_phase, period) - center, period);
+    let mut dots: Vec<f64> = raw_dots
+        .into_iter()
+        .map(|c| reduce_mod(c - center, period))
+        .collect();
+    dots.sort_by(f64::total_cmp);
+    dots.dedup();
     Ok(PatternBuild::Dashed(DashPattern {
         period,
         offset,
         on: merged,
+        dots,
         starts,
         ends,
     }))
@@ -1039,15 +1060,55 @@ impl StrokeShape {
         style: &StrokeStyle,
         tolerance: f64,
     ) -> Result<Self, Error> {
+        if style.width == 0.0 {
+            return Err(Error::Unsupported("trazo de ancho cero".into()));
+        }
+        Self::build(segments, style, tolerance, None)
+    }
+
+    /// Trazo de ancho cero: un píxel de dispositivo en cualquier dirección
+    /// (ISO 32000-1, 8.4.3.2). La forma queda en el espacio que resulta de
+    /// aplicar `to_space` al del trazado, y allí mide un píxel; los guiones
+    /// siguen medidos en el espacio del trazado. `to_space` es la parte lineal
+    /// de la matriz del trazado al dispositivo.
+    pub fn new_hairline(
+        segments: impl Iterator<Item = Segment>,
+        style: &StrokeStyle,
+        to_space: &Matrix,
+    ) -> Result<Self, Error> {
+        if style.width != 0.0 {
+            return Err(Error::Invalid("new_hairline pide ancho cero".into()));
+        }
+        let segments: Vec<Segment> = segments.collect();
+        let tolerance = flatten_tolerance(path_bbox(&segments)) * 0.04;
+        Self::build(segments.into_iter(), style, tolerance, Some(to_space))
+    }
+
+    fn build(
+        segments: impl Iterator<Item = Segment>,
+        style: &StrokeStyle,
+        tolerance: f64,
+        hairline: Option<&Matrix>,
+    ) -> Result<Self, Error> {
         let pattern_build = build_pattern(style)?;
         let segments: Vec<Segment> = segments.collect();
         let subpaths = build_subpaths(&segments, tolerance);
-        let r = style.width * 0.5;
+        let r = if hairline.is_some() {
+            0.5
+        } else {
+            style.width * 0.5
+        };
+        let identity = Matrix::identity();
+        let space = hairline.unwrap_or(&identity);
         let geometry = match pattern_build {
-            PatternBuild::Solid => {
+            PatternBuild::Solid if hairline.is_none() => {
                 let (primitives, index) =
                     build_solid(&subpaths, r, style.cap, style.join, style.miter_limit);
                 Geometry::Solid { primitives, index }
+            }
+            PatternBuild::Solid => cut::build(&subpaths, None, r, style, space)?,
+            PatternBuild::Dashed(pattern) if hairline.is_some() || !pattern.dots.is_empty() => {
+                cut::build(&subpaths, Some(&pattern), r, style, space)?
             }
             PatternBuild::Dashed(pattern) => build_dashed(
                 &subpaths,
