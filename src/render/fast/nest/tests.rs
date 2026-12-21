@@ -8,8 +8,8 @@ use super::eval::{Block, Instance};
 use crate::geom::{Matrix, Point, Rect};
 use crate::render::{Mode, Options, render};
 use crate::scene::{
-    Clip, FillRule, MatrixId, Node, NodeId, Op, Paint, PathBuilder, PathId, Scene, Segment, State,
-    Tiling, TilingId,
+    Clip, FillRule, LineCap, LineJoin, MatrixId, Node, NodeId, Op, Paint, PathBuilder, PathId,
+    Scene, Segment, State, StrokeStyle, Tiling, TilingId,
 };
 use crate::view::View;
 use std::collections::HashMap;
@@ -777,6 +777,153 @@ fn cell_with_a_curve_falls_back_to_the_general_path() {
     assert!(
         mean <= 2.0,
         "el camino general se aparta del exacto: {mean:.3}"
+    );
+}
+
+/// Justo a cada lado de la parada de `ref_babel` (píxel de 0,6 celdas de lado:
+/// 0,36 en área). El hijo de escala 0,25 queda con una razón de área
+/// píxel/celda de 0,35 (se baja) o de 0,37 (se para en su color medio). El
+/// puerto lento lleva su propia constante, así que mover la del modelo rompe
+/// uno de los dos casos.
+#[test]
+fn stop_threshold_is_pinned_on_both_sides() {
+    for ratio in [0.35, 0.37] {
+        let scale = 1.0 / (ratio * 0.25 * 0.25 * CELL * CELL).sqrt();
+        check_against_slow_port(&rect_case(Matrix::new(scale, 0.0, 0.0, scale, 2.0, 3.0)));
+    }
+}
+
+/// Mosaico de dos niveles cuya celda de dentro lleva un fondo liso y un
+/// rectángulo trazado, cerrado con `h` o abierto (tres lados).
+fn stroked_cell_scene(closed: bool) -> Scene {
+    let mut scene = Scene::new();
+    let bbox = Rect::new(0.0, 0.0, 16.0, 16.0);
+    let cell = scene.add_node(Node {
+        bbox: Some(bbox),
+        group: None,
+        ops: Vec::new(),
+    });
+    let path = rect_path(&mut scene, bbox);
+    push_fill(
+        &mut scene,
+        cell,
+        path,
+        FillRule::NonZero,
+        Paint::Rgb([0.1, 0.2, 0.9]),
+        State::default(),
+    );
+    let mut b = PathBuilder::new();
+    b.move_to(Point::new(4.0, 4.0));
+    b.line_to(Point::new(12.0, 4.0));
+    b.line_to(Point::new(12.0, 12.0));
+    b.line_to(Point::new(4.0, 12.0));
+    if closed {
+        b.close();
+    }
+    let path = scene.add_path(b.finish());
+    let style = scene.add_stroke(StrokeStyle {
+        width: 2.0,
+        cap: LineCap::Butt,
+        join: LineJoin::Miter,
+        miter_limit: 10.0,
+        dash: Vec::new(),
+        dash_phase: 0.0,
+    });
+    let paint = scene.add_paint(Paint::Rgb([0.9, 0.1, 0.1]));
+    let state = scene.add_state(State::default());
+    scene.nodes[cell.index()].ops.push(Op::Stroke {
+        path,
+        to_node: MatrixId::from(0),
+        style,
+        paint,
+        state,
+    });
+    let child = scene.add_tiling(Tiling {
+        cell,
+        to_node: Matrix::scale(0.5, 0.5),
+        bbox,
+        x_step: 16.0,
+        y_step: 16.0,
+    });
+    let outer = scene.add_node(Node {
+        bbox: Some(bbox),
+        group: None,
+        ops: Vec::new(),
+    });
+    let path = rect_path(&mut scene, bbox);
+    push_fill(
+        &mut scene,
+        outer,
+        path,
+        FillRule::NonZero,
+        Paint::Tiling(child),
+        State::default(),
+    );
+    let root = scene.add_tiling(Tiling {
+        cell: outer,
+        to_node: Matrix::scale(2.0, 2.0),
+        bbox,
+        x_step: 16.0,
+        y_step: 16.0,
+    });
+    let path = rect_path(&mut scene, big_rect());
+    push_fill(
+        &mut scene,
+        NodeId::from(0),
+        path,
+        FillRule::NonZero,
+        Paint::Tiling(root),
+        State::default(),
+    );
+    scene
+}
+
+/// Diferencia media por canal entre el modo rápido y el exacto.
+fn mean_from_exact(scene: &Scene) -> f64 {
+    let view = pixel_view(64, Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 64.0));
+    let fast = render(scene, &view, &Options { mode: Mode::Fast }).expect("rápido");
+    let exact = render(
+        scene,
+        &view,
+        &Options {
+            mode: Mode::Exact {
+                samples: 64,
+                seed: 1,
+            },
+        },
+    )
+    .expect("exacto");
+    let total: u64 = fast
+        .rgb
+        .iter()
+        .zip(&exact.rgb)
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum();
+    total as f64 / fast.rgb.len() as f64
+}
+
+#[test]
+fn closed_stroked_rectangle_in_a_cell_matches_exact() {
+    let scene = stroked_cell_scene(true);
+    assert!(
+        !Model::build(&scene).is_empty(),
+        "un rectángulo trazado y cerrado sí se compila"
+    );
+    let mean = mean_from_exact(&scene);
+    assert!(mean <= 1.0, "el marco se aparta del exacto: {mean:.3}");
+}
+
+#[test]
+fn open_stroked_path_in_a_cell_falls_back_to_the_general_path() {
+    let scene = stroked_cell_scene(false);
+    assert!(
+        Model::build(&scene).is_empty(),
+        "un trazo abierto no es un marco de cuatro tiras"
+    );
+    let mean = mean_from_exact(&scene);
+    assert!(
+        mean <= 1.0,
+        "el trazo abierto se aparta del exacto: {mean:.3}"
     );
 }
 

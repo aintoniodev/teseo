@@ -542,6 +542,16 @@ fn stroke_rects(
     let [polygon] = polygons.as_slice() else {
         return None;
     };
+    // Un trazo abierto no pinta el cuarto lado y acaba en extremos, no en
+    // ingletes: eso no son cuatro tiras.
+    let closed = scene
+        .paths
+        .get(path)?
+        .segments()
+        .any(|s| matches!(s, Segment::Close));
+    if !closed {
+        return None;
+    }
     let (rect, _) = axis_rect(polygon)?;
     let half = style.width * 0.5;
     let grown = Rect::new(
