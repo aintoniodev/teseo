@@ -1,6 +1,7 @@
 //! Modo exacto: evalúa la página punto a punto sin aceleraciones.
 
 pub mod geometry;
+mod hairline;
 mod knockout;
 
 use crate::error::Error;
@@ -17,10 +18,12 @@ use crate::scene::{
 use crate::shading::ShadingKind;
 use crate::view::View;
 use geometry::{BoxIndex, FillShape, MeshShape, Run, Scratch, StrokeShape};
+use hairline::{HairlineCache, HairlineKey};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
+use std::sync::Arc;
 
 const MAX_DEPTH: usize = 300;
 const DEVICE_BYTE_SCALE: f64 = 255.0;
@@ -212,12 +215,11 @@ struct Worker {
     scratch: Scratch,
     frames: Vec<Frame>,
     canvases: Vec<Canvas>,
-    hairlines: HashMap<HairlineKey, StrokeShape>,
+    /// Copias de los `Arc` de `Prepared`, para no pasar por el cerrojo en
+    /// cada tramo.
+    hairlines: HashMap<HairlineKey, Arc<StrokeShape>>,
     hairline_owner: u64,
 }
-
-/// Un trazo de ancho cero depende de la parte lineal de la matriz al dispositivo.
-type HairlineKey = (PathId, StrokeId, [u64; 4]);
 
 #[derive(Default)]
 struct Frame {
@@ -487,8 +489,9 @@ impl StateInfo {
 }
 
 struct Prepared {
-    /// Distingue una preparación de otra: los trazos de ancho cero se guardan por hilo.
+    /// Distingue una preparación de otra, para vaciar las copias de cada hilo.
     id: u64,
+    hairlines: HairlineCache,
     fill_shapes: Vec<Option<FillShape>>,
     stroke_shapes: HashMap<(PathId, StrokeId), StrokeShape>,
     glyphs: HashMap<GlyphId, PreparedGlyph>,
@@ -596,6 +599,7 @@ fn prepare(scene: &Scene) -> Result<Prepared, Error> {
     }
     let mut prepared = Prepared {
         id: NEXT_PREPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        hairlines: HairlineCache::default(),
         fill_shapes,
         stroke_shapes,
         glyphs,
@@ -1148,7 +1152,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Trazo de ancho cero: se construye en el espacio lineal del dispositivo,
-    /// una vez por hilo y por matriz.
+    /// una vez por página y por matriz.
     fn hairline_cover(
         &mut self,
         depth: usize,
@@ -1188,7 +1192,9 @@ impl<'a> Renderer<'a> {
                     .strokes
                     .get(style.index())
                     .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
-                free.insert(StrokeShape::new_hairline(data.segments(), stroke, &linear)?)
+                free.insert(self.prepared.hairlines.get(key, |limit| {
+                    StrokeShape::new_hairline(data.segments(), stroke, &linear, limit)
+                })?)
             }
         };
         let run_space = run_obj.transform(&linear);

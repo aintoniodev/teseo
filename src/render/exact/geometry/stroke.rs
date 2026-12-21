@@ -1063,7 +1063,15 @@ impl StrokeShape {
         if style.width == 0.0 {
             return Err(Error::Unsupported("trazo de ancho cero".into()));
         }
-        Self::build(segments, style, tolerance, None)
+        Self::build(segments, style, tolerance, None, cut::MAX_CUT)
+    }
+
+    /// Primitivas que guarda la forma.
+    pub(crate) fn primitive_count(&self) -> usize {
+        match &self.geometry {
+            Geometry::Solid { primitives, .. } => primitives.len(),
+            Geometry::Dashed { segments, .. } => segments.len(),
+        }
     }
 
     /// Trazo de ancho cero: un píxel de dispositivo en cualquier dirección
@@ -1075,13 +1083,21 @@ impl StrokeShape {
         segments: impl Iterator<Item = Segment>,
         style: &StrokeStyle,
         to_space: &Matrix,
+        max_cut: usize,
     ) -> Result<Self, Error> {
         if style.width != 0.0 {
             return Err(Error::Invalid("new_hairline pide ancho cero".into()));
         }
         let segments: Vec<Segment> = segments.collect();
         let tolerance = flatten_tolerance(path_bbox(&segments)) * 0.04;
-        Self::build(segments.into_iter(), style, tolerance, Some(to_space))
+        let max_cut = max_cut as u128;
+        Self::build(
+            segments.into_iter(),
+            style,
+            tolerance,
+            Some(to_space),
+            max_cut,
+        )
     }
 
     fn build(
@@ -1089,6 +1105,7 @@ impl StrokeShape {
         style: &StrokeStyle,
         tolerance: f64,
         hairline: Option<&Matrix>,
+        max_cut: u128,
     ) -> Result<Self, Error> {
         let pattern_build = build_pattern(style)?;
         let segments: Vec<Segment> = segments.collect();
@@ -1106,9 +1123,9 @@ impl StrokeShape {
                     build_solid(&subpaths, r, style.cap, style.join, style.miter_limit);
                 Geometry::Solid { primitives, index }
             }
-            PatternBuild::Solid => cut::build(&subpaths, None, r, style, space)?,
+            PatternBuild::Solid => cut::build(&subpaths, None, r, style, space, max_cut)?,
             PatternBuild::Dashed(pattern) if hairline.is_some() || !pattern.dots.is_empty() => {
-                cut::build(&subpaths, Some(&pattern), r, style, space)?
+                cut::build(&subpaths, Some(&pattern), r, style, space, max_cut)?
             }
             PatternBuild::Dashed(pattern) => build_dashed(
                 &subpaths,

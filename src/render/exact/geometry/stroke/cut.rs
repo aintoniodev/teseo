@@ -15,7 +15,7 @@ use crate::geom::{Matrix, Point};
 use crate::scene::StrokeStyle;
 
 /// Tope de guiones y puntos que se construyen para un trazo.
-const MAX_CUT: u128 = 4_000_000;
+pub(super) const MAX_CUT: u128 = 4_000_000;
 
 /// Dirección unitaria de un vector, o `None` si es nulo o no finito.
 fn unit(v: Point) -> Option<Point> {
@@ -66,12 +66,12 @@ pub(super) fn build(
     r: f64,
     style: &StrokeStyle,
     map: &Matrix,
+    mut budget: u128,
 ) -> Result<Geometry, Error> {
     let mut cut = Cut {
         subpaths: Vec::new(),
         dots: Vec::new(),
     };
-    let mut budget = MAX_CUT;
     for subpath in subpaths {
         match pattern {
             Some(pattern) => cut_subpath(subpath, pattern, r, style, map, &mut budget, &mut cut)?,
