@@ -13,7 +13,7 @@
 //! estrecha, se integra por líneas (`line.rs`): exacto a lo largo de cada una.
 
 use super::leaf::{self, MAX_TABLES, MIN_WIDTH, Table, TableKey};
-use super::line::{Walk, walkable};
+use super::line::{Walk, affordable, walkable};
 use super::model::{Cell, Model, STOP_AREA, Slot};
 use crate::geom::Matrix;
 use std::sync::Arc;
@@ -241,8 +241,7 @@ impl<'a> Instance<'a> {
             let cell = &self.cells[frame.cell as usize];
             // El bloque de un píxel no recorre nada: los lados se miran aquí.
             if frame.area > STOP_AREA * cell.area
-                || !walkable(cell, (0.0, 0.0), (frame.a, frame.b))
-                || !walkable(cell, (0.0, 0.0), (frame.c, frame.d))
+                || !affordable(cell, (frame.a, frame.b), (frame.c, frame.d))
             {
                 return cell.mean.map(f64::from);
             }

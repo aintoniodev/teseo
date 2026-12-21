@@ -22,6 +22,20 @@ pub(super) fn walkable(cell: &Cell, from: (f64, f64), side: (f64, f64)) -> bool 
         && (from.1 * cell.inv_step_y).abs() <= MAX_TILES
 }
 
+/// Si los dos lados de una huella se pueden recorrer y su producto, en celdas,
+/// no pasa de cuatro veces el umbral: una huella muy sesgada tiene poca área y
+/// los dos lados largos, y cruzaría miles de casillas por píxel.
+pub(super) fn affordable(cell: &Cell, one: (f64, f64), other: (f64, f64)) -> bool {
+    let square = |(x, y): (f64, f64)| {
+        let (w, h) = (x * cell.inv_step_x, y * cell.inv_step_y);
+        w * w + h * h
+    };
+    let limit = 4.0 * STOP_AREA;
+    walkable(cell, (0.0, 0.0), one)
+        && walkable(cell, (0.0, 0.0), other)
+        && square(one) * square(other) <= limit * limit
+}
+
 /// Celdas y acumulador de un recorrido.
 pub(super) struct Walk<'a> {
     pub cells: &'a [Cell],

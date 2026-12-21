@@ -3,6 +3,7 @@
 
 use super::Model;
 use super::eval::Instance;
+use super::line::affordable;
 use super::tests::{push_fill, rect_path};
 use crate::geom::{Matrix, Rect};
 use crate::scene::{FillRule, Node, NodeId, Paint, Scene, State, Tiling, TilingId};
@@ -115,6 +116,22 @@ fn hostile_matrices_finish_with_the_mean() {
         let far = Matrix::new(1.0 / 32.0, 0.0, 0.0, 1.0 / 32.0, 1e20, 1e20);
         instance(&model, root, &far).pixel(0, 0);
     }
+}
+
+#[test]
+fn skewed_footprints_are_not_walked() {
+    let (scene, root) = stripes(true);
+    let model = Model::build(&scene);
+    let cell = &model.cells[model.root(root).expect("raíz compilada") as usize];
+    let sides = |w: f64, h: f64, skew: f64| {
+        let one = (w * SIDE, 0.0);
+        affordable(cell, one, (skew * SIDE, h * SIDE))
+    };
+    // Un cuadrado del tamaño del umbral, girado o no, y una huella larga.
+    assert!(sides(6.0, 6.0, 0.0) && sides(5.0, 5.0, 5.0) && sides(60.0, 1.0, 0.0));
+    // Área de 6 celdas con los dos lados de 60: miles de casillas.
+    assert!(!sides(60.0, 0.1, 60.0));
+    assert!(!sides(f64::NAN, 1.0, 0.0));
 }
 
 /// Matriz girada cuyo píxel crece con `index`: cada una pide su tabla.
