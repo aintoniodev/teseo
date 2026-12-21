@@ -1,6 +1,6 @@
 [workspace]
 members = ["."]
-exclude = ["visor"]
+exclude = ["visor", "pliego"]
 resolver = "3"
 
 [package]

@@ -35,6 +35,23 @@ pub(super) struct MeshAccel {
 /// Reconoce una escena de solo mallas. Devuelve `None` si debe seguir por el
 /// camino general.
 pub(super) fn recognize(scene: &Scene, view: &View) -> Result<Option<MeshAccel>, Error> {
+    recognize_in(scene, None, view)
+}
+
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz.
+pub(super) fn recognize_ops(
+    scene: &Scene,
+    ops: &[Op],
+    view: &View,
+) -> Result<Option<MeshAccel>, Error> {
+    recognize_in(scene, Some(ops), view)
+}
+
+fn recognize_in(
+    scene: &Scene,
+    root_ops: Option<&[Op]>,
+    view: &View,
+) -> Result<Option<MeshAccel>, Error> {
     validate_scene(scene)?;
     let Some(root_node) = scene.nodes.get(scene.root.index()) else {
         return Ok(None);
@@ -50,6 +67,7 @@ pub(super) fn recognize(scene: &Scene, view: &View) -> Result<Option<MeshAccel>,
         geom_map: HashMap::new(),
         budget: 20_000,
         has_shade: false,
+        root_ops,
     };
     let Some(root) = compiler.compile_node(scene.root, view.page_to_pixel, 0) else {
         return Ok(None);
@@ -81,11 +99,28 @@ pub(super) fn recognize(scene: &Scene, view: &View) -> Result<Option<MeshAccel>,
         root,
         geom_count: compiler.geoms.len(),
         flat,
+        backdrop: None,
     };
     Ok(Some(MeshAccel {
         program,
         geoms: compiler.geoms,
     }))
+}
+
+impl MeshAccel {
+    /// Toda la mezcla del programa es normal.
+    pub(super) fn is_normal(&self) -> bool {
+        self.program.is_normal()
+    }
+
+    pub(super) fn single_shade(&self) -> bool {
+        self.program.single_shade()
+    }
+
+    /// Pone un fondo opaco bajo la página (o lo quita).
+    pub(super) fn set_backdrop(&mut self, backdrop: Option<[f32; 3]>) {
+        self.program.backdrop = backdrop;
+    }
 }
 
 enum Clips {
@@ -104,6 +139,8 @@ struct Compiler<'a> {
     geom_map: HashMap<(ShadingId, [u64; 6]), usize>,
     budget: usize,
     has_shade: bool,
+    /// Tramo de operaciones que sustituye a las de la raíz.
+    root_ops: Option<&'a [Op]>,
 }
 
 impl<'a> Compiler<'a> {
@@ -119,8 +156,12 @@ impl<'a> Compiler<'a> {
         self.budget -= 1;
         let node = self.scene.nodes.get(node_id.index())?;
         let inv_device = node_to_device.invert()?;
-        let mut ops = Vec::with_capacity(node.ops.len());
-        for op in &node.ops {
+        let node_ops = match self.root_ops {
+            Some(ops) if depth == 0 => ops,
+            _ => &node.ops[..],
+        };
+        let mut ops = Vec::with_capacity(node_ops.len());
+        for op in node_ops {
             match *op {
                 Op::Shade {
                     shading,
@@ -384,7 +425,8 @@ fn rectangle_path(scene: &Scene, path: crate::scene::PathId) -> Option<Rect> {
     let scale = 1.0 + max_x.abs().max(max_y.abs());
     let eps = 1e-9 * scale;
     let mut matched = [false; 4];
-    for point in points {
+    let mut corners = [0usize; 4];
+    for (point, slot) in points.into_iter().zip(&mut corners) {
         let x_ok = (point.x - min_x).abs() <= eps || (point.x - max_x).abs() <= eps;
         let y_ok = (point.y - min_y).abs() <= eps || (point.y - max_y).abs() <= eps;
         if !x_ok || !y_ok {
@@ -397,6 +439,12 @@ fn rectangle_path(scene: &Scene, path: crate::scene::PathId) -> Option<Rect> {
             return None;
         }
         matched[corner] = true;
+        *slot = corner;
+    }
+    // Las cuatro esquinas en cruz (una pajarita) no son un rectángulo: la
+    // primera y la tercera tienen que ser opuestas.
+    if corners[0] ^ corners[2] != 3 {
+        return None;
     }
     Some(Rect::new(min_x, min_y, max_x, max_y))
 }

@@ -211,12 +211,15 @@ fn what_does_not_split_into_needles_keeps_the_general_path() {
     let d = Point::new(c.x + 7.0, c.y + 3.0);
     let rejected = |scene: Scene| recognize(&scene, &view()).is_none();
     assert!(!rejected(with_extra(&|_| {})));
-    // Un cuadrilátero.
+    // Una estrella de cinco puntas: gira siempre hacia el mismo lado, pero no
+    // es convexa.
     assert!(rejected(with_extra(&|p| {
-        p.move_to(a);
-        p.line_to(b);
-        p.line_to(c);
-        p.line_to(d);
+        let tip = |k: usize| {
+            let (s, c) = (k as f64 * 2.0 * std::f64::consts::TAU / 5.0).sin_cos();
+            Point::new(200.0 + 50.0 * c, 200.0 + 50.0 * s)
+        };
+        p.move_to(tip(0));
+        (1..5).for_each(|k| p.line_to(tip(k)));
     })));
     // Una curva de verdad.
     assert!(rejected(with_extra(&|p| {
@@ -242,13 +245,14 @@ fn what_does_not_split_into_needles_keeps_the_general_path() {
 
 fn measure(triangles: &[[Point; 3]]) -> Vec<check::Statistic> {
     let scene = scene(triangles, FillRule::NonZero, false);
-    let (path_ref, matrix, _) = single_fill(&scene, &view()).unwrap();
+    let (path_ref, matrix, _) =
+        single_fill(&scene, &scene.nodes[scene.root.index()].ops, None, &view()).unwrap();
     let grid = Grid {
         width: SIDE as usize,
         height: SIDE as usize,
     };
     match accumulate(&path_ref, &matrix, grid) {
-        Some((sheets, samples)) => check::compare_by(&samples, &sheets, grid, &[64, 128, 256, 512]),
+        Some(drawn) => check::compare_by(&drawn.samples, &drawn.sheets, grid, &[64, 128, 256, 512]),
         None => Vec::new(),
     }
 }
@@ -401,4 +405,66 @@ fn follows_the_arena_reference_model() {
         .sum();
     let mean = total as f64 / reference.len() as f64;
     assert!(mean < 0.5, "{mean}");
+}
+
+/// Tiras de un píxel: una columna de cada `step`, unidas por puentes.
+fn strips(builder: &mut PathBuilder, x0: f64, step: usize) {
+    let mut entries = Vec::new();
+    for i in (0..40).step_by(step) {
+        let x = x0 + i as f64;
+        let corners =
+            [(x, 10.0), (x + 1.0, 10.0), (x + 1.0, 50.0), (x, 50.0)].map(|(x, y)| Point::new(x, y));
+        match entries.last() {
+            None => builder.move_to(corners[0]),
+            Some(_) => builder.line_to(corners[0]),
+        }
+        entries.push(corners[0]);
+        (1..5).for_each(|k| builder.line_to(corners[k % 4]));
+    }
+    for &back in entries.iter().rev().skip(1) {
+        builder.line_to(back);
+    }
+    builder.close();
+}
+
+#[test]
+fn strips_beside_the_needles_are_computed_not_estimated() {
+    // Las agujas de la bola quedan en el centro; las tiras, arriba.
+    let ball = needles(5000, spread);
+    let scene = fill_scene(FillRule::NonZero, |builder| {
+        for t in &ball {
+            builder.move_to(t[0]);
+            builder.line_to(t[1]);
+            builder.line_to(t[2]);
+            builder.close();
+        }
+        strips(builder, 8.0, 1);
+        strips(builder, 340.0, 2);
+    });
+    let image = recognize(&scene, &view());
+    // Estas agujas giran al revés que las tiras: camino general.
+    assert!(image.is_none());
+    let scene = fill_scene(FillRule::NonZero, |builder| {
+        for t in &ball {
+            builder.move_to(t[0]);
+            builder.line_to(t[2]);
+            builder.line_to(t[1]);
+            builder.close();
+        }
+        strips(builder, 8.0, 1);
+        strips(builder, 340.0, 2);
+    });
+    let density = recognize(&scene, &view()).unwrap();
+    assert!(density.exact.len() > 0);
+    let image = density.render();
+    let red = |x: usize, y: usize| image.rgb[(y * SIDE as usize + x) * 3];
+    let ink = 26;
+    for x in 0..40 {
+        assert_eq!(red(8 + x, 30), ink, "macizo, columna {x}");
+        assert_eq!(
+            red(340 + x, 30),
+            if x % 2 == 0 { ink } else { 255 },
+            "rayado, columna {x}"
+        );
+    }
 }

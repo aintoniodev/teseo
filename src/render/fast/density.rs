@@ -21,12 +21,15 @@
 //! color y el descarte de lo que no encaja (README, «Procedencia»).
 
 mod check;
+mod zones;
 
 use crate::geom::{Matrix, Point};
 use crate::image::Image;
 use crate::pool;
+use crate::render::fast::layers::Paper;
 use crate::scene::{
-    Blend, FillRule, Op, Paint, PathRef, Scene, VERB_CLOSE, VERB_CUBIC, VERB_LINE, VERB_MOVE,
+    Blend, ClipId, FillRule, Op, Paint, PathRef, Scene, VERB_CLOSE, VERB_CUBIC, VERB_LINE,
+    VERB_MOVE,
 };
 use crate::view::View;
 use std::ops::Range;
@@ -62,7 +65,15 @@ pub struct Density {
     width: u32,
     height: u32,
     sheets: Vec<Sheets>,
+    exact: zones::Exact,
     color: [f32; 3],
+}
+
+/// Lo que hay debajo: un color liso o un dibujo.
+#[derive(Clone, Copy)]
+enum Under<'a> {
+    Color([f32; 3]),
+    Image(&'a [u8]),
 }
 
 #[derive(Clone, Copy)]
@@ -83,7 +94,7 @@ struct Worker {
     sign: i8,
     octants: [u32; 8],
     needles: usize,
-    triangles: usize,
+    loops: zones::Loops,
     samples: check::Samples,
     /// Camino abierto de la descomposición, reutilizado entre subtrazados.
     stack: Vec<Point>,
@@ -98,7 +109,18 @@ struct Job {
 
 /// Reconoce la forma de la escena. Devuelve `None` para el camino general.
 pub fn recognize(scene: &Scene, view: &View) -> Option<Density> {
-    let (path_ref, matrix, color) = single_fill(scene, view)?;
+    recognize_ops(scene, &scene.nodes.get(scene.root.index())?.ops, None, view)
+}
+
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz que puede ir
+/// bajo el recorte `clip` (que quien llama compone después).
+pub(super) fn recognize_ops(
+    scene: &Scene,
+    ops: &[Op],
+    clip: Option<ClipId>,
+    view: &View,
+) -> Option<Density> {
+    let (path_ref, matrix, color) = single_fill(scene, ops, clip, view)?;
     // Cada triángulo necesita al menos tres puntos.
     if path_ref.points.len() < 3 * MIN_NEEDLES {
         return None;
@@ -110,25 +132,69 @@ pub fn recognize(scene: &Scene, view: &View) -> Option<Density> {
         width: view.width as usize,
         height: view.height as usize,
     };
-    let (sheets, samples) = accumulate(&path_ref, &matrix, grid)?;
+    let Drawn {
+        sheets,
+        samples,
+        loops,
+    } = accumulate(&path_ref, &matrix, grid)?;
     if !check::compare(&samples, &sheets, grid).passes() {
         return None;
     }
+    let exact = zones::resolve(&loops, grid, &[])?;
     Some(Density {
         width: view.width,
         height: view.height,
         sheets,
+        exact,
         color,
     })
 }
 
+/// Sentido de giro de un lazo convexo simple: 0 si no tiene área, `None` si no
+/// es convexo (ni, por tanto, su relleno un intervalo en cada línea).
+fn convex_sign(points: &[Point]) -> Option<i8> {
+    let n = points.len();
+    let (mut left, mut right, mut flips) = (false, false, 0);
+    let mut heading = None;
+    for i in 0..2 * n {
+        let (a, b, c) = (points[i % n], points[(i + 1) % n], points[(i + 2) % n]);
+        let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+        if !cross.is_finite() {
+            return None;
+        }
+        left |= cross > 0.0;
+        right |= cross < 0.0;
+        // Un lazo convexo cambia de izquierda a derecha dos veces por vuelta;
+        // uno que da dos vueltas, como una estrella, más.
+        if b.x != a.x {
+            let now = b.x > a.x;
+            if i >= n && heading != Some(now) {
+                flips += 1;
+            }
+            heading = Some(now);
+        }
+    }
+    match (left, right) {
+        (true, true) => None,
+        _ if flips > 2 => None,
+        (true, false) => Some(1),
+        (false, true) => Some(-1),
+        (false, false) => Some(0),
+    }
+}
+
 /// La página es un único relleno opaco, no nulo y sin recorte.
-fn single_fill<'a>(scene: &'a Scene, view: &View) -> Option<(PathRef<'a>, Matrix, [f32; 3])> {
+fn single_fill<'a>(
+    scene: &'a Scene,
+    ops: &[Op],
+    clip: Option<ClipId>,
+    view: &View,
+) -> Option<(PathRef<'a>, Matrix, [f32; 3])> {
     if view.width == 0 || view.height == 0 {
         return None;
     }
     let root = scene.nodes.get(scene.root.index())?;
-    if root.ops.len() != 1 || root.bbox.is_some() || root.group.is_some() {
+    if ops.len() != 1 || root.bbox.is_some() || root.group.is_some() {
         return None;
     }
     let Op::Fill {
@@ -137,14 +203,14 @@ fn single_fill<'a>(scene: &'a Scene, view: &View) -> Option<(PathRef<'a>, Matrix
         rule: FillRule::NonZero,
         paint,
         state,
-    } = root.ops[0]
+    } = ops[0]
     else {
         return None;
     };
     let state = scene.states.get(state.index())?;
     if state.blend != Blend::Normal
         || state.fill_alpha != 1.0
-        || state.clip.is_some()
+        || state.clip != clip
         || state.soft_mask.is_some()
     {
         return None;
@@ -191,13 +257,16 @@ fn jobs(verbs: &[u8]) -> Option<Vec<Job>> {
     Some(jobs)
 }
 
-/// Deposita todas las agujas. `None` si el trazado no se descompone en agujas
-/// que encajen en el modelo.
-fn accumulate(
-    path: &PathRef<'_>,
-    matrix: &Matrix,
-    grid: Grid,
-) -> Option<(Vec<Sheets>, check::Samples)> {
+/// Lo que sale de descomponer el trazado.
+struct Drawn {
+    sheets: Vec<Sheets>,
+    samples: check::Samples,
+    loops: Vec<zones::Loops>,
+}
+
+/// Deposita todas las agujas. `None` si el trazado no se descompone en lazos
+/// convexos del mismo sentido con bastantes agujas.
+fn accumulate(path: &PathRef<'_>, matrix: &Matrix, grid: Grid) -> Option<Drawn> {
     let jobs = jobs(path.verbs)?;
     let slots: Vec<Mutex<Option<Worker>>> = (0..SLOTS).map(|_| Mutex::new(None)).collect();
     let failed = AtomicBool::new(false);
@@ -231,8 +300,9 @@ fn accumulate(
 }
 
 /// Exige un solo sentido y direcciones variadas.
-fn merge(workers: Vec<Worker>) -> Option<(Vec<Sheets>, check::Samples)> {
-    if workers.iter().map(|w| w.triangles).sum::<usize>() < MIN_NEEDLES {
+fn merge(workers: Vec<Worker>) -> Option<Drawn> {
+    let needles: usize = workers.iter().map(|w| w.needles).sum();
+    if needles < MIN_NEEDLES {
         return None;
     }
     let sign = workers.iter().map(|w| w.sign).find(|&s| s != 0)?;
@@ -245,18 +315,21 @@ fn merge(workers: Vec<Worker>) -> Option<(Vec<Sheets>, check::Samples)> {
             *a += u64::from(b);
         }
     }
-    let needles: usize = workers.iter().map(|w| w.needles).sum();
     let dominant = octants.into_iter().max().unwrap_or(0);
     if dominant as f64 > MAX_DOMINANCE * needles as f64 {
         return None;
     }
-    let mut samples = check::Samples::default();
-    let mut sheets = Vec::with_capacity(workers.len());
+    let mut drawn = Drawn {
+        sheets: Vec::with_capacity(workers.len()),
+        samples: check::Samples::default(),
+        loops: Vec::with_capacity(workers.len()),
+    };
     for worker in workers {
-        samples.merge(&worker.samples);
-        sheets.push(worker.sheets);
+        drawn.samples.merge(&worker.samples);
+        drawn.sheets.push(worker.sheets);
+        drawn.loops.push(worker.loops);
     }
-    Some((sheets, samples))
+    Some(drawn)
 }
 
 impl Worker {
@@ -269,14 +342,14 @@ impl Worker {
             sign: 0,
             octants: [0; 8],
             needles: 0,
-            triangles: 0,
+            loops: zones::Loops::default(),
             samples: check::Samples::default(),
             stack: Vec::new(),
         }
     }
 
     /// Descompone los subtrazados de `verbs` y deposita sus triángulos. `None`
-    /// si queda algo que no sea un lazo de tres lados o una ida y vuelta.
+    /// si queda algo que no sea un lazo convexo o una ida y vuelta.
     fn decompose(
         &mut self,
         verbs: &[u8],
@@ -330,8 +403,8 @@ impl Worker {
     }
 
     /// Añade el tramo hasta `to`. El último vértice de la pila es el actual:
-    /// volver al anterior cancela una ida y vuelta, y volver al de antes cierra
-    /// un triángulo, que se deposita.
+    /// volver al anterior cancela una ida y vuelta, y volver a uno de antes
+    /// cierra un lazo, que se deposita.
     #[inline]
     fn visit(&mut self, to: Point, matrix: &Matrix, grid: Grid) -> Option<()> {
         match *self.stack.as_slice() {
@@ -342,12 +415,42 @@ impl Worker {
             }
             [.., a, b, c] if a == to => {
                 self.stack.truncate(self.stack.len() - 2);
-                self.triangles += 1;
                 self.add([a, b, c].map(|p| matrix.apply(p)), grid)?;
             }
-            _ => self.stack.push(to),
+            _ => {
+                let from = self.stack.len().saturating_sub(zones::MAX_SIDES);
+                match self.stack[from..].iter().rposition(|&p| p == to) {
+                    Some(at) => self.close_loop(from + at, matrix)?,
+                    None => self.stack.push(to),
+                }
+            }
         }
         Some(())
+    }
+
+    /// Deposita el lazo de cuatro lados o más que empieza en `at`.
+    fn close_loop(&mut self, at: usize, matrix: &Matrix) -> Option<()> {
+        let mut points = [Point::new(0.0, 0.0); zones::MAX_SIDES];
+        let count = self.stack.len() - at;
+        for (to, &from) in points.iter_mut().zip(&self.stack[at..]) {
+            *to = matrix.apply(from);
+        }
+        self.stack.truncate(at + 1);
+        let points = &points[..count];
+        let sign = convex_sign(points)?;
+        if sign != 0 {
+            self.agree(sign)?;
+            self.loops.shape(points)?;
+        }
+        Some(())
+    }
+
+    /// Todos los lazos giran en el mismo sentido.
+    fn agree(&mut self, sign: i8) -> Option<()> {
+        if self.sign == 0 {
+            self.sign = sign;
+        }
+        (self.sign == sign).then_some(())
     }
 
     fn add(&mut self, p: [Point; 3], grid: Grid) -> Option<()> {
@@ -361,12 +464,7 @@ impl Worker {
         if cross == 0.0 || sides.iter().all(|&s| s < MIN_LENGTH * MIN_LENGTH) {
             return Some(());
         }
-        let sign = if cross > 0.0 { 1 } else { -1 };
-        if self.sign == 0 {
-            self.sign = sign;
-        } else if self.sign != sign {
-            return None;
-        }
+        self.agree(if cross > 0.0 { 1 } else { -1 })?;
         // El lado corto es la base; el vértice opuesto, la punta.
         let apex = if sides[0] <= sides[1] && sides[0] <= sides[2] {
             0
@@ -381,7 +479,8 @@ impl Worker {
         let length = (dx * dx + dy * dy).sqrt();
         let width = cross.abs() / length;
         if !(length > 0.0 && width <= MAX_BASE && width <= length * MAX_WIDTH_RATIO) {
-            return None;
+            // Un triángulo que no es una aguja no se estima: se calcula.
+            return self.loops.shape(&p);
         }
         let octant = usize::from(dx.abs() > dy.abs())
             | usize::from((dx > 0.0) == (dy > 0.0)) << 1
@@ -389,6 +488,7 @@ impl Worker {
         self.octants[octant] += 1;
         self.needles += 1;
         self.samples.push(&p, grid);
+        self.loops.needle(&p, grid);
         self.deposit(base, dx, dy, cross.abs(), grid);
         Some(())
     }
@@ -531,7 +631,7 @@ impl Density {
     }
 
     /// Pinta `rgb` por bandas de filas.
-    fn paint(&self, rgb: &mut [u8], table: &[[u8; 3]]) {
+    fn paint(&self, rgb: &mut [u8], table: &[[u8; 3]], under: Under<'_>) {
         const BAND: usize = 64;
         let (width, height) = (self.width as usize, self.height as usize);
         let bands: Vec<Mutex<&mut [u8]>> =
@@ -541,29 +641,104 @@ impl Density {
                 return;
             };
             let mut total = vec![0u32; rows.len() * width];
-            self.sum_band(rows, &mut total);
-            for (pixel, &cell) in band.as_chunks_mut::<3>().0.iter_mut().zip(&total) {
-                let level = (cell >> LEVEL_SHIFT) as usize;
-                *pixel = table[level.min(table.len() - 1)];
+            self.sum_band(rows.clone(), &mut total);
+            let top = rows.start;
+            let levels = total
+                .iter()
+                .map(|&cell| ((cell >> LEVEL_SHIFT) as usize).min(table.len() - 1));
+            let pixels = band.as_chunks_mut::<3>().0.iter_mut();
+            match under {
+                Under::Color(_) => {
+                    for (pixel, level) in pixels.zip(levels) {
+                        *pixel = table[level];
+                    }
+                }
+                Under::Image(under) => {
+                    let under = under[rows.start * width * 3..].as_chunks::<3>().0;
+                    for ((pixel, level), below) in pixels.zip(levels).zip(under) {
+                        *pixel = self.over(Self::coverage(level), *below);
+                    }
+                }
             }
+            self.paint_exact(&mut band, top, under);
         });
     }
 
-    /// Convierte la densidad en píxeles.
+    /// Sobrescribe en la banda que empieza en la fila `top` las baldosas
+    /// calculadas. `under` es la imagen de debajo, o el papel liso blanco.
+    fn paint_exact(&self, band: &mut [u8], top: usize, under: Under<'_>) {
+        let width = self.width as usize;
+        let rows = band.len() / (width * 3);
+        for tile_row in top / zones::TILE..(top + rows).div_ceil(zones::TILE) {
+            for column in 0..width.div_ceil(zones::TILE) {
+                let Some(levels) = self.exact.tile(column, tile_row) else {
+                    continue;
+                };
+                for (i, &level) in levels.iter().enumerate() {
+                    let x = column * zones::TILE + i % zones::TILE;
+                    let y = tile_row * zones::TILE + i / zones::TILE;
+                    if x >= width || y >= top + rows {
+                        continue;
+                    }
+                    let below = match under {
+                        Under::Color(color) => color.map(|c| (c * 255.0 + 0.5) as u8),
+                        Under::Image(pixels) => {
+                            let at = (y * width + x) * 3;
+                            [pixels[at], pixels[at + 1], pixels[at + 2]]
+                        }
+                    };
+                    let coverage = f32::from(level) / zones::FULL as f32;
+                    band[((y - top) * width + x) * 3..][..3]
+                        .copy_from_slice(&self.over(coverage, below));
+                }
+            }
+        }
+    }
+
+    /// Cobertura de cada nivel de densidad.
+    fn coverage(level: usize) -> f32 {
+        1.0 - (-(level as f32) / LEVELS_PER_AREA).exp()
+    }
+
+    /// El píxel de nivel `level` sobre un píxel ya dibujado.
+    fn over(&self, coverage: f32, below: [u8; 3]) -> [u8; 3] {
+        let mut out = [0u8; 3];
+        for ((value, paper), ink) in out.iter_mut().zip(below).zip(self.color) {
+            let paper = f32::from(paper) / 255.0;
+            *value = ((paper * (1.0 - coverage) + coverage * ink) * 255.0 + 0.5) as u8;
+        }
+        out
+    }
+
+    /// Convierte la densidad en píxeles sobre papel blanco.
     pub fn render(&self) -> Image {
+        self.render_over(Paper::WHITE)
+    }
+
+    /// Convierte la densidad en píxeles sobre el papel dado.
+    pub(super) fn render_over(&self, paper: Paper<'_>) -> Image {
         // A partir de 8 píxeles cuadrados de área todo es opaco.
         let steps = (8.0 * LEVELS_PER_AREA) as usize;
-        let table: Vec<[u8; 3]> = (0..steps)
-            .map(|i| {
-                let coverage = 1.0 - (-(i as f32) / LEVELS_PER_AREA).exp();
-                self.color
-                    .map(|c| ((1.0 - coverage + coverage * c) * 255.0 + 0.5) as u8)
-            })
-            .collect();
+        let table: Vec<[u8; 3]> = match paper.uniform() {
+            Some(paper) => (0..steps)
+                .map(|i| {
+                    let coverage = Self::coverage(i);
+                    std::array::from_fn(|ch| {
+                        ((paper[ch] * (1.0 - coverage) + coverage * self.color[ch]) * 255.0 + 0.5)
+                            as u8
+                    })
+                })
+                .collect(),
+            None => vec![[0; 3]; steps],
+        };
+        let under = match paper {
+            Paper::Image(pixels) => Under::Image(pixels),
+            Paper::Color(color) => Under::Color(color),
+        };
         let width = self.width as usize;
         let height = self.height as usize;
         let mut rgb = vec![0u8; width * height * 3];
-        self.paint(&mut rgb, &table);
+        self.paint(&mut rgb, &table, under);
         Image {
             width: self.width,
             height: self.height,

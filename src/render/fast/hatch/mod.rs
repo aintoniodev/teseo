@@ -147,17 +147,28 @@ fn only_strokes(scene: &Scene) -> bool {
 }
 
 pub fn recognize(scene: &Scene, view: &View) -> Option<Hatch> {
+    recognize_ops(scene, &scene.nodes.get(scene.root.index())?.ops, None, view)
+}
+
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz que puede ir
+/// bajo el recorte `clip` (que quien llama compone después).
+pub(super) fn recognize_ops(
+    scene: &Scene,
+    ops: &[Op],
+    clip: Option<ClipId>,
+    view: &View,
+) -> Option<Hatch> {
     if view.width == 0 || view.height == 0 {
         return None;
     }
     let root = scene.nodes.get(scene.root.index())?;
-    if root.ops.is_empty() || root.bbox.is_some() || root.group.is_some() {
+    if ops.is_empty() || root.bbox.is_some() || root.group.is_some() {
         return None;
     }
     let mut raw: Vec<RawFamily> = Vec::with_capacity(MAX_FAMILIES);
     let mut last: Option<usize> = None;
-    for op in &root.ops {
-        let line = parse_line(scene, view, op)?;
+    for op in ops {
+        let line = parse_line(scene, view, op, clip)?;
         add_line(&mut raw, line, &mut last)?;
     }
     let mut families = Vec::with_capacity(raw.len());
@@ -286,6 +297,27 @@ fn fast_eligible(families: &[Family], relation: Option<&Relation>, view: &View) 
 }
 
 impl Hatch {
+    /// Dibuja la trama sobre un dibujo ya hecho. La trama es afín en el papel
+    /// (cada tira compone `fondo·(1 − tinta) + color·tinta`): se dibuja sobre
+    /// blanco, y de nuevo con toda la tinta negra, que deja lo que cada píxel
+    /// permite ver del papel.
+    pub(super) fn render_over(mut self, under: &Image) -> Image {
+        let mut image = self.render();
+        for family in &mut self.families {
+            for strip in &mut family.strips {
+                strip.color = [0.0; 3];
+            }
+        }
+        let clear = self.render();
+        let pixels = image.rgb.iter_mut().zip(&clear.rgb).zip(&under.rgb);
+        for ((out, &clear), &below) in pixels {
+            let own = f32::from(*out) - f32::from(clear);
+            let value = own + f32::from(below) * f32::from(clear) / 255.0;
+            *out = value.round().clamp(0.0, 255.0) as u8;
+        }
+        image
+    }
+
     /// Dibuja la trama reconocida sobre la vista guardada.
     pub fn render(&self) -> Image {
         if self.center {
@@ -936,6 +968,7 @@ fn stroke_settings(
     style: crate::scene::StrokeId,
     paint: crate::scene::PaintId,
     state: crate::scene::StateId,
+    allowed: Option<ClipId>,
 ) -> Option<StrokeSettings> {
     let style_ref = scene.strokes.get(style.index())?;
     if !style_ref.width.is_finite() || style_ref.width <= 0.0 {
@@ -945,7 +978,7 @@ fn stroke_settings(
     if state_ref.blend != Blend::Normal
         || state_ref.stroke_alpha != 1.0
         || state_ref.soft_mask.is_some()
-        || !clip_chain_covers(scene, state_ref.clip, view)
+        || !clip_chain_covers(scene, state_ref.clip.filter(|&c| Some(c) != allowed), view)
     {
         return None;
     }
@@ -960,7 +993,7 @@ fn stroke_settings(
     })
 }
 
-fn parse_line(scene: &Scene, view: &View, op: &Op) -> Option<LineInfo> {
+fn parse_line(scene: &Scene, view: &View, op: &Op, clip: Option<ClipId>) -> Option<LineInfo> {
     let Op::Stroke {
         path,
         to_node,
@@ -972,7 +1005,7 @@ fn parse_line(scene: &Scene, view: &View, op: &Op) -> Option<LineInfo> {
         return None;
     };
     let (a, b) = line_endpoints(scene, path)?;
-    let settings = stroke_settings(scene, view, style, paint, state)?;
+    let settings = stroke_settings(scene, view, style, paint, state, clip)?;
     let width = settings.width;
     let dash_phase = settings.dash_phase;
     let color = settings.color;
