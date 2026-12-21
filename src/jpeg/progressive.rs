@@ -8,8 +8,9 @@ use super::{
 };
 use crate::error::Error;
 
-/// Barridos como máximo: la secuencia habitual usa unos 10.
-const MAX_SCANS: usize = 128;
+/// Barridos como máximo: la secuencia habitual usa unos 10, y una de un
+/// coeficiente por barrido en color, unos 190.
+const MAX_SCANS: usize = 256;
 /// Bloques de coeficientes como máximo (512 MiB), además del límite que
 /// imponen los datos.
 const MAX_BLOCKS: u64 = 1 << 22;

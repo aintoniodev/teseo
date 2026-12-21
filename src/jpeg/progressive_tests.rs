@@ -75,6 +75,7 @@ fn truncated_or_broken_progressive_data() {
 #[test]
 fn impossible_scans_are_rejected() {
     let data = PAIRS[0].2;
+    assert!(decode(data).is_ok(), "el fichero sin tocar es válido");
     let scans = markers(data, 0xDA);
     let eoi = data.len() - 2;
     // Un barrido repetido (el primero de DC) rompe la progresión.
@@ -106,6 +107,7 @@ fn impossible_scans_are_rejected() {
 fn a_header_larger_than_its_data_is_rejected() {
     for size in [[0x3F, 0xFF, 0x3F, 0xFF], [0x08, 0x00, 0x08, 0x00]] {
         let mut data = PAIRS[1].2.to_vec();
+        assert!(decode(&data).is_ok(), "el fichero sin tocar es válido");
         let frame = markers(&data, 0xC2)[0];
         data[frame + 5..frame + 9].copy_from_slice(&size);
         assert!(decode(&data).is_err());
