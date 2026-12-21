@@ -1892,8 +1892,10 @@ fn dash_survives_nested_q_and_restores() {
 fn many_q_with_huge_dash_share_the_pattern() {
     use crate::content::state::GraphicsState;
     use std::sync::Arc;
-    let mut state = GraphicsState::default();
-    state.dash = (0..100_000).map(f64::from).collect();
+    let state = GraphicsState {
+        dash: (0..100_000).map(f64::from).collect(),
+        ..GraphicsState::default()
+    };
     let start = std::time::Instant::now();
     let mut saved = Vec::new();
     for _ in 0..40_000 {
