@@ -2007,8 +2007,9 @@ pub(crate) mod threads {
             while idle.len() < count {
                 idle.push(spawn());
             }
-            // Los que giran van al final: son los que se reparten primero.
-            idle.sort_by_key(|slot| !slot.asleep_hint.load(Ordering::Relaxed));
+            // Los que giran van al final: son los que se reparten primero. La
+            // pista cambia mientras se ordena, así que se lee una vez por hilo.
+            idle.sort_by_cached_key(|slot| !slot.asleep_hint.load(Ordering::Relaxed));
             let keep = idle.len() - count;
             idle.split_off(keep)
         };
