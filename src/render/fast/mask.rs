@@ -104,8 +104,8 @@ impl BandWorker<'_> {
         layer.init_isolated(needed);
         let isolated = mask_node.group.is_some_and(|g| g.isolated);
         if let Some([r, g, b]) = params.and_then(|p| p.seed(isolated)) {
-            for pixel in layer.rgba.chunks_exact_mut(4) {
-                pixel.copy_from_slice(&[r, g, b, 1.0]);
+            for pixel in layer.rgba.as_chunks_mut::<4>().0 {
+                *pixel = [r, g, b, 1.0];
             }
         }
         self.st.stack.push(layer);

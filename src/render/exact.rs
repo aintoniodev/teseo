@@ -19,6 +19,7 @@ use crate::view::View;
 use geometry::{BoxIndex, FillShape, MeshShape, Run, Scratch, StrokeShape};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::Range;
 
 const MAX_DEPTH: usize = 300;
@@ -1174,23 +1175,25 @@ impl<'a> Renderer<'a> {
             scratch,
             ..
         } = &mut *self.worker;
-        if !hairlines.contains_key(&key) {
-            let data = self
-                .scene
-                .paths
-                .get(path)
-                .ok_or_else(|| Error::Invalid("trazado inexistente".into()))?;
-            let stroke = self
-                .scene
-                .strokes
-                .get(style.index())
-                .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
-            let shape = StrokeShape::new_hairline(data.segments(), stroke, &linear)?;
-            hairlines.insert(key, shape);
-        }
+        let shape = match hairlines.entry(key) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(free) => {
+                let data = self
+                    .scene
+                    .paths
+                    .get(path)
+                    .ok_or_else(|| Error::Invalid("trazado inexistente".into()))?;
+                let stroke = self
+                    .scene
+                    .strokes
+                    .get(style.index())
+                    .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
+                free.insert(StrokeShape::new_hairline(data.segments(), stroke, &linear)?)
+            }
+        };
         let run_space = run_obj.transform(&linear);
         let frame = &mut frames[depth];
-        hairlines[&key].cover(&run_space, scratch, &mut frame.cover);
+        shape.cover(&run_space, scratch, &mut frame.cover);
         Ok(!frame.cover.is_empty())
     }
 
@@ -1312,8 +1315,8 @@ impl<'a> Renderer<'a> {
         canvas.init_isolated(len);
         let isolated = group.is_some_and(|g| g.isolated);
         if let Some([r, g, b]) = params.and_then(|p| p.seed(isolated)) {
-            for pixel in canvas.rgba.chunks_exact_mut(4) {
-                pixel.copy_from_slice(&[r, g, b, 1.0]);
+            for pixel in canvas.rgba.as_chunks_mut::<4>().0 {
+                *pixel = [r, g, b, 1.0];
             }
         }
         // Después del fondo: es el inicial que ven los elementos.

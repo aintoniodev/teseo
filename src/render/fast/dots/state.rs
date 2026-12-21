@@ -118,7 +118,11 @@ impl State {
         let m = self.to_sample();
         let (u, v) = (m.a * m.a + m.b * m.b, m.c * m.c + m.d * m.d);
         // Solo semejanzas: con otra matriz el extremo redondo es una elipse.
-        if !(u > 0.0) || (u - v).abs() > u * 1e-9 || (m.a * m.c + m.b * m.d).abs() > u * 1e-9 {
+        if u.is_nan()
+            || u <= 0.0
+            || (u - v).abs() > u * 1e-9
+            || (m.a * m.c + m.b * m.d).abs() > u * 1e-9
+        {
             return Err(Unsupported);
         }
         let radius = self.now.width * 0.5 * u.sqrt();

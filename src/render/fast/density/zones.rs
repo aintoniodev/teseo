@@ -321,7 +321,7 @@ fn fill(mask: &mut [u128; SAMPLES], points: &[[f32; 2]], origin: [f32; 2]) {
 
 /// Cuenta las muestras marcadas de cada píxel.
 fn count(mask: &[u128; SAMPLES], levels: &mut [u8; TILE * TILE]) {
-    for (row, line) in levels.chunks_exact_mut(TILE).enumerate() {
+    for (row, line) in levels.as_chunks_mut::<TILE>().0.iter_mut().enumerate() {
         for (column, level) in line.iter_mut().enumerate() {
             let bits: u32 = mask[row * SUB..][..SUB]
                 .iter()

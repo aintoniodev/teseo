@@ -7,7 +7,6 @@
 //! del orden de llegada de los trozos ni del número de hilos.
 
 use crate::error::Error;
-use crate::geom::Point;
 use crate::image::Image;
 use crate::scene::{Blend, ImageData, ImageSource, Op, Scene};
 use crate::source::Source;
