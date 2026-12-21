@@ -14,6 +14,7 @@ use super::plan;
 use super::rect_stroke::{GridSpill, RectStroke};
 use super::subpixel::{self, MIN_OPS, SIMPLE_BAND_HEIGHT, StreamBands};
 use super::tiny::invertible;
+use crate::content::optional;
 use crate::content::parallel::render::{OpenPath, Phase, ScenePool, add_phase, reset_phases};
 use crate::content::parallel::{DirectEnd, DirectSource, OutputChunk, Tail};
 use crate::document::Document;
@@ -702,7 +703,8 @@ pub(crate) fn render_streaming_tuned(
     let layout = BandLayout { height, count };
     let mut image = (None, false);
     for reader in [Reader::Direct, Reader::General] {
-        if reader == Reader::Direct && !tuning.direct {
+        // El directo no sabe de capas: con contenido opcional, ni empieza.
+        if reader == Reader::Direct && (!tuning.direct || optional::is_declared(doc)) {
             continue;
         }
         // El directo suma a las tablas los glifos de las fuentes del PDF.
