@@ -288,7 +288,7 @@ fn ordered(name: &str, triangles: &[[Point; 3]], expected_by_check: bool) {
     if expected_by_check {
         let statistic = measure(triangles)
             .into_iter()
-            .nth(1)
+            .nth(3)
             .unwrap_or_else(|| panic!("{name}: lo debe descartar la comprobación"));
         assert!(!statistic.passes(), "{name}: {statistic:?}");
     }
@@ -309,6 +309,18 @@ fn ordered_needles_give_way_to_the_general_path() {
             .map(|t| t.map(|p| Point::new(p.y + 100.0, p.x))),
     );
     ordered("peines cruzados", &crossed, false);
+    // Una tira de 1000×10 px cortada en astillas de 0,5 px de base.
+    let strip: Vec<[Point; 3]> = (0..2000)
+        .map(|i| {
+            let x = 100.0 + i as f64 * 0.5;
+            [
+                Point::new(x, 100.0),
+                Point::new(x + 0.5, 100.0),
+                Point::new(x + 0.25, 110.0),
+            ]
+        })
+        .collect();
+    ordered("tira", &strip, false);
     ordered("abanico 2000", &fan(2000, 100.0), false);
     ordered("abanico 5000", &fan(5000, 100.0), true);
     let mut ball = needles(6000, spread);
@@ -336,7 +348,7 @@ fn thick_rays_are_not_needles() {
 #[test]
 fn a_random_ball_of_needles_passes_the_check() {
     let ball = needles(6000, spread);
-    let statistic = measure(&ball).into_iter().nth(1).unwrap();
+    let statistic = measure(&ball).into_iter().nth(3).unwrap();
     assert!(statistic.passes(), "{statistic:?}");
     assert!(recognize(&scene(&ball, FillRule::NonZero, false), &view()).is_some());
 }

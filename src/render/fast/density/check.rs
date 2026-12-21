@@ -12,26 +12,30 @@
 //! Se compara, por tramos de `SEGMENT` píxeles, con la cobertura del modelo en
 //! esos mismos píxeles.
 //!
-//! Límite conocido: una estructura ordenada que quepa entre dos líneas de
-//! muestra, de más de `1 / LINES` de la página de lado, puede escaparse.
+//! Límite conocido (cifras en `docs/medidas/fidelidad1.md`): con `LINES` líneas
+//! por eje, una estructura ordenada de menos de la página entre `LINES` de
+//! lado cabe entre dos líneas de muestra y puede escaparse; y como el tramo es
+//! de `SEGMENT` píxeles, una estructura ordenada que ocupe menos de una quinta
+//! parte de la página de lado se diluye por debajo del umbral (un peine de
+//! 100×100 px dentro de una bola de agujas da 0,34; el de 200×200, 0,55).
 //! La decisión no depende de los hilos: marcar es una unión de bits y el
 //! modelo se suma en enteros.
 
 use super::{Grid, Sheets, UNIT};
 
 /// Líneas de muestra por eje.
-const LINES: usize = 8;
+const LINES: usize = 32;
 /// Píxeles de cada tramo que se compara.
-const SEGMENT: usize = 128;
+const SEGMENT: usize = 512;
 /// Cobertura mínima, en el modelo o en lo exacto, para que un tramo cuente.
 const MIN_INK: f64 = 0.1;
 /// Suelo de `1 − cobertura`: una cobertura exacta de 1 no da área infinita.
 const FLOOR: f64 = 0.001;
 /// Mayor `|ln(área exacta / área del modelo)|` admitido en un tramo con tinta,
 /// con el área equivalente `−ln(1 − cobertura)`.
-pub(super) const MAX_SEGMENT_DIFFERENCE: f64 = 0.85;
+pub(super) const MAX_SEGMENT_DIFFERENCE: f64 = 0.34;
 /// Media con signo máxima admitida de ese logaritmo entre los tramos con tinta.
-pub(super) const MAX_MEAN_DIFFERENCE: f64 = 0.3;
+pub(super) const MAX_MEAN_DIFFERENCE: f64 = 0.23;
 
 /// Puntos de muestra por píxel, en `(i + 0,5) / POINTS`.
 const POINTS: usize = 8;
