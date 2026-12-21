@@ -15,7 +15,7 @@ use crate::geom::{Matrix, Point};
 use crate::image::Image;
 use crate::pool;
 use crate::render::fast::layers::Paper;
-use crate::scene::{Blend, FillRule, Op, Paint, Scene, Segment};
+use crate::scene::{Blend, ClipId, FillRule, Op, Paint, Scene, Segment};
 use crate::view::View;
 use std::time::{Duration, Instant};
 
@@ -87,11 +87,17 @@ struct PathScan {
 
 /// Reconoce la forma de la escena. Devuelve `None` para el camino general.
 pub fn recognize(scene: &Scene, view: &View) -> Option<Ovillo> {
-    recognize_ops(scene, &scene.nodes.get(scene.root.index())?.ops, view)
+    recognize_ops(scene, &scene.nodes.get(scene.root.index())?.ops, None, view)
 }
 
-/// Como `recognize`, sobre un tramo de las operaciones de la raíz.
-pub(super) fn recognize_ops(scene: &Scene, ops: &[Op], view: &View) -> Option<Ovillo> {
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz que puede ir
+/// bajo el recorte `clip` (que quien llama compone después).
+pub(super) fn recognize_ops(
+    scene: &Scene,
+    ops: &[Op],
+    clip: Option<ClipId>,
+    view: &View,
+) -> Option<Ovillo> {
     if view.width == 0 || view.height == 0 {
         return None;
     }
@@ -115,7 +121,7 @@ pub(super) fn recognize_ops(scene: &Scene, ops: &[Op], view: &View) -> Option<Ov
     let state_ref = scene.states.get(state.index())?;
     if state_ref.blend != Blend::Normal
         || state_ref.fill_alpha != 1.0
-        || state_ref.clip.is_some()
+        || state_ref.clip != clip
         || state_ref.soft_mask.is_some()
     {
         return None;
@@ -398,7 +404,12 @@ impl Ovillo {
         })
     }
 
-    fn combine(&self, buffers: &[Vec<f32>], total: usize, paper: Paper<'_>) -> (Image, Vec<u32>, Vec<u8>) {
+    fn combine(
+        &self,
+        buffers: &[Vec<f32>],
+        total: usize,
+        paper: Paper<'_>,
+    ) -> (Image, Vec<u32>, Vec<u8>) {
         const COMBINE_CHUNK: usize = 8192;
         let width = self.width as usize;
         let height = self.height as usize;
@@ -450,8 +461,8 @@ impl Ovillo {
                 let base = offset * 3;
                 let under = paper.pixel(start + offset);
                 for channel in 0..3 {
-                    let value = (under[channel] * (1.0 - coverage) + coverage * color[channel])
-                        * 255.0;
+                    let value =
+                        (under[channel] * (1.0 - coverage) + coverage * color[channel]) * 255.0;
                     rgb[base + channel] = value.round().clamp(0.0, 255.0) as u8;
                 }
                 swaps[offset] = u8::from(horizontal[offset] > 0.0);
@@ -586,8 +597,7 @@ impl Ovillo {
             let base = pixel * 3;
             let under = paper.pixel(pixel);
             for channel in 0..3 {
-                let value =
-                    (under[channel] * (1.0 - coverage) + coverage * color[channel]) * 255.0;
+                let value = (under[channel] * (1.0 - coverage) + coverage * color[channel]) * 255.0;
                 image.rgb[base + channel] = value.round().clamp(0.0, 255.0) as u8;
             }
         }

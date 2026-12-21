@@ -16,7 +16,7 @@ use crate::error::Error;
 use crate::geom::Matrix;
 use crate::image::Image;
 use crate::render::fast::layers::Paper;
-use crate::scene::{Blend, Op, Scene};
+use crate::scene::{Blend, ClipId, Op, Scene};
 use crate::shading::ShadingKind;
 use crate::view::View;
 
@@ -36,16 +36,21 @@ pub(super) struct RenderParams {
 /// Si la escena es un único sombreado de función con la función reconocida,
 /// la dibuja directamente y devuelve `None` en cualquier otro caso.
 pub(super) fn try_render(scene: &Scene, view: &View) -> Option<Result<Image, Error>> {
-    let params = recognize(scene, &scene.nodes.get(scene.root.index())?.ops, view)?;
+    let params = recognize(scene, &scene.nodes.get(scene.root.index())?.ops, None, view)?;
     Some(render(&params, Paper::WHITE))
 }
 
 /// Reconoce el oráculo en un tramo de las operaciones de la raíz.
-pub(super) fn recognize_ops(scene: &Scene, ops: &[Op], view: &View) -> Option<RenderParams> {
-    recognize(scene, ops, view)
+pub(super) fn recognize_ops(
+    scene: &Scene,
+    ops: &[Op],
+    clip: Option<ClipId>,
+    view: &View,
+) -> Option<RenderParams> {
+    recognize(scene, ops, clip, view)
 }
 
-fn recognize(scene: &Scene, ops: &[Op], view: &View) -> Option<RenderParams> {
+fn recognize(scene: &Scene, ops: &[Op], clip: Option<ClipId>, view: &View) -> Option<RenderParams> {
     if view.width == 0 || view.height == 0 {
         return None;
     }
@@ -64,7 +69,7 @@ fn recognize(scene: &Scene, ops: &[Op], view: &View) -> Option<RenderParams> {
     let state = scene.states.get(state.index())?;
     if state.fill_alpha != 1.0
         || state.blend != Blend::Normal
-        || state.clip.is_some()
+        || state.clip != clip
         || state.soft_mask.is_some()
     {
         return None;

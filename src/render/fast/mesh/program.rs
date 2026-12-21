@@ -60,6 +60,9 @@ pub(super) struct CompiledProgram {
     pub root: CNode,
     pub geom_count: usize,
     pub flat: Option<Vec<CShade>>,
+    /// Color opaco que hay bajo la página; sin él, la página es transparente
+    /// sobre blanco.
+    pub backdrop: Option<[f32; 3]>,
 }
 
 /// Fuente del color de un triángulo visible en un punto de dispositivo.
@@ -84,6 +87,17 @@ pub(super) struct Canvas {
 impl Canvas {
     fn isolated() -> Self {
         Self::default()
+    }
+
+    /// Lienzo con un fondo opaco ya pintado.
+    fn page(backdrop: Option<[f32; 3]>) -> Self {
+        match backdrop {
+            Some([r, g, b]) => Self {
+                rgba: [r, g, b, 1.0],
+                ..Self::default()
+            },
+            None => Self::isolated(),
+        }
     }
 
     fn non_isolated(parent: &Canvas) -> Self {
@@ -299,7 +313,7 @@ pub(super) fn evaluate<G: GeometrySource>(
 ) -> [f32; 3] {
     scratch.begin(program.geom_count);
     if let Some(flat) = &program.flat {
-        let mut canvas = Canvas::isolated();
+        let mut canvas = Canvas::page(program.backdrop);
         for shade in flat {
             eval_flat_shade(
                 shade,
@@ -314,7 +328,7 @@ pub(super) fn evaluate<G: GeometrySource>(
         return finish_canvas(&canvas);
     }
     scratch.ensure_canvas(0);
-    scratch.canvases[0] = Canvas::isolated();
+    scratch.canvases[0] = Canvas::page(program.backdrop);
     let mut eval = Evaluator {
         vis,
         sample_index,

@@ -99,11 +99,19 @@ fn recognize_in(
         root,
         geom_count: compiler.geoms.len(),
         flat,
+        backdrop: None,
     };
     Ok(Some(MeshAccel {
         program,
         geoms: compiler.geoms,
     }))
+}
+
+impl MeshAccel {
+    /// Pone un fondo opaco bajo la página (o lo quita).
+    pub(super) fn set_backdrop(&mut self, backdrop: Option<[f32; 3]>) {
+        self.program.backdrop = backdrop;
+    }
 }
 
 enum Clips {

@@ -34,19 +34,108 @@ pub(super) fn try_render(scene: &Scene, view: &View) -> Result<Option<Image>, Er
 /// Malla reconocida en un tramo de las operaciones de la raíz.
 pub(super) struct Mesh(accel::MeshAccel);
 
+/// Lo que hay bajo la malla: nada, un color liso, o un color sobre blanco con
+/// el peso de cada píxel (la malla lee el fondo, así que no se compone a
+/// posteriori: se dibuja sobre cada fondo y se mezclan los dibujos).
+enum Backdrop {
+    Clear,
+    Solid([f32; 3]),
+    Mixed([f32; 3], Vec<f32>),
+}
+
+/// Distancia mínima al blanco para fiarse de un canal al medir el peso.
+const USABLE_CHANNEL: i32 = 32;
+/// Error de color aceptado entre un píxel y la recta blanco–color.
+const LINE_TOLERANCE: f32 = 3.0;
+
+impl Backdrop {
+    /// Clasifica el dibujo de debajo. `None` si tiene más de un color propio.
+    fn of(under: &Image) -> Option<Self> {
+        let pixels = under.rgb.as_chunks::<3>().0;
+        let far = |p: &[u8; 3]| p.iter().map(|&c| 255 - i32::from(c)).max().unwrap_or(0);
+        let ink = pixels.iter().max_by_key(|p| far(p))?;
+        if far(ink) == 0 {
+            return Some(Self::Clear);
+        }
+        let color = ink.map(f32::from);
+        let usable: Vec<usize> = (0..3)
+            .filter(|&ch| 255 - i32::from(ink[ch]) >= USABLE_CHANNEL)
+            .collect();
+        if usable.is_empty() {
+            return None;
+        }
+        let mut weights = Vec::with_capacity(pixels.len());
+        for pixel in pixels {
+            let sum: f32 = usable
+                .iter()
+                .map(|&ch| (255.0 - f32::from(pixel[ch])) / (255.0 - color[ch]))
+                .sum();
+            let t = (sum / usable.len() as f32).clamp(0.0, 1.0);
+            for ch in 0..3 {
+                if (f32::from(pixel[ch]) - (255.0 + t * (color[ch] - 255.0))).abs() > LINE_TOLERANCE
+                {
+                    return None;
+                }
+            }
+            weights.push(if t < 0.004 {
+                0.0
+            } else if t > 0.996 {
+                1.0
+            } else {
+                t
+            });
+        }
+        let rgb = color.map(|c| c / 255.0);
+        if weights.iter().all(|&t| t == 1.0) {
+            Some(Self::Solid(rgb))
+        } else {
+            Some(Self::Mixed(rgb, weights))
+        }
+    }
+}
+
 impl Mesh {
-    /// Dibuja el tramo sobre papel blanco.
-    pub(super) fn render(&self, scene: &Scene, view: &View) -> Result<Image, Error> {
-        self.0.render(scene, view).map(|(image, _)| image)
+    /// Dibuja el tramo sobre el dibujo de debajo, si es de un solo color sobre
+    /// blanco; `None` si no se sabe componer y hay que seguir por el camino
+    /// general.
+    pub(super) fn render(
+        &mut self,
+        scene: &Scene,
+        view: &View,
+        under: Option<&Image>,
+    ) -> Result<Option<Image>, Error> {
+        let backdrop = match under {
+            None => Backdrop::Clear,
+            Some(under) => match Backdrop::of(under) {
+                Some(found) => found,
+                None => return Ok(None),
+            },
+        };
+        let mut draw = |color: Option<[f32; 3]>| {
+            self.0.set_backdrop(color);
+            self.0.render(scene, view).map(|(image, _)| image)
+        };
+        Ok(Some(match backdrop {
+            Backdrop::Clear => draw(None)?,
+            Backdrop::Solid(color) => draw(Some(color))?,
+            Backdrop::Mixed(color, weights) => {
+                let mut clear = draw(None)?;
+                let solid = draw(Some(color))?;
+                let pixels = clear.rgb.as_chunks_mut::<3>().0.iter_mut();
+                for ((out, over), &t) in pixels.zip(solid.rgb.as_chunks::<3>().0).zip(&weights) {
+                    for (value, &with) in out.iter_mut().zip(over) {
+                        let mixed = f32::from(*value) * (1.0 - t) + f32::from(with) * t;
+                        *value = mixed.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+                clear
+            }
+        }))
     }
 }
 
 /// Como `try_render`, pero solo reconoce; el dibujo va después.
-pub(super) fn recognize_ops(
-    scene: &Scene,
-    ops: &[Op],
-    view: &View,
-) -> Result<Option<Mesh>, Error> {
+pub(super) fn recognize_ops(scene: &Scene, ops: &[Op], view: &View) -> Result<Option<Mesh>, Error> {
     Ok(accel::recognize_ops(scene, ops, view)?.map(Mesh))
 }
 

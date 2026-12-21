@@ -232,6 +232,13 @@ pub(super) fn build_from_stream(
     Some(Program { steps, shapes })
 }
 
+/// Un relleno sin recorte que no cubre la página obliga a seguir el recorte
+/// fila a fila en todas las bandas: se deja a la composición por capas.
+fn covers_page(shape: &Shape, view: &View) -> bool {
+    matches!(*shape, Shape::Rect { x0, y0, x1, y1 }
+        if x0 <= 0.0 && y0 <= 0.0 && x1 >= view.width as f32 && y1 >= view.height as f32)
+}
+
 pub(super) fn build(scene: &Scene, ops: &[Op], view: &View) -> Option<Program> {
     let root = scene.nodes.get(scene.root.index())?;
     if root.bbox.is_some() || root.group.is_some() {
@@ -241,6 +248,13 @@ pub(super) fn build(scene: &Scene, ops: &[Op], view: &View) -> Option<Program> {
     let clips_of_ops: Vec<_> = fills.iter().map(|f| f.2).collect();
     let chain = follow_clips(scene, &clips_of_ops)?;
     let shapes = shapes_of(scene, ops, &chain.pushed, view);
+    if clips_of_ops
+        .iter()
+        .zip(&shapes)
+        .any(|(clip, shape)| clip.is_none() && !covers_page(shape, view))
+    {
+        return None;
+    }
     let mut steps = Vec::with_capacity(ops.len() + chain.pushed.len());
     if chain.root_saved {
         steps.push(Step::Save(ROOT));

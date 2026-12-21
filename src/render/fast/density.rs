@@ -25,7 +25,8 @@ use crate::image::Image;
 use crate::pool;
 use crate::render::fast::layers::Paper;
 use crate::scene::{
-    Blend, FillRule, Op, Paint, PathRef, Scene, VERB_CLOSE, VERB_CUBIC, VERB_LINE, VERB_MOVE,
+    Blend, ClipId, FillRule, Op, Paint, PathRef, Scene, VERB_CLOSE, VERB_CUBIC, VERB_LINE,
+    VERB_MOVE,
 };
 use crate::view::View;
 use std::ops::Range;
@@ -102,12 +103,18 @@ struct Job {
 
 /// Reconoce la forma de la escena. Devuelve `None` para el camino general.
 pub fn recognize(scene: &Scene, view: &View) -> Option<Density> {
-    recognize_ops(scene, &scene.nodes.get(scene.root.index())?.ops, view)
+    recognize_ops(scene, &scene.nodes.get(scene.root.index())?.ops, None, view)
 }
 
-/// Como `recognize`, sobre un tramo de las operaciones de la raíz.
-pub(super) fn recognize_ops(scene: &Scene, ops: &[Op], view: &View) -> Option<Density> {
-    let (path_ref, matrix, color) = single_fill(scene, ops, view)?;
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz que puede ir
+/// bajo el recorte `clip` (que quien llama compone después).
+pub(super) fn recognize_ops(
+    scene: &Scene,
+    ops: &[Op],
+    clip: Option<ClipId>,
+    view: &View,
+) -> Option<Density> {
+    let (path_ref, matrix, color) = single_fill(scene, ops, clip, view)?;
     // Cada triángulo necesita al menos tres puntos.
     if path_ref.points.len() < 3 * MIN_NEEDLES {
         return None;
@@ -132,6 +139,7 @@ pub(super) fn recognize_ops(scene: &Scene, ops: &[Op], view: &View) -> Option<De
 fn single_fill<'a>(
     scene: &'a Scene,
     ops: &[Op],
+    clip: Option<ClipId>,
     view: &View,
 ) -> Option<(PathRef<'a>, Matrix, [f32; 3])> {
     if view.width == 0 || view.height == 0 {
@@ -154,7 +162,7 @@ fn single_fill<'a>(
     let state = scene.states.get(state.index())?;
     if state.blend != Blend::Normal
         || state.fill_alpha != 1.0
-        || state.clip.is_some()
+        || state.clip != clip
         || state.soft_mask.is_some()
     {
         return None;
@@ -527,7 +535,9 @@ impl Density {
             };
             let mut total = vec![0u32; rows.len() * width];
             self.sum_band(rows.clone(), &mut total);
-            let levels = total.iter().map(|&cell| ((cell >> 7) as usize).min(table.len() - 1));
+            let levels = total
+                .iter()
+                .map(|&cell| ((cell >> 7) as usize).min(table.len() - 1));
             let pixels = band.as_chunks_mut::<3>().0.iter_mut();
             match under {
                 None => {

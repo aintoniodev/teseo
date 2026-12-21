@@ -25,6 +25,9 @@ struct Collector {
     shapes: Vec<Shape>,
     chunks: usize,
     ok: bool,
+    /// Un relleno sin recorte que no cubre la página: obliga a seguir el
+    /// recorte fila a fila en todas las bandas, y se compone mejor por capas.
+    partial_root: bool,
 }
 
 impl Collector {
@@ -125,14 +128,25 @@ impl Collector {
             let Some(shape_id) = self.push_shape(shape) else {
                 return false;
             };
+            if st.clip.is_none() && !self.covers_page(shape_id, view) {
+                self.partial_root = true;
+            }
             self.fills
                 .push((*color, st.fill_alpha.clamp(0.0, 1.0), st.clip, shape_id));
         }
         true
     }
 
+    fn covers_page(&self, shape: u32, view: &View) -> bool {
+        matches!(
+            self.shapes[shape as usize],
+            Shape::Rect { x0, y0, x1, y1 }
+                if x0 <= 0.0 && y0 <= 0.0 && x1 >= view.width as f32 && y1 >= view.height as f32
+        )
+    }
+
     fn finish(self) -> Option<Program> {
-        if !self.ok || self.clip_parents.len() < MIN_CLIPS {
+        if !self.ok || self.partial_root || self.clip_parents.len() < MIN_CLIPS {
             return None;
         }
         program::build_from_stream(

@@ -17,12 +17,14 @@ use super::{band, density, hatch, mandelbrot, mesh, ovillo, plan, shrink, stream
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::image::Image;
-use crate::scene::{Node, Op, Paint, PaintId, PathId, Scene, State, StateId};
+use crate::scene::{ClipId, Node, Op, Paint, PaintId, PathId, Scene, Segment, State, StateId};
 use crate::view::View;
 use std::collections::HashMap;
 
 /// Operaciones corrientes que se aceptan como mucho a cada lado del núcleo.
 const MAX_PIECES: usize = 4;
+/// Largo de cadena de recortes desde el que se copia como un solo rectángulo.
+const DEEP_CLIPS: usize = 32;
 
 /// Lo que hay bajo una ruta rápida: papel liso o un dibujo ya hecho.
 #[derive(Clone, Copy)]
@@ -112,10 +114,7 @@ impl Core<'_> {
                 None => hatch.render(),
                 Some(under) => hatch.render_over(under),
             }),
-            Core::Mesh(mesh) => match under {
-                Some(under) if uniform_color(&under.rgb) != Some([255; 3]) => None,
-                _ => Some(mesh.render(scene, view)?),
-            },
+            Core::Mesh(mut mesh) => mesh.render(scene, view, under)?,
         })
     }
 }
@@ -126,12 +125,26 @@ pub(super) fn render(scene: &Scene, view: &View) -> Result<Option<Image>, Error>
     let Some(root) = scene.nodes.get(scene.root.index()) else {
         return Ok(None);
     };
-    if root.bbox.is_some() || root.group.is_some() || root.ops.len() < 2 {
+    // Un grupo ni aislado ni de exclusión en la raíz no cambia cómo se pinta
+    // sobre la página; la malla lo admite, los demás reconocedores no.
+    if root.bbox.is_some()
+        || root.group.is_some_and(|g| g.knockout || g.isolated)
+        || root.ops.len() < 2
+    {
         return Ok(None);
     }
     let ops = &root.ops;
-    let below = ops.iter().take(MAX_PIECES).take_while(|op| is_piece(scene, op)).count();
-    let above = ops.iter().rev().take(MAX_PIECES).take_while(|op| is_piece(scene, op)).count();
+    let below = ops
+        .iter()
+        .take(MAX_PIECES)
+        .take_while(|op| is_piece(scene, op))
+        .count();
+    let above = ops
+        .iter()
+        .rev()
+        .take(MAX_PIECES)
+        .take_while(|op| is_piece(scene, op))
+        .count();
     for total in 1..=below + above {
         for under in (0..=total.min(below)).rev() {
             let over = total - under;
@@ -139,7 +152,9 @@ pub(super) fn render(scene: &Scene, view: &View) -> Result<Option<Image>, Error>
                 continue;
             }
             let core = &ops[under..ops.len() - over];
-            if let Some(image) = try_core(scene, view, (&ops[..under], core, &ops[ops.len() - over..]))? {
+            if let Some(image) =
+                try_core(scene, view, (&ops[..under], core, &ops[ops.len() - over..]))?
+            {
                 return Ok(Some(image));
             }
         }
@@ -154,8 +169,25 @@ fn try_core(
     view: &View,
     (under, core, over): (&[Op], &[Op], &[Op]),
 ) -> Result<Option<Image>, Error> {
-    let Some(found) = recognize(scene, core, view)? else {
-        return Ok(None);
+    dbg(&format!(
+        "try {} {} {}",
+        under.len(),
+        core.len(),
+        over.len()
+    ));
+    let (found, clip) = match recognize(scene, core, None, view)? {
+        Some(found) => (found, None),
+        None => {
+            // Un recorte rectangular común se quita del núcleo y se compone
+            // después a través de él.
+            let Some((id, rect)) = common_rect_clip(scene, core, view) else {
+                return Ok(None);
+            };
+            match recognize(scene, core, Some(id), view)? {
+                Some(found) => (found, Some(rect)),
+                None => return Ok(None),
+            }
+        }
     };
     let below = if under.is_empty() {
         None
@@ -165,9 +197,12 @@ fn try_core(
         };
         Some(draw_over(&piece, view, None)?)
     };
-    let Some(image) = found.render(scene, view, below.as_ref())? else {
+    let Some(mut image) = found.render(scene, view, below.as_ref())? else {
         return Ok(None);
     };
+    if let Some(rect) = clip {
+        clip_through(&mut image, below.as_ref(), rect);
+    }
     if over.is_empty() {
         return Ok(Some(image));
     }
@@ -177,33 +212,120 @@ fn try_core(
     draw_over(&piece, view, Some(image)).map(Some)
 }
 
-/// Prueba cada reconocedor sobre el tramo, del más barato al más caro.
-fn recognize<'a>(scene: &'a Scene, ops: &[Op], view: &View) -> Result<Option<Core<'a>>, Error> {
+/// Prueba cada reconocedor sobre el tramo, del más barato al más caro. Con
+/// `clip`, el tramo puede ir bajo ese recorte, que la ruta no dibuja.
+fn recognize<'a>(
+    scene: &'a Scene,
+    ops: &[Op],
+    clip: Option<ClipId>,
+    view: &View,
+) -> Result<Option<Core<'a>>, Error> {
     if ops.len() == 1 {
-        if let Some(density) = density::recognize_ops(scene, ops, view) {
+        if let Some(density) = density::recognize_ops(scene, ops, clip, view) {
             return Ok(Some(Core::Density(density)));
         }
-        if let Some(ovillo) = ovillo::recognize_ops(scene, ops, view) {
+        if let Some(ovillo) = ovillo::recognize_ops(scene, ops, clip, view) {
             return Ok(Some(Core::Ovillo(ovillo)));
         }
-        if let Some(params) = mandelbrot::recognize_ops(scene, ops, view) {
+        if let Some(params) = mandelbrot::recognize_ops(scene, ops, clip, view) {
             return Ok(Some(Core::Oracle(params)));
         }
     }
-    if let Some(shrink) = shrink::recognize_ops(scene, ops, view) {
+    if clip.is_none()
+        && let Some(shrink) = shrink::recognize_ops(scene, ops, view)
+    {
         return Ok(Some(Core::Shrink(shrink)));
     }
     if ops.iter().all(|op| matches!(op, Op::Stroke { .. }))
-        && let Some(hatch) = hatch::recognize_ops(scene, ops, view)
+        && let Some(hatch) = hatch::recognize_ops(scene, ops, clip, view)
     {
         return Ok(Some(Core::Hatch(hatch)));
     }
-    if ops.iter().any(|op| matches!(op, Op::Shade { .. }))
+    if clip.is_none()
+        && ops.iter().any(|op| matches!(op, Op::Shade { .. }))
         && let Some(mesh) = mesh::recognize_ops(scene, ops, view)?
     {
         return Ok(Some(Core::Mesh(mesh)));
     }
     Ok(None)
+}
+
+/// Caja de píxeles de un recorte rectangular.
+type DeviceRect = (f64, f64, f64, f64);
+
+/// El recorte que comparten todas las operaciones del tramo, si es un
+/// rectángulo alineado con los ejes y sin recorte padre.
+fn common_rect_clip(scene: &Scene, ops: &[Op], view: &View) -> Option<(ClipId, DeviceRect)> {
+    let mut common = None;
+    for op in ops {
+        let state = match *op {
+            Op::Fill { state, .. } | Op::Stroke { state, .. } => state,
+            _ => return None,
+        };
+        let clip = scene.states.get(state.index())?.clip?;
+        if *common.get_or_insert(clip) != clip {
+            return None;
+        }
+    }
+    let id = common?;
+    let clip = scene.clips.get(id.index())?;
+    if clip.parent.is_some() {
+        return None;
+    }
+    let rect = clip_rect(scene, id, view.page_to_pixel)?;
+    Some((id, rect))
+}
+
+/// Caja de un recorte que es un rectángulo alineado con los ejes, tras `to`.
+fn clip_rect(scene: &Scene, id: ClipId, to: Matrix) -> Option<DeviceRect> {
+    let clip = scene.clips.get(id.index())?;
+    let to_pixel = clip.to_node.then(to);
+    let mut corners = Vec::with_capacity(4);
+    for segment in scene.paths.get(clip.path)?.segments() {
+        match segment {
+            Segment::Move(p) | Segment::Line(p) if corners.len() < 4 => {
+                corners.push(to_pixel.apply(p))
+            }
+            Segment::Close => {}
+            _ => return None,
+        }
+    }
+    if corners.len() != 4 {
+        return None;
+    }
+    let min = |f: fn(&Point) -> f64| corners.iter().map(f).fold(f64::INFINITY, f64::min);
+    let max = |f: fn(&Point) -> f64| corners.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+    let (x0, y0, x1, y1) = (min(|p| p.x), min(|p| p.y), max(|p| p.x), max(|p| p.y));
+    const EDGE: f64 = 1e-6;
+    let on_edges = corners.iter().all(|p| {
+        ((p.x - x0).abs() < EDGE || (p.x - x1).abs() < EDGE)
+            && ((p.y - y0).abs() < EDGE || (p.y - y1).abs() < EDGE)
+    });
+    (on_edges && [x0, y0, x1, y1].iter().all(|v| v.is_finite())).then_some((x0, y0, x1, y1))
+}
+
+/// Deja en `image` lo dibujado solo dentro del rectángulo, y lo de debajo
+/// fuera; en los bordes, por cobertura de área.
+fn clip_through(image: &mut Image, below: Option<&Image>, (x0, y0, x1, y1): DeviceRect) {
+    let width = image.width as usize;
+    let cover =
+        |lo: f64, hi: f64, at: usize| (hi.min(at as f64 + 1.0) - lo.max(at as f64)).clamp(0.0, 1.0);
+    let columns: Vec<f32> = (0..width).map(|x| cover(x0, x1, x) as f32).collect();
+    for (row, line) in image.rgb.chunks_exact_mut(width * 3).enumerate() {
+        let weight_y = cover(y0, y1, row) as f32;
+        for (x, pixel) in line.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let weight = weight_y * columns[x];
+            if weight >= 1.0 {
+                continue;
+            }
+            let at = (row * width + x) * 3;
+            for (ch, value) in pixel.iter_mut().enumerate() {
+                let behind = f32::from(below.map_or(255, |b| b.rgb[at + ch]));
+                let mixed = behind + (f32::from(*value) - behind) * weight;
+                *value = mixed.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
 }
 
 /// Una operación corriente: relleno o trazo liso, o texto.
@@ -389,6 +511,9 @@ impl Cloner<'_> {
 
     /// Copia la cadena de recortes, del más viejo al más nuevo.
     fn clip(&mut self, id: crate::scene::ClipId) -> Option<crate::scene::ClipId> {
+        if let Some(rect) = self.deep_rect(id) {
+            return Some(self.rect_clip(rect));
+        }
         let old = self.src.clips.get(id.index())?;
         let parent = match old.parent {
             Some(parent) => Some(self.clip(parent)?),
@@ -401,6 +526,47 @@ impl Cloner<'_> {
         Some(self.dst.add_clip(clip))
     }
 
+    /// Una cadena de recortes muy larga, toda de rectángulos alineados con los
+    /// ejes, vale lo que su intersección: se copia como un solo rectángulo.
+    fn deep_rect(&self, id: ClipId) -> Option<DeviceRect> {
+        let mut depth = 0;
+        let mut at = Some(id);
+        while let Some(clip) = at {
+            depth += 1;
+            at = self.src.clips.get(clip.index())?.parent;
+            if depth > DEEP_CLIPS {
+                break;
+            }
+        }
+        if depth <= DEEP_CLIPS {
+            return None;
+        }
+        let mut sum = (f64::MIN, f64::MIN, f64::MAX, f64::MAX);
+        let mut at = Some(id);
+        while let Some(clip) = at {
+            let (x0, y0, x1, y1) = clip_rect(self.src, clip, Matrix::identity())?;
+            sum = (sum.0.max(x0), sum.1.max(y0), sum.2.min(x1), sum.3.min(y1));
+            at = self.src.clips.get(clip.index())?.parent;
+        }
+        Some(sum)
+    }
+
+    fn rect_clip(&mut self, (x0, y0, x1, y1): DeviceRect) -> ClipId {
+        let mut b = crate::scene::PathBuilder::new();
+        b.move_to(Point::new(x0, y0));
+        b.line_to(Point::new(x1, y0));
+        b.line_to(Point::new(x1, y1));
+        b.line_to(Point::new(x0, y1));
+        b.close();
+        let path = self.dst.add_path(b.finish());
+        self.dst.add_clip(crate::scene::Clip {
+            parent: None,
+            path,
+            to_node: Matrix::identity(),
+            rule: crate::scene::FillRule::NonZero,
+        })
+    }
+
     /// Une a la caja de píxeles la de un trazado ensanchado en `pad`.
     fn grow(&mut self, path: PathId, to_node: crate::scene::MatrixId, pad: f64) {
         let bounds = self.src.paths.get(path).and_then(|p| p.bbox());
@@ -410,7 +576,10 @@ impl Cloner<'_> {
             return;
         };
         let to_pixel = matrix.then(self.to_pixel);
-        let scale = to_pixel.a.hypot(to_pixel.b).max(to_pixel.c.hypot(to_pixel.d));
+        let scale = to_pixel
+            .a
+            .hypot(to_pixel.b)
+            .max(to_pixel.c.hypot(to_pixel.d));
         let corners = [
             Point::new(bounds.x0(), bounds.y0()),
             Point::new(bounds.x1(), bounds.y0()),
@@ -473,7 +642,10 @@ impl Cloner<'_> {
                 self.bounded = false;
                 let old = self.src.runs.get(run.index())?.clone();
                 let start = self.dst.glyphs.len() as u32;
-                let glyphs = self.src.glyphs.get(old.glyphs.start as usize..old.glyphs.end as usize)?;
+                let glyphs = self
+                    .src
+                    .glyphs
+                    .get(old.glyphs.start as usize..old.glyphs.end as usize)?;
                 self.dst.glyphs.extend_from_slice(glyphs);
                 let mut new = old;
                 new.paint = self.paint(new.paint)?;

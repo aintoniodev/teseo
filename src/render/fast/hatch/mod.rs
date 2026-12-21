@@ -140,11 +140,17 @@ fn only_strokes(scene: &Scene) -> bool {
 }
 
 pub fn recognize(scene: &Scene, view: &View) -> Option<Hatch> {
-    recognize_ops(scene, &scene.nodes.get(scene.root.index())?.ops, view)
+    recognize_ops(scene, &scene.nodes.get(scene.root.index())?.ops, None, view)
 }
 
-/// Como `recognize`, sobre un tramo de las operaciones de la raíz.
-pub(super) fn recognize_ops(scene: &Scene, ops: &[Op], view: &View) -> Option<Hatch> {
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz que puede ir
+/// bajo el recorte `clip` (que quien llama compone después).
+pub(super) fn recognize_ops(
+    scene: &Scene,
+    ops: &[Op],
+    clip: Option<ClipId>,
+    view: &View,
+) -> Option<Hatch> {
     if view.width == 0 || view.height == 0 {
         return None;
     }
@@ -155,7 +161,7 @@ pub(super) fn recognize_ops(scene: &Scene, ops: &[Op], view: &View) -> Option<Ha
     let mut raw: Vec<RawFamily> = Vec::with_capacity(MAX_FAMILIES);
     let mut last: Option<usize> = None;
     for op in ops {
-        let line = parse_line(scene, view, op)?;
+        let line = parse_line(scene, view, op, clip)?;
         add_line(&mut raw, line, &mut last)?;
     }
     let mut families = Vec::with_capacity(raw.len());
@@ -950,6 +956,7 @@ fn stroke_settings(
     style: crate::scene::StrokeId,
     paint: crate::scene::PaintId,
     state: crate::scene::StateId,
+    allowed: Option<ClipId>,
 ) -> Option<StrokeSettings> {
     let style_ref = scene.strokes.get(style.index())?;
     if !style_ref.width.is_finite() || style_ref.width <= 0.0 {
@@ -959,7 +966,7 @@ fn stroke_settings(
     if state_ref.blend != Blend::Normal
         || state_ref.stroke_alpha != 1.0
         || state_ref.soft_mask.is_some()
-        || !clip_chain_covers(scene, state_ref.clip, view)
+        || !clip_chain_covers(scene, state_ref.clip.filter(|&c| Some(c) != allowed), view)
     {
         return None;
     }
@@ -974,7 +981,7 @@ fn stroke_settings(
     })
 }
 
-fn parse_line(scene: &Scene, view: &View, op: &Op) -> Option<LineInfo> {
+fn parse_line(scene: &Scene, view: &View, op: &Op, clip: Option<ClipId>) -> Option<LineInfo> {
     let Op::Stroke {
         path,
         to_node,
@@ -986,7 +993,7 @@ fn parse_line(scene: &Scene, view: &View, op: &Op) -> Option<LineInfo> {
         return None;
     };
     let (a, b) = line_endpoints(scene, path)?;
-    let settings = stroke_settings(scene, view, style, paint, state)?;
+    let settings = stroke_settings(scene, view, style, paint, state, clip)?;
     let width = settings.width;
     let dash_phase = settings.dash_phase;
     let color = settings.color;

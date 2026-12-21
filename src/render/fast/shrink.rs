@@ -38,11 +38,7 @@ pub fn recognize<'a>(scene: &'a Scene, view: &View) -> Option<Shrink<'a>> {
 }
 
 /// Como `recognize`, sobre un tramo de las operaciones de la raíz.
-pub(super) fn recognize_ops<'a>(
-    scene: &'a Scene,
-    ops: &[Op],
-    view: &View,
-) -> Option<Shrink<'a>> {
+pub(super) fn recognize_ops<'a>(scene: &'a Scene, ops: &[Op], view: &View) -> Option<Shrink<'a>> {
     recognize_in(scene, ops, view, MIN_CLIPS)
 }
 
@@ -52,7 +48,12 @@ pub(crate) fn recognize_with<'a>(
     view: &View,
     min_clips: usize,
 ) -> Option<Shrink<'a>> {
-    recognize_in(scene, &scene.nodes.get(scene.root.index())?.ops, view, min_clips)
+    recognize_in(
+        scene,
+        &scene.nodes.get(scene.root.index())?.ops,
+        view,
+        min_clips,
+    )
 }
 
 fn recognize_in<'a>(
@@ -83,7 +84,13 @@ impl Shrink<'_> {
     /// del dibujo si es liso en ella; si no, se dibuja sobre blanco y sobre
     /// negro y se compone con la opacidad que sale de ambos.
     pub(super) fn render_over(&self, under: &Image) -> Option<Image> {
-        render_program(self.scene, &self.program, self.width, self.height, Some(under))
+        render_program(
+            self.scene,
+            &self.program,
+            self.width,
+            self.height,
+            Some(under),
+        )
     }
 }
 
@@ -94,9 +101,23 @@ fn uniform_color(rows: &[u8]) -> Option<[u8; 3]> {
 }
 
 /// Dibuja una banda sobre lo que haya en `under`.
-fn draw_band(scene: &Scene, program: &Program, top: usize, width: usize, out: &mut [u8], under: &[u8]) -> bool {
+fn draw_band(
+    scene: &Scene,
+    program: &Program,
+    top: usize,
+    width: usize,
+    out: &mut [u8],
+    under: &[u8],
+) -> bool {
     if let Some(color) = uniform_color(under) {
-        return band::draw(scene, program, top, width, out, color.map(|c| f32::from(c) / 255.0));
+        return band::draw(
+            scene,
+            program,
+            top,
+            width,
+            out,
+            color.map(|c| f32::from(c) / 255.0),
+        );
     }
     let mut black = vec![0u8; out.len()];
     if !band::draw(scene, program, top, width, out, [1.0; 3])
@@ -105,7 +126,8 @@ fn draw_band(scene: &Scene, program: &Program, top: usize, width: usize, out: &m
         return false;
     }
     for ((white, &own), &below) in out.iter_mut().zip(&black).zip(under) {
-        let value = f32::from(own) + f32::from(below) * (f32::from(*white) - f32::from(own)) / 255.0;
+        let value =
+            f32::from(own) + f32::from(below) * (f32::from(*white) - f32::from(own)) / 255.0;
         *white = value.round().clamp(0.0, 255.0) as u8;
     }
     true
