@@ -1821,6 +1821,13 @@ pub(crate) mod threads {
         }
     }
 
+    /// Gira hasta que `ready` sea cierto o se acabe el presupuesto de giro.
+    /// Para esperas cortas de un hilo a otro: evita dormir si el aviso llega
+    /// enseguida. Devuelve si `ready` se cumplió.
+    pub(crate) fn spin_wait(ready: impl Fn() -> bool) -> bool {
+        spin_until(SPIN_BUDGET, false, ready)
+    }
+
     impl Region {
         /// Descuenta una tarea con el cerrojo de `state` cogido.
         fn finish_one(&self, state: &mut (usize, Option<Panic>)) {
@@ -1874,7 +1881,10 @@ pub(crate) mod threads {
                 }
                 state.asleep = true;
                 slot.asleep_hint.store(true, Ordering::Relaxed);
-                state = slot.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
+                state = slot
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
                 state.asleep = false;
                 slot.asleep_hint.store(false, Ordering::Relaxed);
                 #[cfg(feature = "slow-wake")]
@@ -1925,7 +1935,10 @@ pub(crate) mod threads {
     pub(crate) fn rouse() {
         ROUSED_NS.store(nanos_since(base()), Ordering::Relaxed);
         let idle: Vec<_> = lock(&IDLE).clone();
-        for slot in idle.iter().filter(|s| s.asleep_hint.load(Ordering::Relaxed)) {
+        for slot in idle
+            .iter()
+            .filter(|s| s.asleep_hint.load(Ordering::Relaxed))
+        {
             let notify = {
                 let mut state = lock(&slot.state);
                 state.rouse = state.asleep;
