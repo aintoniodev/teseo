@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use teseo::content::build_scene;
+use teseo::diag::Probe;
 use teseo::document::Document;
 use teseo::image::{self, Image};
 use teseo::pages::PageTree;
@@ -141,9 +142,9 @@ fn emit_motor() {
     ));
 }
 
-fn emit_open_ok(s: f64, pages: u32) {
+fn emit_open_ok(s: f64, pages: u32, diag: &str) {
     emit(&format!(
-        "{{\"paso\":\"abrir\",\"s\":{s:.6},\"paginas\":{pages}}}"
+        "{{\"paso\":\"abrir\",\"s\":{s:.6},\"paginas\":{pages},\"diag\":{diag}}}"
     ));
 }
 
@@ -160,9 +161,18 @@ fn emit_error(step: &str, n: Option<u32>, message: &str) {
     }
 }
 
-fn emit_page(n: u32, s: f64, wpt: f64, hpt: f64, wpx: u32, hpx: u32) {
+fn emit_page(n: u32, page: &PageOk) {
+    let PageOk {
+        s,
+        wpt,
+        hpt,
+        wpx,
+        hpx,
+        diag,
+        ..
+    } = page;
     emit(&format!(
-        "{{\"paso\":\"pagina\",\"n\":{n},\"s\":{s:.6},\"pt\":[{wpt:.3},{hpt:.3}],\"px\":[{wpx},{hpx}]}}"
+        "{{\"paso\":\"pagina\",\"n\":{n},\"s\":{s:.6},\"pt\":[{wpt:.3},{hpt:.3}],\"px\":[{wpx},{hpx}],\"diag\":{diag}}}"
     ));
 }
 
@@ -183,6 +193,8 @@ struct PageOk {
     wpx: u32,
     hpx: u32,
     image: Image,
+    /// Lo que gastó el proceso al dibujarla; ver `teseo::diag`.
+    diag: String,
 }
 
 fn draw_page(
@@ -192,6 +204,7 @@ fn draw_page(
     side: u32,
     options: &Options,
 ) -> Result<PageOk, teseo::Error> {
+    let probe = Probe::start();
     let start = Instant::now();
     let page = tree.page(doc, page_number)?;
     let view = View::new(&page, side);
@@ -208,6 +221,7 @@ fn draw_page(
         render::render(&scene, &view, options)?
     };
     let s = start.elapsed().as_secs_f64();
+    let diag = probe.finish();
     let (wpt, hpt) = view::page_size_pt(&page);
     Ok(PageOk {
         s,
@@ -216,6 +230,7 @@ fn draw_page(
         wpx: view.width,
         hpx: view.height,
         image,
+        diag,
     })
 }
 
@@ -241,6 +256,7 @@ fn run() -> i32 {
 
     // Solo lo que no lee el documento va antes del reloj (ADR 0010).
     teseo::warm_up(args.side);
+    let probe = Probe::start();
     let start = Instant::now();
     let doc = match Document::open(&args.file) {
         Ok(d) => d,
@@ -256,7 +272,7 @@ fn run() -> i32 {
             return 1;
         }
     };
-    emit_open_ok(start.elapsed().as_secs_f64(), tree.len());
+    emit_open_ok(start.elapsed().as_secs_f64(), tree.len(), &probe.finish());
 
     let mut failures = 0u32;
     for &n in &args.pages {
@@ -271,7 +287,7 @@ fn run() -> i32 {
                 }));
                 match saved {
                     Ok(Ok(())) => {
-                        emit_page(n, page.s, page.wpt, page.hpt, page.wpx, page.hpx);
+                        emit_page(n, &page);
                     }
                     Ok(Err(e)) => {
                         emit_error("pagina", Some(n), &e.to_string());

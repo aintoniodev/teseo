@@ -86,7 +86,7 @@ fn push_all(inboxes: &[Arc<Inbox>], chunk: &Arc<PreparedChunk>) -> bool {
     for inbox in inboxes {
         let mut st = inbox.state.lock().unwrap();
         while st.queue.len() >= QUEUE_PER_WORKER && !st.aborted {
-            st = inbox.cond.wait(st).unwrap();
+            st = crate::sys::threads::wait(&inbox.cond, st).unwrap();
         }
         if st.aborted {
             return false;
@@ -362,7 +362,7 @@ fn run_band_worker(
                     add_phase(Phase::Finish, start);
                     return Some(out);
                 }
-                st = inbox.cond.wait(st).unwrap();
+                st = crate::sys::threads::wait(&inbox.cond, st).unwrap();
             }
         };
         let start = Instant::now();

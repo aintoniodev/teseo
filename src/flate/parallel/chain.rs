@@ -1644,7 +1644,7 @@ fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools:
                 if let Some(work) = state.select_work(preferred.take()) {
                     break Some(work);
                 }
-                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = crate::sys::threads::wait(cv, state).unwrap_or_else(|e| e.into_inner());
             }
         };
         let Some(work) = work else { return };

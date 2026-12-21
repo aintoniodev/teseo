@@ -149,7 +149,7 @@ impl Chain<'_, '_> {
                     Step::Failed
                 };
             }
-            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = crate::sys::threads::wait(self.cv, state).unwrap_or_else(|e| e.into_inner());
         }
     }
 

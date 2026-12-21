@@ -2,6 +2,7 @@
 
 pub mod color;
 pub mod content;
+pub mod diag;
 pub mod document;
 pub mod error;
 pub mod filters;
