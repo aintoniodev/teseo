@@ -27,6 +27,10 @@ use crate::view::View;
 const MEAN_CELL_SIDE: f64 = 0.12;
 const MEAN_CELL_AREA: f64 = MEAN_CELL_SIDE * MEAN_CELL_SIDE;
 const LUT_BINS: usize = 128;
+/// Rejilla de muestreo por píxel: 4×4 puntos en el centro de cada subcelda.
+/// Se tomó de `ref_babel` en `medir/referencia.py` de pdf-arena (`S = 4`,
+/// offsets `(i + 0,5) / S`), la referencia con la que la arena juzga `babel`.
+/// El umbral de 0,6 celdas de esa referencia no se usa aquí.
 const SAMPLE_SIDE: usize = 4;
 const SAMPLE_OFFSETS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
 const SHALLOW_DEPTH: usize = 16;
