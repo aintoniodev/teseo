@@ -226,7 +226,12 @@ fn hairlines_inside_knockout_keep_their_width_under_scale() {
     for mode in [Mode::exact(16), Mode::Fast] {
         let knockout = draw(pdf("", page, &[(KO, body)]), mode).unwrap();
         let plain = draw(pdf("", page, &[(PLAIN, body)]), mode).unwrap();
-        assert_eq!(knockout.rgb, plain.rgb);
+        // El modo rápido muestrea los grupos knockout y calcula el resto por
+        // áreas: ahí solo se pide la tolerancia de siempre, píxel a píxel.
+        let limit = if matches!(mode, Mode::Fast) { 8 } else { 0 };
+        let pairs = knockout.rgb.iter().zip(&plain.rgb);
+        let worst = pairs.map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(worst <= Some(limit), "{worst:?}");
     }
 }
 

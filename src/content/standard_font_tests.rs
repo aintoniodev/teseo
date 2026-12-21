@@ -72,12 +72,15 @@ fn standard_names_and_aliases_are_drawn() {
 
 #[test]
 fn bold_thickens_evenly_and_italic_leans() {
-    let plain = glyph(&named("Arial"), b'l').1;
-    let bold = glyph(&named("Arial,Bold"), b'l').1;
+    let (plain_width, plain) = glyph(&named("Arial"), b'l');
+    let (bold_width, bold) = glyph(&named("Arial,Bold"), b'l');
     let italic = glyph(&named("Arial,Italic"), b'l').1;
-    // El asta crece a los dos lados y sigue centrada.
+    // El asta crece a los dos lados y sigue en el centro de su avance, que en
+    // la negrita es mayor.
+    let centre = |b: &Rect, width: f64| 0.5 * (b.x0() + b.x1()) / width;
     assert!(bold.x1() - bold.x0() > plain.x1() - plain.x0() + 0.04);
-    assert!(((bold.x0() + bold.x1()) - (plain.x0() + plain.x1())).abs() < 0.005);
+    assert!(bold_width > plain_width);
+    assert!((centre(&bold, bold_width) - centre(&plain, plain_width)).abs() < 0.02);
     assert!(italic.x1() - italic.x0() > plain.x1() - plain.x0() + 0.1);
     let heavy = substitute(
         "/Subtype /TrueType /BaseFont /Verdana \
