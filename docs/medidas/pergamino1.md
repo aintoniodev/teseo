@@ -69,3 +69,15 @@ Quedan ≈8 M de instrucciones por encima de 60 M. Lo más rentable: (1) abarata
 1. Resolver por celda las celdas sucias (arriba).
 2. Fondo opaco: iniciar la banda con el color del primer rectángulo que la cubre, sin `bzero` ni pintado.
 3. Lienzo de 8 bits para páginas con solo rellenos opacos.
+
+## Cuarta vuelta: la x de cada fila, sin deriva
+
+Rama `feat/pergamino-1d`. `Accum::line` acumulaba la x en `f32` fila a fila; ahora cada fila la calcula desde el inicio del tramo en `f64`. La x es relativa a la rejilla (empieza en el borde izquierdo de la figura), no a la región: el error solo asomaba en figuras anchas. Prueba: `near_vertical_edge_far_from_the_origin_in_a_tall_band` (bandas de 128 filas, x ≈ 1500, 3000 y 30 000, contra el exacto, a un nivel). `compute_clip_mask` pasa a delegar en `rasterize_clip`.
+
+Binario sin LTO, máquina con carga de 35 a 60 (sin tiempos):
+
+- Instrucciones por página, un hilo (41 páginas menos 1): `out186` base (m116) 293,6 M, rama 68,4 M; `outn2` (dibujo por semilla) base 292,4 M, rama 68,7 M. La ruta rápida salta y el arreglo casi no cuesta. **Sigue sin llegar a 60 M.**
+- `outn2`, páginas 1 a 12 a 1000 px: máximo 1 respecto a la base (de 10 a 29 píxeles distintos), igual byte a byte con 1 hilo y con todos. Páginas 1 a 3 contra el modo exacto: dif 0,025 a 0,030, p99 1, como la base.
+- A 4000 px, página 1: `outn2` dif 0,0061 contra el exacto (como la base). `out186` fila 2764: la base se aparta 146 niveles del exacto en 12 píxeles; la rama, 7 como mucho y ninguno pasa de 8.
+
+No se ha trabajado la velocidad del punto 3.

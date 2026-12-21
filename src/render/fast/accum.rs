@@ -1007,15 +1007,11 @@ mod tests {
     fn near_vertical_edge_far_from_the_origin_in_a_tall_band() {
         for base in [1500.0, 3000.0, 30000.0] {
             let slope = 1.0 / 16384.0;
-            let mut contour: Contour = Vec::new();
-            for i in 0..12 {
-                contour.push((base - 40.0 + 40.0 * f64::from(i) / 12.0, 0.0));
-            }
-            contour.push((base, 0.0));
-            contour.push((base + 128.0 * slope, 128.0));
-            for i in 0..12 {
-                contour.push((base - 40.0 * f64::from(i) / 12.0, 128.0));
-            }
+            // La figura empieza en x = 0: la rejilla también, y la x del
+            // borde derecho es la de verdad dentro de ella.
+            let right = [(0.0, 0.0), (base, 0.0), (base + 128.0 * slope, 128.0)];
+            let mut contour = subdivide(&right, 1);
+            contour.extend((0..12).map(|i| (base - base * f64::from(i) / 12.0, 128.0)));
             let width = base as i32 + 8;
             for rule in [FillRule::NonZero, FillRule::EvenOdd] {
                 assert!(check(&[contour.clone()], rule, (width, 128)), "{base}");
