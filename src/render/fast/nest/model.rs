@@ -7,6 +7,7 @@
 //! fuera. Si algo no encaja (curvas, rotaciones, transparencia, huecos) se
 //! devuelve `None` y la página sigue por el camino general.
 
+use super::leaf::{Table, TableKey};
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{
     Blend, FillRule, LineJoin, MatrixId, NodeId, Op, Paint, PathId, Scene, Segment, StateId,
@@ -40,8 +41,8 @@ pub(super) struct Child {
 }
 
 /// Fracción de celda (en área) a partir de la cual un píxel usa el color medio:
-/// `pixel <= 60` sobre celdas de 100 es un lado de 0,6 celdas.
-pub(super) const STOP_AREA: f64 = 0.36;
+/// un lado de 6 celdas, el `corte` 600 de la referencia sobre celdas de 100.
+pub(super) const STOP_AREA: f64 = 36.0;
 
 /// Búsqueda rápida del intervalo de un eje: una tabla por tramos de igual
 /// ancho da un índice de partida y unos pocos cortes lo afinan.
@@ -133,6 +134,8 @@ pub struct Model {
     roots: HashMap<usize, u32>,
     /// Franjas ya evaluadas de los mosaicos de periodo entero en píxeles.
     strips: Mutex<HashMap<StripKey, Arc<Strips>>>,
+    /// Tablas de los niveles cuyos hijos ya paran.
+    pub(super) tables: Mutex<HashMap<TableKey, Arc<Table>>>,
 }
 
 /// Raíz y matriz (en bits) que identifican un mosaico colocado.
@@ -211,6 +214,7 @@ impl Model {
             cells: builder.cells,
             roots,
             strips: Mutex::default(),
+            tables: Mutex::default(),
         }
     }
 

@@ -145,12 +145,7 @@ impl BandWorker<'_> {
         let width = self.width;
         let needed = self.needed_columns(shape, region);
         let mut colors = vec![0u8; width * self.band_h * 3];
-        let mut block = Block {
-            out: &mut colors,
-            stride: width,
-            x_base: 0,
-            y_base: self.band_top,
-        };
+        let mut block = Block::new(&mut colors, width, 0, self.band_top);
         for (column, _) in needed.iter().enumerate().filter(|(_, need)| **need) {
             let x0 = column as i32 * BLOCK_WIDTH;
             let x1 = (x0 + BLOCK_WIDTH).min(width as i32);
@@ -217,12 +212,7 @@ fn strip_of<'s>(instance: &Instance<'_>, strips: &'s Strips, ty: usize) -> &'s [
         let y0 = (ty / STRIP_ROWS * STRIP_ROWS) as i32;
         let y1 = (y0 + STRIP_ROWS as i32).min(py as i32);
         let mut out = vec![0u8; px * (y1 - y0) as usize * 3];
-        let mut block = Block {
-            out: &mut out,
-            stride: px,
-            x_base: 0,
-            y_base: y0,
-        };
+        let mut block = Block::new(&mut out, px, 0, y0);
         for x0 in (0..px as i32).step_by(BLOCK_WIDTH as usize) {
             let x1 = (x0 + BLOCK_WIDTH).min(px as i32);
             instance.render_block(&mut block, x0, y0, x1, y1);
