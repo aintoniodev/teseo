@@ -1345,6 +1345,7 @@ fn extract_dash_pieces(
 /// no caben en el límite de guiones, que se dibujan como un trazo continuo
 /// con la proporción de guion como tono (el modelo de `ref_guiones` en
 /// `medir/referencia.py` de pdf-arena).
+#[must_use]
 pub fn stroke(
     path: PathRef<'_>,
     style: &StrokeStyle,

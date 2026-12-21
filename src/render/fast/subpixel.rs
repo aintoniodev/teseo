@@ -845,7 +845,7 @@ fn draw_fill(
         .rasterizer
         .fill(&worker.lines, rule, &region, &mut worker.coverage);
     let coverage = std::mem::take(&mut worker.coverage);
-    draw_coverage(worker, &coverage, &region, color);
+    draw_coverage(worker, &coverage, &region, color, 1.0);
     worker.coverage = coverage;
 }
 
@@ -916,12 +916,13 @@ fn draw_coverage(
     coverage: &super::coverage::Coverage,
     region: &Region,
     color: [f32; 3],
+    tone: f32,
 ) {
     for span in coverage.spans() {
         let py = region.y0 + span.y as i32;
         let col0 = region.x0 + span.x as i32;
         for i in 0..span.len {
-            let cov = coverage.alpha_of(span, i) as f32 / 65535.0;
+            let cov = coverage.alpha_of(span, i) as f32 / 65535.0 * tone;
             if cov > 0.0 {
                 worker.composite_pixel(col0 + i as i32, py, color, cov);
             }
@@ -974,7 +975,8 @@ fn draw_stroke_op(
         .get(target.style.index())
         .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
     let m = target.scene.matrices[target.to_node.index()].then(target.node_to_device);
-    super::stroke::stroke(target.data, style, &m, &region, &mut worker.lines)?;
+    // El tono de los guiones más finos que el píxel multiplica la cobertura.
+    let tone = super::stroke::stroke(target.data, style, &m, &region, &mut worker.lines)?;
     worker.rasterizer.fill(
         &worker.lines,
         FillRule::NonZero,
@@ -982,7 +984,7 @@ fn draw_stroke_op(
         &mut worker.coverage,
     );
     let coverage = std::mem::take(&mut worker.coverage);
-    draw_coverage(worker, &coverage, &region, color);
+    draw_coverage(worker, &coverage, &region, color, tone);
     worker.coverage = coverage;
     Ok(())
 }
