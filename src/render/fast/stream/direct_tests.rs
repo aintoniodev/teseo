@@ -1115,3 +1115,26 @@ fn a_stroke_at_the_end_of_the_content_lands_on_top() {
     assert_eq!(pixel_at(&image, 20.0, 75.0), [153, 0, 0]);
     assert_eq!(pixel_at(&image, 60.0, 75.0), [153, 0, 0]);
 }
+
+#[test]
+fn a_straight_curve_after_a_closed_subpath_draws_the_same_at_any_block_size() {
+    // Tras `re` o `h` el constructor no tiene tramo anterior y la curva recta
+    // se queda como curva, caiga donde caiga el corte de bloque.
+    let mut content = String::from("0.9 0.9 0.9 rg 0 0 200 150 re f\n0 1 0 rg\n");
+    for i in 0..3000u32 {
+        let (x, y) = (f64::from(i % 60) * 3.3, f64::from(i / 60) * 2.9);
+        content.push_str(&format!("{x} {y} 0.4 0.4 re f\n"));
+    }
+    content.push_str("0 0 0 RG 6 w [7 5] 0 d\n");
+    content.push_str("20 20 40 40 re 20 20 20 20 160 20 160 20 c S\n");
+    content.push_str("30 90 m 90 90 l 60 130 l h 30 90 30 90 170 110 170 110 c S\n[] 0 d\n");
+    let first = stream_pixels(&content, 1 << 20, 1);
+    // A 87 de su inicio, la curva recta va por el cuarto de un guion de 7.
+    assert_eq!(pixel_at(&first, 107.0, 20.0), [0, 0, 0]);
+    for block in [61, 97, 640, 4096] {
+        for threads in THREADS {
+            let got = stream_pixels(&content, block, threads);
+            assert!(got == first, "bloques de {block}, {threads} hilos");
+        }
+    }
+}

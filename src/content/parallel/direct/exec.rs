@@ -653,28 +653,16 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
                     p
                 }
                 b'c' => {
-                    push_cubic(
-                        &mut path.builder,
-                        path.current,
-                        point(0),
-                        point(2),
-                        point(4),
-                    );
+                    path.builder.curve_to(point(0), point(2), point(4));
                     point(4)
                 }
                 b'v' => {
                     let from = path.current.unwrap_or(Point::new(f64::NAN, f64::NAN));
-                    push_cubic(&mut path.builder, path.current, from, point(0), point(2));
+                    path.builder.curve_to(from, point(0), point(2));
                     point(2)
                 }
                 _ => {
-                    push_cubic(
-                        &mut path.builder,
-                        path.current,
-                        point(0),
-                        point(2),
-                        point(2),
-                    );
+                    path.builder.curve_to(point(0), point(2), point(2));
                     point(2)
                 }
             };
@@ -711,7 +699,7 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
             }
         };
         self.start_path();
-        push_cubic(&mut self.path.builder, current, c1, c2, p);
+        self.path.builder.curve_to(c1, c2, p);
         self.path.current = Some(p);
         Ok(())
     }
@@ -873,19 +861,6 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
         let id = self.scene.add_stroke(style);
         self.last_style = Some(id);
         Ok(id)
-    }
-}
-
-/// Añade una cúbica al trazado. Con los dos controles en sus extremos es el
-/// segmento que va del punto actual a `p` (ISO 32000-1 §8.5.2.2) y se guarda
-/// como `l`, igual que si se hubiera escrito así. Una cúbica de longitud cero
-/// se deja como curva: no hay segmento al que reducirla sin cambiar el trazo.
-#[inline]
-fn push_cubic(builder: &mut PathBuilder, from: Option<Point>, c1: Point, c2: Point, p: Point) {
-    let same = |a: Point, b: Point| a.x == b.x && a.y == b.y;
-    match from {
-        Some(from) if same(c1, from) && same(c2, p) && !same(p, from) => builder.line_to(p),
-        _ => builder.curve_to(c1, c2, p),
     }
 }
 

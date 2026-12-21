@@ -244,21 +244,16 @@ fn prepare_chunk(
                 }
                 strokes.push(None);
             }
-            Op::Stroke { path, to_node, .. } => {
+            Op::Stroke { to_node, .. } => {
                 if !invertible(&scene.matrices[to_node.index()]) {
                     return None;
                 }
-                let pending = prefix.is_some();
-                let spill = match ov {
-                    Some((pid, _)) if pid == path => prefix.take(),
-                    _ => None,
-                };
                 let layout = BandLayout {
                     height: band_height,
                     count: band_count,
                 };
                 let (fast, whole_page) =
-                    prepare_stroke_any(&scene, op, view, ov, spill, layout, pending)?;
+                    prepare_stroke_any(&scene, op, view, ov, &mut prefix, layout)?;
                 strokes.push(fast);
                 if whole_page {
                     // Los rectángulos ya leídos no están en el trazado: la
@@ -317,19 +312,24 @@ fn general_stroke_fits(
 
 /// Plan de un trazo: la rejilla rápida si lo es y, si no, `None` en su sitio
 /// (guiones, curvas de verdad, otra matriz): se dibuja con el trazador
-/// general en su lugar del orden de pintado. `pending` es que había
-/// rectángulos ya leídos de un trazado abierto, que el trazador general no ve.
+/// general en su lugar del orden de pintado. De `prefix` se lleva los
+/// rectángulos ya leídos de su trazado, si es el abierto; el trazador general
+/// no los ve, así que con alguno pendiente no se usa.
 fn prepare_stroke_any(
     scene: &Scene,
     op: &Op,
     view: &View,
     ov: Option<(PathId, &PathData)>,
-    spill: Option<GridSpill>,
+    prefix: &mut Option<GridSpill>,
     layout: BandLayout,
-    pending: bool,
 ) -> Option<(Option<Arc<RectStroke>>, bool)> {
     let Op::Stroke { path, .. } = *op else {
         return None;
+    };
+    let pending = prefix.is_some();
+    let spill = match ov {
+        Some((pid, _)) if pid == path => prefix.take(),
+        _ => None,
     };
     let fast = prepare_stroke(scene, op, view, ov, spill, layout.count, layout.height);
     if let Some((fast, whole_page)) = fast {

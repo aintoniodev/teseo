@@ -101,6 +101,33 @@ pub(super) fn try_prepare(scene: &Scene, view: &View) -> Result<Option<SimplePla
     let boxes = super::bbox::compute_simple_boxes_compact(scene, &glyph_bbox, view);
     let band_height = SIMPLE_BAND_HEIGHT;
     let band_count = (view.height as usize).div_ceil(band_height);
+    let Some(stroke_fast) = prepare_strokes(scene, view, band_count, band_height) else {
+        return Ok(None);
+    };
+    if view.height > 0 && band_count == 0 {
+        return Ok(None);
+    }
+    let bands = super::plan::route_compact_bands(&boxes, band_count, band_height);
+    Ok(Some(SimplePlan {
+        boxes,
+        bands,
+        band_height,
+        glyph_bbox,
+        stroke_fast,
+        node_to_device: view.page_to_pixel,
+    }))
+}
+
+/// Rejillas rápidas de los trazos de la raíz, por índice de operación. El
+/// trazo que no es rejilla se queda sin entrada y lo dibuja el trazador
+/// general; `None` si alguno tampoco cabe en él.
+fn prepare_strokes(
+    scene: &Scene,
+    view: &View,
+    band_count: usize,
+    band_height: usize,
+) -> Option<HashMap<u32, Arc<RectStroke>>> {
+    let node = &scene.nodes[0];
     let stroke_indices: Vec<usize> = node
         .ops
         .iter()
@@ -133,26 +160,15 @@ pub(super) fn try_prepare(scene: &Scene, view: &View) -> Result<Option<SimplePla
             }
             None => {
                 let Op::Stroke { path, .. } = node.ops[op_index] else {
-                    return Ok(None);
+                    return None;
                 };
                 if !scene.paths.get(path).is_some_and(general_stroke_fits) {
-                    return Ok(None);
+                    return None;
                 }
             }
         }
     }
-    if view.height > 0 && band_count == 0 {
-        return Ok(None);
-    }
-    let bands = super::plan::route_compact_bands(&boxes, band_count, band_height);
-    Ok(Some(SimplePlan {
-        boxes,
-        bands,
-        band_height,
-        glyph_bbox,
-        stroke_fast,
-        node_to_device: view.page_to_pixel,
-    }))
+    Some(stroke_fast)
 }
 
 /// Dibuja con el plano compacto de una escena simple.
