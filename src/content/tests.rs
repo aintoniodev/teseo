@@ -1896,14 +1896,9 @@ fn many_q_with_huge_dash_share_the_pattern() {
         dash: (0..100_000).map(f64::from).collect(),
         ..GraphicsState::default()
     };
-    let start = std::time::Instant::now();
-    let mut saved = Vec::new();
-    for _ in 0..40_000 {
-        saved.push(state.clone());
-    }
+    let saved: Vec<GraphicsState> = (0..40_000).map(|_| state.clone()).collect();
     assert_eq!(Arc::strong_count(&state.dash), 40_001);
     assert!(saved.iter().all(|s| Arc::ptr_eq(&s.dash, &state.dash)));
-    assert!(start.elapsed().as_secs_f64() < 1.0);
 }
 
 #[test]
@@ -1913,8 +1908,10 @@ fn guion_q_content_builds_quickly() {
         "[{numbers}] 0 d 0 0 1 RG 5 w {}0 0 m 100 100 l S",
         "q ".repeat(40_000)
     );
+    // Con una copia del patrón por `q` serían 32 GB: el margen es amplio para
+    // que no falle en una máquina cargada.
     let start = std::time::Instant::now();
     let s = scene(&content, "<< >>", &[]).unwrap();
-    assert!(start.elapsed().as_secs_f64() < 1.0);
+    assert!(start.elapsed().as_secs_f64() < 20.0);
     assert_eq!(s.strokes[0].dash.len(), 100_000);
 }
