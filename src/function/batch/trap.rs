@@ -52,6 +52,13 @@ pub(crate) struct TrapPlan {
     state_dead: bool,
 }
 
+impl TrapPlan {
+    /// Vueltas de los dos tramos.
+    pub(super) fn laps(&self) -> u32 {
+        self.plain.saturating_add(self.trapped)
+    }
+}
+
 fn constant(template: &Template, op: Operand) -> Option<f64> {
     let Operand::Node(id) = op else {
         return None;
