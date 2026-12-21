@@ -63,7 +63,7 @@ const BLENDS: [Blend; 16] = [
     Blend::Luminosity,
 ];
 
-fn page_view(side: u32) -> View {
+pub(super) fn page_view(side: u32) -> View {
     let page = PageInfo {
         media_box: Rect::new(0.0, 0.0, 1000.0, 1000.0),
         crop_box: Rect::new(0.0, 0.0, 1000.0, 1000.0),
@@ -380,7 +380,7 @@ fn make_scene(seed: u64, with_own_group: bool, depth: usize) -> Scene {
     scene
 }
 
-fn image_diff(a: &Image, b: &Image) -> (f64, u8) {
+pub(super) fn image_diff(a: &Image, b: &Image) -> (f64, u8) {
     let mut d: Vec<u8> = a
         .rgb
         .iter()
@@ -599,7 +599,7 @@ fn unsupported_conditions_return_none() {
     assert!(recognize(&bad_matrix, &view).is_none());
 }
 
-fn fixed_placement(cx: f64, cy: f64, scale: f64, degrees: f64) -> Matrix {
+pub(super) fn fixed_placement(cx: f64, cy: f64, scale: f64, degrees: f64) -> Matrix {
     let angle = degrees.to_radians();
     let (sn, cs) = angle.sin_cos();
     let a = scale * cs;
@@ -656,7 +656,7 @@ fn radial_mask_node(scene: &mut Scene) -> NodeId {
 /// el nodo base coloca dos veces una hoja con un disco degradado. Las formas se
 /// ven pequeñas en la página, que es donde la caché debe coincidir con el
 /// dibujo exacto.
-fn pyramid_scene(blend: Blend, with_mask: bool, depth: usize) -> Scene {
+pub(super) fn pyramid_scene(blend: Blend, with_mask: bool, depth: usize) -> Scene {
     let mut scene = Scene::new();
     let mask_node = with_mask.then(|| radial_mask_node(&mut scene));
     let normal = scene.add_state(State::default());

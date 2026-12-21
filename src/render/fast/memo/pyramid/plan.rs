@@ -631,14 +631,25 @@ pub(crate) fn compile(
     view: &View,
     layout: &super::super::analysis::Layout,
 ) -> Option<Plan> {
-    if layout.span.len() != 1 {
+    let [span] = layout.span.as_slice() else {
         return None;
-    }
+    };
+    compile_parts(scene, view, span, &layout.before, &layout.after)
+}
+
+/// Pirámide de la Form `span` con las operaciones de la raíz que la rodean.
+pub(crate) fn compile_parts(
+    scene: &Scene,
+    view: &View,
+    span: &Op,
+    before: &[Op],
+    after: &[Op],
+) -> Option<Plan> {
     let Op::Child {
         node: top,
         to_node,
         state: top_state,
-    } = layout.span[0]
+    } = *span
     else {
         return None;
     };
@@ -665,9 +676,8 @@ pub(crate) fn compile(
         ShapeCache::with_device_scale(leaf_device_scale(scene, &chain, &top_to_device)?);
     let (bottom, leaves) = compile_bottom(scene, base_idx, &mut cache, &mut masks, &mut mask_map)?;
     cache.set_device_scale(norm(&view.page_to_pixel));
-    let root_before =
-        compile_root_ops(scene, &layout.before, &mut cache, &mut masks, &mut mask_map)?;
-    let root_after = compile_root_ops(scene, &layout.after, &mut cache, &mut masks, &mut mask_map)?;
+    let root_before = compile_root_ops(scene, before, &mut cache, &mut masks, &mut mask_map)?;
+    let root_after = compile_root_ops(scene, after, &mut cache, &mut masks, &mut mask_map)?;
     let top_inv = top_to_device.invert()?;
     let root_inv = root_matrix.invert()?;
     let device_to_root = view.page_to_pixel.invert()?;

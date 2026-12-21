@@ -100,17 +100,26 @@ fn style_hash(style: &StrokeStyle, base: u64) -> u64 {
 
 /// Compila la escena reconocida en el plan del camino memorizado.
 pub(super) fn compile(scene: &Scene, view: &View) -> Option<MemoPlan> {
-    let layout = analyze(scene, view)?;
-    if let Some(pyramid) = super::pyramid::compile(scene, view, &layout) {
+    let layout = analyze(scene, view);
+    let pyramid = layout
+        .as_ref()
+        .and_then(|l| super::pyramid::compile(scene, view, l));
+    let stack = match pyramid {
+        Some(_) => None,
+        None => super::layered::compile(scene, view),
+    };
+    if pyramid.is_some() || stack.is_some() {
         return Some(MemoPlan {
             nodes: Vec::new(),
             root_ops: Vec::new(),
             masks: Vec::new(),
             before: Vec::new(),
             after: Vec::new(),
-            pyramid: Some(pyramid),
+            pyramid,
+            stack,
         });
     }
+    let layout = layout?;
     let mut compiler = Compiler {
         scene,
         layout: &layout,
@@ -143,6 +152,7 @@ pub(super) fn compile(scene: &Scene, view: &View) -> Option<MemoPlan> {
         before: layout.before,
         after: layout.after,
         pyramid: None,
+        stack: None,
     })
 }
 

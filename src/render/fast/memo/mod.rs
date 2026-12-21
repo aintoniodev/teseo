@@ -3,6 +3,9 @@
 mod analysis;
 mod compile;
 mod eval;
+mod layered;
+#[cfg(test)]
+mod layered_tests;
 mod point_shape;
 mod pyramid;
 mod render;
