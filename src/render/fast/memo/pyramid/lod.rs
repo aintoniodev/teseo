@@ -622,7 +622,15 @@ fn opaque(below: &[u8], index: usize) -> Sample {
 /// Dibuja la página directamente a RGB sobre fondo blanco: las operaciones de
 /// la raíz anteriores, la cadena encima (media de cada píxel) y después las
 /// posteriores, evaluadas en el centro del píxel sobre lo ya compuesto.
-fn page_rgb(
+fn page_rgb(ctx: &EvalCtx<'_>, pass: &Pass<'_>, roots: Roots<'_>) -> Vec<u8> {
+    // Sin nada debajo, el bucle por píxel no llega a mirarlo.
+    match roots.below {
+        None => page_rows::<false>(ctx, pass, roots),
+        Some(_) => page_rows::<true>(ctx, pass, roots),
+    }
+}
+
+fn page_rows<const UNDER: bool>(
     ctx: &EvalCtx<'_>,
     pass: &Pass<'_>,
     Roots {
@@ -644,7 +652,7 @@ fn page_rgb(
             pass.compose(row as f64 + 0.5, &mut line, &mut buffers);
             for (col, (texel, pixel)) in line.iter().zip(out.as_chunks_mut::<3>().0).enumerate() {
                 let mut canvas = [texel[0], texel[1], texel[2], texel[3]];
-                if let Some(below) = below {
+                if UNDER && let Some(below) = below {
                     let mut under = opaque(below, row * width + col);
                     over(&mut under, canvas, Blend::Normal);
                     canvas = under;
