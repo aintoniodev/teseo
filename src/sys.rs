@@ -1884,8 +1884,9 @@ pub(crate) mod threads {
             }
             rounds += 1;
             if rounds.is_multiple_of(64) {
-                // `last` no se renueva: si ceder el turno tardó, cuenta.
                 std::thread::yield_now();
+                // Ceder el turno ya puede tardar: no cuenta como expulsión.
+                last = nanos_since(base());
             }
         }
     }
@@ -1964,16 +1965,7 @@ pub(crate) mod threads {
         }
     }
 
-    /// Un hilo recién creado que tarda tanto en correr por primera vez es que
-    /// no hay núcleos libres: se apaga el giro, como con las expulsiones.
-    const SLOW_START_NS: u64 = 400_000;
-
-    fn work(slot: Arc<Slot>, spawned: Instant) {
-        let latency = nanos_since(spawned);
-        if latency > SLOW_START_NS {
-            let now = nanos_since(base());
-            CONGESTED_UNTIL_NS.store(now + CONGESTION_HOLD_NS, Ordering::Relaxed);
-        }
+    fn work(slot: Arc<Slot>) {
         loop {
             let Task {
                 job,
@@ -2031,10 +2023,9 @@ pub(crate) mod threads {
     fn spawn() -> Arc<Slot> {
         let slot = Arc::new(Slot::default());
         let own = Arc::clone(&slot);
-        let spawned = Instant::now();
         Builder::new()
             .stack_size(STACK_SIZE)
-            .spawn(move || work(own, spawned))
+            .spawn(move || work(own))
             .expect("no se pudo crear un hilo del pool");
         slot
     }
