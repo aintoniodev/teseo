@@ -248,25 +248,18 @@ fn prepare_chunk(
                 if !invertible(&scene.matrices[to_node.index()]) {
                     return None;
                 }
+                let pending = prefix.is_some();
                 let spill = match ov {
                     Some((pid, _)) if pid == path => prefix.take(),
                     _ => None,
                 };
-                let had_spill = spill.is_some();
-                let Some((fast, whole_page)) =
-                    prepare_stroke(&scene, op, view, ov, spill, band_count, band_height)
-                else {
-                    // Un trazo que no es una rejilla de rectángulos (guiones,
-                    // curvas de verdad, otra matriz) se dibuja con el trazador
-                    // general, en su sitio del orden de pintado.
-                    if !general_stroke_fits(&scene, path, ov, had_spill || prefix.is_some()) {
-                        return None;
-                    }
-                    strokes.push(None);
-                    boxes.push(bbox::simple_op_box(glyph_bbox, &scene, op, view, ov));
-                    continue;
+                let layout = BandLayout {
+                    height: band_height,
+                    count: band_count,
                 };
-                strokes.push(Some(fast));
+                let (fast, whole_page) =
+                    prepare_stroke_any(&scene, op, view, ov, spill, layout, pending)?;
+                strokes.push(fast);
                 if whole_page {
                     // Los rectángulos ya leídos no están en el trazado: la
                     // caja es la página entera y cada banda mira los suyos.
@@ -320,6 +313,29 @@ fn general_stroke_fits(
         _ => scene.paths.get(path),
     };
     data.is_some_and(subpixel::general_stroke_fits)
+}
+
+/// Plan de un trazo: la rejilla rápida si lo es y, si no, `None` en su sitio
+/// (guiones, curvas de verdad, otra matriz): se dibuja con el trazador
+/// general en su lugar del orden de pintado. `pending` es que había
+/// rectángulos ya leídos de un trazado abierto, que el trazador general no ve.
+fn prepare_stroke_any(
+    scene: &Scene,
+    op: &Op,
+    view: &View,
+    ov: Option<(PathId, &PathData)>,
+    spill: Option<GridSpill>,
+    layout: BandLayout,
+    pending: bool,
+) -> Option<(Option<Arc<RectStroke>>, bool)> {
+    let Op::Stroke { path, .. } = *op else {
+        return None;
+    };
+    let fast = prepare_stroke(scene, op, view, ov, spill, layout.count, layout.height);
+    if let Some((fast, whole_page)) = fast {
+        return Some((Some(fast), whole_page));
+    }
+    general_stroke_fits(scene, path, ov, pending).then_some((None, false))
 }
 
 /// Plan de un trazo de rectángulos. Con `spill`, los rectángulos ya leídos
