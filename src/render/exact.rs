@@ -4008,6 +4008,7 @@ mod tests {
             resources: Arc::new(Dict::new()),
             contents: Vec::new(),
             group: None,
+            annots: None,
         };
         let view = View::new(&page, 2);
         assert_eq!((view.width, view.height), (2, 2));

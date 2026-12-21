@@ -83,6 +83,7 @@ mod tests {
             resources: Arc::new(Dict::new()),
             contents: Vec::new(),
             group: None,
+            annots: None,
         }
     }
 

@@ -56,6 +56,8 @@ pub struct PageInfo {
     pub resources: Arc<Dict>,
     pub contents: Vec<ObjRef>,
     pub group: Option<Group>,
+    /// `/Annots` sin resolver: solo se lee al dibujar la página.
+    pub annots: Option<Obj>,
 }
 
 /// Árbol de páginas de un documento.
@@ -437,6 +439,7 @@ fn leaf_page(doc: &Document, dict: &Dict, inherited: NodeAttrs) -> Result<PageIn
         resources,
         contents,
         group,
+        annots: dict.get(b"Annots").cloned(),
     })
 }
 
