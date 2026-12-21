@@ -643,7 +643,7 @@ impl Session {
                 style.miter_limit = init_state.miter_limit;
             }
             if flags & (1 << 4) != 0 {
-                style.dash = init_state.dash.clone();
+                style.dash = init_state.dash.to_vec();
                 style.dash_phase = init_state.dash_phase;
             }
             chunk.scene.strokes[id.index()] = style;

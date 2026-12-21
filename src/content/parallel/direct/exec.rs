@@ -481,7 +481,7 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
                 Item::Str(..) => return Err(Fail::Unsupported),
             }
         }
-        self.state.dash = dash;
+        self.state.dash = dash.into();
         self.state.dash_phase = phase;
         self.wrote(INH_DASH);
         Ok(())

@@ -1083,7 +1083,7 @@ fn extgstate_fields_and_blend_array() {
     assert_eq!(st.cap, LineCap::Round);
     assert_eq!(st.join, LineJoin::Bevel);
     assert_eq!(st.miter_limit, 4.0);
-    assert_eq!(st.dash, vec![5.0, 2.0]);
+    assert_eq!(&*st.dash, [5.0, 2.0]);
     assert_eq!(st.dash_phase, 1.0);
     let sc = &s.states[state.index()];
     assert_eq!(sc.fill_alpha, 0.4);
@@ -1873,4 +1873,45 @@ fn exact_mode_compact_scene_matches_base_hashes() {
         let image = render::render(&scene, &view, &options).unwrap();
         assert_eq!(fnv(&image), expected, "escena {name}");
     }
+}
+
+#[test]
+fn dash_survives_nested_q_and_restores() {
+    let s = scene(
+        "[3 1] 0 d q q [5 2] 1 d 0 0 m 9 9 l S Q 0 0 m 5 5 l S Q 0 0 m 1 1 l S",
+        "<< >>",
+        &[],
+    )
+    .unwrap();
+    let dashes: Vec<&[f64]> = s.strokes.iter().map(|st| &*st.dash).collect();
+    assert!(dashes.contains(&[5.0, 2.0].as_slice()));
+    assert!(dashes.contains(&[3.0, 1.0].as_slice()));
+}
+
+#[test]
+fn many_q_with_huge_dash_share_the_pattern() {
+    use crate::content::state::GraphicsState;
+    use std::sync::Arc;
+    let state = GraphicsState {
+        dash: (0..100_000).map(f64::from).collect(),
+        ..GraphicsState::default()
+    };
+    let saved: Vec<GraphicsState> = (0..40_000).map(|_| state.clone()).collect();
+    assert_eq!(Arc::strong_count(&state.dash), 40_001);
+    assert!(saved.iter().all(|s| Arc::ptr_eq(&s.dash, &state.dash)));
+}
+
+#[test]
+fn guion_q_content_builds_quickly() {
+    let numbers: String = (0..100_000).map(|i| format!("{} ", 1 + i % 3)).collect();
+    let content = format!(
+        "[{numbers}] 0 d 0 0 1 RG 5 w {}0 0 m 100 100 l S",
+        "q ".repeat(40_000)
+    );
+    // Con una copia del patrón por `q` serían 32 GB: el margen es amplio para
+    // que no falle en una máquina cargada.
+    let start = std::time::Instant::now();
+    let s = scene(&content, "<< >>", &[]).unwrap();
+    assert!(start.elapsed().as_secs_f64() < 20.0);
+    assert_eq!(s.strokes[0].dash.len(), 100_000);
 }

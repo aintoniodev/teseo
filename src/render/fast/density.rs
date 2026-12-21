@@ -12,6 +12,13 @@
 //! `1 − exp(−k·área)`, un modelo de Poisson con la tolerancia de la arena
 //! (ADR 0011). La suma se hace en enteros para que no dependa del reparto
 //! entre hilos. Lo que no encaja sigue por el camino anterior.
+//!
+//! Procedencia: el modelo (cobertura `1 − exp(−área)` con el área de las
+//! agujas repartida por píxel) y la ganancia `GAIN = 1,1` se tomaron de
+//! `ref_ovillo` en `medir/referencia.py` de pdf-arena, que es la referencia
+//! con la que la arena juzga el ovillo. Es propio el reparto con DDA en
+//! celdas, la suma en enteros, la tabla de color y el descarte de lo que no
+//! encaja (README, «Procedencia»).
 
 use crate::geom::{Matrix, Point};
 use crate::image::Image;
@@ -38,7 +45,8 @@ const MAX_WIDTH_RATIO: f64 = 0.1;
 /// paralelo no se solapa al azar y Poisson lo dibujaría mal.
 const MAX_DOMINANCE: f64 = 0.4;
 /// Las agujas se solapan algo menos que puntos al azar: el área se realza un
-/// poco para que la media no salga clara.
+/// poco para que la media no salga clara. La ganancia, 1,1, sale de `ref_ovillo`
+/// (`medir/referencia.py` de pdf-arena).
 const GAIN: f32 = 1.1;
 /// Unidades por píxel cuadrado en las celdas. La interpolación entre celdas
 /// devuelve cuatro veces esta escala sin redondear nada, y por eso el

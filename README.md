@@ -22,3 +22,12 @@ Cmd/Ctrl + rueda y Cmd/Ctrl +/−/0 hacen zoom en el cursor; Cmd/Ctrl+G o
 escribir un número lleva a una página. Para medir sin ventana:
 `teseo-visor --bench archivo.pdf` y `teseo-visor --shot salida.ppm archivo.pdf
 --page N --zoom X`.
+
+## Procedencia
+
+Código propio, sin dependencias. Lo que se tomó de fuera:
+
+- **Ovillo:** el modelo de cobertura por agujas al azar, `1 − exp(−área)`, y la ganancia de 1,1 salen de `ref_ovillo` en `medir/referencia.py` de pdf-arena (`src/render/fast/density.rs`, `src/render/fast/ovillo.rs`). Es propio el reparto con DDA, la suma en enteros, las familias de dirección y el barrido exacto.
+- **Babel:** la rejilla de 4×4 muestras por píxel sale de `ref_babel` en `medir/referencia.py` de pdf-arena (`src/render/fast/nest/mod.rs`). El umbral de 0,6 celdas de esa referencia no se usa. Es propio el compilado por celdas y el color medio.
+- **Adobe Glyph List:** un extracto de los nombres de glifo en `src/fonts/encoding.rs` y `src/text/unicode.rs`, con su aviso en la cabecera de cada tabla (BSD de 3 cláusulas); ver `NOTICE`.
+- **Liberation Sans 2.1.5:** SIL Open Font License 1.1; ver `NOTICE` y `assets/liberation-sans/LICENSE`.
