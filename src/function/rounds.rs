@@ -1,4 +1,4 @@
-//! Rondas modulares con enteros: `(a, b) → (b, (a + b² + k) mod m)`.
+//! Rondas modulares con enteros: `(x, y) → (y, (x + a·y² + c·y + k) mod m)`.
 //!
 //! Se reconocen ejecutando el programa en simbólico, así que no importa cómo
 //! estén escritas (`exch add` o `add`, `k sub` o `-k add`, `0 index` o
@@ -6,11 +6,16 @@
 //! pasar por `cvi` y todos los valores intermedios quedan por debajo de 2^24,
 //! así que la aritmética entera del núcleo vectorial es la del programa. Lo
 //! que sigue a la última ronda se ejecuta con el intérprete, punto a punto.
+//!
+//! Al núcleo llegan `a`, `c` y `k` reducidos a `[-m/2, m/2]`: el resto es el
+//! mismo y las sumas no crecen.
 
-use super::{Function, FunctionKind, Instr, Op, STACK_CAP, Value, finish_type4, run_code};
+use super::{Function, FunctionKind, Instr, STACK_CAP, Value, finish_type4, run_code};
 use crate::sys;
 use std::sync::{Arc, OnceLock};
+use symbolic::{Exit, Machine, Round};
 
+mod symbolic;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -26,272 +31,14 @@ const LOOKBACK: usize = 8;
 /// Celda de un punto sin color.
 const NOWHERE: usize = usize::MAX;
 
-/// Entero `lin + sq² + k`, con `lin` y `sq` átomos (valores ya calculados).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Poly {
-    lin: Option<u32>,
-    sq: Option<u32>,
-    k: i64,
-}
-
-impl Poly {
-    fn constant(k: i64) -> Self {
-        Self {
-            lin: None,
-            sq: None,
-            k,
-        }
-    }
-
-    fn atom(atom: u32) -> Self {
-        Self {
-            lin: Some(atom),
-            sq: None,
-            k: 0,
-        }
-    }
-
-    fn as_constant(self) -> Option<i64> {
-        (self.lin.is_none() && self.sq.is_none()).then_some(self.k)
-    }
-
-    fn as_atom(self) -> Option<u32> {
-        self.lin.filter(|_| self.sq.is_none() && self.k == 0)
-    }
-}
-
-/// Valor simbólico de la pila.
-#[derive(Clone, Copy, Debug)]
-enum Sym {
-    /// La entrada tal cual, un real.
-    Input(u8),
-    /// La entrada truncada, todavía real.
-    Whole(u8),
-    Int(Poly),
-}
-
-/// Ronda reconocida.
-struct Round {
-    lin: u32,
-    sq: u32,
-    k: i64,
-    m: i64,
-}
-
-/// Ejecución simbólica del programa. `None` en un paso significa que la
-/// instrucción no se entiende: ahí acaba el tramo.
-struct Machine {
-    stack: Vec<Sym>,
-    /// Máximo de cada átomo; el mínimo es cero.
-    max: Vec<i64>,
-    /// Átomo de cada entrada ya convertida con `cvi`.
-    inputs: [Option<u32>; 2],
-    limits: [i64; 2],
-    rounds: Vec<Round>,
-}
-
-impl Machine {
-    fn pop(&mut self) -> Option<Sym> {
-        self.stack.pop()
-    }
-
-    fn pop_int(&mut self) -> Option<Poly> {
-        match self.pop()? {
-            Sym::Int(p) => Some(p),
-            _ => None,
-        }
-    }
-
-    fn pop_count(&mut self) -> Option<usize> {
-        usize::try_from(self.pop_int()?.as_constant()?).ok()
-    }
-
-    /// Apila un polinomio si no puede salirse de la cota.
-    fn push_poly(&mut self, p: Poly) -> Option<()> {
-        let max = |atom: Option<u32>| atom.map_or(0, |a| self.max[a as usize]);
-        let sq = max(p.sq);
-        let top = sq.checked_mul(sq)?.checked_add(max(p.lin))?;
-        if p.k.abs() >= LIMIT || top + p.k.abs() >= LIMIT {
-            return None;
-        }
-        self.stack.push(Sym::Int(p));
-        Some(())
-    }
-
-    fn truncate(&mut self, v: Sym) -> Option<()> {
-        match v {
-            Sym::Int(p) => self.push_poly(p),
-            Sym::Input(i) | Sym::Whole(i) => {
-                let slot = usize::from(i);
-                let atom = match self.inputs[slot] {
-                    Some(atom) => atom,
-                    None => {
-                        self.max.push(self.limits[slot]);
-                        let atom = self.max.len() as u32 - 1;
-                        self.inputs[slot] = Some(atom);
-                        atom
-                    }
-                };
-                self.push_poly(Poly::atom(atom))
-            }
-        }
-    }
-
-    fn add(&mut self, negate: bool) -> Option<()> {
-        let mut b = self.pop_int()?;
-        let a = self.pop_int()?;
-        if negate {
-            b = Poly::constant(-b.as_constant()?);
-        }
-        if (a.lin.is_some() && b.lin.is_some()) || (a.sq.is_some() && b.sq.is_some()) {
-            return None;
-        }
-        self.push_poly(Poly {
-            lin: a.lin.or(b.lin),
-            sq: a.sq.or(b.sq),
-            k: a.k.checked_add(b.k)?,
-        })
-    }
-
-    fn mul(&mut self) -> Option<()> {
-        let b = self.pop_int()?;
-        let a = self.pop_int()?;
-        if let (Some(x), Some(y)) = (a.as_constant(), b.as_constant()) {
-            return self.push_poly(Poly::constant(x.checked_mul(y)?));
-        }
-        let atom = a.as_atom()?;
-        if b.as_atom() != Some(atom) {
-            return None;
-        }
-        self.push_poly(Poly {
-            lin: None,
-            sq: Some(atom),
-            k: 0,
-        })
-    }
-
-    /// `mod`: solo cierra una ronda que encadena con la anterior. Con `k`
-    /// negativa el dividendo podría serlo y el resto de PostScript también.
-    fn modulo(&mut self) -> Option<()> {
-        let m = self.pop_int()?.as_constant()?;
-        let p = self.pop_int()?;
-        let (lin, sq) = (p.lin?, p.sq?);
-        if m < 2 || p.k < 0 {
-            return None;
-        }
-        if let Some(last) = self.rounds.last() {
-            let new = self.max.len() as u32 - 1;
-            if lin != last.sq || sq != new {
-                return None;
-            }
-        }
-        self.max.push(m - 1);
-        self.rounds.push(Round { lin, sq, k: p.k, m });
-        self.push_poly(Poly::atom(self.max.len() as u32 - 1))
-    }
-
-    fn roll(&mut self) -> Option<()> {
-        let j = self.pop_int()?.as_constant()?;
-        let n = self.pop_count()?;
-        let base = self.stack.len().checked_sub(n)?;
-        if n > 0 {
-            self.stack[base..].rotate_right(j.rem_euclid(n as i64) as usize);
-        }
-        Some(())
-    }
-
-    fn operator(&mut self, op: Op) -> Option<()> {
-        match op {
-            Op::Cvi => {
-                let v = self.pop()?;
-                self.truncate(v)
-            }
-            Op::Floor | Op::Truncate => {
-                let v = self.pop()?;
-                match v {
-                    Sym::Input(i) | Sym::Whole(i) => self.stack.push(Sym::Whole(i)),
-                    Sym::Int(p) => self.push_poly(p)?,
-                }
-                Some(())
-            }
-            Op::Add => self.add(false),
-            Op::Sub => self.add(true),
-            Op::Neg => {
-                let v = self.pop_int()?.as_constant()?;
-                self.push_poly(Poly::constant(-v))
-            }
-            Op::Mul => self.mul(),
-            Op::Mod => self.modulo(),
-            Op::Dup => {
-                let v = *self.stack.last()?;
-                self.stack.push(v);
-                Some(())
-            }
-            Op::Exch => {
-                let n = self.stack.len();
-                self.stack.swap(n.checked_sub(1)?, n.checked_sub(2)?);
-                Some(())
-            }
-            Op::Pop => self.pop().map(drop),
-            Op::Index => {
-                let n = self.pop_count()?;
-                let at = self.stack.len().checked_sub(n.checked_add(1)?)?;
-                self.stack.push(self.stack[at]);
-                Some(())
-            }
-            Op::Copy => {
-                let n = self.pop_count()?;
-                let at = self.stack.len().checked_sub(n)?;
-                self.stack.extend_from_within(at..);
-                Some(())
-            }
-            Op::Roll => self.roll(),
-            _ => None,
-        }
-    }
-
-    fn step(&mut self, instr: Instr) -> Option<()> {
-        match instr {
-            Instr::Push(Value::Int(v)) => self.push_poly(Poly::constant(i64::from(v))),
-            Instr::Op(op) => self.operator(op),
-            _ => None,
-        }?;
-        (self.stack.len() <= STACK_CAP).then_some(())
-    }
-
-    /// La pila como entrada del resto del programa, si solo tiene constantes
-    /// y los dos valores de la última ronda.
-    fn exit(&self) -> Option<Vec<Exit>> {
-        let new = self.max.len() as u32 - 1;
-        let older = self.rounds.last()?.sq;
-        self.stack
-            .iter()
-            .map(|v| match v {
-                Sym::Int(p) if p.as_atom() == Some(new) => Some(Exit::Second),
-                Sym::Int(p) if p.as_atom() == Some(older) => Some(Exit::First),
-                Sym::Int(p) => p.as_constant().map(|c| Exit::Constant(c as i32)),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
-/// Qué va en cada hueco de la pila tras las rondas.
-#[derive(Clone, Copy, Debug)]
-enum Exit {
-    /// El penúltimo resultado.
-    First,
-    /// El último resultado.
-    Second,
-    Constant(i32),
-}
-
 /// Función reconocida como rondas modulares seguidas de un resto corto.
 pub(crate) struct Rounds {
-    /// Por ronda: `[k, round(2^31 / m), m, 0]`.
+    /// Por ronda: `[k, c, a, m]`.
     table: Vec<[i32; 4]>,
-    /// Con un solo módulo basta reducir a la mitad del rango y ajustar al
-    /// final; si cambia, cada ronda deja el resto exacto.
+    /// Por ronda: `round(2^31 / m)`.
+    inverses: Vec<i32>,
+    /// Con un solo módulo y coeficientes pequeños basta reducir a la mitad del
+    /// rango y ajustar al final; si no, cada ronda deja el resto en `[0, m)`.
     exact_each_round: bool,
     /// Entradas que alimentan la primera ronda.
     start: [usize; 2],
@@ -325,13 +72,7 @@ impl Rounds {
         {
             return None;
         }
-        let mut machine = Machine {
-            stack: vec![Sym::Input(0), Sym::Input(1)],
-            max: Vec::new(),
-            inputs: [None; 2],
-            limits: [domain[0].1 as i64, domain[1].1 as i64],
-            rounds: Vec::new(),
-        };
+        let mut machine = Machine::new([domain[0].1 as i64, domain[1].1 as i64]);
         // Último punto donde se puede cortar: (segmento, índice), pila y rondas.
         let mut cut: Option<((usize, usize), Vec<Exit>, usize)> = None;
         let seg_count = program.segment_count();
@@ -366,17 +107,16 @@ impl Rounds {
         }
         let rounds = &machine.rounds[..count];
         let input_of = |atom: u32| machine.inputs.iter().position(|&a| a == Some(atom));
-        let table = rounds
+        let table: Vec<[i32; 4]> = rounds.iter().map(Round::reduced).collect();
+        let inverses = table
             .iter()
-            .map(|r| {
-                let inverse = ((1i64 << 31) + r.m / 2) / r.m;
-                [r.k as i32, inverse as i32, r.m as i32, 0]
-            })
+            .map(|&[.., m]| (((1i64 << 31) + i64::from(m) / 2) / i64::from(m)) as i32)
             .collect();
         Some(Self {
+            exact_each_round: needs_exact(&table, domain),
             table,
-            exact_each_round: rounds.iter().any(|r| r.m != rounds[0].m),
-            start: [input_of(rounds[0].lin)?, input_of(rounds[0].sq)?],
+            inverses,
+            start: [input_of(rounds[0].x)?, input_of(rounds[0].y)?],
             domain,
             exit,
             tail: tail.into(),
@@ -425,12 +165,13 @@ impl Rounds {
             let used = cells.div_ceil(sys::ROUND_LANES) * sys::ROUND_LANES;
             sys::modular_rounds(
                 &self.table,
+                &self.inverses,
                 self.exact_each_round,
                 &mut a[..used],
                 &mut b[..used],
             );
         }
-        let m = self.table[self.table.len() - 1][2];
+        let m = self.modulus();
         let mut stack = [Value::Int(0); STACK_CAP];
         let mut colors = [None; POINTS];
         for (i, color) in colors.iter_mut().enumerate().take(cells) {
@@ -439,6 +180,11 @@ impl Rounds {
         for (slot, &cell) in out.iter_mut().zip(&cell_of) {
             *slot = colors.get(cell).copied().flatten();
         }
+    }
+
+    /// Módulo de la última ronda.
+    fn modulus(&self) -> i32 {
+        self.table[self.table.len() - 1][3]
     }
 
     /// Ejecuta el resto del programa sobre los dos valores finales.
@@ -456,4 +202,17 @@ impl Rounds {
         finish_type4(stack, sp, 3, &self.range, &mut output).ok()?;
         Some(output.map(|v| v as f32))
     }
+}
+
+/// Si reducir solo a la mitad del rango dejaría alguna suma fuera de la cota o
+/// restos de un módulo como entrada de otro.
+fn needs_exact(table: &[[i32; 4]], domain: [(f64, f64); 2]) -> bool {
+    let m = table[0][3];
+    // Los restos sin ajustar no pasan de 0,6 m.
+    let top = (domain[0].1.max(domain[1].1) as i64).max(i64::from(m) * 3 / 5 + 1);
+    table.iter().any(|&[k, c, a, modulus]| {
+        let [k, c, a] = [k, c, a].map(|v| i64::from(v.unsigned_abs()));
+        let square = a.saturating_mul(top).saturating_mul(top);
+        modulus != m || square.saturating_add(c * top + k + top) >= LIMIT
+    })
 }

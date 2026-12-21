@@ -152,14 +152,18 @@ fn gpu_rounds_match_cpu_rounds() {
         let table: Vec<[i32; 4]> = (0..rounds)
             .map(|i| {
                 let m = moduli[i % 2];
-                let inverse = (((1i64 << 31) + i64::from(m) / 2) / i64::from(m)) as i32;
-                [(key(i) % i64::from(m)) as i32, inverse, m, 0]
+                let k = (key(i) % i64::from(m)) as i32 - m / 2;
+                // Cuadráticas y lineales mezcladas.
+                let linear = key(i / 2) % 2 == 0;
+                let c = if linear { (i as i32 * 37) % (m / 2) } else { 0 };
+                [k, c, i32::from(!linear), m]
             })
             .collect();
-        let floats: Vec<[f32; 4]> = table
+        let inverses: Vec<i32> = table
             .iter()
-            .map(|&[k, _, m, _]| [k as f32, 1.0 / m as f32, m as f32, 0.0])
+            .map(|&[.., m]| (((1i64 << 31) + i64::from(m) / 2) / i64::from(m)) as i32)
             .collect();
+        let floats: Vec<[f32; 4]> = table.iter().map(|s| s.map(|v| v as f32)).collect();
         let mixed = moduli[0] != moduli[1];
         let Some(mut gpu) = sys::metal::Gpu::open(&floats, mixed, lanes) else {
             return;
@@ -168,8 +172,8 @@ fn gpu_rounds_match_cpu_rounds() {
         let mut b: Vec<i32> = (0..lanes as i32).map(|i| 1000 - i * 7 % 1001).collect();
         let (mut c, mut d) = (a.clone(), b.clone());
         assert!(gpu.run(&mut a, &mut b), "la GPU no terminó");
-        sys::modular_rounds(&table, mixed, &mut c, &mut d);
-        let m = table[rounds - 1][2];
+        sys::modular_rounds(&table, &inverses, mixed, &mut c, &mut d);
+        let m = table[rounds - 1][3];
         let reduced = |v: &[i32]| -> Vec<i32> { v.iter().map(|v| v.rem_euclid(m)).collect() };
         assert_eq!(
             reduced(&a),
