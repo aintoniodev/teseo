@@ -23,6 +23,7 @@ mod clip;
 mod draw;
 mod glyphs;
 mod image;
+mod knockout;
 mod layers;
 mod mandelbrot;
 mod mask;
@@ -143,6 +144,9 @@ pub fn render_timed(
             PhaseTimes::default(),
         ));
     }
+    if knockout::needed(scene) {
+        return knockout::render_timed(scene, view);
+    }
     if let Some(found) = render_recognized(scene, view) {
         return Ok(found);
     }
@@ -197,6 +201,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     if view.page_to_pixel.invert().is_none() {
         let total = (view.width as usize) * (view.height as usize) * 3;
         return Image::new(view.width, view.height, vec![255u8; total]);
+    }
+    if knockout::needed(scene) {
+        return knockout::render(scene, view);
     }
     if let Some(job) = stream_image::recognize(scene, view)? {
         let root_ops = scene.nodes[scene.root.index()].ops.len();
