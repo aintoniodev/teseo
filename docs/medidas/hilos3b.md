@@ -60,7 +60,7 @@ conformidad 33/33, estabilidad 26/26, fuzz 150/150, y 216 ejecuciones con 0, 2 y
 5 ms de retraso (ocho sesiones, y el `abismo` de la semilla 836952754) sin
 ningún cuelgue ni fallo.
 
-## Lo que queda por medir con la máquina vacía
+## Con la máquina cargada
 
 `abismo` de la semilla 836952754 (el que va por la tubería en flujo), mínimo y
 mediana en turnos alternos contra `main`:
@@ -77,6 +77,49 @@ reales tardan entonces más de 400 µs, el coste aprendido sube (se ha visto de
 dormir (48 000 cambios de contexto frente a 10 700). Con las mismas
 instrucciones (30,42 G). Cortar el giro cuando ceder el turno tarda quita esa
 pérdida, pero con carga quita también toda la ganancia con retraso (5 ms: 3882 →
-3802 ms), así que no se ha dejado. Falta saber qué pasa sin carga ajena: si
-los despertares que se retrasan por nuestros propios hilos (más de veinte en
-diez núcleos) bastan para encender el giro.
+3802 ms), así que no se ha dejado.
+
+## Con la máquina casi vacía
+
+Sin otros agentes compilando ni midiendo (quedaba un proceso ajeno en un
+núcleo). Rama con `main` en `5120708` fusionado; mínimo / mediana en turnos
+alternos.
+
+Sin retraso, sesiones a 1000 px (14 turnos en `out836`, 10 en `out186`):
+
+| sesión | `main` | rama |
+|---|---|---|
+| `abismo`, semilla anterior (en flujo) | 263 / 280 ms | 269 / 279 ms |
+| `abismo`, semilla de la ronda (por regiones) | 635 / 689 ms | 657 / 739 ms |
+| `gigapixel` | 1 121 / 1 812 ms | 1 266 / 1 841 ms |
+| `malla` | 203 / 238 ms | 192 / 237 ms |
+| `cebolla` | 141 / 157 ms | 130 / 154 ms |
+| `ovillo` | 54 / 75 ms | 68 / 76 ms |
+| `infinito` 999999 | 6,0 / 7,8 ms | 5,9 / 8,2 ms |
+| `fractal` | 7,8 / 9,6 ms | 7,5 / 8,3 ms |
+
+Interactividad, proceso a proceso alternado (15 rondas): scroll 2,22 / 2,61 →
+2,27 / 2,58 ms; salto 2,58 / 3,08 → 2,59 / 2,84 ms; zoom 14,6 / 16,3 → 14,8 /
+16,4 ms; gigante 382 / 417 → 386 / 474 ms.
+
+Empate en todo salvo el `abismo` por regiones, que pierde en la mediana (+7 %
+en la sesión, +14 % en el gigante) con el mismo mínimo: ese camino deja de
+usarse en cuanto el abismo endurecido vuelve al flujo (Abismo 16).
+
+Con retraso (`slow-wake`, 7 turnos; 5 en `gigapixel` y `malla`):
+
+| sesión | retraso | `main` | rama |
+|---|---|---|---|
+| `abismo`, semilla anterior | 0 | 325 / 410 ms | 344 / 422 ms |
+| | 2 ms | 1 274 / 1 287 ms | 424 / 450 ms |
+| | 5 ms | 3 055 / 3 127 ms | 748 / 871 ms |
+| `abismo`, semilla de la ronda | 0 | 604 / 663 ms | 515 / 619 ms |
+| | 2 ms | 659 / 751 ms | 636 / 688 ms |
+| | 5 ms | 1 123 / 1 194 ms | 1 062 / 1 137 ms |
+| `gigapixel` | 0 | 964 / 1 091 ms | 995 / 1 071 ms |
+| | 5 ms | 1 188 / 2 064 ms | 1 413 / 1 775 ms |
+| `malla` | 0 | 177 / 192 ms | 179 / 185 ms |
+| | 5 ms | 217 / 231 ms | 194 / 211 ms |
+
+La pregunta que quedaba (si nuestros propios hilos bastan para encender el giro
+sin carga ajena) sale que no: sin retraso la rama va como `main`.
