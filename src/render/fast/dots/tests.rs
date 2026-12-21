@@ -128,8 +128,8 @@ fn split_streams_join_with_a_blank() {
     let cut = text.find(" m ").unwrap() + 400;
     let cut = cut + text[cut..].find(' ').unwrap();
     let (a, b) = (
-        zlib_stored(text[..cut].as_bytes()),
-        zlib_stored(text[cut + 1..].as_bytes()),
+        zlib_stored(&text.as_bytes()[..cut]),
+        zlib_stored(&text.as_bytes()[cut + 1..]),
     );
     let one = render(&[&zlib_stored(text.as_bytes())], &view()).unwrap();
     let two = render(&[&a, &b], &view()).unwrap();
