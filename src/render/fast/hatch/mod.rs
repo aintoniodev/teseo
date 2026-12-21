@@ -1201,6 +1201,11 @@ fn add_line(families: &mut Vec<RawFamily>, line: LineInfo, last: &mut Option<usi
     let index = family_index(families, line.dir, line.normal, last)?;
     let family = &mut families[index];
     let (start, intervals) = strip_start(family, &line)?;
+    // Con frecuencias distintas solo sirve el muestreo por centro, que no
+    // admite franjas de menos de un píxel: se sabe aquí, sin leer el resto.
+    if family.mixed && 2.0 * line.half < center::MIN_STRIP_WIDTH - GAP_TOLERANCE {
+        return None;
+    }
     family.strips.push(Strip {
         lo: line.center - line.half,
         hi: line.center + line.half,

@@ -11,7 +11,7 @@ use super::{Family, Hatch};
 /// Ancho mínimo, en píxeles, de una franja para muestrearla por su centro.
 /// Con un ancho de un píxel o más, toda fila de píxeles tiene un centro dentro
 /// de la franja; con menos, una franja desaparecería.
-const MIN_STRIP_WIDTH: f64 = 1.0;
+pub(super) const MIN_STRIP_WIDTH: f64 = 1.0;
 /// Separación máxima entre franjas que se da por nula (rebaja del
 /// reconocimiento: las franjas contiguas comparten el borde).
 const CONTIGUOUS: f64 = 1e-9;
