@@ -212,11 +212,25 @@ impl Grid<'_> {
 
     fn color_rows(&self, first_row: usize, out: &mut [u8], table: &[[u8; 3]], paper: Paper<'_>) {
         let start = first_row * self.width;
+        match paper.uniform_bytes() {
+            // Papel liso: sin consultar el píxel (es el caso de la página pura).
+            Some(flat) => self.color_with(start, out, table, |_| flat),
+            None => self.color_with(start, out, table, |at| paper.bytes(at)),
+        }
+    }
+
+    /// Colorea las celdas desde `start`; `white` da el color del papel en un píxel.
+    fn color_with(
+        &self,
+        start: usize,
+        out: &mut [u8],
+        table: &[[u8; 3]],
+        white: impl Fn(usize) -> [u8; 3],
+    ) {
         let cells = &self.cells[start..start + out.len() / 3];
-        let flat = paper.uniform_bytes();
         for (i, (cell, rgb)) in cells.iter().zip(out.as_chunks_mut::<3>().0).enumerate() {
             let color = match cell.load(Ordering::Relaxed) {
-                WHITE => flat.unwrap_or_else(|| paper.bytes(start + i)),
+                WHITE => white(start + i),
                 UNKNOWN | BLACK => [0, 0, 0],
                 v => {
                     let n = v - ESCAPED;
