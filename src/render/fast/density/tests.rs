@@ -468,3 +468,73 @@ fn strips_beside_the_needles_are_computed_not_estimated() {
         );
     }
 }
+
+/// Rayas verticales de 1 px cada 2 px en un parche de 32 × 48 px, hechas de dos
+/// agujas de 0,48 px; cada aguja se repite `copies` veces.
+fn stripes(copies: usize) -> Vec<[Point; 3]> {
+    let mut out = Vec::new();
+    for i in 0..32 {
+        let x = 32.0 + f64::from(i / 2 * 2) + f64::from(i % 2) * 0.5;
+        let needle = [
+            Point::new(x, 24.0),
+            Point::new(x + 0.48, 24.0),
+            Point::new(x + 0.24, 72.0),
+        ];
+        out.extend(std::iter::repeat_n(needle, copies));
+    }
+    out
+}
+
+/// Error medio del rojo en `32..64` frente a la unión de las rayas: en cada
+/// fila, las columnas pares tapan dos veces el ancho de una aguja.
+fn stripes_error(rgb: &[u8]) -> f64 {
+    let mut total = 0.0;
+    for y in 32..64u8 {
+        let width = 0.48 * (1.0 - (f64::from(y) + 0.5 - 24.0) / 48.0);
+        for x in 32..64usize {
+            let coverage = if x % 2 == 0 { 2.0 * width } else { 0.0 };
+            let expected = 255.0 * (1.0 - coverage * 0.9);
+            let red = rgb[(usize::from(y) * SIDE as usize + x) * 3];
+            total += (f64::from(red) - expected).abs();
+        }
+    }
+    total / (32.0 * 32.0)
+}
+
+#[test]
+fn an_ordered_patch_inside_random_needles_is_computed() {
+    for copies in [4, 5] {
+        // Las agujas al azar giran al revés que las rayas: se les da la vuelta.
+        let mut triangles = needles(6000, spread);
+        triangles.iter_mut().for_each(|t| t.swap(1, 2));
+        triangles.extend(stripes(copies));
+        let scene = scene(&triangles, FillRule::NonZero, false);
+        let drawn = recognize(&scene, &view()).unwrap().render();
+        let error = stripes_error(&drawn.rgb);
+        assert!(error < 15.0, "copias {copies}: {error}");
+    }
+}
+
+#[test]
+fn a_tile_with_few_needles_is_computed() {
+    // La bola, en el centro; aparte, 20 agujas sueltas de 0,5 px, una por
+    // columna: el modelo daría 0,39 donde la unión exacta llega a 0,5.
+    let mut triangles = needles(5000, spread);
+    triangles.iter_mut().for_each(|t| t.swap(1, 2));
+    triangles.extend((0..20).map(|i| {
+        let x = 300.0 + f64::from(i);
+        [
+            Point::new(x, 20.0),
+            Point::new(x + 0.5, 20.0),
+            Point::new(x + 0.25, 50.0),
+        ]
+    }));
+    let density = recognize(&scene(&triangles, FillRule::NonZero, false), &view()).unwrap();
+    let image = density.render();
+    // Fila cerca de la base: cada aguja cubre media columna.
+    let half = 255.0 * (1.0 - 0.5 * 0.9);
+    for i in 0..20 {
+        let red = image.rgb[(22 * SIDE as usize + 300 + i) * 3];
+        assert!((f64::from(red) - half).abs() < 12.0, "columna {i}: {red}");
+    }
+}
