@@ -31,7 +31,15 @@ pub fn warm_up(side: u32) {
     pool::warm_up();
     render::fast::warm_up();
     image::warm_up(side);
-    pool::rouse();
+    // Aquí esperar no cuesta: aún no se ha abierto nada.
+    pool::rouse_and_wait();
+}
+
+/// Como `rouse`, pero espera (20 ms como mucho) a que los hilos estén
+/// girando. Para cuando se acaba de abrir un documento: la primera página
+/// llega enseguida y no debe encontrarlos dormidos. Devuelve si lo están.
+pub fn rouse_and_wait() -> bool {
+    pool::rouse_and_wait()
 }
 
 /// Pide a los hilos dormidos del pool que giren de nuevo, para que la

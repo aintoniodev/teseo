@@ -276,6 +276,9 @@ fn run() -> i32 {
             return 1;
         }
     };
+    // La primera página llega ya: se espera aquí, dentro de «abrir», a que
+    // los hilos que se durmieron mientras se abría vuelvan a girar.
+    teseo::rouse_and_wait();
     emit_open_ok(start.elapsed().as_secs_f64(), tree.len(), &probe.finish());
 
     let mut failures = 0u32;

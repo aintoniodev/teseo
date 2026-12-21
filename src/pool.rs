@@ -35,6 +35,15 @@ pub fn rouse() {
     }
 }
 
+/// Cuánto se espera como mucho a que los hilos despierten.
+const ROUSE_LIMIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// `rouse` y espera a que los hilos del pool estén girando (20 ms como
+/// mucho). Devuelve si lo están. Con un solo hilo no hay a quién esperar.
+pub fn rouse_and_wait() -> bool {
+    thread_count() <= 1 || sys::threads::rouse_and_wait(ROUSE_LIMIT)
+}
+
 fn chunks_of(len: usize, chunk: usize) -> usize {
     if len == 0 { 0 } else { len.div_ceil(chunk) }
 }
@@ -140,7 +149,7 @@ pub fn parallel_map<T: Send>(len: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T
 
 #[cfg(test)]
 mod tests {
-    use super::{Latecomers, parallel_chunks, parallel_map, rouse, scoped};
+    use super::{Latecomers, parallel_chunks, parallel_map, rouse, rouse_and_wait, scoped};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -224,6 +233,17 @@ mod tests {
     }
 
     #[test]
+    fn rouse_and_wait_returns_soon_and_regions_still_run() {
+        run_counting(4, Latecomers::Run);
+        // Da tiempo a que los hilos se duerman.
+        std::thread::sleep(Duration::from_millis(15));
+        let start = std::time::Instant::now();
+        rouse_and_wait();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        run_counting(4, Latecomers::Run);
+    }
+
+    #[test]
     fn stress_many_short_regions_from_many_threads() {
         let total = AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -238,6 +258,9 @@ mod tests {
                         total.fetch_add(1, Ordering::Relaxed);
                         if round % 500 == 0 {
                             rouse();
+                        }
+                        if round % 500 == 250 {
+                            rouse_and_wait();
                         }
                     }
                 });

@@ -1952,12 +1952,14 @@ pub(crate) mod threads {
                     .wake
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
-                state.asleep = false;
-                slot.asleep_hint.store(false, Ordering::Relaxed);
                 #[cfg(feature = "slow-wake")]
                 {
                     state = oversleep(&slot.wake, state);
                 }
+                // Solo ahora ha despertado de verdad: `rouse_and_wait` mira
+                // la pista para saber cuándo puede seguir.
+                state.asleep = false;
+                slot.asleep_hint.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -2008,12 +2010,41 @@ pub(crate) mod threads {
         {
             let notify = {
                 let mut state = lock(&slot.state);
-                state.rouse = state.asleep;
-                state.asleep
+                // Con la orden ya dada no se repite el aviso: el hilo aún
+                // está despertando.
+                let notify = state.asleep && !state.rouse;
+                state.rouse |= notify;
+                notify
             };
             if notify {
                 slot.wake.notify_one();
             }
+        }
+    }
+
+    /// `rouse` y, además, espera a que los hilos libres estén girando, como
+    /// mucho `limit`. Para los puntos donde esperar no cuesta o cuesta menos
+    /// que encontrarse a los hilos dormidos en la primera región: al acabar
+    /// el calentamiento y al acabar de abrir un documento. Devuelve si todos
+    /// giran.
+    pub(crate) fn rouse_and_wait(limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            rouse();
+            let asleep = lock(&IDLE)
+                .iter()
+                .any(|slot| slot.asleep_hint.load(Ordering::Relaxed));
+            if !asleep {
+                // Presupuesto de giro entero desde ahora.
+                ROUSED_NS.store(nanos_since(base()), Ordering::Relaxed);
+                return true;
+            }
+            // Con el giro apagado los hilos vuelven a dormir enseguida:
+            // esperarlos no sirve.
+            if congested(nanos_since(base())) || Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
         }
     }
 
