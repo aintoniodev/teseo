@@ -14,6 +14,7 @@
 use super::lanes::{Lanes, Outcome, Point, Prepass};
 use super::{RenderParams, color_from_count_into, in_main_components};
 use crate::pool;
+use crate::render::fast::layers::Paper;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
 
@@ -209,12 +210,12 @@ impl Grid<'_> {
         }
     }
 
-    fn color_rows(&self, first_row: usize, out: &mut [u8], table: &[[u8; 3]]) {
+    fn color_rows(&self, first_row: usize, out: &mut [u8], table: &[[u8; 3]], paper: Paper<'_>) {
         let start = first_row * self.width;
         let cells = &self.cells[start..start + out.len() / 3];
-        for (cell, rgb) in cells.iter().zip(out.as_chunks_mut::<3>().0) {
+        for (i, (cell, rgb)) in cells.iter().zip(out.as_chunks_mut::<3>().0).enumerate() {
             let color = match cell.load(Ordering::Relaxed) {
-                WHITE => [255, 255, 255],
+                WHITE => paper.bytes(start + i),
                 UNKNOWN | BLACK => [0, 0, 0],
                 v => {
                     let n = v - ESCAPED;
@@ -234,12 +235,17 @@ impl Grid<'_> {
 }
 
 /// Dibuja la imagen RGB de la función reconocida.
-pub(super) fn render(params: &RenderParams, rgb: &mut [u8]) {
-    render_with_threads(params, rgb, pool::thread_count());
+pub(super) fn render(params: &RenderParams, rgb: &mut [u8], paper: Paper<'_>) {
+    render_with_threads(params, rgb, pool::thread_count(), paper);
 }
 
 /// Como `render`, con el número de hilos fijado.
-pub(super) fn render_with_threads(params: &RenderParams, rgb: &mut [u8], threads: usize) {
+pub(super) fn render_with_threads(
+    params: &RenderParams,
+    rgb: &mut [u8],
+    threads: usize,
+    paper: Paper<'_>,
+) {
     let (width, height) = (params.width, params.height);
     let grid = Grid {
         params,
@@ -269,7 +275,7 @@ pub(super) fn render_with_threads(params: &RenderParams, rgb: &mut [u8], threads
             let Ok(Some((index, out))) = next else {
                 break;
             };
-            grid.color_rows(index * COLOR_ROWS, out, &table);
+            grid.color_rows(index * COLOR_ROWS, out, &table, paper);
         }
     };
     if threads == 1 {

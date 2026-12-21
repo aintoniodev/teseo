@@ -35,6 +35,23 @@ pub(super) struct MeshAccel {
 /// Reconoce una escena de solo mallas. Devuelve `None` si debe seguir por el
 /// camino general.
 pub(super) fn recognize(scene: &Scene, view: &View) -> Result<Option<MeshAccel>, Error> {
+    recognize_in(scene, None, view)
+}
+
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz.
+pub(super) fn recognize_ops(
+    scene: &Scene,
+    ops: &[Op],
+    view: &View,
+) -> Result<Option<MeshAccel>, Error> {
+    recognize_in(scene, Some(ops), view)
+}
+
+fn recognize_in(
+    scene: &Scene,
+    root_ops: Option<&[Op]>,
+    view: &View,
+) -> Result<Option<MeshAccel>, Error> {
     validate_scene(scene)?;
     let Some(root_node) = scene.nodes.get(scene.root.index()) else {
         return Ok(None);
@@ -50,6 +67,7 @@ pub(super) fn recognize(scene: &Scene, view: &View) -> Result<Option<MeshAccel>,
         geom_map: HashMap::new(),
         budget: 20_000,
         has_shade: false,
+        root_ops,
     };
     let Some(root) = compiler.compile_node(scene.root, view.page_to_pixel, 0) else {
         return Ok(None);
@@ -104,6 +122,8 @@ struct Compiler<'a> {
     geom_map: HashMap<(ShadingId, [u64; 6]), usize>,
     budget: usize,
     has_shade: bool,
+    /// Tramo de operaciones que sustituye a las de la raíz.
+    root_ops: Option<&'a [Op]>,
 }
 
 impl<'a> Compiler<'a> {
@@ -119,8 +139,12 @@ impl<'a> Compiler<'a> {
         self.budget -= 1;
         let node = self.scene.nodes.get(node_id.index())?;
         let inv_device = node_to_device.invert()?;
-        let mut ops = Vec::with_capacity(node.ops.len());
-        for op in &node.ops {
+        let node_ops = match self.root_ops {
+            Some(ops) if depth == 0 => ops,
+            _ => &node.ops[..],
+        };
+        let mut ops = Vec::with_capacity(node_ops.len());
+        for op in node_ops {
             match *op {
                 Op::Shade {
                     shading,

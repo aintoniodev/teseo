@@ -140,16 +140,21 @@ fn only_strokes(scene: &Scene) -> bool {
 }
 
 pub fn recognize(scene: &Scene, view: &View) -> Option<Hatch> {
+    recognize_ops(scene, &scene.nodes.get(scene.root.index())?.ops, view)
+}
+
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz.
+pub(super) fn recognize_ops(scene: &Scene, ops: &[Op], view: &View) -> Option<Hatch> {
     if view.width == 0 || view.height == 0 {
         return None;
     }
     let root = scene.nodes.get(scene.root.index())?;
-    if root.ops.is_empty() || root.bbox.is_some() || root.group.is_some() {
+    if ops.is_empty() || root.bbox.is_some() || root.group.is_some() {
         return None;
     }
     let mut raw: Vec<RawFamily> = Vec::with_capacity(MAX_FAMILIES);
     let mut last: Option<usize> = None;
-    for op in &root.ops {
+    for op in ops {
         let line = parse_line(scene, view, op)?;
         add_line(&mut raw, line, &mut last)?;
     }
@@ -277,6 +282,27 @@ fn fast_eligible(families: &[Family], relation: Option<&Relation>, view: &View) 
 }
 
 impl Hatch {
+    /// Dibuja la trama sobre un dibujo ya hecho. La trama es afín en el papel
+    /// (cada tira compone `fondo·(1 − tinta) + color·tinta`): se dibuja sobre
+    /// blanco, y de nuevo con toda la tinta negra, que deja lo que cada píxel
+    /// permite ver del papel.
+    pub(super) fn render_over(mut self, under: &Image) -> Image {
+        let mut image = self.render();
+        for family in &mut self.families {
+            for strip in &mut family.strips {
+                strip.color = [0.0; 3];
+            }
+        }
+        let clear = self.render();
+        let pixels = image.rgb.iter_mut().zip(&clear.rgb).zip(&under.rgb);
+        for ((out, &clear), &below) in pixels {
+            let own = f32::from(*out) - f32::from(clear);
+            let value = own + f32::from(below) * f32::from(clear) / 255.0;
+            *out = value.round().clamp(0.0, 255.0) as u8;
+        }
+        image
+    }
+
     /// Dibuja la trama reconocida sobre la vista guardada.
     pub fn render(&self) -> Image {
         if self.fast {

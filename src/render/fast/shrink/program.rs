@@ -232,16 +232,16 @@ pub(super) fn build_from_stream(
     Some(Program { steps, shapes })
 }
 
-pub(super) fn build(scene: &Scene, view: &View) -> Option<Program> {
+pub(super) fn build(scene: &Scene, ops: &[Op], view: &View) -> Option<Program> {
     let root = scene.nodes.get(scene.root.index())?;
     if root.bbox.is_some() || root.group.is_some() {
         return None;
     }
-    let fills = plain_fills(scene, &root.ops)?;
+    let fills = plain_fills(scene, ops)?;
     let clips_of_ops: Vec<_> = fills.iter().map(|f| f.2).collect();
     let chain = follow_clips(scene, &clips_of_ops)?;
-    let shapes = shapes_of(scene, &root.ops, &chain.pushed, view);
-    let mut steps = Vec::with_capacity(root.ops.len() + chain.pushed.len());
+    let shapes = shapes_of(scene, ops, &chain.pushed, view);
+    let mut steps = Vec::with_capacity(ops.len() + chain.pushed.len());
     if chain.root_saved {
         steps.push(Step::Save(ROOT));
     }
@@ -250,7 +250,7 @@ pub(super) fn build(scene: &Scene, view: &View) -> Option<Program> {
             steps.push(Step::Restore(mark));
         }
         for i in change.pushed.clone() {
-            steps.push(Step::Clip((root.ops.len() + i) as u32));
+            steps.push(Step::Clip((ops.len() + i) as u32));
             let id = chain.pushed[i];
             if chain.saved[id.index()] {
                 steps.push(Step::Save(id.0));

@@ -75,13 +75,13 @@ struct Simple {
 }
 
 impl Simple {
-    fn new(count: usize, width: f32) -> Self {
+    fn new(count: usize, width: f32, paper: Rgb) -> Self {
         Self {
             lo: vec![0.0; count],
             hi: vec![width; count],
             next_lo: vec![0.0; count],
             next_hi: vec![0.0; count],
-            color: [1.0; 3],
+            color: paper,
             left: 0.0,
             right: width,
             first: 0,
@@ -434,6 +434,7 @@ pub(super) fn draw(
     top: usize,
     width: usize,
     out: &mut [u8],
+    paper: Rgb,
 ) -> bool {
     let rows = (out.len() / (width * 3)).min(BAND_ROWS);
     let count = rows * SUBROWS;
@@ -449,7 +450,7 @@ pub(super) fn draw(
             sums: vec![[0.0; 4]; width * rows],
             width,
         },
-        simple: Simple::new(count, width as f32),
+        simple: Simple::new(count, width as f32, paper),
         general: None,
         spans: Spans::default(),
     };

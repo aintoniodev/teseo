@@ -12,7 +12,7 @@ pub(crate) mod stream;
 
 use crate::image::Image;
 use crate::pool;
-use crate::scene::Scene;
+use crate::scene::{Op, Scene};
 use crate::view::View;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,9 +37,27 @@ pub fn recognize<'a>(scene: &'a Scene, view: &View) -> Option<Shrink<'a>> {
     recognize_with(scene, view, MIN_CLIPS)
 }
 
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz.
+pub(super) fn recognize_ops<'a>(
+    scene: &'a Scene,
+    ops: &[Op],
+    view: &View,
+) -> Option<Shrink<'a>> {
+    recognize_in(scene, ops, view, MIN_CLIPS)
+}
+
 /// Como `recognize`, con el mínimo de recortes dado.
 pub(crate) fn recognize_with<'a>(
     scene: &'a Scene,
+    view: &View,
+    min_clips: usize,
+) -> Option<Shrink<'a>> {
+    recognize_in(scene, &scene.nodes.get(scene.root.index())?.ops, view, min_clips)
+}
+
+fn recognize_in<'a>(
+    scene: &'a Scene,
+    ops: &[Op],
     view: &View,
     min_clips: usize,
 ) -> Option<Shrink<'a>> {
@@ -48,7 +66,7 @@ pub(crate) fn recognize_with<'a>(
     }
     Some(Shrink {
         scene,
-        program: program::build(scene, view)?,
+        program: program::build(scene, ops, view)?,
         width: view.width as usize,
         height: view.height as usize,
     })
@@ -58,11 +76,48 @@ impl Shrink<'_> {
     /// Dibuja la página. `None` si la memoria de tramos se pasaría del tope y
     /// hay que seguir por el camino general.
     pub fn render(&self) -> Option<Image> {
-        render_program(self.scene, &self.program, self.width, self.height)
+        render_program(self.scene, &self.program, self.width, self.height, None)
+    }
+
+    /// Lo mismo sobre un dibujo ya hecho. Cada banda lleva su papel: el color
+    /// del dibujo si es liso en ella; si no, se dibuja sobre blanco y sobre
+    /// negro y se compone con la opacidad que sale de ambos.
+    pub(super) fn render_over(&self, under: &Image) -> Option<Image> {
+        render_program(self.scene, &self.program, self.width, self.height, Some(under))
     }
 }
 
-fn render_program(scene: &Scene, program: &Program, width: usize, height: usize) -> Option<Image> {
+/// Color liso de una banda del dibujo de debajo, si lo tiene.
+fn uniform_color(rows: &[u8]) -> Option<[u8; 3]> {
+    let (first, rest) = rows.as_chunks::<3>().0.split_first()?;
+    rest.iter().all(|pixel| pixel == first).then_some(*first)
+}
+
+/// Dibuja una banda sobre lo que haya en `under`.
+fn draw_band(scene: &Scene, program: &Program, top: usize, width: usize, out: &mut [u8], under: &[u8]) -> bool {
+    if let Some(color) = uniform_color(under) {
+        return band::draw(scene, program, top, width, out, color.map(|c| f32::from(c) / 255.0));
+    }
+    let mut black = vec![0u8; out.len()];
+    if !band::draw(scene, program, top, width, out, [1.0; 3])
+        || !band::draw(scene, program, top, width, &mut black, [0.0; 3])
+    {
+        return false;
+    }
+    for ((white, &own), &below) in out.iter_mut().zip(&black).zip(under) {
+        let value = f32::from(own) + f32::from(below) * (f32::from(*white) - f32::from(own)) / 255.0;
+        *white = value.round().clamp(0.0, 255.0) as u8;
+    }
+    true
+}
+
+fn render_program(
+    scene: &Scene,
+    program: &Program,
+    width: usize,
+    height: usize,
+    under: Option<&Image>,
+) -> Option<Image> {
     let mut pixels = vec![255u8; width * height * 3];
     let overflow = AtomicBool::new(false);
     let bands: Vec<Mutex<&mut [u8]>> = pixels
@@ -76,7 +131,15 @@ fn render_program(scene: &Scene, program: &Program, width: usize, height: usize)
             }
             let mut out = bands[index].lock().expect("banda");
             let top = index * BAND_ROWS;
-            if !band::draw(scene, program, top, width, &mut out) {
+            let drawn = match under {
+                None => band::draw(scene, program, top, width, &mut out, [1.0; 3]),
+                Some(under) => {
+                    let start = top * width * 3;
+                    let below = &under.rgb[start..start + out.len()];
+                    draw_band(scene, program, top, width, &mut out, below)
+                }
+            };
+            if !drawn {
                 overflow.store(true, Ordering::Relaxed);
             }
         }

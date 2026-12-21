@@ -23,6 +23,7 @@ mod clip;
 mod draw;
 mod glyphs;
 mod image;
+mod layers;
 mod mandelbrot;
 mod mask;
 mod mesh;
@@ -234,6 +235,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
         return memo.render();
     }
     if let Some(image) = mesh::try_render(scene, view)? {
+        return Ok(image);
+    }
+    if let Some(image) = layers::render(scene, view)? {
         return Ok(image);
     }
     if let Some(simple) = subpixel::try_prepare(scene, view)? {

@@ -181,5 +181,11 @@ pub(crate) fn render_streaming(
     }
     let program = collector.finish()?;
     let empty = Scene::default();
-    render_program(&empty, &program, view.width as usize, view.height as usize)
+    render_program(
+        &empty,
+        &program,
+        view.width as usize,
+        view.height as usize,
+        None,
+    )
 }

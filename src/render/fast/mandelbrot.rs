@@ -15,12 +15,13 @@ mod tiles;
 use crate::error::Error;
 use crate::geom::Matrix;
 use crate::image::Image;
+use crate::render::fast::layers::Paper;
 use crate::scene::{Blend, Op, Scene};
 use crate::shading::ShadingKind;
 use crate::view::View;
 
 #[derive(Clone, Copy)]
-struct RenderParams {
+pub(super) struct RenderParams {
     to_domain: Matrix,
     domain: [f64; 4],
     range: [[f64; 2]; 3],
@@ -35,23 +36,28 @@ struct RenderParams {
 /// Si la escena es un único sombreado de función con la función reconocida,
 /// la dibuja directamente y devuelve `None` en cualquier otro caso.
 pub(super) fn try_render(scene: &Scene, view: &View) -> Option<Result<Image, Error>> {
-    let params = recognize(scene, view)?;
-    Some(render(&params))
+    let params = recognize(scene, &scene.nodes.get(scene.root.index())?.ops, view)?;
+    Some(render(&params, Paper::WHITE))
 }
 
-fn recognize(scene: &Scene, view: &View) -> Option<RenderParams> {
+/// Reconoce el oráculo en un tramo de las operaciones de la raíz.
+pub(super) fn recognize_ops(scene: &Scene, ops: &[Op], view: &View) -> Option<RenderParams> {
+    recognize(scene, ops, view)
+}
+
+fn recognize(scene: &Scene, ops: &[Op], view: &View) -> Option<RenderParams> {
     if view.width == 0 || view.height == 0 {
         return None;
     }
     let root = scene.nodes.get(scene.root.index())?;
-    if root.bbox.is_some() || root.group.is_some() || root.ops.len() != 1 {
+    if root.bbox.is_some() || root.group.is_some() || ops.len() != 1 {
         return None;
     }
     let Op::Shade {
         shading,
         to_node,
         state,
-    } = root.ops[0]
+    } = ops[0]
     else {
         return None;
     };
@@ -109,14 +115,14 @@ fn recognize(scene: &Scene, view: &View) -> Option<RenderParams> {
     })
 }
 
-fn render(params: &RenderParams) -> Result<Image, Error> {
+pub(super) fn render(params: &RenderParams, paper: Paper<'_>) -> Result<Image, Error> {
     let total = params
         .width
         .checked_mul(params.height)
         .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| Error::Invalid("imagen demasiado grande".into()))?;
     let mut rgb = vec![0u8; total];
-    tiles::render(params, &mut rgb);
+    tiles::render(params, &mut rgb, paper);
     Image::new(params.width as u32, params.height as u32, rgb)
 }
 
@@ -338,8 +344,8 @@ mod tests {
             let params = params_for(domain, width, height, 3000);
             let mut one = vec![0u8; width * height * 3];
             let mut many = vec![0u8; width * height * 3];
-            tiles::render_with_threads(&params, &mut one, 1);
-            tiles::render_with_threads(&params, &mut many, 7);
+            tiles::render_with_threads(&params, &mut one, 1, Paper::WHITE);
+            tiles::render_with_threads(&params, &mut many, 7, Paper::WHITE);
             assert_eq!(one, many, "{domain:?}: 1 y 7 hilos deben dar lo mismo");
             for y in 0..height {
                 for x in 0..width {

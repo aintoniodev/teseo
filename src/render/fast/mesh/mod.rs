@@ -16,7 +16,7 @@ use super::plan::matrix_bits;
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::pool;
-use crate::scene::{Blend, Scene, ShadingId, State};
+use crate::scene::{Blend, Op, Scene, ShadingId, State};
 use crate::shading::{MeshVertex, ShadingKind, VertexSource};
 use std::sync::Arc;
 
@@ -29,6 +29,25 @@ pub(super) fn try_render(scene: &Scene, view: &View) -> Result<Option<Image>, Er
         Some(mesh) => mesh.render(scene, view).map(|(image, _)| Some(image)),
         None => Ok(None),
     }
+}
+
+/// Malla reconocida en un tramo de las operaciones de la raíz.
+pub(super) struct Mesh(accel::MeshAccel);
+
+impl Mesh {
+    /// Dibuja el tramo sobre papel blanco.
+    pub(super) fn render(&self, scene: &Scene, view: &View) -> Result<Image, Error> {
+        self.0.render(scene, view).map(|(image, _)| image)
+    }
+}
+
+/// Como `try_render`, pero solo reconoce; el dibujo va después.
+pub(super) fn recognize_ops(
+    scene: &Scene,
+    ops: &[Op],
+    view: &View,
+) -> Result<Option<Mesh>, Error> {
+    Ok(accel::recognize_ops(scene, ops, view)?.map(Mesh))
 }
 
 pub use accel::MeshTimings;
