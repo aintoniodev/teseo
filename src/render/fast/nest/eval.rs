@@ -12,7 +12,7 @@
 //! Si la casilla es lisa, o el bloque ya pasó del umbral, el bloque entero
 //! tiene un solo color y no hacen falta las 16 muestras de cada píxel.
 
-use super::model::{Cell, Model, Slot, STOP_AREA};
+use super::model::{Cell, Model, STOP_AREA, Slot};
 use crate::geom::Matrix;
 
 /// Muestras por lado de píxel: `(i + 0,5) / 4`.
@@ -97,11 +97,17 @@ impl<'a> Instance<'a> {
             ((value - near).abs() < 1e-9 && (1.0..=1024.0).contains(&near)).then_some(near as usize)
         };
         (m.b == 0.0 && m.c == 0.0)
-            .then(|| Some((whole((cell.step_x * m.a).abs())?, whole((cell.step_y * m.d).abs())?)))
+            .then(|| {
+                Some((
+                    whole((cell.step_x * m.a).abs())?,
+                    whole((cell.step_y * m.d).abs())?,
+                ))
+            })
             .flatten()
     }
 
     /// Color del píxel `(x, y)`: la media de sus 16 muestras.
+    #[cfg(test)]
     pub fn pixel(&self, x: i32, y: i32) -> [u8; 3] {
         self.pixel_from(&self.root, x, y)
     }

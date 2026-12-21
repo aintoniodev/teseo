@@ -1,7 +1,7 @@
 //! Relleno de un trazado con un mosaico anidado, dentro de una banda.
 
 use super::eval::{Block, Instance};
-use super::model::{Strips, STRIP_ROWS};
+use super::model::{STRIP_ROWS, Strips};
 use crate::error::Error;
 use crate::render::fast::band::BandWorker;
 use crate::render::fast::clip::ClipMask;
@@ -40,7 +40,9 @@ impl BandWorker<'_> {
         };
         let key = (root, pattern_to_device_bits(&pattern_to_device));
         let colors = match instance.period(&pattern_to_device) {
-            Some(period) => self.nest_colors_periodic(&instance, plan.nest.strips(key, period), shape, region),
+            Some(period) => {
+                self.nest_colors_periodic(&instance, plan.nest.strips(key, period), shape, region)
+            }
             None => self.nest_colors(&instance, shape, region),
         };
         let (width, band_top) = (self.width, self.band_top);
@@ -54,7 +56,9 @@ impl BandWorker<'_> {
             if opaque && span.is_full() && matches!(clip, ClipMask::Full) && col0 >= 0 {
                 let from = (row + col0 as usize) * 3;
                 let to = from + span.len as usize * 3;
-                if to <= colors.len() && layer.paint_opaque_run(col0, row_abs, &colors[from..to], &lut) {
+                if to <= colors.len()
+                    && layer.paint_opaque_run(col0, row_abs, &colors[from..to], &lut)
+                {
                     continue;
                 }
             }
@@ -66,7 +70,8 @@ impl BandWorker<'_> {
                 let alpha = cov_a * alpha_base * clip_a * mask_a;
                 if alpha > 0.0 {
                     let at = (row + col as usize) * 3;
-                    let color = [colors[at], colors[at + 1], colors[at + 2]].map(|v| f32::from(v) / 255.0);
+                    let color =
+                        [colors[at], colors[at + 1], colors[at + 2]].map(|v| f32::from(v) / 255.0);
                     if alpha >= 1.0 && blend == Blend::Normal {
                         layer.paint_opaque(col, row_abs, color);
                     } else {
@@ -96,9 +101,20 @@ impl BandWorker<'_> {
                 let y0 = (ty / STRIP_ROWS * STRIP_ROWS) as i32;
                 let y1 = (y0 + STRIP_ROWS as i32).min(py as i32);
                 let mut out = vec![0u8; px * (y1 - y0) as usize * 3];
-                let mut block = Block { out: &mut out, stride: px, x_base: 0, y_base: y0 };
+                let mut block = Block {
+                    out: &mut out,
+                    stride: px,
+                    x_base: 0,
+                    y_base: y0,
+                };
                 for x0 in (0..px as i32).step_by(BLOCK_WIDTH as usize) {
-                    instance.render_block(&mut block, x0, y0, (x0 + BLOCK_WIDTH).min(px as i32), y1);
+                    instance.render_block(
+                        &mut block,
+                        x0,
+                        y0,
+                        (x0 + BLOCK_WIDTH).min(px as i32),
+                        y1,
+                    );
                 }
                 out
             });

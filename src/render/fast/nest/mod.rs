@@ -5,8 +5,8 @@
 //! camino general por bandas, y el color de cada píxel cubierto sale de
 //! `eval.rs`, que sigue el modelo de la referencia de la arena.
 
-pub mod eval;
-pub mod model;
+mod eval;
+mod model;
 mod paint;
 #[cfg(test)]
 mod tests;

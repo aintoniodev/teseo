@@ -67,7 +67,12 @@ impl Axis {
                 inner.iter().take_while(|&&cut| edge >= cut).count() as u16
             })
             .collect();
-        Self { lo, scale, lut, inner }
+        Self {
+            lo,
+            scale,
+            lut,
+            inner,
+        }
     }
 
     /// Intervalo que contiene `value`, acotado a los extremos.
@@ -75,6 +80,9 @@ impl Axis {
     pub fn index(&self, value: f64) -> usize {
         let bucket = (((value - self.lo) * self.scale) as usize).min(LUT_SIZE - 1);
         let mut index = usize::from(self.lut[bucket]);
+        // Dos pasos sin saltos y, solo si hay cortes muy juntos, un bucle.
+        index += usize::from(value >= self.inner[index]);
+        index += usize::from(value >= self.inner[index]);
         while value >= self.inner[index] {
             index += 1;
         }
@@ -90,7 +98,6 @@ pub(super) struct Cell {
     pub inv_step_x: f64,
     pub inv_step_y: f64,
     pub xs: Vec<f64>,
-    pub ys: Vec<f64>,
     pub axis_x: Axis,
     pub axis_y: Axis,
     pub slots: Vec<Slot>,
@@ -156,7 +163,10 @@ impl Model {
         let mut map = self.strips.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(key).or_insert_with(|| {
             let rows = (0..period.1.div_ceil(STRIP_ROWS)).map(|_| OnceLock::new());
-            Arc::new(Strips { period, rows: rows.collect() })
+            Arc::new(Strips {
+                period,
+                rows: rows.collect(),
+            })
         });
         Arc::clone(entry)
     }
@@ -190,7 +200,7 @@ impl Model {
     }
 
     /// Celda raíz del mosaico `tiling`, si se compiló.
-    pub fn root(&self, tiling: TilingId) -> Option<u32> {
+    pub(in crate::render::fast) fn root(&self, tiling: TilingId) -> Option<u32> {
         self.roots.get(&tiling.index()).copied()
     }
 }
@@ -351,7 +361,6 @@ impl Builder<'_> {
             axis_x: Axis::new(&xs),
             axis_y: Axis::new(&ys),
             xs,
-            ys,
             slots,
             children,
             mean: mean.map(|sum| (sum / area) as f32),
