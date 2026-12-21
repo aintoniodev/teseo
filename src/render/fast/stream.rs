@@ -35,7 +35,7 @@ const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
 /// cola, un bloque pesado de dibujar (los primeros de una página llenan de
 /// trazos todas las bandas) no frena a quien reparte mientras los demás hilos
 /// de bandas esperan.
-const QUEUE_PER_WORKER: usize = 16;
+const QUEUE_PER_WORKER: usize = 8;
 
 /// `QUEUE_PER_WORKER`, o el valor de `TESEO_X_Q` en una compilación `trace`.
 fn queue_per_worker() -> usize {

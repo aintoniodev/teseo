@@ -26,7 +26,7 @@ const CHUNK_BYTES: usize = 384 << 10;
 /// Tope de salida por plan.
 const MAX_OUTPUT: usize = 1 << 20;
 /// Tope de bytes inflados sin consumir, contando las decodificaciones en curso.
-const AHEAD: usize = 16 << 20;
+const AHEAD: usize = 12 << 20;
 /// Reserva por decodificación en curso.
 const DECODE_RESERVE: usize = 1536 << 10;
 /// Hilos que inflan mientras el consumidor interpreta.

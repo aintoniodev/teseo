@@ -109,8 +109,8 @@ pub(crate) const STREAM_BLOCK: usize = 512 << 10;
 /// dibujar, frena toda la tubería (ver `docs/medidas/abismo17.md`).
 pub(super) const STREAM_LIMITS: PipelineLimits = PipelineLimits {
     target_block: STREAM_BLOCK,
-    max_queue_bytes: 8 << 20,
-    max_ahead: 16,
+    max_queue_bytes: 6 << 20,
+    max_ahead: 12,
     checked_cuts: true,
 };
 
