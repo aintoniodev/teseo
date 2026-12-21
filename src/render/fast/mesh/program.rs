@@ -60,6 +60,34 @@ pub(super) struct CompiledProgram {
     pub root: CNode,
     pub geom_count: usize,
     pub flat: Option<Vec<CShade>>,
+    /// Color opaco que hay bajo la página; sin él, la página es transparente
+    /// sobre blanco.
+    pub backdrop: Option<[f32; 3]>,
+}
+
+impl CompiledProgram {
+    /// Ninguna operación ni grupo mezcla con un modo que no sea normal.
+    pub fn is_normal(&self) -> bool {
+        fn normal(node: &CNode) -> bool {
+            node.ops.iter().all(|op| match op {
+                COp::Shade(shade) => shade.blend == Blend::Normal,
+                COp::Group(group) => group.blend == Blend::Normal && normal(&group.child),
+            })
+        }
+        normal(&self.root)
+    }
+
+    /// Un solo sombreado en toda la página: lo de debajo se mezcla una vez.
+    pub fn single_shade(&self) -> bool {
+        fn count(node: &CNode) -> usize {
+            let shades = node.ops.iter().map(|op| match op {
+                COp::Shade(_) => 1,
+                COp::Group(group) => count(&group.child),
+            });
+            shades.sum()
+        }
+        count(&self.root) <= 1
+    }
 }
 
 /// Fuente del color de un triángulo visible en un punto de dispositivo.
@@ -84,6 +112,17 @@ pub(super) struct Canvas {
 impl Canvas {
     fn isolated() -> Self {
         Self::default()
+    }
+
+    /// Lienzo con un fondo opaco ya pintado.
+    fn page(backdrop: Option<[f32; 3]>) -> Self {
+        match backdrop {
+            Some([r, g, b]) => Self {
+                rgba: [r, g, b, 1.0],
+                ..Self::default()
+            },
+            None => Self::isolated(),
+        }
     }
 
     fn non_isolated(parent: &Canvas) -> Self {
@@ -180,7 +219,11 @@ impl SampleScratch {
 /// Comprueba que todos los sombreados planos son sencillos: sin recortes, sin
 /// caja propia y como mucho una máscara de un solo sombreado sin recortes.
 pub(super) fn simple_flat(program: &CompiledProgram) -> Option<&[CShade]> {
-    let flat = program.flat.as_deref()?;
+    // Un fondo bajo la página lo lee el camino general.
+    let flat = program
+        .flat
+        .as_deref()
+        .filter(|_| program.backdrop.is_none())?;
     let simple = flat.iter().all(|shade| {
         shade.clips.is_empty()
             && shade.shading_bbox.is_none()
@@ -299,7 +342,7 @@ pub(super) fn evaluate<G: GeometrySource>(
 ) -> [f32; 3] {
     scratch.begin(program.geom_count);
     if let Some(flat) = &program.flat {
-        let mut canvas = Canvas::isolated();
+        let mut canvas = Canvas::page(program.backdrop);
         for shade in flat {
             eval_flat_shade(
                 shade,
@@ -314,7 +357,7 @@ pub(super) fn evaluate<G: GeometrySource>(
         return finish_canvas(&canvas);
     }
     scratch.ensure_canvas(0);
-    scratch.canvases[0] = Canvas::isolated();
+    scratch.canvases[0] = Canvas::page(program.backdrop);
     let mut eval = Evaluator {
         vis,
         sample_index,

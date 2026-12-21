@@ -23,8 +23,10 @@
 use crate::geom::{Matrix, Point};
 use crate::image::Image;
 use crate::pool;
+use crate::render::fast::layers::Paper;
 use crate::scene::{
-    Blend, FillRule, Op, Paint, PathRef, Scene, VERB_CLOSE, VERB_CUBIC, VERB_LINE, VERB_MOVE,
+    Blend, ClipId, FillRule, Op, Paint, PathRef, Scene, VERB_CLOSE, VERB_CUBIC, VERB_LINE,
+    VERB_MOVE,
 };
 use crate::view::View;
 use std::ops::Range;
@@ -101,7 +103,18 @@ struct Job {
 
 /// Reconoce la forma de la escena. Devuelve `None` para el camino general.
 pub fn recognize(scene: &Scene, view: &View) -> Option<Density> {
-    let (path_ref, matrix, color) = single_fill(scene, view)?;
+    recognize_ops(scene, &scene.nodes.get(scene.root.index())?.ops, None, view)
+}
+
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz que puede ir
+/// bajo el recorte `clip` (que quien llama compone después).
+pub(super) fn recognize_ops(
+    scene: &Scene,
+    ops: &[Op],
+    clip: Option<ClipId>,
+    view: &View,
+) -> Option<Density> {
+    let (path_ref, matrix, color) = single_fill(scene, ops, clip, view)?;
     // Cada triángulo necesita al menos tres puntos.
     if path_ref.points.len() < 3 * MIN_NEEDLES {
         return None;
@@ -123,12 +136,17 @@ pub fn recognize(scene: &Scene, view: &View) -> Option<Density> {
 }
 
 /// La página es un único relleno opaco, no nulo y sin recorte.
-fn single_fill<'a>(scene: &'a Scene, view: &View) -> Option<(PathRef<'a>, Matrix, [f32; 3])> {
+fn single_fill<'a>(
+    scene: &'a Scene,
+    ops: &[Op],
+    clip: Option<ClipId>,
+    view: &View,
+) -> Option<(PathRef<'a>, Matrix, [f32; 3])> {
     if view.width == 0 || view.height == 0 {
         return None;
     }
     let root = scene.nodes.get(scene.root.index())?;
-    if root.ops.len() != 1 || root.bbox.is_some() || root.group.is_some() {
+    if ops.len() != 1 || root.bbox.is_some() || root.group.is_some() {
         return None;
     }
     let Op::Fill {
@@ -137,14 +155,14 @@ fn single_fill<'a>(scene: &'a Scene, view: &View) -> Option<(PathRef<'a>, Matrix
         rule: FillRule::NonZero,
         paint,
         state,
-    } = root.ops[0]
+    } = ops[0]
     else {
         return None;
     };
     let state = scene.states.get(state.index())?;
     if state.blend != Blend::Normal
         || state.fill_alpha != 1.0
-        || state.clip.is_some()
+        || state.clip != clip
         || state.soft_mask.is_some()
     {
         return None;
@@ -506,7 +524,7 @@ impl Density {
     }
 
     /// Pinta `rgb` por bandas de filas.
-    fn paint(&self, rgb: &mut [u8], table: &[[u8; 3]]) {
+    fn paint(&self, rgb: &mut [u8], table: &[[u8; 3]], under: Option<&[u8]>) {
         const BAND: usize = 64;
         let (width, height) = (self.width as usize, self.height as usize);
         let bands: Vec<Mutex<&mut [u8]>> =
@@ -516,29 +534,73 @@ impl Density {
                 return;
             };
             let mut total = vec![0u32; rows.len() * width];
-            self.sum_band(rows, &mut total);
-            for (pixel, &cell) in band.as_chunks_mut::<3>().0.iter_mut().zip(&total) {
-                let level = (cell >> 7) as usize;
-                *pixel = table[level.min(table.len() - 1)];
+            self.sum_band(rows.clone(), &mut total);
+            let levels = total
+                .iter()
+                .map(|&cell| ((cell >> 7) as usize).min(table.len() - 1));
+            let pixels = band.as_chunks_mut::<3>().0.iter_mut();
+            match under {
+                None => {
+                    for (pixel, level) in pixels.zip(levels) {
+                        *pixel = table[level];
+                    }
+                }
+                Some(under) => {
+                    let under = under[rows.start * width * 3..].as_chunks::<3>().0;
+                    for ((pixel, level), below) in pixels.zip(levels).zip(under) {
+                        *pixel = self.over(level, *below);
+                    }
+                }
             }
         });
     }
 
-    /// Convierte la densidad en píxeles.
+    /// Cobertura de cada nivel de densidad.
+    fn coverage(level: usize) -> f32 {
+        1.0 - (-GAIN * level as f32 / 512.0).exp()
+    }
+
+    /// El píxel de nivel `level` sobre un píxel ya dibujado.
+    fn over(&self, level: usize, below: [u8; 3]) -> [u8; 3] {
+        let coverage = Self::coverage(level);
+        let mut out = [0u8; 3];
+        for ((value, paper), ink) in out.iter_mut().zip(below).zip(self.color) {
+            let paper = f32::from(paper) / 255.0;
+            *value = ((paper * (1.0 - coverage) + coverage * ink) * 255.0 + 0.5) as u8;
+        }
+        out
+    }
+
+    /// Convierte la densidad en píxeles sobre papel blanco.
     pub fn render(&self) -> Image {
+        self.render_over(Paper::WHITE)
+    }
+
+    /// Convierte la densidad en píxeles sobre el papel dado.
+    pub(super) fn render_over(&self, paper: Paper<'_>) -> Image {
         const STEPS: usize = 4096;
+        let uniform = paper.uniform();
         // Una entrada por 1/512 de píxel de área; a partir de 8 todo es opaco.
-        let table: Vec<[u8; 3]> = (0..STEPS)
-            .map(|i| {
-                let coverage = 1.0 - (-GAIN * i as f32 / 512.0).exp();
-                self.color
-                    .map(|c| ((1.0 - coverage + coverage * c) * 255.0 + 0.5) as u8)
-            })
-            .collect();
+        let table: Vec<[u8; 3]> = match uniform {
+            Some(paper) => (0..STEPS)
+                .map(|i| {
+                    let coverage = Self::coverage(i);
+                    std::array::from_fn(|ch| {
+                        ((paper[ch] * (1.0 - coverage) + coverage * self.color[ch]) * 255.0 + 0.5)
+                            as u8
+                    })
+                })
+                .collect(),
+            None => vec![[0; 3]; STEPS],
+        };
+        let under = match paper {
+            Paper::Image(pixels) => Some(pixels),
+            Paper::Color(_) => None,
+        };
         let width = self.width as usize;
         let height = self.height as usize;
         let mut rgb = vec![0u8; width * height * 3];
-        self.paint(&mut rgb, &table);
+        self.paint(&mut rgb, &table, under);
         Image {
             width: self.width,
             height: self.height,

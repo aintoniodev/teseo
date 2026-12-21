@@ -129,18 +129,7 @@ fn shapes_of(scene: &Scene, ops: &[Op], clips: &[ClipId], view: &View) -> Vec<Sh
         let mut out = parts[range.start / chunk].lock().expect("figuras");
         for (slot, i) in out.iter_mut().zip(range) {
             *slot = match ops.get(i) {
-                Some(Op::Fill {
-                    path,
-                    to_node,
-                    rule,
-                    ..
-                }) => scene
-                    .matrices
-                    .get(to_node.index())
-                    .map_or(Shape::Empty, |m| {
-                        Shape::new(scene, *path, &m.then(view.page_to_pixel), *rule)
-                    }),
-                Some(_) => Shape::Empty,
+                Some(op) => shape_of_fill(scene, op, view),
                 None => {
                     let clip = &scene.clips[clips[i - ops.len()].index()];
                     let to_device = clip.to_node.then(view.page_to_pixel);
@@ -232,16 +221,53 @@ pub(super) fn build_from_stream(
     Some(Program { steps, shapes })
 }
 
-pub(super) fn build(scene: &Scene, view: &View) -> Option<Program> {
+/// Un relleno sin recorte que no cubre la página obliga a seguir el recorte
+/// fila a fila en todas las bandas: se deja a la composición por capas.
+fn covers_page(shape: &Shape, view: &View) -> bool {
+    matches!(*shape, Shape::Rect { x0, y0, x1, y1 }
+        if x0 <= 0.0 && y0 <= 0.0 && x1 >= view.width as f32 && y1 >= view.height as f32)
+}
+
+/// Hay un relleno sin recorte que no cubre la página. Solo prepara las figuras
+/// sin recorte y para en la primera parcial.
+fn has_loose_partial(scene: &Scene, ops: &[Op], fills: &Fills, view: &View) -> bool {
+    let loose = ops.iter().zip(fills).filter(|(_, fill)| fill.2.is_none());
+    loose
+        .map(|(op, _)| shape_of_fill(scene, op, view))
+        .any(|shape| !covers_page(&shape, view))
+}
+
+fn shape_of_fill(scene: &Scene, op: &Op, view: &View) -> Shape {
+    let Op::Fill {
+        path,
+        to_node,
+        rule,
+        ..
+    } = op
+    else {
+        return Shape::Empty;
+    };
+    let matrix = scene.matrices.get(to_node.index());
+    matrix.map_or(Shape::Empty, |m| {
+        Shape::new(scene, *path, &m.then(view.page_to_pixel), *rule)
+    })
+}
+
+/// Con `strict`, un relleno parcial sin recorte la rechaza (páginas con muchos
+/// recortes, donde seguir el recorte fila a fila en cada banda sale caro).
+pub(super) fn build(scene: &Scene, ops: &[Op], view: &View, strict: bool) -> Option<Program> {
     let root = scene.nodes.get(scene.root.index())?;
     if root.bbox.is_some() || root.group.is_some() {
         return None;
     }
-    let fills = plain_fills(scene, &root.ops)?;
+    let fills = plain_fills(scene, ops)?;
+    if strict && has_loose_partial(scene, ops, &fills, view) {
+        return None;
+    }
     let clips_of_ops: Vec<_> = fills.iter().map(|f| f.2).collect();
     let chain = follow_clips(scene, &clips_of_ops)?;
-    let shapes = shapes_of(scene, &root.ops, &chain.pushed, view);
-    let mut steps = Vec::with_capacity(root.ops.len() + chain.pushed.len());
+    let shapes = shapes_of(scene, ops, &chain.pushed, view);
+    let mut steps = Vec::with_capacity(ops.len() + chain.pushed.len());
     if chain.root_saved {
         steps.push(Step::Save(ROOT));
     }
@@ -250,7 +276,7 @@ pub(super) fn build(scene: &Scene, view: &View) -> Option<Program> {
             steps.push(Step::Restore(mark));
         }
         for i in change.pushed.clone() {
-            steps.push(Step::Clip((root.ops.len() + i) as u32));
+            steps.push(Step::Clip((ops.len() + i) as u32));
             let id = chain.pushed[i];
             if chain.saved[id.index()] {
                 steps.push(Step::Save(id.0));

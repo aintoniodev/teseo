@@ -14,7 +14,8 @@
 use crate::geom::{Matrix, Point};
 use crate::image::Image;
 use crate::pool;
-use crate::scene::{Blend, FillRule, Op, Paint, Scene, Segment};
+use crate::render::fast::layers::Paper;
+use crate::scene::{Blend, ClipId, FillRule, Op, Paint, Scene, Segment};
 use crate::view::View;
 use std::time::{Duration, Instant};
 
@@ -86,11 +87,22 @@ struct PathScan {
 
 /// Reconoce la forma de la escena. Devuelve `None` para el camino general.
 pub fn recognize(scene: &Scene, view: &View) -> Option<Ovillo> {
+    recognize_ops(scene, &scene.nodes.get(scene.root.index())?.ops, None, view)
+}
+
+/// Como `recognize`, sobre un tramo de las operaciones de la raíz que puede ir
+/// bajo el recorte `clip` (que quien llama compone después).
+pub(super) fn recognize_ops(
+    scene: &Scene,
+    ops: &[Op],
+    clip: Option<ClipId>,
+    view: &View,
+) -> Option<Ovillo> {
     if view.width == 0 || view.height == 0 {
         return None;
     }
     let root = scene.nodes.get(scene.root.index())?;
-    if root.ops.len() != 1 || root.bbox.is_some() || root.group.is_some() {
+    if ops.len() != 1 || root.bbox.is_some() || root.group.is_some() {
         return None;
     }
     let Op::Fill {
@@ -99,7 +111,7 @@ pub fn recognize(scene: &Scene, view: &View) -> Option<Ovillo> {
         rule,
         paint,
         state,
-    } = root.ops[0]
+    } = ops[0]
     else {
         return None;
     };
@@ -109,7 +121,7 @@ pub fn recognize(scene: &Scene, view: &View) -> Option<Ovillo> {
     let state_ref = scene.states.get(state.index())?;
     if state_ref.blend != Blend::Normal
         || state_ref.fill_alpha != 1.0
-        || state_ref.clip.is_some()
+        || state_ref.clip != clip
         || state_ref.soft_mask.is_some()
     {
         return None;
@@ -325,6 +337,9 @@ fn distance(a: Point, b: Point) -> f64 {
     (b.x - a.x).hypot(b.y - a.y)
 }
 
+/// Imagen, píxeles dudosos y marcas de intercambio de `combine`.
+type Combined = (Image, Vec<u32>, Vec<u8>);
+
 impl Ovillo {
     /// Dibuja la escena reconocida.
     pub fn render(&self) -> Image {
@@ -334,6 +349,15 @@ impl Ovillo {
     /// Dibuja y devuelve los tiempos de acumulación, combinación y barrido
     /// exacto de los píxeles saturados.
     pub fn render_timed(&self) -> (Image, RenderTimes) {
+        self.render_over_timed(Paper::WHITE)
+    }
+
+    /// Dibuja sobre el papel dado.
+    pub(super) fn render_over(&self, paper: Paper<'_>) -> Image {
+        self.render_over_timed(paper).0
+    }
+
+    fn render_over_timed(&self, paper: Paper<'_>) -> (Image, RenderTimes) {
         let width = self.width as usize;
         let height = self.height as usize;
         let total = width * height;
@@ -341,11 +365,11 @@ impl Ovillo {
         let buffers = self.accumulate(total);
         let accumulate = start.elapsed();
         let start = Instant::now();
-        let (mut image, flagged, swap_flags) = self.combine(&buffers, total);
+        let (mut image, flagged, swap_flags) = self.combine(&buffers, total, paper);
         let combine = start.elapsed();
         drop(buffers);
         let start = Instant::now();
-        self.fallback(&mut image, &flagged, &swap_flags);
+        self.fallback(&mut image, &flagged, &swap_flags, paper);
         let fallback = start.elapsed();
         (
             image,
@@ -383,7 +407,7 @@ impl Ovillo {
         })
     }
 
-    fn combine(&self, buffers: &[Vec<f32>], total: usize) -> (Image, Vec<u32>, Vec<u8>) {
+    fn combine(&self, buffers: &[Vec<f32>], total: usize, paper: Paper<'_>) -> Combined {
         const COMBINE_CHUNK: usize = 8192;
         let width = self.width as usize;
         let height = self.height as usize;
@@ -433,8 +457,10 @@ impl Ovillo {
             for offset in 0..len {
                 let coverage = (1.0 - clear[offset]).clamp(0.0, 1.0);
                 let base = offset * 3;
+                let under = paper.pixel(start + offset);
                 for channel in 0..3 {
-                    let value = (1.0 - coverage + coverage * color[channel]) * 255.0;
+                    let value =
+                        (under[channel] * (1.0 - coverage) + coverage * color[channel]) * 255.0;
                     rgb[base + channel] = value.round().clamp(0.0, 255.0) as u8;
                 }
                 swaps[offset] = u8::from(horizontal[offset] > 0.0);
@@ -514,7 +540,7 @@ impl Ovillo {
         kept
     }
 
-    fn fallback(&self, image: &mut Image, flagged: &[u32], swap_flags: &[u8]) {
+    fn fallback(&self, image: &mut Image, flagged: &[u32], swap_flags: &[u8], paper: Paper<'_>) {
         if flagged.is_empty() {
             return;
         }
@@ -567,8 +593,9 @@ impl Ovillo {
             let coverage = f64::from(coverage[slot].clamp(0.0, 1.0));
             let pixel = pixel as usize;
             let base = pixel * 3;
+            let under = paper.pixel(pixel);
             for channel in 0..3 {
-                let value = (1.0 - coverage + coverage * color[channel]) * 255.0;
+                let value = (under[channel] * (1.0 - coverage) + coverage * color[channel]) * 255.0;
                 image.rgb[base + channel] = value.round().clamp(0.0, 255.0) as u8;
             }
         }

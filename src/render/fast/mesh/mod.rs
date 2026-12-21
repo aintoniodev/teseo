@@ -16,7 +16,7 @@ use super::plan::matrix_bits;
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::pool;
-use crate::scene::{Blend, Scene, ShadingId, State};
+use crate::scene::{Blend, Op, Scene, ShadingId, State};
 use crate::shading::{MeshVertex, ShadingKind, VertexSource};
 use std::sync::Arc;
 
@@ -29,6 +29,121 @@ pub(super) fn try_render(scene: &Scene, view: &View) -> Result<Option<Image>, Er
         Some(mesh) => mesh.render(scene, view).map(|(image, _)| Some(image)),
         None => Ok(None),
     }
+}
+
+/// Malla reconocida en un tramo de las operaciones de la raíz.
+pub(super) struct Mesh(accel::MeshAccel);
+
+/// Lo que hay bajo la malla, descrito sin mirar el dibujo: la página
+/// transparente, un fondo opaco de un solo color, o cualquier dibujo (solo si
+/// la malla es toda de mezcla normal).
+#[derive(Clone, Copy)]
+pub(super) enum Under<'a> {
+    Clear,
+    Solid([f32; 3]),
+    /// Rectángulos opacos de un mismo color sobre la página transparente, ya
+    /// dibujados en la imagen: la cobertura de cada píxel sale de ella.
+    Tone([f32; 3], &'a Image),
+    Over(&'a Image),
+}
+
+/// Menor distancia al blanco del canal que fija la cobertura de un tono.
+const MIN_TONE_GAP: f32 = 64.0;
+
+/// Holgura de la cobertura por el redondeo del tono a ocho bits (medio nivel
+/// de `MIN_TONE_GAP`).
+const EDGE_COVER: f32 = 0.5 / MIN_TONE_GAP + 1e-4;
+
+/// Cobertura de cada píxel de `image`, dibujada con `tone` sobre blanco.
+/// `None` si el tono es tan claro que no la distingue del papel.
+fn tone_cover(tone: [f32; 3], image: &Image) -> Option<Vec<f32>> {
+    let gaps = tone.map(|c| 255.0 - c * 255.0);
+    let (channel, gap) = (0..3)
+        .map(|ch| (ch, gaps[ch]))
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    (gap >= MIN_TONE_GAP).then(|| {
+        let pixels = image.rgb.as_chunks::<3>().0;
+        pixels
+            .iter()
+            .map(|p| ((255.0 - f32::from(p[channel])) / gap).clamp(0.0, 1.0))
+            .collect()
+    })
+}
+
+impl Mesh {
+    /// Dibuja el tramo sobre lo de debajo; `None` si no se sabe componer y
+    /// hay que seguir por el camino general.
+    ///
+    /// Sobre un fondo liso la malla se dibuja con él opaco. Sobre un dibujo
+    /// cualquiera solo se compone si toda la mezcla es normal: entonces el
+    /// resultado es afín en lo de debajo, y dos dibujos de la malla (sobre
+    /// negro y sobre blanco) dan su color y su opacidad en cada píxel.
+    pub(super) fn render(
+        &mut self,
+        scene: &Scene,
+        view: &View,
+        under: Under,
+    ) -> Result<Option<Image>, Error> {
+        let normal = self.0.is_normal();
+        let affine = normal || self.0.single_shade();
+        let mut draw = |color: Option<[f32; 3]>| {
+            self.0.set_backdrop(color);
+            self.0.render(scene, view).map(|(image, _)| image)
+        };
+        Ok(Some(match under {
+            Under::Clear => draw(None)?,
+            Under::Solid(color) => draw(Some(color))?,
+            Under::Tone(color, image) => {
+                let Some(cover) = tone_cover(color, image) else {
+                    return Ok(None);
+                };
+                // Con un solo tono, el resultado es afín en la cobertura de lo
+                // de debajo si se mezcla una sola vez (o siempre en modo
+                // normal): se interpola entre el dibujo sin fondo y el dibujo
+                // con el tono opaco. Con dos mezclas seguidas deja de serlo, y
+                // solo valen los píxeles cubiertos del todo o nada.
+                if !affine
+                    && cover
+                        .iter()
+                        .any(|&t| t > EDGE_COVER && t < 1.0 - EDGE_COVER)
+                {
+                    return Ok(None);
+                }
+                let mut out = draw(None)?;
+                let solid = draw(Some(color))?;
+                let pixels = out.rgb.as_chunks_mut::<3>().0.iter_mut();
+                for ((clear, full), t) in pixels.zip(solid.rgb.as_chunks::<3>().0).zip(cover) {
+                    for ch in 0..3 {
+                        let c = f32::from(clear[ch]);
+                        clear[ch] = (c + (f32::from(full[ch]) - c) * t)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                }
+                out
+            }
+            Under::Over(image) => {
+                if !normal {
+                    return Ok(None);
+                }
+                let mut black = draw(Some([0.0; 3]))?;
+                let white = draw(Some([1.0; 3]))?;
+                let pixels = black.rgb.iter_mut().zip(&white.rgb).zip(&image.rgb);
+                for ((out, &w), &behind) in pixels {
+                    // negro = a·c; blanco = a·c + (1−a)·255.
+                    let clear = f32::from(w) - f32::from(*out);
+                    let mixed = f32::from(*out) + clear * f32::from(behind) / 255.0;
+                    *out = mixed.round().clamp(0.0, 255.0) as u8;
+                }
+                black
+            }
+        }))
+    }
+}
+
+/// Como `try_render`, pero solo reconoce; el dibujo va después.
+pub(super) fn recognize_ops(scene: &Scene, ops: &[Op], view: &View) -> Result<Option<Mesh>, Error> {
+    Ok(accel::recognize_ops(scene, ops, view)?.map(Mesh))
 }
 
 pub use accel::MeshTimings;
