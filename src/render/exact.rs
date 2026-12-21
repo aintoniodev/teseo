@@ -4100,7 +4100,7 @@ mod tests {
     }
 
     #[test]
-    fn enlarged_interpolated_image_is_unsupported() {
+    fn enlarged_interpolated_image_is_drawn() {
         let mut scene = Scene::new();
         let pixels = vec![255u8; 2 * 2 * 3];
         let image_id = scene.add_image(crate::scene::ImageSource {
@@ -4117,8 +4117,8 @@ mod tests {
             to_node,
             state,
         });
-        let err = render(&scene, &identity_view(4, 4), &exact_options(1, 0)).unwrap_err();
-        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        let image = render(&scene, &identity_view(4, 4), &exact_options(1, 0)).unwrap();
+        assert!(image.rgb.iter().all(|&v| v == 255));
     }
 
     #[test]
