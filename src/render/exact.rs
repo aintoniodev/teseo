@@ -123,6 +123,10 @@ fn render_row(
     let mut t_values = vec![0.0f64; width_usize];
     WORKER.with(|cell| {
         let mut worker = cell.borrow_mut();
+        if worker.hairline_owner != prepared.id {
+            worker.hairlines.clear();
+            worker.hairline_owner = prepared.id;
+        }
         let mut renderer = Renderer {
             scene,
             prepared,
@@ -131,10 +135,6 @@ fn render_row(
             tiling_choice: settings.tiling_choice,
             page_to_pixel: settings.page_to_pixel,
         };
-        if worker.hairline_owner != prepared.id {
-            worker.hairlines.clear();
-            worker.hairline_owner = prepared.id;
-        }
         for sample in 0..samples {
             let y;
             if samples == 1 {
