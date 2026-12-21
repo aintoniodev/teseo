@@ -173,7 +173,7 @@ fn first_sample(lo: f64) -> i64 {
 /// Muestra siguiente a la última cuyo centro está en `hi` o antes.
 #[inline(always)]
 fn end_sample(hi: f64) -> i64 {
-    (hi - 0.5).floor() as i64 + 1
+    ((hi - 0.5).floor() as i64).saturating_add(1)
 }
 
 /// Disco de centro y radio en muestras.

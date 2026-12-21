@@ -146,6 +146,7 @@ fn anything_it_cannot_draw_falls_back() {
         "0 J 1 1 m 9 9 l S",
         "2 0 0 1 0 0 cm 1 1 m 1 1 l S",
         "1 J 0 w 1 1 m 1 1 l S",
+        "1 J 0.15 w 1 1 m 1 1 l S",
         "1 J 1 1 m 5 5 l 9 1 l S",
         "0 0 m 9 0 l 5 9 l h W n",
         "Q",
@@ -153,4 +154,25 @@ fn anything_it_cannot_draw_falls_back() {
         let raw = zlib_stored(format!("1 J\n{dots}\n{odd}\n").as_bytes());
         assert!(render(&[&raw], &view()).is_none(), "{odd}");
     }
+}
+
+#[test]
+fn a_colour_space_starts_black() {
+    for space in ["DeviceGray", "DeviceRGB", "DeviceCMYK"] {
+        let text = format!("/{space} CS 1 J 4 w\n{}", "10 10 m 10 10 l S\n".repeat(220));
+        let raw = zlib_stored(text.as_bytes());
+        let image = render(&[&raw], &view()).expect(space);
+        assert_eq!(pixel(&image.rgb, 10, 40 - 10), [0, 0, 0], "{space}");
+    }
+}
+
+#[test]
+fn a_chunk_that_never_arrives_stops_the_reading() {
+    let text = content();
+    let canvas = Canvas::new(40, 40);
+    let mut run = Run::new(&canvas, view().page_to_pixel);
+    run.max_pending = 1000;
+    run.stall = std::time::Duration::from_millis(20);
+    run.chunk(100_000, text.as_bytes());
+    assert!(run.failed());
 }
