@@ -31,6 +31,13 @@ pub fn warm_up(side: u32) {
     pool::warm_up();
     render::fast::warm_up();
     image::warm_up(side);
+    pool::rouse();
+}
+
+/// Pide a los hilos dormidos del pool que giren de nuevo, para que la
+/// siguiente región paralela no espere a que despierte nadie.
+pub fn rouse() {
+    pool::rouse();
 }
 
 pub use error::Error;

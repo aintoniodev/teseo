@@ -1617,10 +1617,10 @@ pub(crate) mod metal {
 /// y las regiones pueden anidarse sin bloquearse.
 pub(crate) mod threads {
     use std::any::Any;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
     use std::thread::Builder;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     type Job = dyn Fn(usize) + Sync;
     type Panic = Box<dyn Any + Send>;
@@ -1744,16 +1744,95 @@ pub(crate) mod threads {
         born: Instant,
     }
 
+    /// Lo que guarda el cerrojo de un hilo: la tarea y si duerme.
+    #[derive(Default)]
+    struct SlotState {
+        task: Option<Task>,
+        /// Duerme en `wake`: quien reparte debe avisarle. Solo cambia con el
+        /// cerrojo cogido, así el aviso no se pierde.
+        asleep: bool,
+        /// Orden de volver a girar aunque no haya tarea (`rouse`).
+        rouse: bool,
+    }
+
     #[derive(Default)]
     struct Slot {
-        task: Mutex<Option<Task>>,
+        state: Mutex<SlotState>,
         wake: Condvar,
+        /// Hay tarea esperando. Los hilos que giran miran solo esto, sin
+        /// cerrojo ni llamadas al sistema.
+        pending: AtomicBool,
+        /// Espejo de `SlotState::asleep` para elegir a quién repartir antes;
+        /// es una pista, no sincroniza nada.
+        asleep_hint: AtomicBool,
     }
 
     /// Tareas pendientes de una región y el primer pánico.
     struct Region {
         state: Mutex<(usize, Option<Panic>)>,
         done: Condvar,
+        /// Ya no quedan tareas: quien espera la región gira sobre esto antes
+        /// de dormir.
+        finished: AtomicBool,
+    }
+
+    /// Cuánto gira un hilo antes de dormir. Cubre el hueco entre `warm_up` y
+    /// la primera región de una sesión pequeña, y los que hay entre regiones.
+    const SPIN_BUDGET: Duration = Duration::from_micros(SPIN_US);
+    const SPIN_US: u64 = 3000;
+
+    /// Última orden de `rouse`, en nanosegundos desde `base`. Los hilos que
+    /// giran alargan con ella su presupuesto sin ninguna llamada al sistema.
+    static ROUSED_NS: AtomicU64 = AtomicU64::new(0);
+
+    fn base() -> Instant {
+        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *BASE.get_or_init(Instant::now)
+    }
+
+    /// Gira hasta que `ready` sea cierto o pase `budget` desde que empezó o
+    /// desde el último `rouse`. Con muchos más hilos que núcleos cede el turno
+    /// de vez en cuando, para no quitarle el núcleo al hilo que sí tiene
+    /// trabajo.
+    fn spin_until(budget: Duration, rousable: bool, ready: impl Fn() -> bool) -> bool {
+        let start = nanos_since(base());
+        let budget = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
+        let mut rounds = 0u32;
+        loop {
+            for _ in 0..32 {
+                if ready() {
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
+            // Relaxed: es solo un plazo, no ordena nada más.
+            let from = if rousable {
+                start.max(ROUSED_NS.load(Ordering::Relaxed))
+            } else {
+                start
+            };
+            if nanos_since(base()) >= from.saturating_add(budget) {
+                return false;
+            }
+            rounds += 1;
+            if rounds % 64 == 0 {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    impl Region {
+        /// Descuenta una tarea con el cerrojo de `state` cogido.
+        fn finish_one(&self, state: &mut (usize, Option<Panic>)) {
+            state.0 -= 1;
+            if state.0 == 0 {
+                // Release: quien gira y lo ve cierto ya ve los efectos de
+                // todas las tareas (las escrituras de cada una están
+                // ordenadas por el cerrojo de `state`).
+                self.finished.store(true, Ordering::Release);
+                self.done.notify_one();
+            }
+        }
     }
 
     /// Espera a todas las tareas de la región, también si quien las lanzó
@@ -1762,6 +1841,10 @@ pub(crate) mod threads {
 
     impl Drop for Wait<'_> {
         fn drop(&mut self) {
+            // Los rezagados suelen acabar enseguida: se les espera girando.
+            spin_until(SPIN_BUDGET, false, || {
+                self.0.finished.load(Ordering::Acquire)
+            });
             let mut state = lock(&self.0.state);
             while state.0 > 0 {
                 state = wait(&self.0.done, state).unwrap_or_else(PoisonError::into_inner);
@@ -1773,40 +1856,83 @@ pub(crate) mod threads {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Espera la siguiente tarea: primero girando, luego dormido.
+    fn next_task(slot: &Slot) -> Task {
+        loop {
+            slot.asleep_hint.store(false, Ordering::Relaxed);
+            // Acquire: empareja con el Release de quien reparte.
+            spin_until(SPIN_BUDGET, true, || slot.pending.load(Ordering::Acquire));
+            let mut state = lock(&slot.state);
+            loop {
+                if let Some(task) = state.task.take() {
+                    slot.pending.store(false, Ordering::Relaxed);
+                    return task;
+                }
+                if state.rouse {
+                    state.rouse = false;
+                    break;
+                }
+                state.asleep = true;
+                slot.asleep_hint.store(true, Ordering::Relaxed);
+                state = slot.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
+                state.asleep = false;
+                slot.asleep_hint.store(false, Ordering::Relaxed);
+                #[cfg(feature = "slow-wake")]
+                {
+                    state = oversleep(&slot.wake, state);
+                }
+            }
+        }
+    }
+
     fn work(slot: Arc<Slot>) {
         loop {
-            let task = {
-                let mut task = lock(&slot.task);
-                loop {
-                    match task.take() {
-                        Some(task) => break task,
-                        None => {
-                            task = slot.wake.wait(task).unwrap_or_else(PoisonError::into_inner);
-                            #[cfg(feature = "slow-wake")]
-                            {
-                                task = oversleep(&slot.wake, task);
-                            }
-                        }
-                    }
-                }
-            };
             let Task {
                 job,
                 index,
                 region,
                 born,
-            } = task;
+            } = next_task(&slot);
             woke(born);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(index)));
             // Libre antes de avisar: la región siguiente ya lo encuentra.
             lock(&IDLE).push(Arc::clone(&slot));
             let mut state = lock(&region.state);
-            state.0 -= 1;
             if let Err(payload) = result {
                 state.1.get_or_insert(payload);
             }
-            if state.0 == 0 {
-                region.done.notify_one();
+            region.finish_one(&mut state);
+        }
+    }
+
+    /// Da la tarea a un hilo. Si gira no hay ninguna llamada al sistema: solo
+    /// se avisa al que duerme.
+    fn deliver(slot: &Slot, task: Task) {
+        let notify = {
+            let mut state = lock(&slot.state);
+            state.task = Some(task);
+            // Release: el hilo que gira ve la tarea ya escrita.
+            slot.pending.store(true, Ordering::Release);
+            state.asleep
+        };
+        if notify {
+            slot.wake.notify_one();
+        }
+    }
+
+    /// Despierta a los hilos libres que duermen para que ya estén girando
+    /// cuando llegue la región. Llámese al empezar una fase larga en serie.
+    pub(crate) fn rouse() {
+        ROUSED_NS.store(nanos_since(base()), Ordering::Relaxed);
+        let idle: Vec<_> = lock(&IDLE).clone();
+        for slot in idle.iter().filter(|s| s.asleep_hint.load(Ordering::Relaxed)) {
+            let notify = {
+                let mut state = lock(&slot.state);
+                state.rouse = state.asleep;
+                state.asleep
+            };
+            if notify {
+                slot.wake.notify_one();
             }
         }
     }
@@ -1832,10 +1958,18 @@ pub(crate) mod threads {
     /// Retira las tareas que ningún hilo ha empezado todavía.
     fn revoke(workers: &[Arc<Slot>], region: &Arc<Region>) {
         for slot in workers {
-            let taken = lock(&slot.task).take_if(|task| Arc::ptr_eq(&task.region, region));
+            let taken = {
+                let mut state = lock(&slot.state);
+                let taken = state.task.take_if(|task| Arc::ptr_eq(&task.region, region));
+                if taken.is_some() {
+                    slot.pending.store(false, Ordering::Relaxed);
+                }
+                taken
+            };
             if taken.is_some() {
                 lock(&IDLE).push(Arc::clone(slot));
-                lock(&region.state).0 -= 1;
+                let mut state = lock(&region.state);
+                region.finish_one(&mut state);
             }
         }
     }
@@ -1866,12 +2000,15 @@ pub(crate) mod threads {
         let region = Arc::new(Region {
             state: Mutex::new((count, None)),
             done: Condvar::new(),
+            finished: AtomicBool::new(count == 0),
         });
         let workers: Vec<_> = {
             let mut idle = lock(&IDLE);
             while idle.len() < count {
                 idle.push(spawn());
             }
+            // Los que giran van al final: son los que se reparten primero.
+            idle.sort_by_key(|slot| !slot.asleep_hint.load(Ordering::Relaxed));
             let keep = idle.len() - count;
             idle.split_off(keep)
         };
@@ -1880,13 +2017,13 @@ pub(crate) mod threads {
         let result = {
             let _wait = Wait(&region);
             for (index, slot) in workers.iter().enumerate() {
-                *lock(&slot.task) = Some(Task {
+                let task = Task {
                     job,
                     index,
                     region: Arc::clone(&region),
                     born,
-                });
-                slot.wake.notify_one();
+                };
+                deliver(slot, task);
             }
             let result = caller();
             if latecomers == Latecomers::Revoke {

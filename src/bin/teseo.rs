@@ -206,6 +206,7 @@ fn draw_page(
 ) -> Result<PageOk, teseo::Error> {
     let probe = Probe::start();
     let start = Instant::now();
+    teseo::rouse();
     let page = tree.page(doc, page_number)?;
     let view = View::new(&page, side);
     let image = if options.mode == Mode::Fast {

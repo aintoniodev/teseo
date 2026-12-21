@@ -27,6 +27,14 @@ pub fn warm_up() {
     }
 }
 
+/// Pide a los hilos dormidos del pool que giren de nuevo, para que la región
+/// que viene no espere a que despierte nadie. Sin efecto con un solo hilo.
+pub fn rouse() {
+    if thread_count() > 1 {
+        sys::threads::rouse();
+    }
+}
+
 fn chunks_of(len: usize, chunk: usize) -> usize {
     if len == 0 { 0 } else { len.div_ceil(chunk) }
 }
