@@ -9,6 +9,7 @@ pub mod cff;
 pub mod cmap;
 pub mod encoding;
 pub mod load;
+mod metrics;
 mod pen;
 pub mod standard;
 mod synthetic;

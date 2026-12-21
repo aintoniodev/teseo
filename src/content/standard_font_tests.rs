@@ -5,10 +5,12 @@ use crate::document::Document;
 use crate::error::Error;
 use crate::fonts::PdfFont;
 use crate::geom::Rect;
-use crate::syntax::{Obj, ObjRef};
+use crate::syntax::{Dict, Obj, ObjRef};
 use std::sync::Arc;
 
-fn parse(font: &str) -> Result<FontDef, Error> {
+const FONT: ObjRef = ObjRef { num: 2, r#gen: 0 };
+
+fn document(font: &str) -> Result<Document, Error> {
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let objects = ["<< /Type /Catalog >>", font];
     let mut xref = String::from("xref\n0 3\n0000000000 65535 f \n");
@@ -20,8 +22,18 @@ fn parse(font: &str) -> Result<FontDef, Error> {
     pdf.extend_from_slice(xref.as_bytes());
     let trailer = format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n");
     pdf.extend_from_slice(trailer.as_bytes());
-    let doc = Document::from_bytes(pdf)?;
-    parse_font(&doc, &Obj::Ref(ObjRef { num: 2, r#gen: 0 }))
+    Document::from_bytes(pdf)
+}
+
+fn dictionary(doc: &Document) -> Arc<Dict> {
+    match doc.deref(&Obj::Ref(FONT)).unwrap() {
+        Obj::Dict(d) => d,
+        other => panic!("no es un diccionario: {other:?}"),
+    }
+}
+
+fn parse(font: &str) -> Result<FontDef, Error> {
+    parse_font(&document(font)?, &Obj::Ref(FONT))
 }
 
 fn substitute(rest: &str) -> Arc<PdfFont> {
@@ -130,4 +142,50 @@ fn helvetica_without_encoding_uses_the_standard_one() {
     let win_ansi = crate::content::text::code_tables(false);
     assert_eq!(standard.glyphs[0x27], win_ansi.glyphs[0x92]);
     assert_eq!(standard.glyphs[usize::from(b'A')], win_ansi.glyphs[65]);
+}
+
+#[test]
+fn standard_metrics_apply_without_widths() {
+    let width = |base: &str, code: u8| named(base).show(&[code]).width;
+    assert_eq!(width("Times-Roman", b'i'), 0.278);
+    assert_eq!(width("Times-Roman", b' '), 0.25);
+    assert_eq!(width("TimesNewRomanPSMT", b'm'), 0.778);
+    assert_eq!(width("Times-Bold", b'm'), 0.833);
+    assert_eq!(width("Times-Italic", b'm'), 0.722);
+    assert_eq!(width("TimesNewRoman,BoldItalic", b'm'), 0.778);
+    assert_eq!(width("Arial,Bold", b'b'), 0.611);
+    assert_eq!(width("Symbol", b'a'), 0.631);
+}
+
+#[test]
+fn unknown_symbolic_fonts_only_draw_their_differences() {
+    let font = substitute(
+        "/Subtype /Type1 /BaseFont /Raro /FontDescriptor << /Flags 4 >> \
+         /Encoding << /Differences [65 /bullet] >>",
+    );
+    assert!(glyph(&font, b'A').0 > 0.0);
+    let other = font.show(b"B").glyph.unwrap();
+    assert!(matches!(font.outline(other), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn substitutes_are_capped_and_read_only_the_widths_they_need() {
+    let mut widths = "500 ".repeat(256);
+    widths.push_str("/NoEsUnNumero");
+    let font = format!("<< /Subtype /Type1 /BaseFont /Times-Roman /Widths [{widths}] >>");
+    let doc = document(&font).unwrap();
+    let load = || crate::fonts::standard::load(&doc, &dictionary(&doc));
+    let cap = crate::fonts::standard::MAX_SUBSTITUTES;
+    let held: Vec<_> = (0..cap).map(|_| load().unwrap()).collect();
+    assert!(matches!(load(), Err(Error::Unsupported(_))));
+    drop(held);
+    assert!(load().is_ok());
+}
+
+#[test]
+fn a_width_beyond_the_stretch_limit_leaves_the_origin_in_place() {
+    let wide = substitute("/Subtype /Type1 /BaseFont /Arial /FirstChar 72 /Widths [5000]");
+    let (width, bbox) = glyph(&wide, b'H');
+    assert_eq!(width, 5.0);
+    assert!(bbox.x0() < 0.2 && bbox.x1() < 1.0, "{bbox:?}");
 }

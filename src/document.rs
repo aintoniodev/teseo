@@ -533,6 +533,8 @@ pub struct Document {
     /// `None` si el fichero no está cifrado.
     crypt: Option<Box<Decryption>>,
     pub(crate) image_masks: MaskCache,
+    /// Fuentes sustituidas vivas, para acotar su memoria.
+    pub(crate) substitutes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct Section {
@@ -1102,6 +1104,7 @@ impl Document {
             incremental,
             crypt: None,
             image_masks: MaskCache::default(),
+            substitutes: Default::default(),
         };
         // Se resuelve con `crypt` aún vacío: `/Encrypt` no va cifrado.
         doc.crypt = Decryption::open(&doc.trailer, doc.source.len(), &mut |obj| doc.deref(obj))?;
