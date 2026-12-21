@@ -1815,14 +1815,11 @@ pub(crate) mod threads {
     /// 10 núcleos: `babel` p2 un 39 % más lento).
     static SPINNING: AtomicUsize = AtomicUsize::new(0);
 
-    /// Cuántos hilos pueden girar a la vez: uno menos que núcleos, porque el
-    /// que lanza la región también trabaja.
+    /// Cuántos hilos pueden girar a la vez: tantos como núcleos (los del
+    /// pool más el que lanza la región, que también gira al esperar).
     fn spin_cap() -> usize {
         static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *CAP.get_or_init(|| {
-            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-            cores.saturating_sub(1).max(1)
-        })
+        *CAP.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
     }
 
     /// Un hilo que gira y no vuelve a correr en este tiempo es que el sistema
