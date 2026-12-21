@@ -6,7 +6,7 @@
 //! desbordamiento de entero o tipos que dependen de los datos) se recalculan
 //! con `Function::eval`.
 
-mod compile;
+pub(super) mod compile;
 mod eval;
 mod kernels;
 #[cfg(test)]

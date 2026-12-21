@@ -10,6 +10,7 @@
 //! `Program::analyze`. `atan` de `0 0` devuelve 0.
 
 pub mod batch;
+mod canon;
 mod extended;
 mod program;
 mod rounds;
