@@ -661,7 +661,7 @@ fn encode_fax(rows: &[Vec<u8>], layout: Layout) -> Vec<u8> {
     const EOL: &str = "000000000001";
     let mut bits = String::new();
     let align = |bits: &mut String| {
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits.push('0');
         }
     };
@@ -669,16 +669,14 @@ fn encode_fax(rows: &[Vec<u8>], layout: Layout) -> Vec<u8> {
     for (y, row) in rows.iter().enumerate() {
         if layout.k >= 0 && layout.eol {
             if layout.fill {
-                while (bits.len() + 12) % 8 != 0 {
+                while !(bits.len() + 12).is_multiple_of(8) {
                     bits.push('0');
                 }
             }
             bits.push_str(EOL);
         }
-        if layout.k < 0 || layout.byte_align && !layout.eol {
-            if layout.byte_align {
-                align(&mut bits);
-            }
+        if layout.byte_align && (layout.k < 0 || !layout.eol) {
+            align(&mut bits);
         }
         let one_d = layout.k == 0 || layout.k > 0 && y as i64 % layout.k == 0;
         if layout.k > 0 {

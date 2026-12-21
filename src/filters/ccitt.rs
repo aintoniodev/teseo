@@ -99,7 +99,7 @@ impl Bits<'_> {
             let one = self.data[at / 8] & (0x80 >> (at % 8)) != 0;
             at += 1;
             if one {
-                if on_byte && at % 8 != 0 {
+                if on_byte && !at.is_multiple_of(8) {
                     return false;
                 }
                 self.pos = at;
