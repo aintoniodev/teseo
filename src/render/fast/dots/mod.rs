@@ -23,7 +23,8 @@ use state::{Spec, State};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 /// Contenido del principio que se lee antes de decidir.
 const PREFIX: usize = 64 << 10;
@@ -33,6 +34,12 @@ const MIN_PREFIX_SEGMENTS: usize = 200;
 const IN_FLIGHT: usize = 48 << 20;
 /// Tope de una frase partida entre trozos.
 const MAX_CARRY: usize = 1 << 20;
+/// Texto de un trozo: acota también lo que ocupa una vez leído.
+const MAX_CHUNK: usize = 16 << 20;
+/// Texto leído en espera de turno a partir del cual se frena al descompresor.
+const MAX_PENDING: usize = 128 << 20;
+/// Lo que se espera sin que avance el turno antes de renunciar.
+const STALL: Duration = Duration::from_secs(10);
 /// Lado máximo de la imagen.
 const MAX_SIDE: usize = 1 << 14;
 
@@ -56,6 +63,7 @@ struct Ordered {
     state: State,
     next: u64,
     pending: BTreeMap<u64, Chunk>,
+    pending_bytes: usize,
     /// Final de la frase que sigue en el trozo siguiente.
     carry: Vec<u8>,
     jobs: VecDeque<Job>,
@@ -64,6 +72,10 @@ struct Ordered {
 struct Run<'c> {
     canvas: &'c Canvas,
     ordered: Mutex<Ordered>,
+    /// Avisa a quien está frenado de que el turno avanzó o de la renuncia.
+    advanced: Condvar,
+    max_pending: usize,
+    stall: Duration,
 }
 
 impl Ordered {
@@ -92,6 +104,7 @@ impl Ordered {
     fn drain(&mut self, canvas: &Canvas) -> Result<(), Unsupported> {
         while let Some(chunk) = self.pending.remove(&self.next) {
             self.next += chunk.len;
+            self.pending_bytes -= chunk.len as usize;
             self.carry.extend_from_slice(&chunk.head);
             if let Some(body) = chunk.body {
                 self.flush_carry(canvas)?;
@@ -110,6 +123,7 @@ impl Run<'_> {
     fn fail(&self) {
         // Relaxed: solo avisa de que el trabajo que quede sobra.
         self.canvas.failed.store(true, Ordering::Relaxed);
+        self.advanced.notify_all();
     }
 
     fn failed(&self) -> bool {
@@ -131,12 +145,33 @@ impl Run<'_> {
         };
         {
             let mut ordered = self.lock();
+            ordered.pending_bytes += data.len();
             ordered.pending.insert(at, chunk);
             if ordered.drain(self.canvas).is_err() {
                 return self.fail();
             }
         }
+        self.advanced.notify_all();
         self.work();
+        self.brake();
+    }
+
+    /// Con demasiado leído fuera de turno, este hilo espera al trozo que
+    /// falta en vez de seguir inflando. Si nadie lo trae, se renuncia.
+    fn brake(&self) {
+        let mut ordered = self.lock();
+        while ordered.pending_bytes > self.max_pending && !self.failed() {
+            let before = ordered.next;
+            let (guard, wait) = self
+                .advanced
+                .wait_timeout(ordered, self.stall)
+                .unwrap_or_else(PoisonError::into_inner);
+            ordered = guard;
+            if wait.timed_out() && ordered.next == before {
+                drop(ordered);
+                return self.fail();
+            }
+        }
     }
 
     fn work(&self) {
@@ -154,6 +189,9 @@ impl Run<'_> {
 
 /// Lee lo que se puede de un trozo sin saber lo que hay antes.
 fn read_chunk(data: &[u8]) -> Result<Chunk, Unsupported> {
+    if data.len() > MAX_CHUNK {
+        return Err(Unsupported);
+    }
     let len = data.len() as u64;
     let Some((first, last)) = parse::split_points(data) else {
         return Ok(Chunk {
@@ -258,9 +296,13 @@ impl<'c> Run<'c> {
                 state: State::new(canvas, page_to_pixel),
                 next: 0,
                 pending: BTreeMap::new(),
+                pending_bytes: 0,
                 carry: Vec::new(),
                 jobs: VecDeque::new(),
             }),
+            advanced: Condvar::new(),
+            max_pending: MAX_PENDING,
+            stall: STALL,
         }
     }
 

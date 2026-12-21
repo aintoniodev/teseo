@@ -8,6 +8,9 @@ use crate::geom::{Matrix, Point};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+/// Medio grosor mínimo, en muestras: con media diagonal de su celda (0,708)
+/// todo disco cubre al menos un centro.
+const MIN_RADIUS: f64 = 0.71;
 /// Medio grosor máximo, en muestras (8 píxeles).
 const MAX_RADIUS: f64 = 64.0;
 /// Largo máximo de un trazo, en muestras (32 píxeles).
@@ -126,8 +129,9 @@ impl State {
             return Err(Unsupported);
         }
         let radius = self.now.width * 0.5 * u.sqrt();
-        // El grosor cero es la línea más fina del aparato: otro dibujo.
-        if !(radius > 0.0 && radius <= MAX_RADIUS) {
+        // El grosor cero es la línea más fina del aparato, y un disco muy fino
+        // puede no tocar ningún centro de muestra: otro dibujo.
+        if !(MIN_RADIUS..=MAX_RADIUS).contains(&radius) {
             return Err(Unsupported);
         }
         let color = self.now.color;
@@ -195,7 +199,13 @@ impl State {
             Op::Cap(cap) => self.now.cap = cap,
             Op::StrokeSpace(space) => {
                 self.now.space = space;
-                self.now.color = space.to_rgb(&[0.0, 0.0, 0.0, 1.0][4 - space.components()..]);
+                // El color inicial es negro: en CMYK, con el negro a uno
+                // (ISO 32000, 8.6.4).
+                let black = match space {
+                    DeviceSpace::Cmyk => [0.0, 0.0, 0.0, 1.0],
+                    DeviceSpace::Gray | DeviceSpace::Rgb => [0.0; 4],
+                };
+                self.now.color = space.to_rgb(&black[..space.components()]);
             }
             Op::StrokeColor(comps, count) => {
                 if usize::from(count) != self.now.space.components() {
