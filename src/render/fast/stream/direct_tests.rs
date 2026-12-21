@@ -974,3 +974,167 @@ fn straight_curves_and_split_sides_draw_like_lines() {
         }
     }
 }
+
+/// Dibuja un contenido en flujo con el directo; falla si el flujo no sale.
+fn stream_pixels(content: &str, block: usize, threads: usize) -> Image {
+    let mut rng = Rng::new(1);
+    let pdf = page_pdf(content.as_bytes(), &[], &mut rng, false);
+    let doc = Document::from_bytes(pdf).unwrap();
+    let tree = PageTree::open(&doc).unwrap();
+    let page = tree.page(&doc, 1).unwrap();
+    let view = View::new(&page, SIDE);
+    let raws = raw_contents(&doc, &page);
+    let tuning = StreamTuning {
+        threads,
+        direct: true,
+        block,
+        min_ops: 0,
+        early_min_ops: 0,
+    };
+    let (image, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
+    assert!(direct, "bloques de {block}, {threads} hilos");
+    image.expect("el flujo no dibujó la página")
+}
+
+/// Color del píxel que cae en el punto `(x, y)` de la página de 200 × 150.
+fn pixel_at(image: &Image, x: f64, y: f64) -> [u8; 3] {
+    let (px, py) = ((x * 0.48) as usize, ((150.0 - y) * 0.48) as usize);
+    let at = (py * image.width as usize + px) * 3;
+    [image.rgb[at], image.rgb[at + 1], image.rgb[at + 2]]
+}
+
+/// Rejilla de rectángulos con los lados escritos como `re`, como `l`, o como
+/// curvas rectas (`c`, `v` e `y`, de las tres formas).
+fn rect_grid(style: u64) -> String {
+    let mut out = String::from("1.5 w 1 j 0 0 0.5 RG\n");
+    for i in 0..60u64 {
+        let (x, y) = ((i % 10) as f64 * 19.0 + 3.0, (i / 10) as f64 * 22.0 + 3.0);
+        let (x2, y2) = (x + 14.0, y + 17.0);
+        let corners = [(x, y), (x2, y), (x2, y2), (x, y2)];
+        match style {
+            0 => out.push_str(&format!("{x} {y} 14 17 re ")),
+            1 => {
+                out.push_str(&format!("{x} {y} m "));
+                for &(cx, cy) in &corners[1..] {
+                    out.push_str(&format!("{cx} {cy} l "));
+                }
+                out.push_str("h ");
+            }
+            _ => {
+                out.push_str(&format!("{x} {y} m "));
+                for k in 1..=4 {
+                    let ((ax, ay), (bx, by)) = (corners[k - 1], corners[k % 4]);
+                    out.push_str(&match (i as usize + k) % 3 {
+                        0 => format!("{ax} {ay} {bx} {by} {bx} {by} c "),
+                        1 => format!("{bx} {by} {bx} {by} v "),
+                        _ => format!("{ax} {ay} {bx} {by} y "),
+                    });
+                }
+                out.push_str("h ");
+            }
+        }
+    }
+    out.push_str("S\n");
+    out
+}
+
+#[test]
+fn a_rectangle_with_straight_bezier_sides_strokes_like_re() {
+    let expected = stream_pixels(&rect_grid(0), 1 << 20, 1);
+    for style in [1, 2] {
+        let content = rect_grid(style);
+        for block in [64, 300, 1 << 20] {
+            for threads in THREADS {
+                let got = stream_pixels(&content, block, threads);
+                assert!(
+                    got == expected,
+                    "estilo {style}, bloques de {block}, {threads} hilos"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rectangle_with_a_real_curve_side_draws_through_the_general_stroke() {
+    let curved = format!(
+        "{}0 0 0 RG 3 w 20 120 m 20 150 60 150 60 120 c S\n",
+        rect_grid(2)
+    );
+    let plain = stream_pixels(&rect_grid(2), 1 << 20, 1);
+    let with_curve = stream_pixels(&curved, 1 << 20, 1);
+    for block in [64, 700, 1 << 20] {
+        for threads in THREADS {
+            let got = stream_pixels(&curved, block, threads);
+            assert!(got == with_curve, "bloques de {block}, {threads} hilos");
+        }
+    }
+    // Lo más alto de la curva, a 3/4 de su altura sobre la cuerda: ahí solo
+    // la curva pinta.
+    assert_ne!(
+        pixel_at(&plain, 40.0, 142.5),
+        pixel_at(&with_curve, 40.0, 142.5)
+    );
+    assert_eq!(pixel_at(&with_curve, 40.0, 142.5), [0, 0, 0]);
+}
+
+#[test]
+fn a_dashed_stroke_among_thousands_of_rectangles_keeps_its_dashes_and_its_order() {
+    let mut content = String::from("0.9 0.9 0.9 rg 0 0 200 150 re f\n0 1 0 rg\n");
+    for i in 0..3000u32 {
+        let (x, y) = (f64::from(i % 60) * 3.3, f64::from(i / 60) * 2.9);
+        content.push_str(&format!("{x} {y} 0.4 0.4 re f\n"));
+    }
+    // Rojo (debajo), trazo negro con guiones de 20 y huecos de 20, azul (encima).
+    content.push_str("1 0 0 rg 0 70 200 12 re f\n");
+    content.push_str("0 0 0 RG 10 w [20 20] 0 d 0 76 m 200 76 l S\n");
+    content.push_str("[] 0 d 0 0 1 rg 90 60 20 30 re f\n");
+    let first = stream_pixels(&content, 1 << 20, 1);
+    // Con guion: negro; con hueco, el rojo de debajo; encima, azul.
+    assert_eq!(pixel_at(&first, 10.0, 76.0), [0, 0, 0]);
+    assert_eq!(pixel_at(&first, 30.0, 76.0), [255, 0, 0]);
+    assert_eq!(pixel_at(&first, 50.0, 76.0), [0, 0, 0]);
+    assert_eq!(pixel_at(&first, 100.0, 76.0), [0, 0, 255]);
+    for block in [97, 640, 4096] {
+        for threads in THREADS {
+            let got = stream_pixels(&content, block, threads);
+            assert!(got == first, "bloques de {block}, {threads} hilos");
+        }
+    }
+}
+
+#[test]
+fn a_stroke_at_the_end_of_the_content_lands_on_top() {
+    let mut content = String::from("0.2 0.8 0.2 rg\n");
+    for i in 0..2000u32 {
+        let (x, y) = (f64::from(i % 50) * 4.0, f64::from(i / 50) * 3.5);
+        content.push_str(&format!("{x} {y} 3 3 re f\n"));
+    }
+    content.push_str("1 J 0.6 0 0 RG 14 w [30 30] 15 d 10 75 m 190 75 l S\n[] 0 d\n");
+    let image = stream_pixels(&content, 512, 4);
+    assert_eq!(pixel_at(&image, 20.0, 75.0), [153, 0, 0]);
+    assert_eq!(pixel_at(&image, 60.0, 75.0), [153, 0, 0]);
+}
+
+#[test]
+fn a_straight_curve_after_a_closed_subpath_draws_the_same_at_any_block_size() {
+    // Tras `re` o `h` el constructor no tiene tramo anterior y la curva recta
+    // se queda como curva, caiga donde caiga el corte de bloque.
+    let mut content = String::from("0.9 0.9 0.9 rg 0 0 200 150 re f\n0 1 0 rg\n");
+    for i in 0..3000u32 {
+        let (x, y) = (f64::from(i % 60) * 3.3, f64::from(i / 60) * 2.9);
+        content.push_str(&format!("{x} {y} 0.4 0.4 re f\n"));
+    }
+    content.push_str("0 0 0 RG 6 w [7 5] 0 d\n");
+    content.push_str("20 20 40 40 re 20 20 20 20 160 20 160 20 c S\n");
+    content.push_str("30 90 m 90 90 l 60 130 l h 30 90 30 90 170 110 170 110 c S\n[] 0 d\n");
+    let first = stream_pixels(&content, 1 << 20, 1);
+    // A 87 de su inicio, la curva recta va por el cuarto de un guion de 7.
+    assert_eq!(pixel_at(&first, 107.0, 20.0), [0, 0, 0]);
+    for block in [61, 97, 640, 4096] {
+        for threads in THREADS {
+            let got = stream_pixels(&content, block, threads);
+            assert!(got == first, "bloques de {block}, {threads} hilos");
+        }
+    }
+}

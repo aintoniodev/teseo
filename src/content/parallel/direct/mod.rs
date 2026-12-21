@@ -132,26 +132,27 @@ pub(crate) fn stream_direct(
         checked_cuts: false,
         ..STREAM_LIMITS
     });
+    let work = |index: usize, block: Vec<u8>| {
+        let start = Instant::now();
+        let result = run_block(&res, &block, take_scene(pool), None);
+        add_phase(Phase::Interpret, start);
+        count_block();
+        let tried = Tried {
+            result,
+            block,
+            exact: false,
+        };
+        pipeline.put_result(index, tried);
+    };
+    let work = &work;
     thread::scope(|scope| {
         let pipeline = &pipeline;
         let res = &res;
-        scope.spawn(move || produce_blocks(doc.source(), raws, pipeline));
+        scope.spawn(move || produce_blocks(doc.source(), raws, pipeline, work));
         for _ in 0..interpreters.max(1) {
-            scope.spawn(move || {
-                while let Some((index, block)) = pipeline.pop_block() {
-                    let start = Instant::now();
-                    let result = run_block(res, &block, take_scene(pool), None);
-                    add_phase(Phase::Interpret, start);
-                    count_block();
-                    let tried = Tried {
-                        result,
-                        block,
-                        exact: false,
-                    };
-                    pipeline.put_result(index, tried);
-                }
-            });
+            scope.spawn(move || pipeline.serve(work));
         }
+        let _guard = pipeline.abort_on_panic();
         let mut session = Session::new();
         let mut expected = 0usize;
         loop {

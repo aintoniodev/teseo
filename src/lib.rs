@@ -11,6 +11,7 @@ pub mod font;
 pub mod fonts;
 pub mod function;
 pub mod geom;
+pub(crate) mod handoff;
 pub mod image;
 pub mod jpeg;
 pub mod pages;
@@ -31,6 +32,21 @@ pub fn warm_up(side: u32) {
     pool::warm_up();
     render::fast::warm_up();
     image::warm_up(side);
+    // Aquí esperar no cuesta: aún no se ha abierto nada.
+    pool::rouse_and_wait();
+}
+
+/// Como `rouse`, pero espera (20 ms como mucho) a que los hilos estén
+/// girando. Para cuando se acaba de abrir un documento: la primera página
+/// llega enseguida y no debe encontrarlos dormidos. Devuelve si lo están.
+pub fn rouse_and_wait() -> bool {
+    pool::rouse_and_wait()
+}
+
+/// Pide a los hilos dormidos del pool que giren de nuevo, para que la
+/// siguiente región paralela no espere a que despierte nadie.
+pub fn rouse() {
+    pool::rouse();
 }
 
 pub use error::Error;
