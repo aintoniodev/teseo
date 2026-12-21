@@ -613,7 +613,7 @@ impl<'a> BandWorker<'a> {
         super::flatten::flatten(data, &m, &region, &mut self.st.lines);
         self.st
             .rasterizer
-            .fill(&self.st.lines, rule, &region, &mut self.st.coverage);
+            .fill_shape(&self.st.lines, rule, &region, &mut self.st.coverage);
         if self.st.coverage.is_empty() {
             return Ok(());
         }
@@ -774,6 +774,14 @@ impl<'a> BandWorker<'a> {
         let width = self.width;
         let band_top = self.band_top;
         let layer = self.st.stack.last_mut().expect("capa");
+        if mode == Blend::Normal
+            && mask.is_none()
+            && !layer.track_own
+            && !matches!(clip, ClipMask::Mask { .. })
+        {
+            composite_normal_spans(layer, cov, region, color, alpha_base, clip);
+            return;
+        }
         for span in cov.spans() {
             let row_abs = region.y0 + span.y as i32;
             let col0 = region.x0 + span.x as i32;
@@ -1202,6 +1210,112 @@ impl<'a> BandWorker<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// Mezcla en modo normal los tramos de una cobertura, sin máscara de recorte
+/// por píxel ni de suavizado. Igual que `Layer::composite` con recorte entero
+/// (un tramo lleno y opaco se escribe de una vez); con recorte `Frac` la
+/// cobertura se multiplica por la del borde en otro orden y puede diferir en
+/// el último bit del `f32`.
+fn composite_normal_spans(
+    layer: &mut super::canvas::Layer,
+    cov: &Coverage,
+    region: &Region,
+    color: [f32; 3],
+    alpha_base: f32,
+    clip: &ClipMask,
+) {
+    let cs = [
+        color[0].clamp(0.0, 1.0),
+        color[1].clamp(0.0, 1.0),
+        color[2].clamp(0.0, 1.0),
+    ];
+    let clip_rect = match clip {
+        ClipMask::Rect(r) => Some(*r),
+        ClipMask::Frac { bounds, .. } => Some(*bounds),
+        _ => None,
+    };
+    for span in cov.spans() {
+        let row_abs = region.y0 + span.y as i32;
+        let mut x0 = region.x0 + span.x as i32;
+        let mut x1 = x0 + span.len as i32;
+        if let Some(r) = clip_rect {
+            if row_abs < r.y0 || row_abs >= r.y1 {
+                continue;
+            }
+            x0 = x0.max(r.x0);
+            x1 = x1.min(r.x1);
+        }
+        if x1 <= x0 {
+            continue;
+        }
+        let origin = region.x0 + span.x as i32;
+        let run = |layer: &mut super::canvas::Layer, a: i32, b: i32, factor: f32| {
+            if b > a {
+                paint_run(
+                    layer,
+                    cov,
+                    span,
+                    (a - origin) as u32,
+                    (a, b, row_abs),
+                    cs,
+                    alpha_base * factor,
+                );
+            }
+        };
+        match clip.frac_row(row_abs) {
+            Some((inner, fy)) => {
+                let (ia, ib) = (inner.x0.clamp(x0, x1), inner.x1.clamp(x0, x1));
+                if ia >= ib {
+                    for x in x0..x1 {
+                        run(layer, x, x + 1, clip.alpha_at(x, row_abs, 0, 0));
+                    }
+                    continue;
+                }
+                for x in x0..ia {
+                    run(layer, x, x + 1, clip.alpha_at(x, row_abs, 0, 0));
+                }
+                run(layer, ia, ib, fy);
+                for x in ib..x1 {
+                    run(layer, x, x + 1, clip.alpha_at(x, row_abs, 0, 0));
+                }
+            }
+            None => run(layer, x0, x1, 1.0),
+        }
+    }
+}
+
+/// Pinta `b - a` píxeles de la fila `row` empezando por el desplazamiento
+/// `skip` del tramo.
+fn paint_run(
+    layer: &mut super::canvas::Layer,
+    cov: &Coverage,
+    span: &super::coverage::Span,
+    skip: u32,
+    (a, b, row): (i32, i32, i32),
+    cs: [f32; 3],
+    alpha: f32,
+) {
+    let first =
+        (row - layer.rect.y0) as usize * layer.width() as usize + (a - layer.rect.x0) as usize;
+    let count = (b - a) as usize;
+    if span.is_full() && alpha >= 1.0 {
+        let solid = [cs[0], cs[1], cs[2], 1.0];
+        for px in layer.rgba[first * 4..(first + count) * 4]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            *px = solid;
+        }
+        return;
+    }
+    for i in 0..count {
+        let cov_a = cov.alpha_of(span, skip + i as u32) as f32 / 65535.0;
+        let value = cov_a * alpha;
+        if value > 0.0 {
+            composite_normal(&mut layer.rgba, first + i, cs, value);
+        }
     }
 }
 

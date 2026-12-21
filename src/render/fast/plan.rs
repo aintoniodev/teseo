@@ -76,6 +76,9 @@ pub(super) struct Plan {
     pub boxes: Vec<Region>,
     pub bands: Vec<Vec<u32>>,
     pub band_height: usize,
+    /// Página pequeña de rellenos lisos y texto: bandas altas, y un solo hilo si
+    /// despertar a los demás sale más caro (véase `adaptive`).
+    pub small: bool,
     pub width: u32,
     pub height: u32,
     pub glyph_bbox: GlyphBBoxes,
@@ -657,6 +660,12 @@ fn check_tilings(
     Ok(())
 }
 
+/// Cambia el alto de banda de un plan ya preparado y reparte los pasos de nuevo.
+pub(super) fn relayout(plan: &mut Plan, band_height: usize) {
+    plan.band_height = band_height;
+    layout_bands(plan);
+}
+
 fn layout_bands(plan: &mut Plan) {
     let width = plan.width;
     let height = plan.height;
@@ -863,6 +872,7 @@ pub(super) fn prepare_with(
         boxes: Vec::new(),
         bands: Vec::new(),
         band_height,
+        small: false,
         width: view.width,
         height: view.height,
         glyph_bbox,

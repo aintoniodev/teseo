@@ -262,8 +262,18 @@ pub(super) fn compute_boxes(plan: &Plan, scene: &Scene, view: &View) -> Vec<Regi
     if plan.steps.is_empty() {
         return Vec::new();
     }
+    // Pocos pasos: repartirlos cuesta más que calcularlos, y despertar hilos
+    // puede tardar milisegundos.
+    if plan.steps.len() <= PARALLEL_BOX_STEPS {
+        return (0..plan.steps.len())
+            .map(|i| step_box(plan, scene, view, i))
+            .collect();
+    }
     pool::parallel_map(plan.steps.len(), |i| step_box(plan, scene, view, i))
 }
+
+/// Pasos a partir de los cuales las cajas se calculan en paralelo.
+const PARALLEL_BOX_STEPS: usize = 2_000;
 
 fn pack_region(r: Region) -> [u16; 4] {
     [

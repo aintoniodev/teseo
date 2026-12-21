@@ -216,15 +216,7 @@ impl Layer {
 }
 
 /// Compone la capa raíz sobre blanco y devuelve los bytes RGB de la banda.
-pub(super) fn band_to_rgb(
-    layer: &Layer,
-    band_top: i32,
-    width: usize,
-    band_h: usize,
-    out: &mut Vec<u8>,
-) {
-    out.clear();
-    out.resize(width * band_h * 3, 0);
+pub(super) fn band_to_rgb(layer: &Layer, band_top: i32, width: usize, out: &mut [u8]) {
     if width == 0 {
         return;
     }

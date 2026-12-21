@@ -63,6 +63,35 @@ impl Coverage {
         self.spans.is_empty()
     }
 
+    /// Posición actual, para deshacer lo emitido después con `rewind`.
+    pub(super) fn mark(&self) -> (usize, usize) {
+        (self.spans.len(), self.alphas.len())
+    }
+
+    /// Descarta lo emitido desde `mark`.
+    pub(super) fn rewind(&mut self, mark: (usize, usize)) {
+        self.spans.truncate(mark.0);
+        self.alphas.truncate(mark.1);
+    }
+
+    /// Añade al final la cobertura `other` con sus filas desplazadas `dy`.
+    pub(super) fn append_shifted(&mut self, other: &Coverage, dy: u32) {
+        let offset = self.alphas.len() as u32;
+        for span in &other.spans {
+            self.spans.push(Span {
+                y: span.y + dy,
+                x: span.x,
+                len: span.len,
+                alpha: if span.is_full() {
+                    Span::FULL
+                } else {
+                    span.alpha + offset
+                },
+            });
+        }
+        self.alphas.extend_from_slice(&other.alphas);
+    }
+
     /// Tramos en orden de fila y columna.
     #[inline]
     pub fn spans(&self) -> &[Span] {
@@ -95,7 +124,7 @@ impl Coverage {
     }
 
     #[inline]
-    fn push_full(&mut self, y: u32, x: u32, len: u32) {
+    pub(super) fn push_full(&mut self, y: u32, x: u32, len: u32) {
         if len == 0 {
             return;
         }
@@ -116,7 +145,7 @@ impl Coverage {
     }
 
     #[inline]
-    fn push_alpha(&mut self, y: u32, x: u32, alpha: u16) {
+    pub(super) fn push_alpha(&mut self, y: u32, x: u32, alpha: u16) {
         if alpha == 0 {
             return;
         }
@@ -151,7 +180,7 @@ impl Coverage {
     }
 
     #[inline]
-    fn push_alpha_repeat(&mut self, y: u32, x: u32, len: u32, alpha: u16) {
+    pub(super) fn push_alpha_repeat(&mut self, y: u32, x: u32, len: u32, alpha: u16) {
         if len == 0 || alpha == 0 {
             return;
         }
@@ -417,6 +446,9 @@ fn rule_inside(rule: FillRule, winding: i32) -> bool {
 #[derive(Default)]
 pub struct Rasterizer {
     work: Work,
+    pub(super) accum: super::accum::Accum,
+    /// Cobertura de una franja de filas resuelta por el rasterizador exacto.
+    strip: Coverage,
 }
 
 impl Rasterizer {
@@ -444,6 +476,37 @@ impl Rasterizer {
             .set_edges(lines, f64::from(width), f64::from(height));
         self.work
             .rasterize(lines, rule, width as usize, height as usize, out);
+    }
+
+    /// Como `fill`, pero las figuras con bastantes tramos van por la
+    /// acumulación de áreas (`accum.rs`), mucho más barata. Solo para rellenos.
+    pub fn fill_shape(
+        &mut self,
+        lines: &[Line],
+        rule: FillRule,
+        region: &Region,
+        out: &mut Coverage,
+    ) {
+        if lines.len() >= super::accum::MIN_LINES
+            && !region.is_empty()
+            && detect_axis_rect(lines).is_none()
+        {
+            out.clear();
+            let mut accum = std::mem::take(&mut self.accum);
+            let (width, work, strip) = (region.width(), &mut self.work, &mut self.strip);
+            let done = accum.fill(lines, rule, region, out, &mut |ls, rule, r0, r1, out| {
+                let height = (r1 - r0) as usize;
+                work.set_edges(ls, f64::from(width), height as f64);
+                strip.clear();
+                work.rasterize(ls, rule, width as usize, height, strip);
+                out.append_shifted(strip, r0);
+            });
+            self.accum = accum;
+            if done {
+                return;
+            }
+        }
+        self.fill(lines, rule, region, out);
     }
 }
 
