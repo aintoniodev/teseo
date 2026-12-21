@@ -57,10 +57,11 @@ impl GlyphBBoxes {
     }
 
     pub(super) fn all_winansi(want_areas: bool) -> Result<Self, Error> {
-        let table = font::code_to_glyph_table();
+        let win_ansi = crate::content::text::code_tables(false);
+        let standard = crate::content::text::code_tables(true);
         let mut bits = vec![0u64; 1024];
         let mut max_id = 0u32;
-        for &id in table {
+        for &id in win_ansi.glyphs.iter().chain(&standard.glyphs) {
             if id >= 65_536 {
                 continue;
             }

@@ -10,6 +10,8 @@ pub mod cmap;
 pub mod encoding;
 pub mod load;
 mod pen;
+pub mod standard;
+mod synthetic;
 pub mod truetype;
 pub mod type1;
 pub mod type1_cs;
@@ -35,6 +37,8 @@ pub enum Program {
     /// CFF suelto o la tabla `CFF ` de un OpenType, con sus `cmap`.
     Cff(cff::CffFont, truetype::Cmaps),
     Type1(type1::Type1Font),
+    /// La fuente incluida en lugar de una sin incrustar.
+    Substitute(standard::Substitute),
 }
 
 impl Program {
@@ -43,6 +47,7 @@ impl Program {
             Self::TrueType(f) => f.outline(gid),
             Self::Cff(f, _) => Ok(type2::run(f, gid, f.font_matrix(gid))?.path),
             Self::Type1(f) => Ok(type1_cs::run(f, gid, f.matrix)?.path),
+            Self::Substitute(f) => f.outline(gid),
         }
     }
 
@@ -56,6 +61,7 @@ impl Program {
                 f.width(gid, explicit) * matrix.a
             }
             Self::Type1(f) => type1_cs::run(f, gid, f.matrix)?.width * f.matrix.a,
+            Self::Substitute(f) => f.advance(gid),
         })
     }
 }
@@ -231,6 +237,7 @@ impl PdfFont {
             Program::TrueType(f) => f.num_glyphs,
             Program::Cff(f, _) => f.glyph_count(),
             Program::Type1(_) => usize::MAX,
+            Program::Substitute(_) => 256,
         };
         if gid as usize >= count {
             return Ok(None);

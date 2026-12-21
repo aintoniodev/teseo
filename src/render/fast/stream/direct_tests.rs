@@ -591,6 +591,44 @@ fn check_streamed(label: &str, got: Option<&Image>, expected: &Result<Option<Ima
     }
 }
 
+#[test]
+fn fonts_with_their_own_outlines_are_not_left_to_the_direct_reader() {
+    let content = "BT /F1 9 Tf 2 50 Td (Sustituida) Tj ET\n".repeat(40);
+    let packed = zlib_stored(content.as_bytes(), &mut Rng::new(1));
+    let mut stream = format!(
+        "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+        packed.len()
+    )
+    .into_bytes();
+    stream.extend_from_slice(&packed);
+    stream.extend_from_slice(b"\nendstream");
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+                /Resources << /Font << /F1 5 0 R >> >> >>";
+    for (base, expected) in [("Helvetica", true), ("Times-BoldItalic", false)] {
+        let pdf = classic_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            page.into(),
+            stream.clone(),
+            format!("<< /Type /Font /Subtype /Type1 /BaseFont /{base} >>").into_bytes(),
+        ]);
+        let doc = Document::from_bytes(pdf).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        let page = tree.page(&doc, 1).unwrap();
+        let view = View::new(&page, SIDE);
+        let tuning = StreamTuning {
+            threads: 1,
+            direct: true,
+            block: 1 << 20,
+            min_ops: 0,
+            early_min_ops: 0,
+        };
+        let raws = raw_contents(&doc, &page);
+        let (_, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
+        assert_eq!(direct, expected, "{base}");
+    }
+}
+
 /// Compara el directo con la escena general en un caso, con bloques de
 /// tamaño al azar y todos los umbrales a cero.
 fn check_case(

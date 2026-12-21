@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 pub(super) struct FontEntry {
     pub(super) id: FontDefId,
     pub(super) widths: Option<WidthsTable>,
+    pub(super) standard_encoding: bool,
 }
 
 struct Tables<'d> {
@@ -46,10 +47,16 @@ impl<'d> Resources<'d> {
             .builder
             .get_font(ResourceScopeId::Page, name)
             .map_err(|_| Fail::Unsupported)?;
-        let widths = tables.builder.font_def(builder_id).widths.clone();
+        let def = tables.builder.font_def(builder_id);
+        // Los contornos propios solo los sabe poner el intérprete general.
+        if def.embedded.is_some() {
+            return Err(Fail::Unsupported);
+        }
+        let (widths, standard_encoding) = (def.widths.clone(), def.standard_encoding);
         let entry = Arc::new(FontEntry {
             id: FontDefId(tables.fonts.len() as u32),
             widths,
+            standard_encoding,
         });
         tables.fonts.push((name.to_vec(), entry.clone()));
         Ok(entry)

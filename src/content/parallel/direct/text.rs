@@ -233,9 +233,9 @@ impl<'a> Exec<'a, '_, '_> {
         let char_spacing = self.state.char_spacing;
         let word_spacing = self.state.word_spacing;
         let render_text = self.state.render_mode == 0;
-        let outline = crate::content::text::outline_table();
-        let glyph_codes = crate::font::code_to_glyph_table();
-        let advances = crate::content::text::advance_table();
+        let tables = crate::content::text::code_tables(entry.standard_encoding);
+        let (outline, glyph_codes) = (&tables.outline, &tables.glyphs);
+        let advances = &tables.advances;
         let scale_x = font_size * hscale;
         let mut m = self.state.text_matrix;
         let mut local_x = run.local_x;

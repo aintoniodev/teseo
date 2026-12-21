@@ -19,8 +19,10 @@ pub(crate) mod resources;
 mod soft_mask;
 pub(crate) mod state;
 mod stencil;
-mod text;
+pub(crate) mod text;
 
+#[cfg(test)]
+mod standard_font_tests;
 #[cfg(test)]
 mod tests;
 
