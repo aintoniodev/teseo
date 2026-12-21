@@ -882,6 +882,30 @@ fn draw_coverage(
     }
 }
 
+/// Trazo general (guiones, curvas, cualquier matriz) con el trazador del
+/// camino general, sobre la banda y en el orden de pintado.
+fn draw_general_stroke(
+    worker: &mut Worker,
+    data: crate::scene::PathRef<'_>,
+    style: &crate::scene::StrokeStyle,
+    m: &Matrix,
+    hint: Region,
+    color: [f32; 3],
+) -> Result<(), Error> {
+    let region = super::canvas::intersect(worker.band.band_region, hint);
+    if region.is_empty() {
+        return Ok(());
+    }
+    super::stroke::stroke(data, style, m, &region, &mut worker.lines)?;
+    worker
+        .rasterizer
+        .fill(&worker.lines, FillRule::NonZero, &region, &mut worker.coverage);
+    let coverage = std::mem::take(&mut worker.coverage);
+    draw_coverage(worker, &coverage, &region, color);
+    worker.coverage = coverage;
+    Ok(())
+}
+
 fn draw_rect_stroke(worker: &mut Worker, fast: &RectStroke, band: usize, color: [f32; 3]) {
     worker.ensure_batch_color(color);
     let region = worker.band.band_region;
@@ -1370,12 +1394,31 @@ impl StreamBands {
                         color,
                     );
                 }
-                Op::Stroke { paint, .. } => {
-                    let Some(Some(fast)) = strokes.get(op_index) else {
-                        return Err(Error::Invalid("trazo sin rejilla rápida".into()));
-                    };
+                Op::Stroke {
+                    path,
+                    to_node,
+                    style,
+                    paint,
+                    ..
+                } => {
                     let color = paint_color(scene, paint);
-                    draw_rect_stroke(worker, fast, band, color);
+                    match strokes.get(op_index) {
+                        Some(Some(fast)) => draw_rect_stroke(worker, fast, band, color),
+                        Some(None) => {
+                            let data = match path_override {
+                                Some((pid, data)) if pid == path => data.path_ref(),
+                                _ => scene.paths.get(path).ok_or_else(|| {
+                                    Error::Invalid("trazado inexistente".into())
+                                })?,
+                            };
+                            let style = scene.strokes.get(style.index()).ok_or_else(|| {
+                                Error::Invalid("estilo de trazo inexistente".into())
+                            })?;
+                            let m = scene.matrices[to_node.index()].then(view.page_to_pixel);
+                            draw_general_stroke(worker, data, style, &m, hint, color)?;
+                        }
+                        None => return Err(Error::Invalid("trazo fuera de la lista".into())),
+                    }
                 }
                 Op::Glyphs { run, .. } => {
                     draw_glyphs(worker, scene, glyph_bbox, view.page_to_pixel, run, hint)?;

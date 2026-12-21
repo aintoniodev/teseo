@@ -252,8 +252,20 @@ fn prepare_chunk(
                     Some((pid, _)) if pid == path => prefix.take(),
                     _ => None,
                 };
-                let (fast, whole_page) =
-                    prepare_stroke(&scene, op, view, ov, spill, band_count, band_height)?;
+                let had_spill = spill.is_some();
+                let Some((fast, whole_page)) =
+                    prepare_stroke(&scene, op, view, ov, spill, band_count, band_height)
+                else {
+                    // Un trazo que no es una rejilla de rectángulos (guiones,
+                    // curvas de verdad, otra matriz) se dibuja con el trazador
+                    // general, en su sitio del orden de pintado.
+                    if !general_stroke_fits(&scene, path, ov, had_spill || prefix.is_some()) {
+                        return None;
+                    }
+                    strokes.push(None);
+                    boxes.push(bbox::simple_op_box(glyph_bbox, &scene, op, view, ov));
+                    continue;
+                };
                 strokes.push(Some(fast));
                 if whole_page {
                     // Los rectángulos ya leídos no están en el trazado: la
@@ -289,6 +301,28 @@ fn prepare_chunk(
         band_ops,
         path_override,
     })
+}
+
+/// Un trazo general se puede dibujar en flujo: su trazado existe y no es tan
+/// grande que cada banda pague por recorrerlo entero, y no hay rejilla ya
+/// leída que dependa de él.
+fn general_stroke_fits(
+    scene: &Scene,
+    path: PathId,
+    ov: Option<(PathId, &PathData)>,
+    has_prefix: bool,
+) -> bool {
+    if has_prefix {
+        return false;
+    }
+    let data = match ov {
+        Some((pid, data)) if pid == path => data.path_ref(),
+        _ => match scene.paths.get(path) {
+            Some(data) => data,
+            None => return false,
+        },
+    };
+    data.segments().next().is_some() && data.point_count() <= MAX_FILL_POINTS
 }
 
 /// Plan de un trazo de rectángulos. Con `spill`, los rectángulos ya leídos
