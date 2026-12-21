@@ -20,6 +20,8 @@
 //! el ovillo. Es propio el reparto con DDA, la suma en enteros, la tabla de
 //! color y el descarte de lo que no encaja (README, «Procedencia»).
 
+mod check;
+
 use crate::geom::{Matrix, Point};
 use crate::image::Image;
 use crate::pool;
@@ -82,6 +84,7 @@ struct Worker {
     octants: [u32; 8],
     needles: usize,
     triangles: usize,
+    samples: check::Samples,
     /// Camino abierto de la descomposición, reutilizado entre subtrazados.
     stack: Vec<Point>,
 }
@@ -107,7 +110,10 @@ pub fn recognize(scene: &Scene, view: &View) -> Option<Density> {
         width: view.width as usize,
         height: view.height as usize,
     };
-    let sheets = accumulate(&path_ref, &matrix, grid)?;
+    let (sheets, samples) = accumulate(&path_ref, &matrix, grid)?;
+    if !check::compare(&samples, &sheets, grid).passes() {
+        return None;
+    }
     Some(Density {
         width: view.width,
         height: view.height,
@@ -187,7 +193,11 @@ fn jobs(verbs: &[u8]) -> Option<Vec<Job>> {
 
 /// Deposita todas las agujas. `None` si el trazado no se descompone en agujas
 /// que encajen en el modelo.
-fn accumulate(path: &PathRef<'_>, matrix: &Matrix, grid: Grid) -> Option<Vec<Sheets>> {
+fn accumulate(
+    path: &PathRef<'_>,
+    matrix: &Matrix,
+    grid: Grid,
+) -> Option<(Vec<Sheets>, Vec<check::Samples>)> {
     let jobs = jobs(path.verbs)?;
     let slots: Vec<Mutex<Option<Worker>>> = (0..SLOTS).map(|_| Mutex::new(None)).collect();
     let failed = AtomicBool::new(false);
@@ -221,7 +231,7 @@ fn accumulate(path: &PathRef<'_>, matrix: &Matrix, grid: Grid) -> Option<Vec<She
 }
 
 /// Exige un solo sentido y direcciones variadas.
-fn merge(workers: Vec<Worker>) -> Option<Vec<Sheets>> {
+fn merge(workers: Vec<Worker>) -> Option<(Vec<Sheets>, Vec<check::Samples>)> {
     if workers.iter().map(|w| w.triangles).sum::<usize>() < MIN_NEEDLES {
         return None;
     }
@@ -237,8 +247,12 @@ fn merge(workers: Vec<Worker>) -> Option<Vec<Sheets>> {
     }
     let needles: usize = workers.iter().map(|w| w.needles).sum();
     let dominant = octants.into_iter().max().unwrap_or(0);
-    (dominant as f64 <= MAX_DOMINANCE * needles as f64)
-        .then(|| workers.into_iter().map(|w| w.sheets).collect())
+    if dominant as f64 > MAX_DOMINANCE * needles as f64
+        || workers.iter().any(|w| w.samples.overflowed())
+    {
+        return None;
+    }
+    Some(workers.into_iter().map(|w| (w.sheets, w.samples)).unzip())
 }
 
 impl Worker {
@@ -252,6 +266,7 @@ impl Worker {
             octants: [0; 8],
             needles: 0,
             triangles: 0,
+            samples: check::Samples::default(),
             stack: Vec::new(),
         }
     }
@@ -369,6 +384,7 @@ impl Worker {
             | usize::from(dx.abs().min(dy.abs()) > 0.414 * dx.abs().max(dy.abs())) << 2;
         self.octants[octant] += 1;
         self.needles += 1;
+        self.samples.push(&p, grid);
         self.deposit(base, dx, dy, cross.abs(), grid);
         Some(())
     }
