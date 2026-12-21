@@ -3,6 +3,7 @@
 //! Dos etapas: el reparto expande los pasos y los apunta en bandas
 //! horizontales, y cada banda los recorre en orden sobre su región.
 
+mod accum;
 pub mod coverage;
 pub mod density;
 pub mod flatten;

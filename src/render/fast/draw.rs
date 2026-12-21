@@ -613,7 +613,7 @@ impl<'a> BandWorker<'a> {
         super::flatten::flatten(data, &m, &region, &mut self.st.lines);
         self.st
             .rasterizer
-            .fill(&self.st.lines, rule, &region, &mut self.st.coverage);
+            .fill_shape(&self.st.lines, rule, &region, &mut self.st.coverage);
         if self.st.coverage.is_empty() {
             return Ok(());
         }
@@ -774,6 +774,14 @@ impl<'a> BandWorker<'a> {
         let width = self.width;
         let band_top = self.band_top;
         let layer = self.st.stack.last_mut().expect("capa");
+        if mode == Blend::Normal
+            && mask.is_none()
+            && !layer.track_own
+            && !matches!(clip, ClipMask::Mask { .. })
+        {
+            composite_normal_spans(layer, cov, region, color, alpha_base, clip);
+            return;
+        }
         for span in cov.spans() {
             let row_abs = region.y0 + span.y as i32;
             let col0 = region.x0 + span.x as i32;
@@ -1202,6 +1210,65 @@ impl<'a> BandWorker<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// Mezcla en modo normal los tramos de una cobertura, sin máscara de recorte
+/// por píxel ni de suavizado. Mismo resultado, bit a bit, que `Layer::composite`:
+/// un tramo lleno y opaco se escribe de una vez.
+fn composite_normal_spans(
+    layer: &mut super::canvas::Layer,
+    cov: &Coverage,
+    region: &Region,
+    color: [f32; 3],
+    alpha_base: f32,
+    clip: &ClipMask,
+) {
+    let cs = [
+        color[0].clamp(0.0, 1.0),
+        color[1].clamp(0.0, 1.0),
+        color[2].clamp(0.0, 1.0),
+    ];
+    let opaque = alpha_base >= 1.0;
+    let lw = layer.width() as usize;
+    let (lx, ly) = (layer.rect.x0, layer.rect.y0);
+    let clip_rect = match clip {
+        ClipMask::Rect(r) => Some(*r),
+        _ => None,
+    };
+    let solid = [cs[0], cs[1], cs[2], 1.0];
+    for span in cov.spans() {
+        let row_abs = region.y0 + span.y as i32;
+        let mut x0 = region.x0 + span.x as i32;
+        let mut x1 = x0 + span.len as i32;
+        let mut skip = 0usize;
+        if let Some(r) = clip_rect {
+            if row_abs < r.y0 || row_abs >= r.y1 {
+                continue;
+            }
+            skip = (r.x0 - x0).max(0) as usize;
+            x0 = x0.max(r.x0);
+            x1 = x1.min(r.x1);
+        }
+        if x1 <= x0 {
+            continue;
+        }
+        let row = (row_abs - ly) as usize * lw;
+        let first = row + (x0 - lx) as usize;
+        let count = (x1 - x0) as usize;
+        if span.is_full() && opaque {
+            for px in layer.rgba[first * 4..(first + count) * 4].chunks_exact_mut(4) {
+                px.copy_from_slice(&solid);
+            }
+            continue;
+        }
+        for i in 0..count {
+            let cov_a = cov.alpha_of(span, (skip + i) as u32) as f32 / 65535.0;
+            let alpha = cov_a * alpha_base;
+            if alpha > 0.0 {
+                composite_normal(&mut layer.rgba, first + i, cs, alpha);
+            }
+        }
     }
 }
 

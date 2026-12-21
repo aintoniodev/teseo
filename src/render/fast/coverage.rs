@@ -95,7 +95,7 @@ impl Coverage {
     }
 
     #[inline]
-    fn push_full(&mut self, y: u32, x: u32, len: u32) {
+    pub(super) fn push_full(&mut self, y: u32, x: u32, len: u32) {
         if len == 0 {
             return;
         }
@@ -116,7 +116,7 @@ impl Coverage {
     }
 
     #[inline]
-    fn push_alpha(&mut self, y: u32, x: u32, alpha: u16) {
+    pub(super) fn push_alpha(&mut self, y: u32, x: u32, alpha: u16) {
         if alpha == 0 {
             return;
         }
@@ -151,7 +151,7 @@ impl Coverage {
     }
 
     #[inline]
-    fn push_alpha_repeat(&mut self, y: u32, x: u32, len: u32, alpha: u16) {
+    pub(super) fn push_alpha_repeat(&mut self, y: u32, x: u32, len: u32, alpha: u16) {
         if len == 0 || alpha == 0 {
             return;
         }
@@ -417,6 +417,7 @@ fn rule_inside(rule: FillRule, winding: i32) -> bool {
 #[derive(Default)]
 pub struct Rasterizer {
     work: Work,
+    accum: super::accum::Accum,
 }
 
 impl Rasterizer {
@@ -444,6 +445,27 @@ impl Rasterizer {
             .set_edges(lines, f64::from(width), f64::from(height));
         self.work
             .rasterize(lines, rule, width as usize, height as usize, out);
+    }
+
+    /// Como `fill`, pero las figuras con bastantes tramos van por la
+    /// acumulación de áreas (`accum.rs`), mucho más barata. Solo para rellenos.
+    pub fn fill_shape(
+        &mut self,
+        lines: &[Line],
+        rule: FillRule,
+        region: &Region,
+        out: &mut Coverage,
+    ) {
+        if lines.len() >= super::accum::MIN_LINES
+            && !region.is_empty()
+            && detect_axis_rect(lines).is_none()
+        {
+            out.clear();
+            if self.accum.fill(lines, rule, region, out) {
+                return;
+            }
+        }
+        self.fill(lines, rule, region, out);
     }
 }
 
