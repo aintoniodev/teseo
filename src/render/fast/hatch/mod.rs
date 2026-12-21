@@ -3,9 +3,12 @@
 //! Reconoce una `Scene` formada por trazos rectos opacos y paralelos en una,
 //! dos o tres familias, con guiones de periodo subpíxel. La imagen se obtiene
 //! barriendo las fronteras de las franjas por subfilas y promediando las fases
-//! rápidas en el toro.
+//! rápidas en el toro. Cuando todas las franjas miden un píxel o más, se dibuja
+//! con el modelo de la referencia de la arena: el tono de la franja que
+//! contiene el centro de cada píxel (`center`).
 
 mod cache;
+mod center;
 mod fast;
 #[cfg(test)]
 mod tests;
@@ -41,6 +44,8 @@ pub struct Hatch {
     families: Vec<Family>,
     relation: Option<Relation>,
     fast: bool,
+    /// Se dibuja por el centro de cada píxel (`center`).
+    center: bool,
 }
 
 struct Family {
@@ -61,6 +66,8 @@ struct Strip {
     color: [f64; 3],
     relation_shift: f64,
     intervals: Option<Vec<(f64, f64)>>,
+    /// La línea lleva guiones (`false`: trazo continuo).
+    dashed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +180,7 @@ pub(super) fn recognize_ops(
         apply_relation_shifts(&mut families, &relation.coeff);
     }
     let fast = fast_eligible(&families, relation.as_ref(), view);
+    let center = center::eligible(&families);
     Some(Hatch {
         width: view.width,
         height: view.height,
@@ -181,6 +189,7 @@ pub(super) fn recognize_ops(
         families,
         relation,
         fast,
+        center,
     })
 }
 
@@ -311,6 +320,9 @@ impl Hatch {
 
     /// Dibuja la trama reconocida sobre la vista guardada.
     pub fn render(&self) -> Image {
+        if self.center {
+            return fast::render_center(self);
+        }
         if self.fast {
             return fast::render_fast(self);
         }
@@ -1185,6 +1197,7 @@ fn add_line(families: &mut Vec<RawFamily>, line: LineInfo, last: &mut Option<usi
         color: line.color,
         relation_shift: 0.0,
         intervals,
+        dashed: line.g.is_some(),
     });
     Some(())
 }

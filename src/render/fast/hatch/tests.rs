@@ -342,7 +342,7 @@ fn synthetic_families_match_exact_mode() {
             let Some(scene) = random_scene(&mut rng, families, relation, 12.0, 12.0) else {
                 continue;
             };
-            let Some(hatch) = recognize(&scene, &view) else {
+            let Some(hatch) = recognize_legacy(&scene, &view) else {
                 continue;
             };
             let image = hatch.render();
@@ -422,7 +422,7 @@ fn product_of_inks_fails_equilateral_check() {
     let view = identity_view(32, 32);
     let mut rng = Random(0xABC0_1234);
     let scene = product_scene(&mut rng);
-    let hatch = recognize(&scene, &view).expect("trama de 0, 60 y 120 grados");
+    let hatch = recognize_legacy(&scene, &view).expect("trama de 0, 60 y 120 grados");
     let exact = crate::render::render(
         &scene,
         &view,
@@ -440,7 +440,7 @@ fn product_of_inks_fails_equilateral_check() {
         mean <= 1.0 && p99 <= 8,
         "trama: mean={mean} p99={p99} max={max}"
     );
-    let mut product = recognize(&scene, &view).expect("trama");
+    let mut product = recognize_legacy(&scene, &view).expect("trama");
     product.relation = None;
     let product_image = product.render();
     let (pmean, pp99, pmax) = metrics(&product_image, &exact);
@@ -758,7 +758,19 @@ fn render_single_thread(hatch: &Hatch) -> Image {
     }
 }
 
+/// Reconoce la trama sin el modelo del centro de píxel, para probar el de
+/// coberturas, que sigue dibujando las tramas que no lo cumplen.
+fn recognize_legacy(scene: &Scene, view: &View) -> Option<Hatch> {
+    recognize(scene, view).map(|mut hatch| {
+        hatch.center = false;
+        hatch
+    })
+}
+
 fn render_one_thread(hatch: &Hatch) -> Image {
+    if hatch.center {
+        return super::fast::render_center_single(hatch);
+    }
     if hatch.fast {
         return super::fast::render_fast_single(hatch);
     }
@@ -849,7 +861,7 @@ fn fast_path_handles_phases_caps_and_multi_segment_dashes() {
     ];
     for (index, (dash, phase, cap)) in cases.into_iter().enumerate() {
         let scene = three_family_fixture(&mut rng, 2.5, 2.5, dash, phase, cap);
-        let hatch = recognize(&scene, &view).expect("trama reconocida");
+        let hatch = recognize_legacy(&scene, &view).expect("trama reconocida");
         if dash.len() <= 2 {
             assert!(hatch.fast, "caso {index} debía usar el camino rápido");
         } else {
@@ -885,7 +897,7 @@ fn dash_periods_and_proportions_average_without_bias() {
         for &ink in &inks {
             let dash = [period * ink, period * (1.0 - ink)];
             let scene = three_family_fixture(&mut rng, 4.5, 4.5, &dash, 0.31, LineCap::Butt);
-            let hatch = recognize(&scene, &view).expect("trama");
+            let hatch = recognize_legacy(&scene, &view).expect("trama");
             assert!(hatch.fast);
             let image = hatch.render();
             let exact_a = crate::render::render(
@@ -980,12 +992,12 @@ fn byte_identical_with_one_thread_and_all() {
     let view = identity_view(32, 32);
     let mut rng = Random(0x7777_1111);
     let scene = product_scene(&mut rng);
-    let hatch = recognize(&scene, &view).expect("trama");
+    let hatch = recognize_legacy(&scene, &view).expect("trama");
     let all = hatch.render();
     let one = render_one_thread(&hatch);
     assert_eq!(all, one);
     let synthesized = base_scene();
-    let hatch = recognize(&synthesized, &base_view()).expect("trama");
+    let hatch = recognize_legacy(&synthesized, &base_view()).expect("trama");
     assert_eq!(hatch.render(), render_one_thread(&hatch));
 }
 
@@ -1060,7 +1072,7 @@ fn synchronized_three_family_fixture(
 fn synchronized_phases_use_coverage_path_and_match_exact() {
     let view = identity_view(12, 12);
     let scene = synchronized_three_family_fixture(2.5, 2.5, &[0.0006, 0.0004], 0.37, LineCap::Butt);
-    let hatch = recognize(&scene, &view).expect("trama");
+    let hatch = recognize_legacy(&scene, &view).expect("trama");
     assert!(hatch.fast);
     assert!(fast::phases_synchronized(&hatch));
     let image = hatch.render();
@@ -1153,4 +1165,219 @@ fn render_while_recognizing_matches_one_thread() {
         assert_eq!(image.rgb, expected.rgb, "caso {index}");
     }
     assert!(super::recognize_and_render(&Scene::new(), &view).is_none());
+}
+
+/// Tonos y colores de `ref_guiones` en `medir/referencia.py` y `generar.py`.
+const ARENA_FAMILIES: [(f64, [f64; 3]); 3] = [
+    (0.0, [0.0, 0.55, 0.8]),
+    (60.0, [0.85, 0.1, 0.45]),
+    (120.0, [0.95, 0.75, 0.0]),
+];
+
+fn arena_ink(line: usize, lines: usize, family: usize) -> f64 {
+    let turns = (line as f64 / lines as f64) * (3 + 2 * family) as f64;
+    0.5 + 0.45 * (2.0 * std::f64::consts::PI * turns).sin()
+}
+
+/// Escena de la arena en pequeño: tres familias de `lines` líneas gruesas
+/// con guiones de periodo `period`, en una página cuadrada de lado `side`.
+fn arena_scene(side: f64, lines: usize, period: f64) -> Scene {
+    let mut scene = Scene::new();
+    let state = scene.add_state(State::default());
+    let length = side * 1.5;
+    let width = length / lines as f64;
+    for (family, (angle, color)) in ARENA_FAMILIES.into_iter().enumerate() {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let matrix = scene.add_matrix(Matrix::new(cos, sin, -sin, cos, side / 2.0, side / 2.0));
+        let paint = scene.add_paint(Paint::Rgb(color.map(|c| c as f32)));
+        for line in 0..lines {
+            let y = -length / 2.0 + (line as f64 + 0.5) * width;
+            let ink = period * arena_ink(line, lines, family);
+            let mut path = PathBuilder::new();
+            path.move_to(Point::new(-length / 2.0, y));
+            path.line_to(Point::new(length / 2.0, y));
+            let path = scene.add_path(path.finish());
+            let style = scene.add_stroke(dash_style(width, vec![ink, period - ink], 0.0));
+            scene.nodes[0].ops.push(Op::Stroke {
+                path,
+                to_node: matrix,
+                style,
+                paint,
+                state,
+            });
+        }
+    }
+    scene
+}
+
+/// La página con el origen abajo a la izquierda, como la de un PDF.
+fn page_view(side: u32) -> View {
+    View {
+        width: side,
+        height: side,
+        page_to_pixel: Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, f64::from(side)),
+    }
+}
+
+/// Porte directo de `ref_guiones`: el tono de la franja que contiene el
+/// centro de cada píxel y las familias compuestas en orden.
+fn reference_stripes(side: usize, lines: usize) -> Vec<u8> {
+    let length = side as f64 * 1.5;
+    let mut image = vec![[1.0f64; 3]; side * side];
+    for (family, (angle, color)) in ARENA_FAMILIES.into_iter().enumerate() {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        for row in 0..side {
+            for col in 0..side {
+                let x = col as f64 + 0.5 - side as f64 / 2.0;
+                let y = side as f64 / 2.0 - (row as f64 + 0.5);
+                let w = -sin * x + cos * y;
+                let line = ((w + length / 2.0) * lines as f64 / length)
+                    .clamp(0.0, (lines - 1) as f64) as usize;
+                let ink = arena_ink(line, lines, family);
+                for (channel, value) in image[row * side + col].iter_mut().enumerate() {
+                    *value = *value * (1.0 - ink) + ink * color[channel];
+                }
+            }
+        }
+    }
+    image
+        .into_iter()
+        .flatten()
+        .map(|v| (v * 255.0 + 0.5) as u8)
+        .collect()
+}
+
+#[test]
+fn stripes_follow_the_arena_reference_model() {
+    let (side, lines) = (96u32, 24);
+    let scene = arena_scene(f64::from(side), lines, 1e-4);
+    let view = page_view(side);
+    let hatch = recognize(&scene, &view).expect("trama");
+    assert!(hatch.center);
+    let image = hatch.render();
+    let reference = reference_stripes(side as usize, lines);
+    let worst = image
+        .rgb
+        .iter()
+        .zip(&reference)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    assert!(worst <= 1, "diferencia máxima {worst}");
+    assert_eq!(image, render_one_thread(&hatch));
+}
+
+#[test]
+fn center_sampling_needs_strips_of_a_pixel_or_more() {
+    let view = base_view();
+    let with_width = |width: f64| {
+        let mut scene = base_scene();
+        scene.strokes[0].width = width;
+        recognize(&scene, &view).expect("trama").center
+    };
+    assert!(with_width(2.0));
+    assert!(with_width(1.0));
+    // Un trazo de 0,3 px muestreado por su centro desaparecería en la mayoría
+    // de los píxeles: sigue por el camino de coberturas.
+    assert!(!with_width(0.3));
+    assert!(!with_width(0.99));
+    // Un trazo continuo necesita su borde suavizado.
+    let mut solid = base_scene();
+    solid.strokes[0].dash.clear();
+    assert!(!recognize(&solid, &view).expect("trama").center);
+}
+
+#[test]
+fn a_continuous_line_among_dashed_ones_is_not_sampled_by_its_center() {
+    let view = identity_view(200, 200);
+    let mut scene = Scene::new();
+    let state = scene.add_state(State::default());
+    let paint = scene.add_paint(Paint::Rgb([0.0, 0.0, 0.0]));
+    let line = |scene: &mut Scene, x: f64, style: StrokeStyle| {
+        push_line(
+            scene,
+            Point::new(x, -10.0),
+            Point::new(x, 210.0),
+            style,
+            paint,
+            state,
+        );
+    };
+    line(&mut scene, 100.0, dash_style(2.0, vec![1e-5, 1e-5], 0.0));
+    line(&mut scene, 102.3, dash_style(2.6, vec![], 0.0));
+    let hatch = recognize(&scene, &view).expect("trama");
+    assert!(
+        !hatch.center,
+        "una línea continua no se muestrea por su centro"
+    );
+    let exact = crate::render::render(
+        &scene,
+        &view,
+        &Options {
+            mode: Mode::Exact {
+                samples: 16_384,
+                seed: 5,
+            },
+        },
+    )
+    .unwrap();
+    let (mean, p99, max) = metrics(&hatch.render(), &exact);
+    assert!(
+        mean <= 1.0 && p99 <= 8,
+        "trama: mean={mean} p99={p99} max={max}"
+    );
+}
+
+#[test]
+fn gaps_between_strips_must_be_empty_or_a_pixel_wide() {
+    let view = base_view();
+    let centered = |gap: f64| {
+        let mut scene = base_scene();
+        let paint = PaintId(0);
+        let state = StateId(0);
+        for y in [20.0, 22.0 + gap] {
+            push_line(
+                &mut scene,
+                Point::new(-50.0, y),
+                Point::new(50.0, y),
+                dash_style(2.0, vec![0.0005, 0.0005], 0.0),
+                paint,
+                state,
+            );
+        }
+        recognize(&scene, &view).expect("trama").center
+    };
+    assert!(centered(0.0));
+    assert!(centered(1.5));
+    assert!(!centered(0.5));
+}
+
+#[test]
+fn fine_dashes_outside_a_pattern_draw_as_tone() {
+    let view = base_view();
+    let mut scene = base_scene();
+    scene.strokes[0].dash = vec![1e-7, 1e-7];
+    // Una pieza lisa debajo impide reconocer la trama: va por el camino
+    // general, que antes devolvía error con guiones tan finos.
+    let mut square = PathBuilder::new();
+    square.move_to(Point::new(0.0, 0.0));
+    square.line_to(Point::new(4.0, 0.0));
+    square.line_to(Point::new(4.0, 4.0));
+    square.line_to(Point::new(0.0, 4.0));
+    square.close();
+    let path = scene.add_path(square.finish());
+    let paint = scene.add_paint(Paint::Rgb([0.0, 0.0, 0.0]));
+    scene.nodes[0].ops.push(Op::Fill {
+        path,
+        to_node: MatrixId(0),
+        rule: FillRule::NonZero,
+        paint,
+        state: StateId(0),
+    });
+    assert!(recognize(&scene, &view).is_none());
+    let image = crate::render::render(&scene, &view, &Options { mode: Mode::Fast }).unwrap();
+    // Tono 0,5 de [0,8; 0,2; 0,1] sobre blanco, en las filas 9 y 10.
+    let pixel = &image.rgb[(10 * 32 + 20) * 3..][..3];
+    assert!(pixel[0].abs_diff(230) <= 1, "{pixel:?}");
+    assert!(pixel[1].abs_diff(153) <= 1, "{pixel:?}");
 }

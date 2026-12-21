@@ -714,7 +714,8 @@ impl<'a> BandWorker<'a> {
         let Some(style) = scene.strokes.get(style_id.index()) else {
             return Err(Error::Invalid("estilo de trazo inexistente".into()));
         };
-        super::stroke::stroke(data, style, &m, &region, &mut self.st.lines)?;
+        let tone = super::stroke::stroke(data, style, &m, &region, &mut self.st.lines)?;
+        let alpha = state.stroke_alpha * tone.0;
         self.st.rasterizer.fill(
             &self.st.lines,
             FillRule::NonZero,
@@ -731,7 +732,7 @@ impl<'a> BandWorker<'a> {
                     &cov,
                     &region,
                     color,
-                    state.stroke_alpha,
+                    alpha,
                     state.blend,
                     &clip,
                     mask.as_ref(),
@@ -744,7 +745,7 @@ impl<'a> BandWorker<'a> {
                     tid,
                     cov,
                     region,
-                    state.stroke_alpha,
+                    alpha,
                     state.blend,
                     dctx.node_to_device,
                     dctx.depth,

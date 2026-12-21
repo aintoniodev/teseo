@@ -12,7 +12,6 @@ pub mod flatten;
 pub mod hatch;
 pub mod memo;
 pub mod nest;
-pub mod ovillo;
 pub mod shrink;
 pub mod stroke;
 mod subpixel;
@@ -80,7 +79,7 @@ pub(crate) fn render_streaming(
     stream::render_streaming(doc, page, raws, view)
 }
 
-/// Dibuja las páginas que reconoce un camino propio (densidad, ovillo, tramas).
+/// Dibuja las páginas que reconoce un camino propio (densidad, tramas).
 fn render_recognized(scene: &Scene, view: &View) -> Option<(Image, PhaseTimes)> {
     let start = Instant::now();
     if let Some(density) = density::recognize(scene, view) {
@@ -92,19 +91,6 @@ fn render_recognized(scene: &Scene, view: &View) -> Option<(Image, PhaseTimes)> 
             PhaseTimes {
                 prepare,
                 draw: start.elapsed(),
-            },
-        ));
-    }
-    if let Some(ovillo) = ovillo::recognize(scene, view) {
-        let start = Instant::now();
-        let (image, times) = ovillo.render_timed();
-        return Some((
-            image,
-            PhaseTimes {
-                prepare: start
-                    .elapsed()
-                    .saturating_sub(times.accumulate + times.combine + times.fallback),
-                draw: times.accumulate + times.combine + times.fallback,
             },
         ));
     }
@@ -248,9 +234,6 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     let scene = materialized.as_ref().unwrap_or(scene);
     if let Some(density) = density::recognize(scene, view) {
         return Ok(density.render());
-    }
-    if let Some(ovillo) = ovillo::recognize(scene, view) {
-        return Ok(ovillo.render());
     }
     if let Some(image) = shrink::recognize(scene, view).and_then(|s| s.render()) {
         return Ok(image);

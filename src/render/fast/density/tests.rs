@@ -211,12 +211,15 @@ fn what_does_not_split_into_needles_keeps_the_general_path() {
     let d = Point::new(c.x + 7.0, c.y + 3.0);
     let rejected = |scene: Scene| recognize(&scene, &view()).is_none();
     assert!(!rejected(with_extra(&|_| {})));
-    // Un cuadrilátero.
+    // Una estrella de cinco puntas: gira siempre hacia el mismo lado, pero no
+    // es convexa.
     assert!(rejected(with_extra(&|p| {
-        p.move_to(a);
-        p.line_to(b);
-        p.line_to(c);
-        p.line_to(d);
+        let tip = |k: usize| {
+            let (s, c) = (k as f64 * 2.0 * std::f64::consts::TAU / 5.0).sin_cos();
+            Point::new(200.0 + 50.0 * c, 200.0 + 50.0 * s)
+        };
+        p.move_to(tip(0));
+        (1..5).for_each(|k| p.line_to(tip(k)));
     })));
     // Una curva de verdad.
     assert!(rejected(with_extra(&|p| {
@@ -238,4 +241,230 @@ fn what_does_not_split_into_needles_keeps_the_general_path() {
             p.line_to(t[0]);
         }
     })));
+}
+
+fn measure(triangles: &[[Point; 3]]) -> Vec<check::Statistic> {
+    let scene = scene(triangles, FillRule::NonZero, false);
+    let (path_ref, matrix, _) =
+        single_fill(&scene, &scene.nodes[scene.root.index()].ops, None, &view()).unwrap();
+    let grid = Grid {
+        width: SIDE as usize,
+        height: SIDE as usize,
+    };
+    match accumulate(&path_ref, &matrix, grid) {
+        Some(drawn) => check::compare_by(&drawn.samples, &drawn.sheets, grid, &[64, 128, 256, 512]),
+        None => Vec::new(),
+    }
+}
+
+fn comb(count: usize, base: f64, height: f64, x0: f64, y0: f64) -> Vec<[Point; 3]> {
+    (0..count)
+        .map(|i| {
+            let x = x0 + i as f64 * base;
+            [
+                Point::new(x, y0),
+                Point::new(x + 0.5 * base, y0 + height),
+                Point::new(x + base, y0),
+            ]
+        })
+        .collect()
+}
+
+fn fan(count: usize, radius: f64) -> Vec<[Point; 3]> {
+    (0..count)
+        .map(|i| {
+            let a = |k: f64| (k / count as f64 * std::f64::consts::TAU).sin_cos();
+            let (s0, c0) = a(i as f64);
+            let (s1, c1) = a(i as f64 + 1.0);
+            [
+                Point::new(200.0 + radius * c0, 200.0 + radius * s0),
+                Point::new(200.0 + radius * c1, 200.0 + radius * s1),
+                Point::new(200.0, 200.0),
+            ]
+        })
+        .collect()
+}
+
+fn ordered(name: &str, triangles: &[[Point; 3]], expected_by_check: bool) {
+    let view = view();
+    let drawn = recognize(&scene(triangles, FillRule::NonZero, false), &view);
+    assert!(drawn.is_none(), "{name}: debe ceder al camino general");
+    if expected_by_check {
+        let statistic = measure(triangles)
+            .into_iter()
+            .nth(3)
+            .unwrap_or_else(|| panic!("{name}: lo debe descartar la comprobación"));
+        assert!(!statistic.passes(), "{name}: {statistic:?}");
+    }
+}
+
+#[test]
+fn ordered_needles_give_way_to_the_general_path() {
+    // Peine, copias, peines cruzados y tira: los descartan las condiciones de
+    // dirección y de tamaño; el abanico y la bola con peine, la comprobación.
+    ordered("peine", &comb(2000, 0.2, 10.0, 2.0, 100.0), false);
+    ordered("peine grande", &comb(4400, 0.09, 20.0, 2.0, 100.0), false);
+    ordered("copias", &vec![needles(1, spread)[0]; 500], false);
+    ordered("copias grande", &vec![needles(1, spread)[0]; 5000], false);
+    let mut crossed = comb(4400, 0.09, 20.0, 2.0, 100.0);
+    crossed.extend(
+        comb(4400, 0.09, 20.0, 2.0, 100.0)
+            .into_iter()
+            .map(|t| t.map(|p| Point::new(p.y + 100.0, p.x))),
+    );
+    ordered("peines cruzados", &crossed, false);
+    // Una tira de 1000×10 px cortada en astillas de 0,5 px de base.
+    let strip: Vec<[Point; 3]> = (0..2000)
+        .map(|i| {
+            let x = 100.0 + i as f64 * 0.5;
+            [
+                Point::new(x, 100.0),
+                Point::new(x + 0.5, 100.0),
+                Point::new(x + 0.25, 110.0),
+            ]
+        })
+        .collect();
+    ordered("tira", &strip, false);
+    ordered("abanico 2000", &fan(2000, 100.0), false);
+    ordered("abanico 5000", &fan(5000, 100.0), true);
+    let mut ball = needles(6000, spread);
+    ball.extend(comb(2200, 0.09, 200.0, 100.0, 100.0));
+    ordered("bola con peine", &ball, true);
+}
+
+#[test]
+fn thick_rays_are_not_needles() {
+    let rays: Vec<[Point; 3]> = (0..64)
+        .map(|i| {
+            let (s, c) = (i as f64 * 0.098).sin_cos();
+            let (bx, by) = (200.0 - 100.0 * c, 200.0 - 100.0 * s);
+            let (tx, ty) = (200.0 + 200.0 * c, 200.0 + 200.0 * s);
+            [
+                Point::new(bx - 20.0 * s, by + 20.0 * c),
+                Point::new(tx, ty),
+                Point::new(bx + 20.0 * s, by - 20.0 * c),
+            ]
+        })
+        .collect();
+    assert!(recognize(&scene(&rays, FillRule::NonZero, false), &view()).is_none());
+}
+
+#[test]
+fn a_random_ball_of_needles_passes_the_check() {
+    let ball = needles(6000, spread);
+    let statistic = measure(&ball).into_iter().nth(3).unwrap();
+    assert!(statistic.passes(), "{statistic:?}");
+    assert!(recognize(&scene(&ball, FillRule::NonZero, false), &view()).is_some());
+}
+
+/// Porte directo de `ref_ovillo` (`medir/referencia.py`): el área de cada
+/// aguja se reparte en 2500 muestras a lo largo de su eje con peso `1 − s`.
+fn reference_model(triangles: &[[Point; 3]], tint: [f32; 3]) -> Vec<u8> {
+    const SAMPLES: usize = 2500;
+    let side = SIDE as usize;
+    let mut area = vec![0.0f64; side * side];
+    for v in triangles {
+        // La base es el lado más corto; la punta, el vértice opuesto.
+        let d = |a: Point, b: Point| (b.x - a.x).hypot(b.y - a.y);
+        let sides = [d(v[1], v[2]), d(v[2], v[0]), d(v[0], v[1])];
+        let apex = (0..3)
+            .min_by(|&i, &j| sides[i].total_cmp(&sides[j]))
+            .unwrap();
+        let (a, b) = (v[(apex + 1) % 3], v[(apex + 2) % 3]);
+        let base = Point::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+        let (width, length) = (d(a, b), d(base, v[apex]));
+        for k in 0..SAMPLES {
+            let s = (k as f64 + 0.5) / SAMPLES as f64;
+            let x = base.x + (v[apex].x - base.x) * s;
+            let y = base.y + (v[apex].y - base.y) * s;
+            if (0.0..side as f64).contains(&x) && (0.0..side as f64).contains(&y) {
+                area[y as usize * side + x as usize] += length / SAMPLES as f64 * width * (1.0 - s);
+            }
+        }
+    }
+    area.iter()
+        .flat_map(|a| {
+            let coverage = 1.0 - (-a).exp();
+            tint.map(|t| ((1.0 + coverage * (f64::from(t) - 1.0)) * 255.0 + 0.5) as u8)
+        })
+        .collect()
+}
+
+#[test]
+fn follows_the_arena_reference_model() {
+    let ball = needles(6000, spread);
+    let image = recognize(&scene(&ball, FillRule::NonZero, false), &view())
+        .unwrap()
+        .render();
+    let reference = reference_model(&ball, [0.1, 0.1, 0.35]);
+    let total: u64 = image
+        .rgb
+        .iter()
+        .zip(&reference)
+        .map(|(x, y)| u64::from(x.abs_diff(*y)))
+        .sum();
+    let mean = total as f64 / reference.len() as f64;
+    assert!(mean < 0.5, "{mean}");
+}
+
+/// Tiras de un píxel: una columna de cada `step`, unidas por puentes.
+fn strips(builder: &mut PathBuilder, x0: f64, step: usize) {
+    let mut entries = Vec::new();
+    for i in (0..40).step_by(step) {
+        let x = x0 + i as f64;
+        let corners =
+            [(x, 10.0), (x + 1.0, 10.0), (x + 1.0, 50.0), (x, 50.0)].map(|(x, y)| Point::new(x, y));
+        match entries.last() {
+            None => builder.move_to(corners[0]),
+            Some(_) => builder.line_to(corners[0]),
+        }
+        entries.push(corners[0]);
+        (1..5).for_each(|k| builder.line_to(corners[k % 4]));
+    }
+    for &back in entries.iter().rev().skip(1) {
+        builder.line_to(back);
+    }
+    builder.close();
+}
+
+#[test]
+fn strips_beside_the_needles_are_computed_not_estimated() {
+    // Las agujas de la bola quedan en el centro; las tiras, arriba.
+    let ball = needles(5000, spread);
+    let scene = fill_scene(FillRule::NonZero, |builder| {
+        for t in &ball {
+            builder.move_to(t[0]);
+            builder.line_to(t[1]);
+            builder.line_to(t[2]);
+            builder.close();
+        }
+        strips(builder, 8.0, 1);
+        strips(builder, 340.0, 2);
+    });
+    let image = recognize(&scene, &view());
+    // Estas agujas giran al revés que las tiras: camino general.
+    assert!(image.is_none());
+    let scene = fill_scene(FillRule::NonZero, |builder| {
+        for t in &ball {
+            builder.move_to(t[0]);
+            builder.line_to(t[2]);
+            builder.line_to(t[1]);
+            builder.close();
+        }
+        strips(builder, 8.0, 1);
+        strips(builder, 340.0, 2);
+    });
+    let density = recognize(&scene, &view()).unwrap();
+    assert!(density.exact.len() > 0);
+    let image = density.render();
+    let red = |x: usize, y: usize| image.rgb[(y * SIDE as usize + x) * 3];
+    let ink = 26;
+    for x in 0..40 {
+        assert_eq!(red(8 + x, 30), ink, "macizo, columna {x}");
+        assert_eq!(
+            red(340 + x, 30),
+            if x % 2 == 0 { ink } else { 255 },
+            "rayado, columna {x}"
+        );
+    }
 }

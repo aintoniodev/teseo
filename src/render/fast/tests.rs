@@ -900,8 +900,18 @@ fn stroke_draws_inside_line_and_rejects_tiny_dashes_quickly() {
         state,
     });
     scene.validate().unwrap();
-    let err = fast(&scene, 8, 4).unwrap_err();
-    assert!(matches!(err, Error::Unsupported(ref m) if m.contains("guiones")));
+    // Guiones más finos que el píxel: se dibuja un trazo continuo con la
+    // proporción de guion (la mitad) como tono, no un error.
+    let image = fast(&scene, 8, 4).unwrap();
+    assert_eq!(pixel(&image, 4, 0), [255, 255, 255]);
+    let row1 = pixel(&image, 4, 1);
+    let row2 = pixel(&image, 4, 2);
+    // El trazo de ancho 1 centrado en y = 2 cubre mitad de la fila 1 y mitad
+    // de la fila 2; con tono 0,5, cada una queda a un 25 % de tinta.
+    for tone in [row1, row2] {
+        assert!((190..=193).contains(&tone[0]), "{tone:?}");
+    }
+    assert_eq!(pixel(&image, 4, 3), [255, 255, 255]);
 }
 
 /// Polígono estrellado de `n` puntas (recorre cada `step`-ésimo vértice), con
