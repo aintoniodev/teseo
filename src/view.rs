@@ -3,10 +3,10 @@
 use crate::geom::Matrix;
 use crate::pages::{PageInfo, Rotate};
 
-/// Tamaño de la página en puntos una vez aplicados `/Rotate` y `/UserUnit`.
+/// Tamaño de la página en puntos una vez aplicados `/CropBox`, `/Rotate` y `/UserUnit`.
 pub fn page_size_pt(page: &PageInfo) -> (f64, f64) {
-    let w = page.media_box.width() * page.user_unit;
-    let h = page.media_box.height() * page.user_unit;
+    let w = page.crop_box.width() * page.user_unit;
+    let h = page.crop_box.height() * page.user_unit;
     match page.rotate {
         Rotate::Deg0 | Rotate::Deg180 => (w, h),
         Rotate::Deg90 | Rotate::Deg270 => (h, w),
@@ -41,7 +41,7 @@ impl View {
     /// La matriz lleva de coordenadas de usuario del PDF a píxeles con el
     /// origen en la esquina superior izquierda y la `y` hacia abajo.
     pub fn new(page: &PageInfo, side: u32) -> Self {
-        let r = page.media_box;
+        let r = page.crop_box;
         let u = page.user_unit;
         let (wpt, hpt) = page_size_pt(page);
         let (width, height) = fit(wpt, hpt, side);
@@ -77,6 +77,7 @@ mod tests {
     fn page(media_box: Rect, rotate: Rotate, user_unit: f64) -> PageInfo {
         PageInfo {
             media_box,
+            crop_box: media_box,
             rotate,
             user_unit,
             resources: Arc::new(Dict::new()),

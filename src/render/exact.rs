@@ -3891,6 +3891,7 @@ mod tests {
         });
         let page = PageInfo {
             media_box: Rect::new(0.0, 0.0, 1.0, 1.0),
+            crop_box: Rect::new(0.0, 0.0, 1.0, 1.0),
             rotate: Rotate::Deg0,
             user_unit: 1.0,
             resources: Arc::new(Dict::new()),
