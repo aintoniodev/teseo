@@ -716,7 +716,7 @@ impl<'a> BandWorker<'a> {
             return Err(Error::Invalid("estilo de trazo inexistente".into()));
         };
         let tone = super::stroke::stroke(data, style, &m, &region, &mut self.st.lines)?;
-        let alpha = state.stroke_alpha * tone;
+        let alpha = state.stroke_alpha * tone.0;
         self.st.rasterizer.fill(
             &self.st.lines,
             FillRule::NonZero,

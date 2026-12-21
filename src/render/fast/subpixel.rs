@@ -984,7 +984,7 @@ fn draw_stroke_op(
         &mut worker.coverage,
     );
     let coverage = std::mem::take(&mut worker.coverage);
-    draw_coverage(worker, &coverage, &region, color, tone);
+    draw_coverage(worker, &coverage, &region, color, tone.0);
     worker.coverage = coverage;
     Ok(())
 }

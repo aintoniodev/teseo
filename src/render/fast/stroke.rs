@@ -1339,24 +1339,29 @@ fn extract_dash_pieces(
     }
 }
 
+/// Factor de opacidad con el que hay que pintar el contorno que devuelve
+/// `stroke`. Es un tipo propio para que `stroke(…)?;` avise si se descarta.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tone(pub f32);
+
 /// Traza un camino con el estilo dado y añade a `out` los tramos del contorno
 /// del trazo, ya transformados y recortados a la región. Devuelve el factor de
 /// opacidad con el que hay que pintarlo: 1, salvo en los guiones tan finos que
 /// no caben en el límite de guiones, que se dibujan como un trazo continuo
 /// con la proporción de guion como tono (el modelo de `ref_guiones` en
 /// `medir/referencia.py` de pdf-arena).
-#[must_use]
 pub fn stroke(
     path: PathRef<'_>,
     style: &StrokeStyle,
     to_device: &Matrix,
     region: &Region,
     out: &mut Vec<Line>,
-) -> Result<f32, Error> {
+) -> Result<Tone, Error> {
     out.clear();
     let built = build_pattern(style)?;
     if region.is_empty() {
-        return Ok(1.0);
+        return Ok(Tone(1.0));
     }
     let r = style.width * 0.5;
     let max_scale = matrix_max_scale(to_device);
@@ -1561,7 +1566,7 @@ pub fn stroke(
             1.0
         }
     };
-    Ok(tone)
+    Ok(Tone(tone))
 }
 
 /// Pasa por el trazo de cada subtrazado como si no tuviera guiones.
@@ -1694,7 +1699,7 @@ mod tests {
         let id = store.add(builder.clone().finish());
         let path = store.get(id).expect("trazado");
         let mut lines = Vec::new();
-        stroke(path, style, matrix, region, &mut lines)?;
+        assert_eq!(stroke(path, style, matrix, region, &mut lines)?, Tone(1.0));
         let mut rasterizer = Rasterizer::new();
         let mut cov = Coverage::new();
         rasterizer.fill(&lines, FillRule::NonZero, region, &mut cov);
@@ -2145,7 +2150,9 @@ mod tests {
             y1: 4,
         };
         let mut out = Vec::new();
-        let tone = stroke(path, &tiny, &Matrix::identity(), &wide, &mut out).unwrap();
+        let tone = stroke(path, &tiny, &Matrix::identity(), &wide, &mut out)
+            .unwrap()
+            .0;
         assert!((tone - 0.5).abs() < 1e-6, "{tone}");
         assert!(!out.is_empty());
         // Con extremos cuadrados cada guion suma su ancho: todo queda cubierto.
@@ -2157,7 +2164,9 @@ mod tests {
             vec![0.01, 0.01],
             0.0,
         );
-        let tone = stroke(path, &square, &Matrix::identity(), &wide, &mut out).unwrap();
+        let tone = stroke(path, &square, &Matrix::identity(), &wide, &mut out)
+            .unwrap()
+            .0;
         assert_eq!(tone, 1.0);
     }
 
@@ -2265,7 +2274,9 @@ mod tests {
                 x1,
                 y1: 16,
             };
-            let tone = stroke(path, &st, &Matrix::identity(), &region, &mut out).unwrap();
+            let tone = stroke(path, &st, &Matrix::identity(), &region, &mut out)
+                .unwrap()
+                .0;
             assert!((tone - 0.5).abs() < 1e-9, "{tone}");
         }
     }
