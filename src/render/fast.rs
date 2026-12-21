@@ -5,6 +5,7 @@
 
 pub mod coverage;
 pub mod density;
+mod dots;
 pub mod flatten;
 pub mod hatch;
 pub mod memo;
@@ -64,6 +65,12 @@ pub(crate) fn render_streaming(
     raws: &[&[u8]],
     view: &View,
 ) -> Result<Option<Image>, Error> {
+    // Un grupo de página compone de otro modo: esa sigue por el flujo.
+    if page.group.is_none()
+        && let Some(image) = dots::render(raws, view)
+    {
+        return Ok(Some(image));
+    }
     stream::render_streaming(doc, page, raws, view)
 }
 

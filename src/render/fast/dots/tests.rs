@@ -1,0 +1,156 @@
+use super::*;
+
+/// Flujo zlib sin comprimir, en bloques almacenados.
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut chunks = data.chunks(0xffff).peekable();
+    while let Some(chunk) = chunks.next() {
+        let len = chunk.len() as u16;
+        out.push(u8::from(chunks.peek().is_none()));
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// Imagen de 40×40 con un punto de usuario por píxel.
+fn view() -> View {
+    View {
+        width: 40,
+        height: 40,
+        page_to_pixel: Matrix {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: -1.0,
+            e: 0.0,
+            f: 40.0,
+        },
+    }
+}
+
+/// Puntos en rejilla de medio punto, de `side` por lado.
+fn grid(x0: f64, y0: f64, side: usize) -> String {
+    let mut out = String::new();
+    for j in 0..side {
+        for i in 0..side {
+            let (x, y) = (x0 + i as f64 * 0.5, y0 + j as f64 * 0.5);
+            // Varias formas del mismo número y separadores distintos.
+            let sep = if (i + j) % 3 == 0 { "\n" } else { " " };
+            out.push_str(&format!("{x:.1} +{y} m{sep}{x:.2} {y:.3} l{sep}S\n"));
+        }
+    }
+    out
+}
+
+/// Página con dos colores, recorte, trampa de extremo cuadrado y una cápsula.
+fn content() -> String {
+    let mut text =
+        String::from("1 0 0 1 0 0 cm\nq 2 2 m 30 2 l 30 30 l 2 30 l h W n 1 0 0 RG 1 w 1 J\n");
+    text.push_str(&grid(0.0, 0.0, 40));
+    text.push_str("Q\n/DeviceRGB CS 0 0 1 SC 1 w 1 J\n");
+    text.push_str(&grid(12.0, 12.0, 16));
+    text.push_str("0 G 8 w 2 J 35 35 m 35 35 l S\n0 J 35 5 m 35 5 l S\n");
+    text.push_str("0 1 0 RG 2 w 1 J 4 35 m 20 35 l S\n");
+    text
+}
+
+fn pixel(image: &[u8], x: usize, y: usize) -> [u8; 3] {
+    let at = (y * 40 + x) * 3;
+    [image[at], image[at + 1], image[at + 2]]
+}
+
+/// Lo dibuja entregando los trozos de `size` bytes en el orden dado.
+fn draw_chunked(text: &str, size: usize, reverse: bool) -> Option<Vec<u8>> {
+    let canvas = Canvas::new(40, 40);
+    let run = Run::new(&canvas, view().page_to_pixel);
+    let mut chunks: Vec<(u64, &[u8])> = text
+        .as_bytes()
+        .chunks(size)
+        .enumerate()
+        .map(|(i, c)| ((i * size) as u64, c))
+        .collect();
+    if reverse {
+        chunks.reverse();
+    }
+    for (at, data) in chunks {
+        run.chunk(at, data);
+    }
+    run.finish()
+}
+
+#[test]
+fn dots_paint_in_order_with_clip_caps_and_capsules() {
+    let raw = zlib_stored(content().as_bytes());
+    let image = render(&[&raw], &view()).expect("la ruta lo sabe dibujar");
+    let rgb = &image.rgb;
+    assert_eq!(pixel(rgb, 8, 40 - 9), [255, 0, 0]);
+    assert_eq!(pixel(rgb, 15, 40 - 15), [0, 0, 255], "lo posterior tapa");
+    assert_eq!(pixel(rgb, 32, 40 - 10), [255, 255, 255], "recortado");
+    assert_eq!(
+        pixel(rgb, 35, 40 - 35),
+        [255, 255, 255],
+        "extremo cuadrado sin largo"
+    );
+    assert_eq!(
+        pixel(rgb, 35, 40 - 5),
+        [255, 255, 255],
+        "extremo plano sin largo"
+    );
+    assert_eq!(pixel(rgb, 10, 40 - 35), [0, 255, 0], "cápsula");
+}
+
+#[test]
+fn chunk_size_and_order_do_not_change_the_image() {
+    let text = content();
+    let whole = draw_chunked(&text, text.len(), false).unwrap();
+    for size in [7, 61, 1000, 4097] {
+        for reverse in [false, true] {
+            assert_eq!(
+                draw_chunked(&text, size, reverse).as_ref(),
+                Some(&whole),
+                "{size} {reverse}"
+            );
+        }
+    }
+}
+
+#[test]
+fn split_streams_join_with_a_blank() {
+    let text = content();
+    let cut = text.find(" m ").unwrap() + 400;
+    let cut = cut + text[cut..].find(' ').unwrap();
+    let (a, b) = (
+        zlib_stored(text[..cut].as_bytes()),
+        zlib_stored(text[cut + 1..].as_bytes()),
+    );
+    let one = render(&[&zlib_stored(text.as_bytes())], &view()).unwrap();
+    let two = render(&[&a, &b], &view()).unwrap();
+    assert_eq!(one.rgb, two.rgb);
+}
+
+#[test]
+fn anything_it_cannot_draw_falls_back() {
+    let dots = grid(1.0, 1.0, 20);
+    for odd in [
+        "[2 1] 0 d 1 1 m 9 9 l S",
+        "/GS0 gs",
+        "1 1 4 4 re f",
+        "0 J 1 1 m 9 9 l S",
+        "2 0 0 1 0 0 cm 1 1 m 1 1 l S",
+        "1 J 0 w 1 1 m 1 1 l S",
+        "1 J 1 1 m 5 5 l 9 1 l S",
+        "0 0 m 9 0 l 5 9 l h W n",
+        "Q",
+    ] {
+        let raw = zlib_stored(format!("1 J\n{dots}\n{odd}\n").as_bytes());
+        assert!(render(&[&raw], &view()).is_none(), "{odd}");
+    }
+}
