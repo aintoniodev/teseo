@@ -218,7 +218,10 @@ fn mesh_between_pieces() {
 }
 
 /// Una pieza lisa debajo de la malla, con la mezcla y la opacidad dadas.
-fn mesh_over(below: &[(f64, f64, f64, f64, [f32; 3], f32)], blend: Blend) -> Scene {
+/// Caja, color y opacidad de una pieza lisa.
+type Tile = (f64, f64, f64, f64, [f32; 3], f32);
+
+fn mesh_over(below: &[Tile], blend: Blend) -> Scene {
     let mut scene = Scene::new();
     for &(x0, y0, x1, y1, color, alpha) in below {
         let state = State {
