@@ -4148,7 +4148,7 @@ mod tests {
             });
             render(&scene, &identity_view(4, 4), &exact_options(1, 0)).unwrap()
         };
-        assert_eq!(paint(true).pixels, paint(false).pixels);
+        assert_eq!(paint(true).rgb, paint(false).rgb);
     }
 
     #[test]
