@@ -916,20 +916,21 @@ fn render_serial(
     let results = vec![bands.finish()];
     add_phase(Phase::Finish, start);
     let image = assemble_bands(view, layout.count, layout.height, results);
-    Some(with_tail(doc, page, view, image, tail))
+    with_tail(doc, page, view, image, tail)
 }
 
-/// La imagen de las bandas con el final encima, si lo hay.
+/// La imagen de las bandas con el final encima, si lo hay. `None` si el final
+/// no se supo pintar: queda el lector siguiente.
 fn with_tail(
     doc: &Document,
     page: &PageInfo,
     view: &View,
     image: Option<Image>,
     tail: Option<Tail>,
-) -> Option<Image> {
-    match tail {
-        Some(tail) => tail::paint_tail(doc, page, view, &image?, tail),
-        None => image,
+) -> Option<Option<Image>> {
+    match (image, tail) {
+        (Some(image), Some(tail)) => tail::paint_tail(doc, page, view, &image, tail).map(Some),
+        (image, _) => Some(image),
     }
 }
 
@@ -1003,7 +1004,7 @@ fn render_parallel(
         let results = join_band_workers(handles, completed && progress.ops >= run.tuning.min_ops);
         let (_, tail) = read?;
         let image = results.and_then(|r| assemble_bands(view, layout.count, layout.height, r));
-        Some(with_tail(doc, page, view, image, tail))
+        with_tail(doc, page, view, image, tail)
     })
 }
 

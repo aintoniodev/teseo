@@ -80,6 +80,15 @@ impl<'d> Resources<'d> {
         }
     }
 
+    /// Nombre del recurso con el que se leyó la fuente `id`.
+    pub(super) fn font_name(&self, id: FontDefId) -> Option<Vec<u8>> {
+        let tables = self.tables.lock().unwrap();
+        tables
+            .fonts
+            .get(id.0 as usize)
+            .map(|(name, _)| name.clone())
+    }
+
     /// Espacio de color del nombre crudo de `cs`/`CS`.
     pub(super) fn color_space(&self, raw: &[u8]) -> Result<ColorSpace, Fail> {
         let name = crate::content::lexer::decode_name(raw).map_err(|_| Fail::Unsupported)?;

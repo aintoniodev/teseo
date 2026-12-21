@@ -60,7 +60,8 @@ fn pdf(content: &str, layers: bool) -> Vec<u8> {
         .into_bytes(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources \
-          << /Font << /F1 5 0 R /F2 6 0 R /T0 7 0 R >> /Properties << /capa 11 0 R >> >> >>"
+          << /Font << /F1 5 0 R /F2 6 0 R /T0 7 0 R >> /Properties << /capa 11 0 R >> \
+          /ExtGState << /Mul << /BM /Difference >> >> >> >>"
             .to_vec(),
         stream("/Filter /FlateDecode", &zlib(content.as_bytes())),
         simple(9, "400 800 900"),
@@ -184,5 +185,23 @@ fn a_tail_inside_marked_content_is_painted_whole() {
     assert_direct_like_general(
         "/Span BMC 0 g 5 150 50 40 re f q 40 30 100 100 re W n BT /T0 60 Tf 45 70 Td \
          <00010002> Tj ET EMC Q EMC /P BMC",
+    );
+}
+
+#[test]
+fn the_tail_starts_with_the_current_font() {
+    assert_direct_like_general(
+        "BT /F1 60 Tf 10 140 Td (AB) Tj ET /F2 50 Tf \
+         q 0 0 190 190 re W n BT 10 70 Td (CAB) Tj ET Q",
+    );
+}
+
+#[test]
+fn a_tail_with_blending_goes_to_the_general_reader() {
+    // `gs` con /BM no lo sabe el directo, y su mezcla no se pega encima.
+    assert_like_general(
+        "1 0 0 rg 10 10 150 150 re f q /Mul gs 0 1 1 rg 60 60 120 120 re f Q",
+        false,
+        false,
     );
 }
