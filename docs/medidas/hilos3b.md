@@ -8,7 +8,8 @@ instrucciones retiradas sí.
 
 - `sys::threads` guarda un solo dato: lo que cuesta despertar un hilo
   (`wake_cost`), que fija `calibrate_wake` al arrancar y afinan los despertares
-  reales (`learn_wake`, media móvil). Antes de saberlo vale cero.
+  reales (`learn_wake`, mediana de los cinco últimos). Antes de saberlo vale
+  cero.
 - `warm_up` calibra antes de crear el pool: duerme un hilo 2 ms, lo despierta 7
   veces con `threads::wait` (así `slow-wake` lo alarga igual) y toma la mediana.
   Tope: 60 ms, también si el hilo no vuelve.
@@ -37,3 +38,44 @@ Con retraso la mejora contra la base es clara (`abismo` 3 100 → 800-900 ms con
 expulsiones de 2a apaga el giro** y la mediana pasa de 1,15 veces (con carga
 10 sí: `babel` p2 1,11, `oraculo` 1,06, `infinito` p982335 1,18). No lo he
 tocado: con la máquina vacía no he podido comprobar el criterio.
+
+## Tras la revisión
+
+- Un pánico de un hilo de bandas con el cerrojo de su cola tomado abortaba el
+  proceso (segundo pánico al limpiar, con el cerrojo envenenado): ahora
+  `finish` va fuera del cerrojo y la limpieza acepta el cerrojo envenenado.
+- El coste es la **mediana de los cinco últimos despertares**, no una media
+  móvil: con la media, un solo despertar de 20 ms subía el coste de 7 µs a
+  5 ms y encendía el giro durante los nueve siguientes.
+- Una calibración que pasa de 20 ms no fija el coste (máquina sin núcleos
+  libres, no despertar caro). Con un solo hilo no se calibra.
+- `rouse_and_wait` no espera con más hilos libres que cupo de giro.
+- `diag`: `despertar_medido_us` son dos números, el calibrado y el de ahora.
+- Con el detector de expulsiones activo tampoco giran las esperas de las
+  tuberías (`spin_budget` da cero).
+
+Comprobado con carga de 15 a 50: 641 pruebas tres veces seguidas, los 15
+dibujos idénticos con todos los hilos y con uno (semilla 186718383),
+conformidad 33/33, estabilidad 26/26, fuzz 150/150, y 192 ejecuciones con 0, 2 y
+5 ms de retraso sin ningún cuelgue ni fallo.
+
+## Lo que queda por medir con la máquina vacía
+
+`abismo` de la semilla 836952754 (el que va por la tubería en flujo), mínimo y
+mediana en turnos alternos contra `main`:
+
+| retraso | `main` | rama | carga |
+|---|---|---|---|
+| 0 | 414 / 466 ms | 436 / 508 ms | 12-15 |
+| 2 ms | 1586 ms (mediana) | 1205 ms | 44 |
+| 5 ms | 3166 ms (mediana) | 878 ms | 20 |
+
+Sin retraso la rama pierde del 5 al 9 % con la máquina cargada: los despertares
+reales tardan entonces más de 400 µs, el coste aprendido sube (se ha visto de
+7 a 1783 µs dentro de una misma tanda) y las esperas ceden el turno en vez de
+dormir (48 000 cambios de contexto frente a 10 700). Con las mismas
+instrucciones (30,42 G). Cortar el giro cuando ceder el turno tarda quita esa
+pérdida, pero con carga quita también toda la ganancia con retraso (5 ms: 3882 →
+3802 ms), así que no se ha dejado. Falta saber qué pasa sin carga ajena: si
+los despertares que se retrasan por nuestros propios hilos (más de veinte en
+diez núcleos) bastan para encender el giro.

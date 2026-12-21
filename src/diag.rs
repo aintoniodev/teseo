@@ -29,7 +29,7 @@ impl Probe {
         format!(
             "{{\"cpu\":{:.6},\"fallos\":{},\"disco\":{},\"bloques\":{},\"cambios\":{},\
              \"hilos\":{},\"regiones\":{},\"tareas\":{},\"despertar_us\":[{},{}],\
-             \"esperas\":{},\"espera_ms\":{:.3},\"despertar_medido_us\":{}}}",
+             \"esperas\":{},\"espera_ms\":{:.3},\"despertar_medido_us\":[{},{}]}}",
             used.cpu,
             used.faults,
             used.disk_faults,
@@ -43,6 +43,7 @@ impl Probe {
             pool.waits,
             pool.wait_ns as f64 / 1e6,
             threads::measured_wake_us(),
+            threads::wake_cost().as_micros(),
         )
     }
 }

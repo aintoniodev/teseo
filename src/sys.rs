@@ -129,11 +129,6 @@ fn raw_usage() -> Option<[i64; 18]> {
     (status == 0).then_some(usage)
 }
 
-/// Lo que midió la calibración inicial de los hilos, en microsegundos.
-pub fn measured_wake_us() -> u64 {
-    threads::measured_wake_us()
-}
-
 /// Tiempo de CPU del proceso (usuario más sistema), para los bancos de medida.
 /// Devuelve cero si el sistema no lo da.
 pub fn process_cpu_time() -> std::time::Duration {
@@ -1791,10 +1786,15 @@ pub(crate) mod threads {
     const CALIBRATION_LIMIT: Duration = Duration::from_millis(60);
 
     /// Lo que cuesta despertar a un hilo dormido en esta máquina, en
-    /// nanosegundos: media móvil que fija `calibrate_wake` y afinan
-    /// `learn_wake` los despertares reales. Cero hasta saberlo: no se gira.
-    /// Solo es una pista, no sincroniza nada.
+    /// nanosegundos: la mediana de `RECENT_NS`. Cero hasta saberlo: no se
+    /// gira. Solo es una pista, no sincroniza nada.
     static WAKE_COST_NS: AtomicU64 = AtomicU64::new(0);
+    /// Los últimos despertares: los llena `calibrate_wake` y los renuevan
+    /// los reales (`learn_wake`). Con la mediana, un despertar suelto que
+    /// llega tarde (el sistema dio el núcleo a otro) no enciende el giro;
+    /// una máquina donde todos tardan sí, en cuanto lo hacen tres.
+    static RECENT_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static RECENT_AT: AtomicUsize = AtomicUsize::new(0);
     /// Lo que midió la calibración inicial, en nanosegundos (0: sin calibrar).
     static MEASURED_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -1815,9 +1815,16 @@ pub(crate) mod threads {
             return;
         }
         let seen = ns.min(u64::try_from(MAX_SPIN.as_nanos()).unwrap_or(u64::MAX));
-        let old = WAKE_COST_NS.load(Ordering::Relaxed);
-        let next = if old == 0 { seen } else { (old * 3 + seen) / 4 };
-        WAKE_COST_NS.store(next, Ordering::Relaxed);
+        // Relaxed: son pistas; una carrera entre dos hilos pierde una muestra.
+        let at = RECENT_AT.fetch_add(1, Ordering::Relaxed) % RECENT_NS.len();
+        RECENT_NS[at].store(seen, Ordering::Relaxed);
+        let recent = RECENT_NS.each_ref().map(|v| v.load(Ordering::Relaxed));
+        WAKE_COST_NS.store(median(recent), Ordering::Relaxed);
+    }
+
+    fn median(mut values: [u64; 5]) -> u64 {
+        values.sort_unstable();
+        values[values.len() / 2]
     }
 
     /// Cuánto gira una espera antes de dormir: nada si despertar es barato
@@ -1825,7 +1832,15 @@ pub(crate) mod threads {
     /// que cuesta despertar, con tope: dormir solo compensa si el trabajo tarda
     /// más que eso y nunca cuesta más del doble que acertar.
     pub(crate) fn spin_budget() -> Duration {
-        let cost = wake_cost();
+        // Sin núcleos libres tampoco giran las esperas de las tuberías.
+        if congested(nanos_since(base())) {
+            Duration::ZERO
+        } else {
+            budget_for(wake_cost())
+        }
+    }
+
+    fn budget_for(cost: Duration) -> Duration {
         if cost.as_nanos() < u128::from(CHEAP_WAKE_NS) {
             Duration::ZERO
         } else {
@@ -1921,6 +1936,9 @@ pub(crate) mod threads {
             // una máquina sin núcleos libres: girar allí estorba. El coste se
             // queda sin saber y lo fijan los despertares reales.
             if Duration::from_nanos(ns) < MAX_SPIN {
+                for slot in &RECENT_NS {
+                    slot.store(ns.max(1), Ordering::Relaxed);
+                }
                 WAKE_COST_NS.store(ns.max(1), Ordering::Relaxed);
             }
         }
@@ -2360,6 +2378,7 @@ pub(crate) mod threads {
         fn cheap_cost_means_no_spinning() {
             let _own = COST.lock().unwrap_or_else(PoisonError::into_inner);
             let _cost = FixedCost::new(50_000);
+            assert!(budget_for(wake_cost()).is_zero());
             assert!(spin_budget().is_zero());
             // Sin presupuesto no se gira ni se despierta a nadie: `ready` se
             // mira una sola vez.
@@ -2376,16 +2395,16 @@ pub(crate) mod threads {
 
         #[test]
         fn expensive_cost_spins_twice_the_cost() {
-            let _own = COST.lock().unwrap_or_else(PoisonError::into_inner);
-            let cost = FixedCost::new(3_000_000);
-            assert_eq!(spin_budget(), Duration::from_millis(6));
+            let budget = budget_for(Duration::from_millis(3));
+            assert_eq!(budget, Duration::from_millis(6));
+            assert_eq!(budget_for(Duration::from_secs(10)), MAX_SPIN);
             // Nunca se cumple: gira el presupuesto entero. Solo lo acorta el
             // detector de expulsiones (máquina cargada): entonces se espera a
             // que pase el apagado y se reintenta.
             for _ in 0..40 {
                 let from = nanos_since(base());
                 let start = Instant::now();
-                assert!(!spin_loop_until(spin_budget(), false, &|| false));
+                assert!(!spin_loop_until(budget, false, &|| false));
                 if start.elapsed() >= Duration::from_millis(5) {
                     break;
                 }
@@ -2395,9 +2414,14 @@ pub(crate) mod threads {
                 );
                 std::thread::sleep(Duration::from_millis(50));
             }
-            drop(cost);
-            let _capped = FixedCost::new(10_000_000_000);
-            assert_eq!(spin_budget(), MAX_SPIN);
+        }
+
+        #[test]
+        fn one_late_wake_does_not_change_the_cost_but_three_do() {
+            let late = 20_000_000;
+            assert_eq!(median([7_000, 7_000, late, 7_000, 7_000]), 7_000);
+            assert_eq!(median([late, 7_000, late, 7_000, 7_000]), 7_000);
+            assert_eq!(median([late, 7_000, late, 7_000, late]), late);
         }
 
         /// Cuánto cuesta despertar según cuánto lleva dormido el hilo:
