@@ -440,7 +440,7 @@ impl Accum {
                 let col = (w << 6) + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let owner = std::mem::replace(&mut self.owner[base + col][1], NONE);
-                self.owner[base + col][0] = NONE;
+                let first = std::mem::replace(&mut self.owner[base + col][0], NONE);
                 if x0 + col as u32 >= right {
                     self.cells[base + col] = 0.0;
                     continue;
@@ -452,17 +452,11 @@ impl Accum {
                 }
                 sum += self.cells[base + col];
                 self.cells[base + col] = 0.0;
-                let a = if owner != NONE && owner & ENTRY != 0 {
-                    match self.resolve(owner & !ENTRY, ctx, (x0 + col as u32, y), sum) {
-                        Some(a) => a,
-                        None => {
-                            self.reset_rest(row, w, bits);
-                            ctx.out.rewind(mark);
-                            return false;
-                        }
-                    }
-                } else {
-                    alpha(sum, rule)
+                let at = (x0 + col as u32, y);
+                let Some(a) = self.cell_alpha(owner, first, ctx, at, sum) else {
+                    self.reset_rest(row, w, bits);
+                    ctx.out.rewind(mark);
+                    return false;
                 };
                 ctx.out.push_alpha(y, x0 + col as u32, a);
                 prev = col + 1;
@@ -478,10 +472,52 @@ impl Accum {
         true
     }
 
+    /// Cobertura de una celda tocada, con `sum` el promedio de vueltas.
+    /// `owner` y `first` son lo que anotó `own`. Una celda con una sola
+    /// tirada de varios tramos solo es exacta si esos tramos no se cruzan
+    /// entre sí: si se cruzan se resuelve como una celda suelta.
+    fn cell_alpha(
+        &mut self,
+        owner: u32,
+        first: u32,
+        ctx: &Emit<'_, '_>,
+        cell: (u32, u32),
+        sum: f32,
+    ) -> Option<u16> {
+        if owner == NONE {
+            return Some(alpha(sum, ctx.rule));
+        }
+        if owner & ENTRY != 0 {
+            return self.resolve(owner & !ENTRY, ctx, cell, sum);
+        }
+        let mut runs = [(first, owner), (0, 0)];
+        let mut n = 1;
+        if owner & CLOSED != 0 {
+            let end = owner & !CLOSED;
+            runs = [(end, end), (self.closes[end as usize], first)];
+            n = 2;
+        }
+        if !run_needs_solving(ctx.lines, &runs[..n], cell)? {
+            return Some(alpha(sum, ctx.rule));
+        }
+        self.resolve_runs(&runs[..n], ctx, cell, sum)
+    }
+
     /// Cobertura de una celda suelta, con `sum` el promedio de vueltas.
     fn resolve(&mut self, id: u32, ctx: &Emit<'_, '_>, cell: (u32, u32), sum: f32) -> Option<u16> {
         let entry = &self.entries[id as usize];
-        let runs = &entry.runs[..entry.runs_n as usize];
+        let runs = entry.runs;
+        let runs = &runs[..entry.runs_n as usize];
+        self.resolve_runs(runs, ctx, cell, sum)
+    }
+
+    fn resolve_runs(
+        &mut self,
+        runs: &[(u32, u32)],
+        ctx: &Emit<'_, '_>,
+        cell: (u32, u32),
+        sum: f32,
+    ) -> Option<u16> {
         let origin = (f64::from(cell.0), f64::from(cell.1));
         let covered = cell::coverage(ctx.lines, runs, origin, sum, ctx.rule)?;
         self.resolved += 1;
@@ -514,6 +550,50 @@ struct Emit<'a, 'b> {
     right: u32,
     out: &'a mut Coverage,
     exact: &'a mut ExactStrip<'b>,
+}
+
+/// Si la tirada de tramos de una celda con esquina `cell` no la parte en dos
+/// caras: un vértice de la cadena fuera de la celda deja dos trozos sueltos
+/// (que pueden dar tres valores del número de vueltas), y dos tramos no
+/// consecutivos que se tocan o se cruzan también. Las tiradas van en el
+/// orden de la cadena (en una cadena cerrada, el último tramo va antes que el
+/// primero). `None` si son demasiados tramos para resolver la celda suelta.
+fn run_needs_solving(lines: &[Line], runs: &[(u32, u32)], cell: (u32, u32)) -> Option<bool> {
+    let mut idx = [0u32; cell::MAX_LINES];
+    let mut n = 0;
+    for &(a, b) in runs {
+        let count = (b - a + 1) as usize;
+        if n + count > idx.len() {
+            return None;
+        }
+        for k in a..=b {
+            idx[n] = k;
+            n += 1;
+        }
+    }
+    let (x0, y0) = (cell.0 as f32, cell.1 as f32);
+    for &k in &idx[..n.saturating_sub(1)] {
+        let l = &lines[k as usize];
+        if l.x1 < x0 || l.x1 > x0 + 1.0 || l.y1 < y0 || l.y1 > y0 + 1.0 {
+            return Some(true);
+        }
+    }
+    for i in 0..n {
+        for j in i + 2..n {
+            if segments_meet(&lines[idx[i] as usize], &lines[idx[j] as usize]) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Los dos segmentos tienen algún punto común (con los extremos incluidos).
+fn segments_meet(a: &Line, b: &Line) -> bool {
+    let side = |l: &Line, x: f32, y: f32| (l.x1 - l.x0) * (y - l.y0) - (l.y1 - l.y0) * (x - l.x0);
+    let (d1, d2) = (side(a, b.x0, b.y0), side(a, b.x1, b.y1));
+    let (d3, d4) = (side(b, a.x0, a.y0), side(b, a.x1, a.y1));
+    d1 * d2 <= 0.0 && d3 * d4 <= 0.0
 }
 
 #[inline]
@@ -929,6 +1009,39 @@ mod tests {
         (*state >> 11) as f64 / (1u64 << 53) as f64
     }
 
+    /// Un pico fino cuyo vértice queda fuera de la celda: dos tramos
+    /// consecutivos la cruzan como dos trozos sueltos, no como uno.
+    #[test]
+    fn spike_with_the_vertex_outside_the_cell() {
+        let points: Vec<(f64, f64)> = vec![
+            (48.0000, 48.0000),
+            (41.2767, 52.5110),
+            (33.4166, 54.4532),
+            (27.6867, 48.7331),
+            (35.7260, 47.7727),
+            (42.1624, 42.8610),
+            (34.0685, 42.6591),
+            (27.9482, 47.9595),
+            (34.1032, 42.6994),
+            (31.7757, 34.9447),
+            (27.0998, 41.5544),
+            (30.1177, 49.0673),
+            (29.2357, 41.0191),
+            (33.5334, 34.1574),
+            (41.4005, 36.0705),
+            (33.3113, 36.4121),
+            (40.6001, 32.8871),
+            (41.8895, 24.8940),
+            (33.8291, 25.6575),
+            (40.6898, 29.9567),
+            (41.6875, 37.9914),
+            (41.3051, 46.0788),
+            (96.0000, 96.0000),
+        ];
+        compare(std::slice::from_ref(&points), FillRule::NonZero, (96, 96));
+        compare(std::slice::from_ref(&points), FillRule::EvenOdd, (96, 96));
+    }
+
     #[test]
     fn two_hundred_random_self_crossing_polygons() {
         let mut state = 0x5eed_u64;
@@ -946,9 +1059,7 @@ mod tests {
                 y += scale * a.sin();
             }
             for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-                let pts = points.clone();
-                let r = std::panic::catch_unwind(|| compare(std::slice::from_ref(&pts), rule, (size, size)));
-                let Ok(stats) = r else { eprintln!("FAILPOLY {rule:?} {size} {points:?}"); continue; };
+                let stats = compare(std::slice::from_ref(&points), rule, (size, size));
                 resolved += stats.resolved;
                 accepted += stats.accepted;
             }
