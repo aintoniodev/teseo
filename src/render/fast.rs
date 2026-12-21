@@ -227,8 +227,10 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     if let Some(result) = mandelbrot::try_render(scene, view) {
         return result;
     }
-    if let Some(nest) = nest::recognize(scene, view) {
-        return Ok(nest.render());
+    let nested = nest::Model::build(scene);
+    if !nested.is_empty() {
+        let plan = plan::prepare_with(scene, view, plan::BAND_HEIGHT, nested)?;
+        return band::render_bands(scene, &plan, view, None);
     }
     if let Some(memo) = memo::recognize(scene, view) {
         return memo.render();
