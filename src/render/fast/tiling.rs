@@ -115,6 +115,18 @@ impl BandWorker<'_> {
         clip: &ClipMask,
         mask: Option<&Arc<MaskData>>,
     ) -> Result<(), Error> {
+        if self.paint_nest(
+            tiling_id,
+            &shape_cov,
+            &shape_region,
+            alpha_base,
+            blend,
+            node_to_device,
+            clip,
+            mask,
+        )? {
+            return Ok(());
+        }
         let scene: &Scene = self.scene;
         let tiling = &scene.tilings[tiling_id.index()];
         let cell_node_id = tiling.cell;
