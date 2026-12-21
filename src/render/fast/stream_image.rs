@@ -1110,11 +1110,6 @@ pub(super) fn recognize(scene: &Scene, view: &View) -> Result<Option<StreamJob>,
     let Some(inv) = op_to_device.invert() else {
         return Ok(None);
     };
-    let max_dim = f64::from(image_src.width.max(image_src.height));
-    let axis = inv.apply_vector(Point::new(1.0, 0.0));
-    if image_src.interpolate && axis.x.hypot(axis.y) * max_dim < 1.0 {
-        return Err(Error::Unsupported("imagen interpolada ampliada".into()));
-    }
     if !inv.a.is_finite()
         || !inv.b.is_finite()
         || !inv.c.is_finite()

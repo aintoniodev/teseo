@@ -254,16 +254,6 @@ impl BandWorker<'_> {
         let Some(inv) = op_to_device.invert() else {
             return Ok(());
         };
-        let scale = inv
-            .apply_vector(Point::new(1.0, 0.0))
-            .x
-            .hypot(inv.apply_vector(Point::new(1.0, 0.0)).y);
-        if image.interpolate {
-            let max_dim = f64::from(image.width.max(image.height));
-            if scale * max_dim < 1.0 {
-                return Err(Error::Unsupported("imagen interpolada ampliada".into()));
-            }
-        }
         let bytes = match &image.data {
             ImageData::Rgb(data) => data.clone(),
             ImageData::Flate { .. } => {

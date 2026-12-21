@@ -1988,13 +1988,6 @@ impl<'a> Renderer<'a> {
         if image.width == 0 || image.height == 0 {
             return Ok(());
         }
-        if image.interpolate {
-            let scale = (run_img.dir.x * run_img.dir.x + run_img.dir.y * run_img.dir.y).sqrt();
-            let max_dim = f64::from(image.width.max(image.height));
-            if scale * max_dim < 1.0 {
-                return Err(Error::Unsupported("imagen interpolada ampliada".into()));
-            }
-        }
         let width = image.width as usize;
         let height = image.height as usize;
         let bytes: &[u8] = match &image.data {

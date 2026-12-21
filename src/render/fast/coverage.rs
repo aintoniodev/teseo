@@ -1709,16 +1709,21 @@ impl Work {
         let c1 = x1.floor();
         if c0 == c1 && c0 >= offset as f64 && (c0 as usize) < width {
             let c = c0 as usize - offset;
-            if c < self.diff_b.len() - 1 {
+            // Un borde justo tras la última columna de la fila (`c` igual al
+            // número de columnas) no tiene celda propia, pero sí cubre las
+            // de su izquierda: sin él la fila entera salía vacía.
+            if c < self.diff_b.len() {
                 if c > 0 {
                     let value = sign * height;
                     self.diff_b[0] += value;
                     self.diff_b[c] -= value;
                 }
-                let frac = 0.5 * (x0 + x1) - c0;
-                let value = sign * height * frac;
-                self.diff_b[c] += value;
-                self.diff_b[c + 1] -= value;
+                if c + 1 < self.diff_b.len() {
+                    let frac = 0.5 * (x0 + x1) - c0;
+                    let value = sign * height * frac;
+                    self.diff_b[c] += value;
+                    self.diff_b[c + 1] -= value;
+                }
             }
             return;
         }
