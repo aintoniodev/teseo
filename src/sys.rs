@@ -1825,9 +1825,41 @@ pub(crate) mod threads {
         })
     }
 
+    /// Un hilo que gira y no vuelve a correr en este tiempo es que el sistema
+    /// lo sacó del núcleo para dar paso a otro: hay más trabajo que núcleos.
+    const PREEMPTED_NS: u64 = 200_000;
+    /// Tres de esas expulsiones seguidas, con menos de 10 ms entre ellas,
+    /// apagan el giro durante 200 ms: girar entonces solo le quita el núcleo
+    /// a quien trabaja (con 10 procesos ajenos compitiendo, `oraculo` iba un
+    /// 25 % más lento).
+    const CONGESTION_WINDOW_NS: u64 = 10_000_000;
+    const CONGESTION_HOLD_NS: u64 = 200_000_000;
+    static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
+    static LAST_PREEMPTION_NS: AtomicU64 = AtomicU64::new(0);
+    static CONGESTED_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
+
+    fn congested(now: u64) -> bool {
+        // Relaxed: son pistas estadísticas; equivocarse un poco no rompe nada.
+        now < CONGESTED_UNTIL_NS.load(Ordering::Relaxed)
+    }
+
+    fn note_preemption(now: u64) {
+        let last = LAST_PREEMPTION_NS.swap(now, Ordering::Relaxed);
+        let count = if now.saturating_sub(last) < CONGESTION_WINDOW_NS {
+            PREEMPTIONS.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            PREEMPTIONS.store(1, Ordering::Relaxed);
+            1
+        };
+        if count >= 3 {
+            CONGESTED_UNTIL_NS.store(now + CONGESTION_HOLD_NS, Ordering::Relaxed);
+        }
+    }
+
     fn spin_loop_until(budget: Duration, rousable: bool, ready: &impl Fn() -> bool) -> bool {
         let start = nanos_since(base());
         let budget = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
+        let mut last = start;
         let mut rounds = 0u32;
         loop {
             for _ in 0..32 {
@@ -1836,17 +1868,23 @@ pub(crate) mod threads {
                 }
                 std::hint::spin_loop();
             }
+            let now = nanos_since(base());
+            if now - last > PREEMPTED_NS {
+                note_preemption(now);
+            }
+            last = now;
             // Relaxed: es solo un plazo, no ordena nada más.
             let from = if rousable {
                 start.max(ROUSED_NS.load(Ordering::Relaxed))
             } else {
                 start
             };
-            if nanos_since(base()) >= from.saturating_add(budget) {
+            if now >= from.saturating_add(budget) || congested(now) {
                 return false;
             }
             rounds += 1;
             if rounds.is_multiple_of(64) {
+                // `last` no se renueva: si ceder el turno tardó, cuenta.
                 std::thread::yield_now();
             }
         }
@@ -1926,7 +1964,16 @@ pub(crate) mod threads {
         }
     }
 
-    fn work(slot: Arc<Slot>) {
+    /// Un hilo recién creado que tarda tanto en correr por primera vez es que
+    /// no hay núcleos libres: se apaga el giro, como con las expulsiones.
+    const SLOW_START_NS: u64 = 400_000;
+
+    fn work(slot: Arc<Slot>, spawned: Instant) {
+        let latency = nanos_since(spawned);
+        if latency > SLOW_START_NS {
+            let now = nanos_since(base());
+            CONGESTED_UNTIL_NS.store(now + CONGESTION_HOLD_NS, Ordering::Relaxed);
+        }
         loop {
             let Task {
                 job,
@@ -1984,9 +2031,10 @@ pub(crate) mod threads {
     fn spawn() -> Arc<Slot> {
         let slot = Arc::new(Slot::default());
         let own = Arc::clone(&slot);
+        let spawned = Instant::now();
         Builder::new()
             .stack_size(STACK_SIZE)
-            .spawn(move || work(own))
+            .spawn(move || work(own, spawned))
             .expect("no se pudo crear un hilo del pool");
         slot
     }
