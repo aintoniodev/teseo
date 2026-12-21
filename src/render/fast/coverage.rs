@@ -63,6 +63,24 @@ impl Coverage {
         self.spans.is_empty()
     }
 
+    /// Añade al final la cobertura `other` con sus filas desplazadas `dy`.
+    pub(super) fn append_shifted(&mut self, other: &Coverage, dy: u32) {
+        let offset = self.alphas.len() as u32;
+        for span in &other.spans {
+            self.spans.push(Span {
+                y: span.y + dy,
+                x: span.x,
+                len: span.len,
+                alpha: if span.is_full() {
+                    Span::FULL
+                } else {
+                    span.alpha + offset
+                },
+            });
+        }
+        self.alphas.extend_from_slice(&other.alphas);
+    }
+
     /// Tramos en orden de fila y columna.
     #[inline]
     pub fn spans(&self) -> &[Span] {
@@ -417,7 +435,9 @@ fn rule_inside(rule: FillRule, winding: i32) -> bool {
 #[derive(Default)]
 pub struct Rasterizer {
     work: Work,
-    accum: super::accum::Accum,
+    pub(super) accum: super::accum::Accum,
+    /// Cobertura de una franja de filas resuelta por el rasterizador exacto.
+    strip: Coverage,
 }
 
 impl Rasterizer {
@@ -461,7 +481,17 @@ impl Rasterizer {
             && detect_axis_rect(lines).is_none()
         {
             out.clear();
-            if self.accum.fill(lines, rule, region, out) {
+            let mut accum = std::mem::take(&mut self.accum);
+            let (width, work, strip) = (region.width(), &mut self.work, &mut self.strip);
+            let done = accum.fill(lines, rule, region, out, &mut |ls, rule, r0, r1, out| {
+                let height = (r1 - r0) as usize;
+                work.set_edges(ls, f64::from(width), height as f64);
+                strip.clear();
+                work.rasterize(ls, rule, width as usize, height, strip);
+                out.append_shifted(strip, r0);
+            });
+            self.accum = accum;
+            if done {
                 return;
             }
         }

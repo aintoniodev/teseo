@@ -173,12 +173,12 @@ pub fn render_timed(
     }
     let start = Instant::now();
     let mut plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
-    tune_small_page(scene, &mut plan);
     let prepare = start.elapsed();
     let start = Instant::now();
     let image = if subpixel::eligible(scene, &plan) {
         subpixel::render(scene, &plan, view)?
     } else {
+        tune_small_page(scene, &mut plan);
         band::render_bands(scene, &plan, view, None)?
     };
     Ok((

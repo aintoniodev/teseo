@@ -1214,8 +1214,10 @@ impl<'a> BandWorker<'a> {
 }
 
 /// Mezcla en modo normal los tramos de una cobertura, sin máscara de recorte
-/// por píxel ni de suavizado. Mismo resultado, bit a bit, que `Layer::composite`:
-/// un tramo lleno y opaco se escribe de una vez.
+/// por píxel ni de suavizado. Igual que `Layer::composite` con recorte entero
+/// (un tramo lleno y opaco se escribe de una vez); con recorte `Frac` la
+/// cobertura se multiplica por la del borde en otro orden y puede diferir en
+/// el último bit del `f32`.
 fn composite_normal_spans(
     layer: &mut super::canvas::Layer,
     cov: &Coverage,

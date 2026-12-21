@@ -29,7 +29,37 @@ pub(super) struct Accum {
     stride: usize,
     words: usize,
     height: usize,
+    /// Por celda, primer y último tramo que la tocó (`NONE` si ninguno).
+    first: Vec<u32>,
+    last: Vec<u32>,
+    /// Por tramo: continúa al anterior (comparten extremo).
+    linked: Vec<bool>,
+    /// Por tramo: si es el último de una cadena cerrada, índice de su primero.
+    closes: Vec<u32>,
+    /// Tramo que se está depositando y sus datos de cadena.
+    current: u32,
+    current_linked: bool,
+    current_closes: u32,
+    /// Filas con alguna celda que recibió tramos que no forman una sola
+    /// tirada: se dibujan con el rasterizador exacto.
+    dirty: Vec<bool>,
+    dirty_rows: usize,
+    /// Tramos que tocan una franja de filas sucias, para el exacto.
+    strip: Vec<Line>,
+    /// Figuras resueltas por acumulación y figuras rechazadas, para las pruebas.
+    pub(super) accepted: u64,
+    pub(super) rejected: u64,
 }
+
+/// Rasteriza una franja de filas `[r0, r1)` con el rasterizador exacto y
+/// añade su cobertura (con las filas ya desplazadas) a la de salida.
+pub(super) type ExactStrip<'a> = dyn FnMut(&[Line], FillRule, u32, u32, &mut Coverage) + 'a;
+
+/// Más tiradas de filas sucias que esto: no compensa, todo al exacto.
+const MAX_DIRTY_RUNS: usize = 64;
+
+/// Sin tramo.
+const NONE: u32 = u32::MAX;
 
 impl Accum {
     /// Marca como tocadas las celdas `lo..=hi` de una fila.
@@ -53,6 +83,7 @@ impl Accum {
     /// Deposita un tramo, con coordenadas relativas a la esquina de la rejilla.
     fn line(&mut self, line: &Line, dx: f32, dy: f32) {
         if line.y0 == line.y1 {
+            self.horizontal(line, dx, dy);
             return;
         }
         let (dir, p0, p1) = if line.y0 < line.y1 {
@@ -94,6 +125,11 @@ impl Accum {
         let a_floor = a.floor();
         let ai = a_floor as usize;
         let bi = b.ceil() as usize;
+        // Celdas cuyo interior atraviesa el tramo; una vertical sobre el borde
+        // entre dos celdas no parte ninguna.
+        if bi > ai {
+            self.own(row, ai, bi - 1);
+        }
         let cells = &mut self.cells[row * self.stride..(row + 1) * self.stride];
         if bi <= ai + 1 {
             let mid = 0.5 * (a + b) - a_floor;
@@ -124,46 +160,204 @@ impl Accum {
         self.mark(row, ai, bi);
     }
 
-    /// Recorre las filas, emite la cobertura y deja la rejilla a cero.
-    fn emit(&mut self, rule: FillRule, origin: (u32, u32), right: u32, out: &mut Coverage) {
-        let (x0, y0) = origin;
+    /// Apunta que el tramo actual toca las celdas `lo..=hi` de una fila y
+    /// comprueba que cada celda solo la toque una tirada de tramos
+    /// consecutivos de una misma cadena. Entonces la cadena la parte en dos
+    /// caras con índices de giro k y k±1, y el promedio es la cobertura; con
+    /// otra disposición (contornos que se cruzan o se solapan dentro del
+    /// píxel) puede haber tres valores y el promedio ya no lo es.
+    #[inline]
+    fn own(&mut self, row: usize, lo: usize, hi: usize) {
+        let k = self.current;
+        let base = row * self.stride;
+        for i in base + lo..=base + hi {
+            let l = self.last[i];
+            if l == k {
+                continue;
+            }
+            if l == NONE {
+                self.first[i] = k;
+                self.last[i] = k;
+            } else if l.wrapping_add(1) == k && self.current_linked {
+                self.last[i] = k;
+            } else if self.current_closes != NONE && self.first[i] == self.current_closes {
+                // Cierre de la cadena: el último tramo enlaza con el primero.
+                self.last[i] = k;
+            } else if !self.dirty[row] {
+                self.dirty[row] = true;
+                self.dirty_rows += 1;
+            }
+        }
+    }
+
+    /// Tramo horizontal: no deposita área, pero parte las celdas que cruza.
+    fn horizontal(&mut self, line: &Line, dx: f32, dy: f32) {
+        let y = line.y0 - dy;
+        if y.fract() != 0.0 && y >= 0.0 && (y as usize) < self.height {
+            let max_col = (self.stride - 2) as f32;
+            let a = (line.x0.min(line.x1) - dx).clamp(0.0, max_col);
+            let b = (line.x0.max(line.x1) - dx).clamp(0.0, max_col);
+            let lo = a as usize;
+            let hi = (b.ceil() as usize).saturating_sub(1).max(lo);
+            let row = y as usize;
+            self.own(row, lo, hi);
+            self.mark(row, lo, hi);
+        }
+    }
+
+    /// Calcula, para cada tramo, si continúa al anterior y si cierra cadena.
+    fn analyze(&mut self, lines: &[Line]) {
+        self.linked.clear();
+        self.closes.clear();
+        let mut chain_first = 0usize;
+        for (k, l) in lines.iter().enumerate() {
+            let cont = k > 0 && lines[k - 1].x1 == l.x0 && lines[k - 1].y1 == l.y0;
+            if !cont && k > 0 {
+                self.close_chain(lines, chain_first, k - 1);
+                chain_first = k;
+            }
+            self.linked.push(cont);
+            self.closes.push(NONE);
+        }
+        if !lines.is_empty() {
+            self.close_chain(lines, chain_first, lines.len() - 1);
+        }
+    }
+
+    fn close_chain(&mut self, lines: &[Line], first: usize, last: usize) {
+        if last > first && lines[last].x1 == lines[first].x0 && lines[last].y1 == lines[first].y0 {
+            self.closes[last] = first as u32;
+        }
+    }
+
+    fn dirty_runs(&self) -> usize {
+        let mut runs = 0;
+        let mut previous = false;
+        for &d in &self.dirty {
+            runs += usize::from(d && !previous);
+            previous = d;
+        }
+        runs
+    }
+
+    /// Deja la rejilla limpia sin emitir nada.
+    fn discard(&mut self) {
         for row in 0..self.height {
-            let y = y0 + row as u32;
-            let base = row * self.stride;
-            let mut sum = 0.0f32;
-            let mut prev = 0usize;
             for w in 0..self.words {
                 let mut bits = std::mem::take(&mut self.touched[row * self.words + w]);
                 while bits != 0 {
                     let col = (w << 6) + bits.trailing_zeros() as usize;
                     bits &= bits - 1;
-                    if x0 + col as u32 >= right {
-                        self.cells[base + col] = 0.0;
-                        continue;
-                    }
-                    if col > prev {
-                        out.push_alpha_repeat(
-                            y,
-                            x0 + prev as u32,
-                            (col - prev) as u32,
-                            alpha(sum, rule),
-                        );
-                    }
-                    sum += self.cells[base + col];
-                    self.cells[base + col] = 0.0;
-                    out.push_alpha(y, x0 + col as u32, alpha(sum, rule));
-                    prev = col + 1;
+                    let i = row * self.stride + col;
+                    self.cells[i] = 0.0;
+                    self.first[i] = NONE;
+                    self.last[i] = NONE;
                 }
-            }
-            // Los tramos a la derecha de la región se descartaron: lo que quede
-            // dentro llega hasta su borde.
-            let tail = alpha(sum, rule);
-            let start = x0 + prev as u32;
-            if tail != 0 && right > start {
-                out.push_alpha_repeat(y, start, right - start, tail);
             }
         }
     }
+
+    /// Recorre las filas, emite la cobertura y deja la rejilla a cero. Las
+    /// filas sucias van al rasterizador exacto, por tiradas.
+    fn emit(&mut self, ctx: &mut Emit<'_, '_>) {
+        let (x0, y0) = ctx.origin;
+        let mut run: Option<(u32, u32)> = None;
+        for row in 0..self.height {
+            let y = y0 + row as u32;
+            if self.dirty[row] {
+                self.reset_row(row);
+                run = Some(run.map_or((y, y + 1), |(start, _)| (start, y + 1)));
+                continue;
+            }
+            if let Some((r0, r1)) = run.take() {
+                self.exact_strip(ctx, r0, r1);
+            }
+            self.emit_row(row, ctx, x0, y);
+        }
+        if let Some((r0, r1)) = run {
+            self.exact_strip(ctx, r0, r1);
+        }
+    }
+
+    fn reset_row(&mut self, row: usize) {
+        let base = row * self.stride;
+        for w in 0..self.words {
+            let mut bits = std::mem::take(&mut self.touched[row * self.words + w]);
+            while bits != 0 {
+                let col = (w << 6) + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                self.cells[base + col] = 0.0;
+                self.first[base + col] = NONE;
+                self.last[base + col] = NONE;
+            }
+        }
+    }
+
+    fn exact_strip(&mut self, ctx: &mut Emit<'_, '_>, r0: u32, r1: u32) {
+        self.strip.clear();
+        let (top, bottom) = (r0 as f32, r1 as f32);
+        for l in ctx.lines {
+            if l.y0.max(l.y1) > top && l.y0.min(l.y1) < bottom {
+                self.strip.push(Line {
+                    x0: l.x0,
+                    y0: l.y0 - top,
+                    x1: l.x1,
+                    y1: l.y1 - top,
+                });
+            }
+        }
+        (ctx.exact)(&self.strip, ctx.rule, r0, r1, ctx.out);
+    }
+
+    fn emit_row(&mut self, row: usize, ctx: &mut Emit<'_, '_>, x0: u32, y: u32) {
+        let (rule, right) = (ctx.rule, ctx.right);
+        let out = &mut *ctx.out;
+        let base = row * self.stride;
+        let mut sum = 0.0f32;
+        let mut prev = 0usize;
+        for w in 0..self.words {
+            let mut bits = std::mem::take(&mut self.touched[row * self.words + w]);
+            while bits != 0 {
+                let col = (w << 6) + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                self.first[base + col] = NONE;
+                self.last[base + col] = NONE;
+                if x0 + col as u32 >= right {
+                    self.cells[base + col] = 0.0;
+                    continue;
+                }
+                if col > prev {
+                    out.push_alpha_repeat(
+                        y,
+                        x0 + prev as u32,
+                        (col - prev) as u32,
+                        alpha(sum, rule),
+                    );
+                }
+                sum += self.cells[base + col];
+                self.cells[base + col] = 0.0;
+                out.push_alpha(y, x0 + col as u32, alpha(sum, rule));
+                prev = col + 1;
+            }
+        }
+        // Los tramos a la derecha de la región se descartaron: lo que quede
+        // dentro llega hasta su borde.
+        let tail = alpha(sum, rule);
+        let start = x0 + prev as u32;
+        if tail != 0 && right > start {
+            out.push_alpha_repeat(y, start, right - start, tail);
+        }
+    }
+}
+
+/// Lo que necesita `emit` además de la rejilla.
+struct Emit<'a, 'b> {
+    lines: &'a [Line],
+    rule: FillRule,
+    origin: (u32, u32),
+    right: u32,
+    out: &'a mut Coverage,
+    exact: &'a mut ExactStrip<'b>,
 }
 
 #[inline]
@@ -194,6 +388,7 @@ impl Accum {
         rule: FillRule,
         region: &Region,
         out: &mut Coverage,
+        exact: &mut ExactStrip<'_>,
     ) -> bool {
         let mut min_x = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -208,9 +403,11 @@ impl Accum {
         let (w, h) = (region.width() as f32, region.height() as f32);
         let x0 = min_x.floor().clamp(0.0, w);
         let y0 = min_y.floor().clamp(0.0, h);
-        let x1 = max_x.ceil().clamp(0.0, w);
+        // Verticales sobre el borde izquierdo (o derecho) también cuentan:
+        // llevan el giro de toda la fila.
+        let x1 = max_x.ceil().clamp(0.0, w).max(x0 + 1.0);
         let y1 = max_y.ceil().clamp(0.0, h);
-        if !(x1 > x0 && y1 > y0) {
+        if y1 <= y0 {
             return true;
         }
         self.stride = (x1 - x0) as usize + 2;
@@ -223,10 +420,206 @@ impl Accum {
         self.cells.resize(self.cells.len().max(n), 0.0);
         self.touched
             .resize(self.touched.len().max(self.words * self.height), 0);
-        for l in lines {
+        self.first.resize(self.first.len().max(n), NONE);
+        self.last.resize(self.last.len().max(n), NONE);
+        self.analyze(lines);
+        self.dirty.clear();
+        self.dirty.resize(self.height, false);
+        self.dirty_rows = 0;
+        for (k, l) in lines.iter().enumerate() {
+            self.current = k as u32;
+            self.current_linked = self.linked[k];
+            self.current_closes = self.closes[k];
             self.line(l, x0, y0);
+            if self.dirty_rows * 5 > self.height * 3 {
+                self.discard();
+                self.rejected += 1;
+                return false;
+            }
         }
-        self.emit(rule, (x0 as u32, y0 as u32), region.width() as u32, out);
+        if self.dirty_runs() > MAX_DIRTY_RUNS {
+            self.discard();
+            self.rejected += 1;
+            return false;
+        }
+        self.accepted += 1;
+        let mut ctx = Emit {
+            lines,
+            rule,
+            origin: (x0 as u32, y0 as u32),
+            right: region.width() as u32,
+            out,
+            exact,
+        };
+        self.emit(&mut ctx);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::coverage::{FULL_ALPHA, Rasterizer};
+    use super::super::flatten::flatten;
+    use super::*;
+    use crate::geom::{Matrix, Point};
+    use crate::scene::{PathBuilder, PathStore};
+
+    type Contour = Vec<(f64, f64)>;
+
+    /// Polígono regular de `n` lados; `sign` -1 lo recorre al revés.
+    fn ngon(center: (f64, f64), radius: f64, n: usize, sign: f64) -> Contour {
+        (0..n)
+            .map(|i| {
+                let a = sign * i as f64 * std::f64::consts::TAU / n as f64;
+                (center.0 + radius * a.cos(), center.1 + radius * a.sin())
+            })
+            .collect()
+    }
+
+    /// Aguja fina: triángulo largo de `len` px que parte del centro.
+    fn needle(center: (f64, f64), angle: f64, len: f64) -> Contour {
+        let (c, s) = (angle.cos(), angle.sin());
+        let tip = (center.0 + len * c, center.1 + len * s);
+        let side = (center.0 - 0.3 * s, center.1 + 0.3 * c);
+        let other = (center.0 + 0.3 * s, center.1 - 0.3 * c);
+        vec![side, tip, other]
+    }
+
+    fn lines_of(contours: &[Contour], region: &Region) -> Vec<Line> {
+        let mut builder = PathBuilder::new();
+        for contour in contours {
+            for (i, &(x, y)) in contour.iter().enumerate() {
+                let p = Point::new(x, y);
+                if i == 0 {
+                    builder.move_to(p);
+                } else {
+                    builder.line_to(p);
+                }
+            }
+            builder.close();
+        }
+        let mut store = PathStore::new();
+        let id = store.add(builder.finish());
+        let mut lines = Vec::new();
+        flatten(
+            store.get(id).expect("trazado"),
+            &Matrix::identity(),
+            region,
+            &mut lines,
+        );
+        lines
+    }
+
+    fn dense(cov: &Coverage, width: usize, height: usize) -> Vec<u16> {
+        let mut out = vec![0u16; width * height];
+        for span in cov.spans() {
+            for i in 0..span.len {
+                let a = cov.alpha_of(span, i);
+                out[span.y as usize * width + (span.x + i) as usize] = a;
+            }
+        }
+        out
+    }
+
+    /// Un nivel de 8 bits en la escala de 16 bits de la cobertura.
+    const LEVEL: u16 = FULL_ALPHA / 255 + 1;
+
+    /// Compara `fill_shape` con el rasterizador exacto; devuelve si la
+    /// acumulación se usó.
+    fn check(contours: &[Contour], rule: FillRule, size: (i32, i32)) -> bool {
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: size.0,
+            y1: size.1,
+        };
+        let lines = lines_of(contours, &region);
+        let mut rasterizer = Rasterizer::new();
+        let (mut fast, mut exact) = (Coverage::new(), Coverage::new());
+        rasterizer.fill_shape(&lines, rule, &region, &mut fast);
+        rasterizer.fill(&lines, rule, &region, &mut exact);
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let (a, b) = (dense(&fast, w, h), dense(&exact, w, h));
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert!(
+                x.abs_diff(*y) <= LEVEL,
+                "{rule:?} píxel ({}, {}): acumulación {x}, exacto {y}",
+                i % w,
+                i / w
+            );
+        }
+        rasterizer.accum.accepted > 0
+    }
+
+    #[test]
+    fn simple_figure_of_500_segments_uses_accumulation() {
+        let circle = ngon((20.3, 20.7), 17.4, 500, 1.0);
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            assert!(check(std::slice::from_ref(&circle), rule, (40, 40)));
+        }
+    }
+
+    #[test]
+    fn thin_even_odd_ring_with_same_direction_contours() {
+        let ring = [
+            ngon((20.0, 20.0), 12.0, 64, 1.0),
+            ngon((20.0, 20.0), 11.6, 64, 1.0),
+        ];
+        check(&ring, FillRule::EvenOdd, (40, 40));
+        check(&ring, FillRule::NonZero, (40, 40));
+    }
+
+    #[test]
+    fn same_contour_twice() {
+        let circle = ngon((20.3, 20.7), 15.4, 40, 1.0);
+        let twice = [circle.clone(), circle];
+        check(&twice, FillRule::EvenOdd, (40, 40));
+        check(&twice, FillRule::NonZero, (40, 40));
+    }
+
+    #[test]
+    fn overlapping_same_direction_contours_shifted_half_pixel() {
+        let a = ngon((20.0, 20.0), 12.0, 48, 1.0);
+        let b = ngon((20.5, 20.5), 12.0, 48, 1.0);
+        check(&[a.clone(), b.clone()], FillRule::NonZero, (40, 40));
+        check(&[a, b], FillRule::EvenOdd, (40, 40));
+    }
+
+    #[test]
+    fn bundle_of_500_overlapping_needles() {
+        let needles: Vec<Contour> = (0..500)
+            .map(|i| needle((30.0, 30.0), i as f64 * 0.0127, 26.0 + (i % 7) as f64))
+            .collect();
+        check(&needles, FillRule::NonZero, (64, 64));
+        check(&needles, FillRule::EvenOdd, (64, 64));
+    }
+
+    #[test]
+    fn shape_bigger_than_the_region_on_all_sides_or_entering_from_the_right() {
+        // Costa de miles de tramos que rodea la región por los cuatro lados.
+        let coast: Contour = (0..3000)
+            .map(|i| {
+                let a = i as f64 * std::f64::consts::TAU / 3000.0;
+                let r = 400.0 + 3.0 * (a * 40.0).sin();
+                (10.0 + r * a.cos(), 10.0 + r * a.sin())
+            })
+            .collect();
+        assert!(check(&[coast], FillRule::NonZero, (20, 20)));
+        // Entra solo por la derecha: el contorno pasa fuera por los otros tres.
+        let right: Contour = (0..3000)
+            .map(|i| {
+                let a = i as f64 * std::f64::consts::TAU / 3000.0;
+                let r = 300.0 + 2.0 * (a * 30.0).sin();
+                (310.0 + r * a.cos(), 10.0 + r * a.sin())
+            })
+            .collect();
+        assert!(check(&[right], FillRule::NonZero, (20, 20)));
+        let left: Contour = (0..3000)
+            .map(|i| {
+                let a = i as f64 * std::f64::consts::TAU / 3000.0;
+                (-290.0 + 300.0 * a.cos(), 10.0 + 300.0 * a.sin() * 1.0001)
+            })
+            .collect();
+        check(&[left], FillRule::EvenOdd, (20, 20));
     }
 }
