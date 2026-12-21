@@ -431,6 +431,28 @@ fn common_rect_clip(scene: &Scene, ops: &[Op], view: &View) -> Option<(ClipId, D
     Some((id, rect))
 }
 
+/// Si el recorte y todos sus padres son rectángulos que contienen la imagen
+/// entera: entonces no quitan ningún píxel.
+pub(super) fn clip_covers_view(scene: &Scene, id: ClipId, view: &View) -> bool {
+    const EDGE: f64 = 1e-6;
+    let (width, height) = (f64::from(view.width), f64::from(view.height));
+    let mut next = Some(id);
+    // Una cadena más larga que la lista de recortes sería un ciclo.
+    for _ in 0..=scene.clips.len() {
+        let Some(id) = next else {
+            return true;
+        };
+        let Some((x0, y0, x1, y1)) = clip_rect(scene, id, view.page_to_pixel) else {
+            return false;
+        };
+        if x0 > EDGE || y0 > EDGE || x1 < width - EDGE || y1 < height - EDGE {
+            return false;
+        }
+        next = scene.clips.get(id.index()).and_then(|c| c.parent);
+    }
+    false
+}
+
 /// Caja de un recorte que es un rectángulo alineado con los ejes, tras `to`.
 fn clip_rect(scene: &Scene, id: ClipId, to: Matrix) -> Option<DeviceRect> {
     let clip = scene.clips.get(id.index())?;

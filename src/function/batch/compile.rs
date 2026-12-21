@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use super::trap::{self, Trap, TrapPlan};
+use crate::function::canon::canonicalize;
 use crate::function::{Function, FunctionKind, Instr, Op, Program, Value};
 
 /// Límite de anidamiento de ramas al compilar. Más allá se usa `eval`.
@@ -343,7 +344,7 @@ fn hash_op(op: &IrOp, h: &mut impl Hasher) {
     }
 }
 
-fn op_can_error(op: &IrOp) -> bool {
+pub(crate) fn op_can_error(op: &IrOp) -> bool {
     match op {
         IrOp::ConstInt(_) | IrOp::ConstReal(_) | IrOp::ConstBool(_) | IrOp::Select { .. } => false,
         IrOp::Unary(o, _) => matches!(
@@ -415,6 +416,22 @@ fn too_large(program: &Program) -> bool {
     program.forms.iter().map(Vec::len).sum::<usize>() > MAX_CODE
 }
 
+/// El signo de un cero solo llega a verse si es divisor (`div`) o argumento
+/// de `atan`: sin `atan` y con todos los divisores constantes y no nulos, no.
+fn zero_sign_unused(program: &Program) -> bool {
+    program.forms.iter().all(|code| {
+        code.iter().enumerate().all(|(at, instr)| match instr {
+            Instr::Op(Op::Atan) => false,
+            Instr::Op(Op::Div) => at.checked_sub(1).is_some_and(|k| match code[k] {
+                Instr::Push(Value::Int(v)) => v != 0,
+                Instr::Push(Value::Real(v)) => v != 0.0,
+                _ => false,
+            }),
+            _ => true,
+        })
+    })
+}
+
 /// Funde los tramos con trampa y marca los estados que nadie lee.
 fn prepare_traps(ops: &mut Vec<OuterOp>, vars: usize, output_vars: &[u32], options: Options) {
     if options.fixed_point && options.cycles {
@@ -434,7 +451,7 @@ fn compile_type4(
     if too_large(program) {
         return Err(Unsupported);
     }
-    let mut interner = Interner::new();
+    let mut interner = Interner::new(zero_sign_unused(program));
     let segs = segment_templates(program, inputs, &mut interner)?;
 
     let mut out = OuterCompiler::new();
@@ -819,6 +836,8 @@ struct Interner {
     templates: Vec<Template>,
     intern: HashMap<Vec<u64>, u32>,
     raw: Vec<RawEntry>,
+    /// El programa no puede distinguir `-0.0` de `0.0` (ver `canon`).
+    exact_zero: bool,
 }
 
 fn hash_code_segment(code: &[Instr], start: usize, end: usize, input_types: &[Ty]) -> (u64, u64) {
@@ -846,11 +865,12 @@ fn hash_code_segment(code: &[Instr], start: usize, end: usize, input_types: &[Ty
 }
 
 impl Interner {
-    fn new() -> Self {
+    fn new(exact_zero: bool) -> Self {
         Self {
             templates: Vec::new(),
             intern: HashMap::new(),
             raw: Vec::new(),
+            exact_zero,
         }
     }
 
@@ -876,7 +896,7 @@ impl Interner {
         if pc != end {
             return Err(Unsupported);
         }
-        let template = compile_template(&items, input_types)?;
+        let template = canonicalize(compile_template(&items, input_types)?, self.exact_zero);
         let sig = template_signature(&template);
         let id = if let Some(&id) = self.intern.get(&sig) {
             id

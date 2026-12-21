@@ -15,7 +15,7 @@ mod tiles;
 use crate::error::Error;
 use crate::geom::Matrix;
 use crate::image::Image;
-use crate::render::fast::layers::Paper;
+use crate::render::fast::layers::{Paper, clip_covers_view};
 use crate::scene::{Blend, ClipId, Op, Scene};
 use crate::shading::ShadingKind;
 use crate::view::View;
@@ -69,7 +69,9 @@ fn recognize(scene: &Scene, ops: &[Op], clip: Option<ClipId>, view: &View) -> Op
     let state = scene.states.get(state.index())?;
     if state.fill_alpha != 1.0
         || state.blend != Blend::Normal
-        || state.clip != clip
+        || (state.clip != clip
+            // El `/BBox` de un Form que envuelve la página entera no recorta.
+            && !(clip.is_none() && state.clip.is_some_and(|id| clip_covers_view(scene, id, view))))
         || state.soft_mask.is_some()
     {
         return None;

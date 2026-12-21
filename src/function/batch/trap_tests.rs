@@ -8,7 +8,7 @@ const TRAP: &str = "2 copy 16000 mul sin exch 16000 mul sin mul 0.85 gt {exch po
 
 /// Las mismas operaciones escritas de otra forma, como hace la Pluma: cambia
 /// cómo se mueven los operandos, no el orden en que se calculan.
-const REWRITES: [(&str, &str, &str); 3] = [
+const REWRITES: [(&str, &str, &str); 4] = [
     ("original", STEP, TRAP),
     (
         "permutada",
@@ -19,6 +19,13 @@ const REWRITES: [(&str, &str, &str); 3] = [
         "copias",
         "2 copy 0 index mul exch 1 copy mul exch add 4. lt {2 copy mul 2 mul 3 1 roll 1 copy mul exch 0 index mul exch sub 4 index add 2 1 roll 3 index add 3 -1 roll 1 add 3 1 roll} if",
         "2 copy 16000 mul sin 2 -1 roll 16000 mul sin mul 0.850 gt {2 1 roll pop 100 2 1 roll} if",
+    ),
+    // Otra aritmética con el mismo resultado: hace falta comparar lo que se
+    // calcula, no los operadores.
+    (
+        "aritmética",
+        "2 copy dup mul exch dup mul add 4 ge not {2 copy mul dup add 3 -2 roll dup mul exch dup mul sub neg 4 index add exch 3 index add 3 -1 roll -1 sub 3 1 roll} if",
+        "2 copy 16000 mul sin exch 16000 mul sin mul 0.85 le not {exch pop 100 exch} if",
     ),
 ];
 
@@ -148,4 +155,40 @@ fn similar_functions_are_not_recognized() {
     let step = STEP.replace("2 mul 3 1 roll", "3 mul 3 1 roll");
     let f = function(&program(40, 60, &[(&step, TRAP)], COLOR));
     assert!(!trapped(&f), "otro paso");
+}
+
+/// Cualquier paso repetido, no solo el de Mandelbrot: escrito de varias formas
+/// se enrolla en un solo bucle y da lo mismo que `eval`.
+#[test]
+fn mixed_writings_of_any_step_are_rolled() {
+    // Pila: x y. La aplicación logística, que no es ninguna ruta especial.
+    let forms = [
+        "exch dup 1 exch sub mul 3.7 mul exch 0.5 mul 1 index add",
+        "exch dup 1 exch sub mul 3.7 exch mul exch 0.5 exch mul 1 index exch add",
+        "exch dup 1 1 index sub exch pop mul 3.7 mul exch 0.5 mul 1 index add",
+        "2 1 roll 0 index 1 sub neg mul 3.7 mul 2 -1 roll 0.5 mul 1 index add",
+    ];
+    let points: Vec<[f64; 2]> = (0..144)
+        .map(|i| [f64::from(i % 12) / 12.0, f64::from(i / 12) / 12.0])
+        .collect();
+    let atan = " 1 index 1 index atan 360 div }";
+    for (tail, rolls) in [(" 0 }", true), (atan, false)] {
+        let mut text = String::from("{\n");
+        for i in 0..200 {
+            text.push_str(forms[(i * 7 + i / 3) % forms.len()]);
+            text.push('\n');
+        }
+        text.push_str(tail);
+        let domain = [[0.0, 1.0]; 2];
+        let f = Function::from_type4(text.as_bytes(), &domain, &[[0.0, 1.0]; 3])
+            .expect("función de prueba");
+        let compiled = compile(&f, Options::default()).expect("compila");
+        let looped = compiled
+            .ops
+            .iter()
+            .any(|op| matches!(op, OuterOp::Loop { .. }));
+        // Con `atan` se ve el signo de un cero: `sub neg` se queda como está.
+        assert_eq!(looped, rolls, "{tail:?}");
+        assert_matches_eval(&f, &points, tail);
+    }
 }
