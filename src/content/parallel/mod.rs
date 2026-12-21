@@ -9,7 +9,6 @@
 
 mod cut;
 mod direct;
-pub(crate) mod handoff;
 mod index;
 mod merge;
 pub(crate) mod render;

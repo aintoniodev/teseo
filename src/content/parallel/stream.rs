@@ -6,7 +6,6 @@
 //! general con el contenido completo: aquí no se rehace nada.
 
 use super::cut::{Cutter, Uncuttable, find_likely_operator};
-use super::handoff::Signal;
 use super::merge::IncrementalMerge;
 use super::{
     ChunkKind, OutputChunk, ParallelStats, Predicted, Session, SpecTry, TableCounts, predict_state,
@@ -15,6 +14,7 @@ use crate::content::interp::PathState;
 use crate::content::state::GraphicsState;
 use crate::document::Document;
 use crate::error::Error;
+use crate::handoff::Signal;
 use crate::pages::PageInfo;
 use crate::scene::Scene;
 use crate::source::Source;

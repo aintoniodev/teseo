@@ -3,20 +3,11 @@
 //! algunas máquinas y el trabajo suele llegar mucho antes. Ese coste se mide
 //! en el propio proceso; si es pequeño no se gira nada.
 
+use crate::sys::threads;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-
-/// Tope de lo que gira una espera, por mucho que cueste despertar.
-const MAX_SPIN: Duration = Duration::from_millis(20);
-
-/// Lo que se supone que cuesta despertar hasta que se mide: así los hilos que
-/// arrancan esperando el primer bloque no se duermen en una máquina lenta.
-const INITIAL_WAKE_NS: u64 = 2_000_000;
-
-/// Despertar que no compensa esperar girando.
-const CHEAP_WAKE: Duration = Duration::from_micros(400);
 
 /// Lo que se gira sin ceder el núcleo antes de empezar a ceder.
 const PURE_SPIN: Duration = Duration::from_micros(50);
@@ -45,11 +36,6 @@ pub(crate) struct Signal {
     /// Cuándo se avisó por última vez a un hilo dormido (0: nunca).
     woken_at: AtomicU64,
 }
-
-/// Lo que tarda en volver un hilo dormido, aprendido de todas las esperas
-/// del proceso: es una propiedad de la máquina, no de cada señal. Media
-/// móvil; solo es una pista, no sincroniza nada.
-static WAKE_NS: AtomicU64 = AtomicU64::new(INITIAL_WAKE_NS);
 
 impl Signal {
     /// Avisa a todos: a los que giran, con la cuenta, y a los dormidos.
@@ -124,7 +110,7 @@ impl Signal {
     }
 
     /// Espera un aviso: gira y, si no llega, duerme. Gira el doble de lo que
-    /// cuesta despertar (o `spin`, si es más): dormir solo compensa si el
+    /// cuesta despertar (`threads::spin_budget`, o `spin`, si es más): dormir solo compensa si el
     /// trabajo tarda más que eso en llegar, y nunca cuesta más del doble que
     /// acertar. Vuelve con el cerrojo tomado y sin garantía de que la
     /// condición se cumpla: quien llama la vuelve a comprobar.
@@ -138,14 +124,9 @@ impl Signal {
         // Con el cerrojo tomado: todo aviso posterior es nuevo para este hilo.
         let seen = self.epoch.load(Ordering::Acquire);
         drop(guard);
-        let wake = Duration::from_nanos(WAKE_NS.load(Ordering::Relaxed));
-        // Con despertares baratos, girar solo le quita el núcleo a otro.
-        let wake = if wake < CHEAP_WAKE {
-            Duration::ZERO
-        } else {
-            wake
-        };
-        let spin = spin.max(wake * 2).min(MAX_SPIN);
+        // Con despertares baratos el presupuesto es cero: girar solo le quita
+        // el núcleo a otro.
+        let spin = spin.max(threads::spin_budget()).min(threads::MAX_SPIN);
         if !spin.is_zero() {
             self.spin_until(seen, spin);
         }
@@ -165,12 +146,9 @@ impl Signal {
     fn learn_wake(&self) {
         let woken = self.woken_at.load(Ordering::Relaxed);
         let now = now_ns();
-        if woken == 0 || now < woken {
-            return;
+        if woken != 0 && now >= woken {
+            threads::learn_wake(now - woken);
         }
-        let old = WAKE_NS.load(Ordering::Relaxed);
-        let seen = (now - woken).min(u64::try_from(MAX_SPIN.as_nanos()).unwrap_or(u64::MAX));
-        WAKE_NS.store((old * 3 + seen) / 4, Ordering::Relaxed);
     }
 }
 

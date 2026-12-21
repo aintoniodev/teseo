@@ -11,6 +11,7 @@ pub mod font;
 pub mod fonts;
 pub mod function;
 pub mod geom;
+pub(crate) mod handoff;
 pub mod image;
 pub mod jpeg;
 pub mod pages;

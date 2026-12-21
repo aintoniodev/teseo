@@ -1753,6 +1753,8 @@ pub(crate) mod threads {
         asleep: bool,
         /// Orden de volver a girar aunque no haya tarea (`rouse`).
         rouse: bool,
+        /// Cuándo se avisó al hilo dormido, para aprender lo que tarda en volver.
+        notified_at: Option<Instant>,
     }
 
     #[derive(Default)]
@@ -1776,13 +1778,127 @@ pub(crate) mod threads {
         finished: AtomicBool,
     }
 
-    const SPIN_US: u64 = 3000;
+    /// Despertar que no compensa esperar girando: el pool no gira.
+    const CHEAP_WAKE_NS: u64 = 400_000;
+    /// Tope de lo que gira cualquier espera, por mucho que cueste despertar.
+    pub(crate) const MAX_SPIN: Duration = Duration::from_millis(20);
+    /// Tiempo máximo de la calibración al arrancar.
+    const CALIBRATION_LIMIT: Duration = Duration::from_millis(60);
 
-    /// Cuánto gira un hilo antes de dormir. Medido: con 1 ms la primera región
-    /// de `babel` ya encuentra a los hilos dormidos; con 3 ms no, y 9 hilos
-    /// giran como mucho 27 ms de CPU.
-    fn spin_budget() -> Duration {
-        Duration::from_micros(SPIN_US)
+    /// Lo que cuesta despertar a un hilo dormido en esta máquina, en
+    /// nanosegundos: media móvil que fija `calibrate_wake` y afinan
+    /// `learn_wake` los despertares reales. Cero hasta saberlo: no se gira.
+    /// Solo es una pista, no sincroniza nada.
+    static WAKE_COST_NS: AtomicU64 = AtomicU64::new(0);
+    /// Lo que midió la calibración inicial, en nanosegundos (0: sin calibrar).
+    static MEASURED_NS: AtomicU64 = AtomicU64::new(0);
+
+    /// Lo que cuesta ahora despertar a un hilo dormido.
+    pub(crate) fn wake_cost() -> Duration {
+        Duration::from_nanos(WAKE_COST_NS.load(Ordering::Relaxed))
+    }
+
+    /// Lo que midió la calibración inicial, en microsegundos.
+    pub fn measured_wake_us() -> u64 {
+        MEASURED_NS.load(Ordering::Relaxed) / 1000
+    }
+
+    /// Anota lo que tardó un hilo en volver tras un aviso.
+    pub(crate) fn learn_wake(ns: u64) {
+        let seen = ns.min(u64::try_from(MAX_SPIN.as_nanos()).unwrap_or(u64::MAX));
+        let old = WAKE_COST_NS.load(Ordering::Relaxed);
+        let next = if old == 0 { seen } else { (old * 3 + seen) / 4 };
+        WAKE_COST_NS.store(next, Ordering::Relaxed);
+    }
+
+    /// Cuánto gira una espera antes de dormir: nada si despertar es barato
+    /// (girar solo le quita el núcleo a quien trabaja) y, si no, el doble de lo
+    /// que cuesta despertar, con tope: dormir solo compensa si el trabajo tarda
+    /// más que eso y nunca cuesta más del doble que acertar.
+    pub(crate) fn spin_budget() -> Duration {
+        let cost = wake_cost();
+        if cost.as_nanos() < u128::from(CHEAP_WAKE_NS) {
+            Duration::ZERO
+        } else {
+            (cost * 2).min(MAX_SPIN)
+        }
+    }
+
+    /// Fija el coste a mano (pruebas).
+    #[cfg(test)]
+    pub(crate) fn set_wake_cost_for_tests(ns: u64) {
+        WAKE_COST_NS.store(ns, Ordering::Relaxed);
+    }
+
+    /// Duerme un hilo de verdad y lo despierta `rounds` veces, dejándolo
+    /// dormir `dwell` antes de cada aviso. Da lo que tardó en volver cada vez
+    /// (mediana de las que cupieron antes de `limit`), o `None` si ninguna.
+    fn measure_wake(dwell: Duration, rounds: usize, limit: Duration) -> Option<u64> {
+        let deadline = Instant::now() + limit;
+        // (turno, instante en que volvió el hilo)
+        let shared = Arc::new((Mutex::new((0usize, None::<Instant>)), Condvar::new()));
+        let echo = Arc::clone(&shared);
+        let sleeper = Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let (state, condvar) = &*echo;
+                let mut guard = lock(state);
+                let mut handled = 0;
+                loop {
+                    while guard.0 == handled {
+                        guard = wait(condvar, guard).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    if guard.0 == usize::MAX {
+                        return;
+                    }
+                    handled = guard.0;
+                    guard.1 = Some(Instant::now());
+                    condvar.notify_all();
+                }
+            })
+            .ok()?;
+        let (state, condvar) = &*shared;
+        let mut samples = Vec::with_capacity(rounds);
+        for round in 1..=rounds {
+            std::thread::sleep(dwell);
+            let mut guard = lock(state);
+            let sent = Instant::now();
+            guard.0 = round;
+            guard.1 = None;
+            condvar.notify_all();
+            // Si no vuelve a tiempo, cuenta lo esperado y se acaba.
+            while guard.1.is_none() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                guard = condvar
+                    .wait_timeout(guard, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            let back = guard.1.unwrap_or_else(Instant::now);
+            samples.push(u64::try_from(back.duration_since(sent).as_nanos()).unwrap_or(u64::MAX));
+            if guard.1.is_none() || Instant::now() >= deadline {
+                break;
+            }
+        }
+        lock(state).0 = usize::MAX;
+        condvar.notify_all();
+        // Un hilo que sigue dormido por `slow-wake` se desprende: acabará solo.
+        drop(sleeper);
+        samples.sort_unstable();
+        samples.get(samples.len() / 2).copied()
+    }
+
+    /// Mide al arrancar lo que cuesta despertar un hilo y fija con ello el
+    /// coste inicial. Dura como mucho 60 ms. Va antes de poner el reloj.
+    pub fn calibrate_wake() {
+        let dwell = Duration::from_millis(2);
+        if let Some(ns) = measure_wake(dwell, 7, CALIBRATION_LIMIT) {
+            MEASURED_NS.store(ns.max(1), Ordering::Relaxed);
+            WAKE_COST_NS.store(ns.max(1), Ordering::Relaxed);
+        }
     }
 
     /// Última orden de `rouse`, en nanosegundos desde `base`. Los hilos que
@@ -1799,6 +1915,9 @@ pub(crate) mod threads {
     /// de vez en cuando, para no quitarle el núcleo al hilo que sí tiene
     /// trabajo.
     fn spin_until(budget: Duration, rousable: bool, ready: impl Fn() -> bool) -> bool {
+        if budget.is_zero() {
+            return ready();
+        }
         // Relaxed: es un simple contador de cupo, no ordena otros datos.
         let taken = SPINNING.fetch_add(1, Ordering::Relaxed);
         let found = if taken < spin_cap() {
@@ -1947,6 +2066,7 @@ pub(crate) mod threads {
                     break;
                 }
                 state.asleep = true;
+                state.notified_at = None;
                 slot.asleep_hint.store(true, Ordering::Relaxed);
                 state = slot
                     .wake
@@ -1960,6 +2080,9 @@ pub(crate) mod threads {
                 // la pista para saber cuándo puede seguir.
                 state.asleep = false;
                 slot.asleep_hint.store(false, Ordering::Relaxed);
+                if let Some(at) = state.notified_at.take() {
+                    learn_wake(nanos_since(at));
+                }
             }
         }
     }
@@ -1992,6 +2115,9 @@ pub(crate) mod threads {
             state.task = Some(task);
             // Release: el hilo que gira ve la tarea ya escrita.
             slot.pending.store(true, Ordering::Release);
+            if state.asleep && state.notified_at.is_none() {
+                state.notified_at = Some(Instant::now());
+            }
             state.asleep
         };
         if notify {
@@ -2002,6 +2128,9 @@ pub(crate) mod threads {
     /// Despierta a los hilos libres que duermen para que ya estén girando
     /// cuando llegue la región. Llámese al empezar una fase larga en serie.
     pub(crate) fn rouse() {
+        if spin_budget().is_zero() {
+            return;
+        }
         ROUSED_NS.store(nanos_since(base()), Ordering::Relaxed);
         let idle: Vec<_> = lock(&IDLE).clone();
         for slot in idle
@@ -2014,6 +2143,9 @@ pub(crate) mod threads {
                 // está despertando.
                 let notify = state.asleep && !state.rouse;
                 state.rouse |= notify;
+                if notify && state.notified_at.is_none() {
+                    state.notified_at = Some(Instant::now());
+                }
                 notify
             };
             if notify {
@@ -2028,6 +2160,9 @@ pub(crate) mod threads {
     /// el calentamiento y al acabar de abrir un documento. Devuelve si todos
     /// giran.
     pub(crate) fn rouse_and_wait(limit: Duration) -> bool {
+        if spin_budget().is_zero() {
+            return true;
+        }
         let deadline = Instant::now() + limit;
         loop {
             rouse();
@@ -2148,6 +2283,64 @@ pub(crate) mod threads {
             std::panic::resume_unwind(payload);
         }
         result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Mutex;
+
+        /// Las pruebas que fijan el coste a mano no corren a la vez.
+        static COST: Mutex<()> = Mutex::new(());
+
+        #[test]
+        fn calibration_ends_within_its_limit() {
+            let _own = COST.lock().unwrap_or_else(PoisonError::into_inner);
+            let start = Instant::now();
+            calibrate_wake();
+            assert!(start.elapsed() < CALIBRATION_LIMIT + Duration::from_millis(40));
+            assert!(wake_cost() > Duration::ZERO);
+            assert!(measured_wake_us() < 60_000);
+        }
+
+        #[test]
+        fn cheap_cost_means_no_spinning() {
+            let _own = COST.lock().unwrap_or_else(PoisonError::into_inner);
+            set_wake_cost_for_tests(50_000);
+            assert!(spin_budget().is_zero());
+            let start = Instant::now();
+            assert!(!spin_wait(|| false));
+            assert!(rouse_and_wait(Duration::from_secs(1)));
+            rouse();
+            assert!(start.elapsed() < Duration::from_millis(2));
+        }
+
+        #[test]
+        fn expensive_cost_spins_twice_the_cost() {
+            let _own = COST.lock().unwrap_or_else(PoisonError::into_inner);
+            set_wake_cost_for_tests(3_000_000);
+            assert_eq!(spin_budget(), Duration::from_millis(6));
+            let start = Instant::now();
+            // Nunca se cumple: gira el presupuesto entero (el cupo de giro
+            // puede acortarlo si otras pruebas giran a la vez).
+            spin_wait(|| false);
+            let spent = start.elapsed();
+            set_wake_cost_for_tests(0);
+            assert!(spent >= Duration::from_millis(5), "{spent:?}");
+            set_wake_cost_for_tests(10_000_000_000);
+            assert_eq!(spin_budget(), MAX_SPIN);
+        }
+
+        /// Cuánto cuesta despertar según cuánto lleva dormido el hilo:
+        /// `cargo test --lib -- --ignored --nocapture dwell`.
+        #[test]
+        #[ignore]
+        fn dwell_dependence() {
+            for dwell_us in [300, 3000, 30_000] {
+                let ns = measure_wake(Duration::from_micros(dwell_us), 9, Duration::from_secs(2));
+                println!("dormido {dwell_us} us: {:?} us", ns.map(|n| n / 1000));
+            }
+        }
     }
 }
 
