@@ -7,18 +7,18 @@
 //! con la regla par-impar (el punto cruza el tramo dos veces), pero el modelo
 //! de solapamiento no, así que solo se admite la regla no nula.
 //!
-//! Cada aguja reparte su área, con un DDA sobre su eje, en celdas de dos
-//! píxeles a lo largo de ese eje; la cobertura de un píxel es
-//! `1 − exp(−k·área)`, un modelo de Poisson con la tolerancia de la arena
-//! (ADR 0011). La suma se hace en enteros para que no dependa del reparto
-//! entre hilos. Lo que no encaja sigue por el camino anterior.
+//! Cada aguja reparte su área, con un DDA sobre su eje y con peso `1 − s`
+//! (de la base a la punta es un triángulo), en una celda por píxel a lo largo
+//! de ese eje; la cobertura de un píxel es `1 − exp(−área / área del píxel)`
+//! y el color, `1 + cobertura · (tinta − 1)`: el modelo de `ref_ovillo`, sin
+//! ganancia ni familias de dirección. La suma se hace en enteros para que no
+//! dependa del reparto entre hilos. Lo que no encaja sigue por el camino
+//! anterior.
 //!
-//! Procedencia: el modelo (cobertura `1 − exp(−área)` con el área de las
-//! agujas repartida por píxel) y la ganancia `GAIN = 1,1` se tomaron de
-//! `ref_ovillo` en `medir/referencia.py` de pdf-arena, que es la referencia
-//! con la que la arena juzga el ovillo. Es propio el reparto con DDA en
-//! celdas, la suma en enteros, la tabla de color y el descarte de lo que no
-//! encaja (README, «Procedencia»).
+//! Procedencia: el modelo se toma de `ref_ovillo` en `medir/referencia.py`
+//! de pdf-arena (líneas 231 a 244), la referencia con la que la arena juzga
+//! el ovillo. Es propio el reparto con DDA, la suma en enteros, la tabla de
+//! color y el descarte de lo que no encaja (README, «Procedencia»).
 
 use crate::geom::{Matrix, Point};
 use crate::image::Image;
@@ -44,18 +44,12 @@ const MAX_WIDTH_RATIO: f64 = 0.1;
 /// Parte máxima de las agujas en un mismo octavo de direcciones: un haz casi
 /// paralelo no se solapa al azar y Poisson lo dibujaría mal.
 const MAX_DOMINANCE: f64 = 0.4;
-/// Las agujas se solapan algo menos que puntos al azar: el área se realza un
-/// poco para que la media no salga clara. La ganancia, 1,1, sale de `ref_ovillo`
-/// (`medir/referencia.py` de pdf-arena).
-const GAIN: f32 = 1.1;
-/// Unidades por píxel cuadrado en las celdas. La interpolación entre celdas
-/// devuelve cuatro veces esta escala sin redondear nada, y por eso el
-/// resultado no depende de cuántas rejillas se sumen.
+/// Unidades por píxel cuadrado en las celdas.
 const UNIT: f32 = 16384.0;
-/// Píxeles por celda a lo largo del eje mayor.
-const COARSE: usize = 2;
-// Con celdas de dos píxeles los pesos de interpolación son cuartos exactos.
-const _: () = assert!(COARSE == 2);
+/// Desplazamiento de una celda a su índice en la tabla de color.
+const LEVEL_SHIFT: u32 = 3;
+/// Entradas de la tabla por píxel cuadrado de área.
+const LEVELS_PER_AREA: f32 = UNIT / (1 << LEVEL_SHIFT) as f32;
 /// Verbos por tanda de trabajo, redondeados al subtrazado siguiente.
 const JOB: usize = 8192;
 /// Huecos para las rejillas de los hilos.
@@ -251,8 +245,8 @@ impl Worker {
     fn new(grid: Grid) -> Self {
         Worker {
             sheets: Sheets {
-                flat: vec![0; grid.width.div_ceil(COARSE) * grid.height],
-                tall: vec![0; grid.height.div_ceil(COARSE) * grid.width],
+                flat: vec![0; grid.width * grid.height],
+                tall: vec![0; grid.height * grid.width],
             },
             sign: 0,
             octants: [0; 8],
@@ -392,12 +386,6 @@ impl Worker {
         } else {
             &mut self.sheets.flat
         };
-        // En unidades de celda a lo largo del eje mayor, el área se reparte
-        // entre los `COARSE` píxeles de la celda.
-        let coarse = COARSE as f64;
-        let major = major.div_ceil(COARSE);
-        (u, du) = (u / coarse, du / coarse);
-        let area2 = area2 / coarse;
         // Extremos ordenados a lo largo del eje mayor, recortados a la rejilla.
         let (mut u0, mut u1) = (u.min(u + du), u.max(u + du));
         u0 = u0.max(0.0);
@@ -473,28 +461,24 @@ impl Line {
 }
 
 impl Density {
-    /// Suma en `total` las rejillas de todos los hilos para las filas `rows`,
-    /// interpolando a lo largo del eje mayor de cada una.
+    /// Suma en `total` las rejillas de todos los hilos para las filas `rows`.
     fn sum_band(&self, rows: Range<usize>, total: &mut [u32]) {
         let (width, height) = (self.width as usize, self.height as usize);
-        let across = neighbours(0..width, width);
-        let down = neighbours(rows.clone(), height);
         total.fill(0);
         // Las empinadas se suman traspuestas, columna a columna, y se
         // trasponen una sola vez al final.
         let mut turned = vec![0u32; total.len()];
-        let stride = width.div_ceil(COARSE);
         for sheets in &self.sheets {
             for (y, line) in rows.clone().zip(total.chunks_exact_mut(width)) {
-                let flat = &sheets.flat[y * stride..][..stride];
-                for (sum, &near) in line.iter_mut().zip(&across) {
-                    *sum = sum.saturating_add(near.mix(flat));
+                let flat = &sheets.flat[y * width..][..width];
+                for (sum, &cell) in line.iter_mut().zip(flat) {
+                    *sum = sum.saturating_add(cell);
                 }
             }
-            let columns = sheets.tall.chunks_exact(height.div_ceil(COARSE));
-            for (column, line) in columns.zip(turned.chunks_exact_mut(rows.len())) {
-                for (sum, &near) in line.iter_mut().zip(&down) {
-                    *sum = sum.saturating_add(near.mix(column));
+            for (x, line) in turned.chunks_exact_mut(rows.len()).enumerate() {
+                let column = &sheets.tall[x * height + rows.start..][..rows.len()];
+                for (sum, &cell) in line.iter_mut().zip(column) {
+                    *sum = sum.saturating_add(cell);
                 }
             }
         }
@@ -518,7 +502,7 @@ impl Density {
             let mut total = vec![0u32; rows.len() * width];
             self.sum_band(rows, &mut total);
             for (pixel, &cell) in band.as_chunks_mut::<3>().0.iter_mut().zip(&total) {
-                let level = (cell >> 7) as usize;
+                let level = (cell >> LEVEL_SHIFT) as usize;
                 *pixel = table[level.min(table.len() - 1)];
             }
         });
@@ -526,11 +510,11 @@ impl Density {
 
     /// Convierte la densidad en píxeles.
     pub fn render(&self) -> Image {
-        const STEPS: usize = 4096;
-        // Una entrada por 1/512 de píxel de área; a partir de 8 todo es opaco.
-        let table: Vec<[u8; 3]> = (0..STEPS)
+        // A partir de 8 píxeles cuadrados de área todo es opaco.
+        let steps = (8.0 * LEVELS_PER_AREA) as usize;
+        let table: Vec<[u8; 3]> = (0..steps)
             .map(|i| {
-                let coverage = 1.0 - (-GAIN * i as f32 / 512.0).exp();
+                let coverage = 1.0 - (-(i as f32) / LEVELS_PER_AREA).exp();
                 self.color
                     .map(|c| ((1.0 - coverage + coverage * c) * 255.0 + 0.5) as u8)
             })
@@ -545,37 +529,6 @@ impl Density {
             rgb,
         }
     }
-}
-
-/// Las dos celdas de las que sale un píxel y los cuartos que pone la segunda.
-#[derive(Clone, Copy)]
-struct Near {
-    first: usize,
-    second: usize,
-    quarters: u32,
-}
-
-impl Near {
-    fn mix(self, cells: &[u32]) -> u32 {
-        let a = cells[self.first].saturating_mul(4 - self.quarters);
-        a.saturating_add(cells[self.second].saturating_mul(self.quarters))
-    }
-}
-
-/// Interpolación lineal de cada píxel de `pixels` en un eje de `size` píxeles.
-fn neighbours(pixels: Range<usize>, size: usize) -> Vec<Near> {
-    let last = size.div_ceil(COARSE) - 1;
-    pixels
-        .map(|i| {
-            let t = ((i as f64 + 0.5) / COARSE as f64 - 0.5).max(0.0);
-            let first = (t as usize).min(last);
-            Near {
-                first,
-                second: (first + 1).min(last),
-                quarters: ((t - first as f64).min(1.0) * 4.0) as u32,
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
