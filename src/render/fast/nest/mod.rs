@@ -6,6 +6,8 @@
 //! `eval.rs`, que sigue el modelo de la referencia de la arena.
 
 mod eval;
+mod leaf;
+mod line;
 mod model;
 mod paint;
 #[cfg(test)]

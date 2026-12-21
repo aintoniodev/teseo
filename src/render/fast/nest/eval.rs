@@ -1,24 +1,29 @@
-//! Evaluación de un mosaico anidado con el modelo de la referencia de la arena.
+//! Evaluación de un mosaico anidado por cobertura de área.
 //!
-//! El modelo es el de `ref_babel` en `medir/referencia.py` de pdf-arena
-//! (Fidelidad, `babel` y `babel_medias`): 16 muestras por píxel en
-//! `((i + 0,5)/4, (j + 0,5)/4)`; cada muestra baja de nivel mientras el píxel
-//! mida 0,6 celdas o menos y, al parar, toma el color medio exacto de la celda
-//! de ese nivel. Aquí el color medio sale de las áreas de la propia celda
-//! (`model.rs`) y la bajada sigue las matrices de los patrones de la escena.
+//! El color de un píxel es la media del dibujo sobre su cuadrado. Cada píxel
+//! baja de nivel mientras mida 6 celdas o menos y, al pasar de ahí, toma el
+//! color medio exacto de la celda (`model.rs`). Es el modelo de `ref_babel` en
+//! `medir/referencia.py` de pdf-arena (`babel_medias`, corte 600), pero sin
+//! copiar su muestreo: sirve para cualquier referencia más fina.
 //!
-//! Un bloque de píxeles baja de golpe por los niveles mientras las cuatro
-//! muestras de sus esquinas caigan en la misma baldosa y en la misma casilla.
-//! Si la casilla es lisa, o el bloque ya pasó del umbral, el bloque entero
-//! tiene un solo color y no hacen falta las 16 muestras de cada píxel.
+//! Un bloque de píxeles baja de golpe por los niveles mientras su cuadrado caiga
+//! entero en una casilla. Si es lisa, o ya pasó del umbral, el bloque tiene un
+//! solo color. Donde los hijos ya paran, cada píxel sale de una tabla
+//! (`leaf.rs`). Un píxel a caballo de varias casillas por encima de ese nivel se
+//! integra por líneas (`line.rs`): exacto a lo largo de cada una.
 
+use super::leaf::{self, MAX_TABLES, MIN_FOOTPRINT, Table, TableKey};
+use super::line::Walk;
 use super::model::{Cell, Model, STOP_AREA, Slot};
 use crate::geom::Matrix;
+use std::sync::Arc;
 
-/// Muestras por lado de píxel: `(i + 0,5) / 4`.
-const SAMPLE_OFFSETS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
-/// Margen de las muestras extremas respecto al borde del píxel.
-const HULL_MARGIN: f64 = 0.125;
+/// Margen del cuadrado, por cada lado, al probar si cae en una sola casilla:
+/// un borde que lo roce no lo parte.
+const HULL_MARGIN: f64 = 1.0 / 256.0;
+/// Líneas al integrar un píxel o un nodo de tabla, por celda de lado que mida
+/// (16 como poco; con el umbral de 6 celdas, 96 como mucho).
+const LINES: f64 = 16.0;
 
 /// Mapa afín del dispositivo a una celda: `p = L * (d - origen) + t`.
 #[derive(Clone, Copy)]
@@ -62,6 +67,7 @@ impl Frame {
 
 /// Un mosaico anidado colocado en el dispositivo.
 pub struct Instance<'a> {
+    model: &'a Model,
     cells: &'a [Cell],
     root: Frame,
     origin: (f64, f64),
@@ -73,6 +79,7 @@ impl<'a> Instance<'a> {
         let inv = pattern_to_device.invert()?;
         let area = inv.determinant().abs();
         (area.is_finite() && area > 0.0).then_some(Self {
+            model,
             cells: &model.cells,
             root: Frame {
                 cell: root,
@@ -106,28 +113,35 @@ impl<'a> Instance<'a> {
             .flatten()
     }
 
-    /// Color del píxel `(x, y)`: la media de sus 16 muestras.
+    /// Color del píxel `(x, y)`.
     #[cfg(test)]
     pub fn pixel(&self, x: i32, y: i32) -> [u8; 3] {
-        self.pixel_from(&self.root, x, y)
+        let mut tables = Tables::default();
+        to_bytes(self.cover(&self.root, &mut tables, self.corner(x, y)))
     }
 
-    /// Escribe en `out` (filas de `stride` píxeles, con el píxel `(x_base,
-    /// y_base)` en el primero) los colores del bloque `[x0, x1) × [y0, y1)`.
+    /// Escribe en `out` los colores del bloque `[x0, x1) × [y0, y1)`.
     pub fn render_block(&self, block: &mut Block<'_>, x0: i32, y0: i32, x1: i32, y1: i32) {
         self.block(&self.root, block, [x0, y0, x1, y1]);
+    }
+
+    /// Esquina del píxel `(x, y)` respecto al origen del patrón.
+    #[inline(always)]
+    fn corner(&self, x: i32, y: i32) -> (f64, f64) {
+        (f64::from(x) - self.origin.0, f64::from(y) - self.origin.1)
     }
 
     fn block(&self, frame: &Frame, out: &mut Block<'_>, area: [i32; 4]) {
         let [x0, y0, x1, y1] = area;
         let mut frame = *frame;
+        let size = (f64::from(x1 - x0), f64::from(y1 - y0));
         loop {
             let cell = &self.cells[frame.cell as usize];
             if frame.area > STOP_AREA * cell.area {
                 out.fill(area, to_bytes(cell.mean.map(f64::from)));
                 return;
             }
-            match self.uniform(cell, &frame, area) {
+            match self.uniform(cell, &frame, self.corner(x0, y0), size) {
                 Some((Slot::Solid(color), _)) => {
                     out.fill(area, to_bytes(color.map(f64::from)));
                     return;
@@ -139,7 +153,8 @@ impl<'a> Instance<'a> {
             }
         }
         if x1 - x0 == 1 && y1 - y0 == 1 {
-            out.fill(area, self.pixel_from(&frame, x0, y0));
+            let color = self.cover(&frame, &mut out.tables, self.corner(x0, y0));
+            out.fill(area, to_bytes(color));
         } else if x1 - x0 >= y1 - y0 {
             let mid = x0 + (x1 - x0) / 2;
             self.block(&frame, out, [x0, y0, mid, y1]);
@@ -151,17 +166,31 @@ impl<'a> Instance<'a> {
         }
     }
 
-    /// Casilla única que contiene las muestras extremas del bloque, con el
+    /// Tabla de la celda de `frame` para un píxel, si la huella no es tan fina
+    /// que la rejilla no la resuelva.
+    fn table(&self, frame: &Frame, tables: &mut Tables) -> Option<Arc<Table>> {
+        let cell = &self.cells[frame.cell as usize];
+        if frame.area < MIN_FOOTPRINT * cell.area {
+            return None;
+        }
+        let footprint = [frame.a, frame.b, frame.c, frame.d];
+        tables.get(self.model, leaf::key(frame.cell, cell, footprint), || {
+            Table::new(footprint, leaf::grid_for(frame.area / cell.area))
+        })
+    }
+
+    /// Casilla única que contiene el rectángulo de esquina `(ux, uy)`, con el
     /// desplazamiento de su baldosa.
-    fn uniform(&self, cell: &Cell, frame: &Frame, area: [i32; 4]) -> Option<(Slot, (f64, f64))> {
-        let [x0, y0, x1, y1] = area;
-        let lo_x = f64::from(x0) + HULL_MARGIN - self.origin.0;
-        let lo_y = f64::from(y0) + HULL_MARGIN - self.origin.1;
-        let (w, h) = (
-            f64::from(x1 - x0) - 2.0 * HULL_MARGIN,
-            f64::from(y1 - y0) - 2.0 * HULL_MARGIN,
-        );
-        let (bx, by) = frame.point(lo_x, lo_y);
+    fn uniform(
+        &self,
+        cell: &Cell,
+        frame: &Frame,
+        (ux, uy): (f64, f64),
+        (w, h): (f64, f64),
+    ) -> Option<(Slot, (f64, f64))> {
+        let margin = HULL_MARGIN * w.min(h).min(1.0);
+        let (w, h) = (w - 2.0 * margin, h - 2.0 * margin);
+        let (bx, by) = frame.point(ux + margin, uy + margin);
         let (ex, ey) = (frame.a * w, frame.b * w);
         let (fx, fy) = (frame.c * h, frame.d * h);
         // Las cuatro esquinas de las muestras; basta su caja y la baldosa de
@@ -198,140 +227,102 @@ impl<'a> Instance<'a> {
         Some((first, (off_x, off_y)))
     }
 
-    fn pixel_from(&self, frame: &Frame, x: i32, y: i32) -> [u8; 3] {
-        let cell = &self.cells[frame.cell as usize];
-        let ux = f64::from(x) + SAMPLE_OFFSETS[0] - self.origin.0;
-        let uy = f64::from(y) + SAMPLE_OFFSETS[0] - self.origin.1;
-        let (mut row_x, mut row_y) = frame.point(ux, uy);
-        let (step_x, step_y) = (0.25 * frame.a, 0.25 * frame.b);
-        let (next_x, next_y) = (0.25 * frame.c, 0.25 * frame.d);
-        let mut sum = [0.0f64; 3];
-        let mut hit = Hit::NONE;
-        for _ in 0..4 {
-            let (mut px, mut py) = (row_x, row_y);
-            for _ in 0..4 {
-                let color = match hit.get(px, py) {
-                    Some(color) => color,
-                    None => self.sample_first(cell, frame.area, px, py, &mut hit),
-                };
-                for (total, value) in sum.iter_mut().zip(color) {
-                    *total += f64::from(value);
-                }
-                px += step_x;
-                py += step_y;
-            }
-            row_x += next_x;
-            row_y += next_y;
-        }
-        to_bytes(sum.map(|total| total / 16.0))
-    }
-
-    /// Primera muestra en una casilla: igual que `sample`, pero deja en `hit`
-    /// la casilla si su color ya es el final, para las muestras vecinas.
-    #[inline(always)]
-    fn sample_first(&self, cell: &Cell, area: f64, px: f64, py: f64, hit: &mut Hit) -> [f32; 3] {
-        if area > STOP_AREA * cell.area {
-            return cell.mean;
-        }
-        let (tx, qx) = local(px, cell.bbox.x0(), cell.step_x, cell.inv_step_x);
-        let (ty, qy) = local(py, cell.bbox.y0(), cell.step_y, cell.inv_step_y);
-        let nx = cell.xs.len() - 1;
-        let (ix, iy) = (cell.axis_x.index(qx), cell.axis_y.index(qy));
-        let color = match cell.slots[iy * nx + ix] {
-            Slot::Solid(color) => color,
-            Slot::Child(index) => {
-                let child = &cell.children[index as usize];
-                if area > child.stop_area {
-                    child.mean
-                } else {
-                    let inv = &child.inv;
-                    let (cx, cy) = (
-                        inv.a * qx + inv.c * qy + inv.e,
-                        inv.b * qx + inv.d * qy + inv.f,
-                    );
-                    return self.sample(
-                        &self.cells[child.cell as usize],
-                        area * child.det_abs,
-                        cx,
-                        cy,
-                    );
-                }
-            }
-        };
-        *hit = Hit {
-            off: (offset(tx, cell.step_x), offset(ty, cell.step_y)),
-            x: (cell.xs[ix], cell.xs[ix + 1]),
-            y: (cell.ys[iy], cell.ys[iy + 1]),
-            color,
-        };
-        color
-    }
-
-    /// Color de una muestra: baja por los hijos hasta una casilla lisa o hasta
-    /// que el píxel pase del umbral.
-    #[inline(always)]
-    fn sample(&self, first: &Cell, first_area: f64, mut px: f64, mut py: f64) -> [f32; 3] {
-        let mut area = first_area;
-        let mut cell = first;
+    /// Color del píxel de esquina `at`.
+    fn cover(&self, frame: &Frame, tables: &mut Tables, at: (f64, f64)) -> [f64; 3] {
+        let mut frame = *frame;
         loop {
-            if area > STOP_AREA * cell.area {
-                return cell.mean;
+            let cell = &self.cells[frame.cell as usize];
+            if frame.area > STOP_AREA * cell.area {
+                return cell.mean.map(f64::from);
             }
-            let (_, qx) = local(px, cell.bbox.x0(), cell.step_x, cell.inv_step_x);
-            let (_, qy) = local(py, cell.bbox.y0(), cell.step_y, cell.inv_step_y);
-            let nx = cell.xs.len() - 1;
-            match cell.slots[cell.axis_y.index(qy) * nx + cell.axis_x.index(qx)] {
-                Slot::Solid(color) => return color,
-                Slot::Child(index) => {
-                    let child = &cell.children[index as usize];
-                    if area > child.stop_area {
-                        return child.mean;
-                    }
-                    let inv = &child.inv;
-                    px = inv.a * qx + inv.c * qy + inv.e;
-                    py = inv.b * qx + inv.d * qy + inv.f;
-                    area *= child.det_abs;
-                    cell = &self.cells[child.cell as usize];
+            match self.uniform(cell, &frame, at, (1.0, 1.0)) {
+                Some((Slot::Solid(color), _)) => return color.map(f64::from),
+                Some((Slot::Child(index), off)) => {
+                    frame = frame.descend(&cell.children[index as usize], off);
                 }
+                None => break,
             }
         }
+        let center = frame.point(at.0 + 0.5, at.1 + 0.5);
+        if let Some(table) = self.table(&frame, tables) {
+            let cell = &self.cells[frame.cell as usize];
+            return self.tabulated(&table, cell, &frame, center).map(f64::from);
+        }
+        self.integrate(&frame, center, [frame.a, frame.b, frame.c, frame.d])
+    }
+
+    /// Media de la celda de `frame` sobre el paralelogramo de lados `(a, b)` y
+    /// `(c, d)` centrado en `(x, y)`, por líneas paralelas al primero y exacta
+    /// a lo largo de cada una.
+    fn integrate(&self, frame: &Frame, (x, y): (f64, f64), [a, b, c, d]: [f64; 4]) -> [f64; 3] {
+        let mut walk = Walk {
+            cells: self.cells,
+            sum: [0.0; 3],
+        };
+        let cell_area = self.cells[frame.cell as usize].area;
+        let count = (LINES * (frame.area / cell_area).sqrt()).ceil().max(LINES) as usize;
+        for line in 0..count {
+            let v = (line as f64 + 0.5) / count as f64 - 0.5;
+            let from = (x - 0.5 * a + c * v, y - 0.5 * b + d * v);
+            walk.segment(frame.cell, frame.area, from, (a, b), 1.0 / count as f64);
+        }
+        walk.sum
+    }
+
+    /// Valor de la tabla en `center`.
+    #[inline(always)]
+    fn tabulated(&self, table: &Table, cell: &Cell, frame: &Frame, center: (f64, f64)) -> [f32; 3] {
+        table.color(cell, center, |at, footprint| {
+            self.integrate(frame, at, footprint)
+        })
     }
 }
 
-/// Última casilla de color final que visitó una muestra del píxel.
-struct Hit {
-    off: (f64, f64),
-    x: (f64, f64),
-    y: (f64, f64),
-    color: [f32; 3],
-}
+/// Tablas ya pedidas por un bloque, para no volver al cerrojo del modelo.
+#[derive(Default)]
+struct Tables(Vec<(TableKey, Arc<Table>)>);
 
-impl Hit {
-    const NONE: Hit = Hit {
-        off: (0.0, 0.0),
-        x: (0.0, 0.0),
-        y: (0.0, 0.0),
-        color: [0.0; 3],
-    };
-
-    /// Color si el punto cae en la casilla guardada, con la misma cuenta de
-    /// coordenada local que el camino largo.
-    #[inline(always)]
-    fn get(&self, px: f64, py: f64) -> Option<[f32; 3]> {
-        let (qx, qy) = (px - self.off.0, py - self.off.1);
-        (qx >= self.x.0 && qx < self.x.1 && qy >= self.y.0 && qy < self.y.1).then_some(self.color)
+impl Tables {
+    fn get(
+        &mut self,
+        model: &Model,
+        key: TableKey,
+        make: impl FnOnce() -> Table,
+    ) -> Option<Arc<Table>> {
+        if let Some((_, table)) = self.0.iter().find(|(seen, _)| *seen == key) {
+            return Some(Arc::clone(table));
+        }
+        let mut shared = model.tables.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.len() >= MAX_TABLES && !shared.contains_key(&key) {
+            return None;
+        }
+        let table = Arc::clone(shared.entry(key).or_insert_with(|| Arc::new(make())));
+        self.0.push((key, Arc::clone(&table)));
+        Some(table)
     }
 }
 
 /// Destino de un bloque de colores.
 pub struct Block<'a> {
-    pub out: &'a mut [u8],
-    pub stride: usize,
-    pub x_base: i32,
-    pub y_base: i32,
+    out: &'a mut [u8],
+    stride: usize,
+    x_base: i32,
+    y_base: i32,
+    tables: Tables,
 }
 
-impl Block<'_> {
+impl<'a> Block<'a> {
+    /// `out` son filas de `stride` píxeles, con `(x_base, y_base)` en el primero.
+    pub fn new(out: &'a mut [u8], stride: usize, x_base: i32, y_base: i32) -> Self {
+        Self {
+            out,
+            stride,
+            x_base,
+            y_base,
+            tables: Tables::default(),
+        }
+    }
+
     fn fill(&mut self, area: [i32; 4], color: [u8; 3]) {
         let [x0, y0, x1, y1] = area;
         for y in y0..y1 {
@@ -357,14 +348,6 @@ fn hull(base: f64, e: f64, f: f64) -> (f64, f64) {
 #[inline(always)]
 fn tile_of(point: f64, lo: f64, inv_step: f64) -> f64 {
     ((point - lo) * inv_step).floor()
-}
-
-/// Baldosa y coordenada local. En la baldosa cero la resta no cambia nada
-/// (`0 * paso = 0`), así que se conservan las cifras cerca del origen.
-#[inline(always)]
-fn local(point: f64, lo: f64, step: f64, inv_step: f64) -> (f64, f64) {
-    let tile = ((point - lo) * inv_step).floor();
-    (tile, point - tile * step)
 }
 
 #[inline(always)]
