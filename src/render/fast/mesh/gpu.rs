@@ -426,8 +426,8 @@ fn shade_words(
         }
     }
     for slot in 0..MAX_MESHES {
-        match geoms.get(slot) {
-            Some(spec) => geom_words(&mut w, of_geom[slot], spec)?,
+        match geoms.get(slot).zip(of_geom.get(slot)) {
+            Some((spec, &mesh)) => geom_words(&mut w, mesh, spec)?,
             None => (0..GEOM_WORDS).try_for_each(|_| w.uint(0))?,
         }
     }
@@ -526,19 +526,19 @@ pub(super) fn render(
     if !enabled() {
         return None;
     }
-    let shades = gpu_program(program).or_else(|| None)?;
-    let (meshes, of_geom) = collect_meshes(scene, geoms).or_else(|| None)?;
+    let shades = gpu_program(program)?;
+    let (meshes, of_geom) = collect_meshes(scene, geoms)?;
     if !positions_are_tame(&meshes, geoms, &of_geom) {
         return None;
     }
     let size = (view.width as usize, view.height as usize);
     let start = Instant::now();
-    let gpu = compute().or_else(|| None)?;
-    let mut resources = allocate(gpu, &meshes, geoms.len(), size).or_else(|| None)?;
+    let gpu = compute()?;
+    let mut resources = allocate(gpu, &meshes, geoms.len(), size)?;
     upload(&mut resources, &meshes);
     times.transform += start.elapsed().as_secs_f64();
     let offsets = sample_offsets(SAMPLES);
-    let shade = shade_words(shades, geoms, &meshes, &of_geom, size).or_else(|| None)?;
+    let shade = shade_words(shades, geoms, &meshes, &of_geom, size)?;
     let raster: Vec<Vec<u8>> = geoms
         .iter()
         .zip(&of_geom)
