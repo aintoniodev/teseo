@@ -29,15 +29,18 @@ escena entera: 8 regiones, 79 tareas y casi 900 MB.
 | | Base | Rama |
 |---|---|---|
 | Página, mínimo / mediana (turnos alternos, carga 13 a 15) | 0,63 / 0,72 s | 0,41 / 0,48 s |
-| La misma, en una tanda con carga 8 | 0,45 / 0,48 s | 0,28 / 0,32 s |
+| La misma, sin otros agentes en la máquina (14 turnos) | 0,42 / 0,44 s | 0,27 / 0,28 s |
+| «Gigante» de interactividad, alternado (15 rondas) | 386 / 474 ms | 242 / 306 ms |
 | Instrucciones | 46,6 G | 29,9 G |
 | Memoria máxima | 856 MB | 165 MB |
 | `diag`: regiones / tareas | 8 / 79 | 0 / 0 |
 | Con un hilo, mínimo / mediana | 2,02 / 2,32 s | 1,38 / 1,63 s |
 
-Con `slow-wake` (9 turnos, mínimo / mediana): a 5 ms, 1,03 / 1,20 s → 0,81 /
-1,05 s; a 2 ms, 0,64 / 0,77 s → 0,49 / 0,57 s. Sin cuelgues en 96 ejecuciones
-con 0, 2 y 5 ms (abismo de las dos semillas, gigapixel y malla).
+Con `slow-wake` (7 turnos, mínimo / mediana, sin otros agentes): sin retraso,
+515 / 619 → 384 / 428 ms; a 2 ms, 636 / 688 → 451 / 498 ms; a 5 ms, 1 062 /
+1 137 → 805 / 847 ms. El flujo sigue pagando el retraso (el doble a 5 ms):
+son los relevos entre hilos que quedan. Sin cuelgues en 96 ejecuciones con 0,
+2 y 5 ms (abismo de las dos semillas, gigapixel y malla).
 
 Con la semilla anterior (`out836`) el dibujo es byte a byte el mismo y el
 tiempo no cambia. Las otras 14 sesiones salen byte a byte iguales, con todos
