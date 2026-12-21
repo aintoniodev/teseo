@@ -12,5 +12,7 @@ mod model;
 mod paint;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_footprint;
 
 pub use model::Model;
