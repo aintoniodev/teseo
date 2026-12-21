@@ -1,11 +1,13 @@
 //! Pruebas de la página por tramos: pirámides y elementos corrientes.
 
-use super::tests::{fixed_placement, image_diff, page_view, pyramid_scene};
+use super::tests::{fixed_placement, image_diff, page_view, pyramid_scene, radial_mask_node};
 use super::{compile, recognize};
 use crate::geom::{Matrix, Rect};
 use crate::image::Image;
 use crate::render::{self, Mode, Options};
-use crate::scene::{Blend, FillRule, Node, Op, Paint, PathBuilder, Scene, State};
+use crate::scene::{
+    Blend, FillRule, Group, MatrixId, Node, NodeId, Op, Paint, PathBuilder, Scene, SoftMask, State,
+};
 use crate::view::View;
 
 /// Niveles de la cadena de prueba: 2^7 colocaciones por 2 hojas.
@@ -63,6 +65,11 @@ fn root_ops(scene: &mut Scene) -> &mut Vec<Op> {
 
 fn layered(scene: &Scene, view: &View) -> bool {
     compile::compile(scene, view).is_some_and(|plan| plan.stack.is_some())
+}
+
+/// Como `layered`, sin pasar por el análisis de la ruta por nodos.
+fn layered_stack(scene: &Scene, view: &View) -> bool {
+    super::layered::compile(scene, view).is_some()
 }
 
 fn draw(scene: &Scene, view: &View, mode: Mode) -> Image {
@@ -157,4 +164,116 @@ fn a_blend_above_a_pyramid_is_not_split() {
     root_ops(&mut scene).extend([square, leaf]);
     assert!(!layered(&scene, &view));
     assert!(recognize(&scene, &view).is_none_or(|memo| memo.plan.stack.is_none()));
+}
+
+#[test]
+fn elements_with_alpha_and_soft_mask_above_a_pyramid() {
+    let view = page_view(128);
+    let mut scene = base();
+    let mask = radial_mask_node(&mut scene);
+    let half = scene.add_state(State {
+        fill_alpha: 0.4,
+        ..State::default()
+    });
+    let masked = scene.add_state(State {
+        soft_mask: Some(SoftMask {
+            node: mask,
+            to_node: Matrix::identity(),
+            params: None,
+        }),
+        ..State::default()
+    });
+    for (tx, state) in [(350.0, half), (650.0, masked)] {
+        let matrix = fixed_placement(tx, tx, 0.5, 0.0);
+        let op = form(&mut scene, matrix, [0.1, 0.6, 0.3]);
+        let Op::Child { node, .. } = op else {
+            panic!("es una Form");
+        };
+        let Op::Fill { state: slot, .. } = &mut scene.nodes[node.index()].ops[0] else {
+            panic!("la Form rellena");
+        };
+        *slot = state;
+        root_ops(&mut scene).push(op);
+    }
+    assert_matches_exact(&scene, &view);
+}
+
+/// Sin partir la página la cadena iría por otra ruta, y los píxeles que el
+/// elemento no toca no saldrían iguales.
+#[test]
+fn an_element_above_leaves_the_rest_of_the_pyramid_as_it_was() {
+    let view = page_view(128);
+    let mut scene = base();
+    let alone = draw(&scene, &view, Mode::Fast);
+    let leaf = form(
+        &mut scene,
+        fixed_placement(100.0, 100.0, 0.1, 0.0),
+        [0.0; 3],
+    );
+    root_ops(&mut scene).push(leaf);
+    let with = draw(&scene, &view, Mode::Fast);
+    // La mitad de arriba queda lejos del elemento.
+    let half = alone.rgb.len() / 2;
+    assert!(with.rgb[..half] == alone.rgb[..half]);
+    assert!(with.rgb != alone.rgb);
+}
+
+#[test]
+fn textures_that_do_not_fit_leave_the_page_to_the_previous_path() {
+    let view = page_view(64);
+    let mut scene = base();
+    let zoom = scene.add_matrix(Matrix::new(400.0, 0.0, 0.0, 400.0, -199_500.0, -199_500.0));
+    let Op::Child { to_node, .. } = &mut root_ops(&mut scene)[0] else {
+        panic!("la raíz coloca la cadena");
+    };
+    *to_node = zoom;
+    let square = rect_fill(
+        &mut scene,
+        Rect::new(0.0, 0.0, 400.0, 400.0),
+        [1.0; 3],
+        Blend::Normal,
+    );
+    let leaf = form(&mut scene, Matrix::identity(), [0.2; 3]);
+    root_ops(&mut scene).extend([square, leaf]);
+    assert!(!layered(&scene, &view));
+    let exact = draw(
+        &scene,
+        &view,
+        Mode::Exact {
+            samples: 64,
+            seed: 7,
+        },
+    );
+    let (mean, _) = image_diff(&exact, &draw(&scene, &view, Mode::Fast));
+    assert!(mean <= 2.1, "media {mean:.3}");
+}
+
+/// 100 000 `Do` en la raíz de un grupo de 100 000 hijos que no forma cadena:
+/// se mira una sola vez.
+#[test]
+fn a_rejected_form_is_examined_once() {
+    const MANY: usize = 100_000;
+    let mut scene = Scene::new();
+    let state = scene.add_state(State::default());
+    let to_node = MatrixId(0);
+    let child = |node: NodeId| Op::Child {
+        node,
+        to_node,
+        state,
+    };
+    let bbox = Some(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let isolated = Some(Group {
+        isolated: true,
+        knockout: false,
+    });
+    let empty = |scene: &mut Scene, group, ops| scene.add_node(Node { bbox, group, ops });
+    let leaf = empty(&mut scene, None, Vec::new());
+    let below = empty(&mut scene, isolated, vec![child(leaf)]);
+    let mut ops = vec![child(below); MANY];
+    ops.push(child(leaf));
+    let wide = empty(&mut scene, isolated, ops);
+    *root_ops(&mut scene) = vec![child(wide); MANY];
+    let start = std::time::Instant::now();
+    assert!(!layered_stack(&scene, &page_view(64)));
+    assert!(start.elapsed().as_secs() < 20);
 }

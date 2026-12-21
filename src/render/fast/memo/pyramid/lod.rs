@@ -187,11 +187,13 @@ impl Pass<'_> {
         }
     }
 
-    /// Compone todas las colocaciones en la fila de centros a altura `y`.
-    /// Solo escribe en el tramo devuelto; `rows` da las filas de trabajo.
+    /// Compone todas las colocaciones en la fila de centros a altura `y`. La
+    /// fila queda vacía fuera del tramo devuelto; `rows` da las de trabajo.
     fn compose(&self, y: f64, line: &mut [Texel], rows: &mut RowBuffers) -> Range<usize> {
         let span = self.span(y, line.len());
-        line[span.clone()].fill(EMPTY);
+        // Entera: quien la lee no se limita al tramo, y sin esto quedarían
+        // restos de la fila anterior.
+        line.fill(EMPTY);
         for placement in self.placements {
             self.compose_texture(placement, y, span.clone(), line, &mut rows.mask);
         }
@@ -786,7 +788,25 @@ fn page_pass<'a>(
 /// estimador puntual tampoco lo admite) y hay al menos un nivel.
 pub(crate) fn cacheable(plan: &Plan) -> bool {
     let unclipped = plan.template.iter().all(|op| op.state.clips.is_empty());
-    unclipped && plan.template_count > 0
+    unclipped && plan.template_count > 0 && levels_fit(plan)
+}
+
+/// Niveles que se guardan en textura: el más alto se compone en la página.
+fn cached_levels(plan: &Plan) -> usize {
+    plan.template_count - usize::from(plan.template_count >= 2)
+}
+
+/// Píxeles por unidad de la textura del nivel `level`.
+fn level_scale(plan: &Plan, (top, child): (f64, f64), level: usize) -> f64 {
+    top * child.powi((plan.template_count + 1 - level) as i32)
+}
+
+/// Indica si las texturas de todos los niveles guardados caben.
+fn levels_fit(plan: &Plan) -> bool {
+    projected_scales(plan).is_some_and(|scales| {
+        (1..=cached_levels(plan))
+            .all(|level| texture_size(&plan.base_bbox, level_scale(plan, scales, level)).is_some())
+    })
 }
 
 /// Construye las texturas del nodo base hacia arriba hasta `levels`; `None`
@@ -797,14 +817,12 @@ fn build_levels(
     levels: usize,
     timings: &mut Timings,
 ) -> Option<Texture> {
-    let (top_scale, child_scale) = projected_scales(plan)?;
-    let all = plan.template_count;
-    let level_scale = |level: usize| top_scale * child_scale.powi((all + 1 - level) as i32);
+    let scales = projected_scales(plan)?;
     let start = Instant::now();
-    let mut texture = base_texture(scene, plan, level_scale(1))?;
+    let mut texture = base_texture(scene, plan, level_scale(plan, scales, 1))?;
     let base_done = Instant::now();
     for level in 2..=levels {
-        texture = group_texture(plan, level_scale(level), &texture)?;
+        texture = group_texture(plan, level_scale(plan, scales, level), &texture)?;
     }
     timings.leaf_ms = ms(base_done - start);
     timings.levels_ms = ms(base_done.elapsed());
@@ -853,8 +871,7 @@ fn render_on(
     // El nivel más alto se ve a tamaño de página: se compone en cada píxel en
     // vez de dibujar su textura.
     let fused = plan.template_count >= 2;
-    let levels = plan.template_count - usize::from(fused);
-    let top = build_levels(scene, plan, levels, &mut timings)?;
+    let top = build_levels(scene, plan, cached_levels(plan), &mut timings)?;
     let page_start = Instant::now();
     let before = RootOps::new(view, plan, &plan.root_before);
     let after = RootOps::new(view, plan, &plan.root_after);
@@ -879,4 +896,26 @@ fn render_on(
     timings.page_ms = ms(page_start.elapsed());
     timings.draw_ms = ms(start.elapsed());
     Some(Image::new(view.width, view.height, rgb).map(|image| (image, timings)))
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    #[test]
+    fn a_row_outside_the_clip_keeps_nothing_of_the_previous_one() {
+        let pass = Pass {
+            width: 8,
+            height: 8,
+            grid_to_node: Matrix::identity(),
+            clip: Some((Rect::new(0.0, 0.0, 4.0, 4.0), 1.0)),
+            placements: &[],
+            groups: &[],
+            masks: &[],
+        };
+        let mut line = vec![[1.0; 8]; 8];
+        let mut rows = RowBuffers::new(0, 8);
+        pass.compose(7.5, &mut line, &mut rows);
+        assert!(line.iter().all(|texel| *texel == EMPTY));
+    }
 }

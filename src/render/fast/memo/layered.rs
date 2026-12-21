@@ -18,6 +18,9 @@ use std::collections::HashSet;
 const MAX_PYRAMIDS: usize = 8;
 /// Hojas mínimas para que una Form cuente como enorme.
 const MIN_LEAVES: u64 = 256;
+/// Tope de Form compiladas como prueba: cada una puede costar tanto como el
+/// fichero.
+const MAX_ATTEMPTS: usize = 32;
 
 enum Layer {
     Pyramid(Box<pyramid::Plan>),
@@ -28,18 +31,54 @@ pub(super) struct Stack {
     layers: Vec<Layer>,
 }
 
-/// La Form de `op` como pirámide, si es de las enormes.
-fn pyramid_of(scene: &Scene, view: &View, op: &Op) -> Option<pyramid::Plan> {
-    let Op::Child { node, .. } = op else {
-        return None;
-    };
-    scene.nodes.get(node.index())?.group?;
-    let plan = pyramid::compile_parts(scene, view, op, &[], &[])?;
-    let levels = u32::try_from(plan.template_count).ok()?;
-    let leaves = (plan.template.len() as u64)
+/// Lo que es una operación de la raíz para el reparto.
+enum Found {
+    Plain,
+    Pyramid(Box<pyramid::Plan>),
+    /// Una Form enorme que la pirámide no puede guardar, o demasiadas Form
+    /// distintas que probar: no se parte la página.
+    GiveUp,
+}
+
+/// Busca las pirámides de la raíz sin repetir el trabajo ya descartado.
+#[derive(Default)]
+struct Finder {
+    plain: HashSet<usize>,
+    attempts: usize,
+}
+
+impl Finder {
+    fn look(&mut self, scene: &Scene, view: &View, op: &Op) -> Found {
+        let Op::Child { node, .. } = op else {
+            return Found::Plain;
+        };
+        let group = scene.nodes.get(node.index()).and_then(|n| n.group);
+        if group.is_none() || self.plain.contains(&node.index()) {
+            return Found::Plain;
+        }
+        self.attempts += 1;
+        if self.attempts > MAX_ATTEMPTS {
+            return Found::GiveUp;
+        }
+        let plan = pyramid::compile_parts(scene, view, op, &[], &[]);
+        let Some(plan) = plan.filter(|plan| leaves(plan) >= MIN_LEAVES) else {
+            self.plain.insert(node.index());
+            return Found::Plain;
+        };
+        if pyramid::cacheable(&plan) {
+            Found::Pyramid(Box::new(plan))
+        } else {
+            Found::GiveUp
+        }
+    }
+}
+
+/// Hojas que dibuja la cadena.
+fn leaves(plan: &pyramid::Plan) -> u64 {
+    let levels = u32::try_from(plan.template_count).unwrap_or(u32::MAX);
+    (plan.template.len() as u64)
         .saturating_pow(levels)
-        .saturating_mul(plan.bottom.len() as u64);
-    (leaves >= MIN_LEAVES && pyramid::cacheable(&plan)).then_some(plan)
+        .saturating_mul(plan.bottom.len() as u64)
 }
 
 /// Lo que pinta `op` sobre lo que ya hay usa siempre la mezcla Normal. Un grupo
@@ -91,8 +130,13 @@ pub(super) fn compile(scene: &Scene, view: &View) -> Option<Stack> {
     let mut general = Vec::new();
     let mut pyramids = 0;
     let mut seen = HashSet::new();
+    let mut finder = Finder::default();
     for (index, op) in root.ops.iter().enumerate() {
-        if let Some(plan) = pyramid_of(scene, view, op) {
+        let found = finder.look(scene, view, op);
+        if matches!(found, Found::GiveUp) {
+            return None;
+        }
+        if let Found::Pyramid(plan) = found {
             pyramids += 1;
             if pyramids > MAX_PYRAMIDS {
                 return None;
@@ -100,7 +144,7 @@ pub(super) fn compile(scene: &Scene, view: &View) -> Option<Stack> {
             if !general.is_empty() {
                 layers.push(Layer::General(std::mem::take(&mut general)));
             }
-            layers.push(Layer::Pyramid(Box::new(plan)));
+            layers.push(Layer::Pyramid(plan));
         } else {
             // Solo el primer tramo se pinta sobre el papel desnudo.
             let bare = pyramids == 0 && index == general.len();

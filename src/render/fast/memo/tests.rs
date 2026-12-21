@@ -611,7 +611,7 @@ pub(super) fn fixed_placement(cx: f64, cy: f64, scale: f64, degrees: f64) -> Mat
     Matrix::new(a, b, c, d, e, f)
 }
 
-fn radial_mask_node(scene: &mut Scene) -> NodeId {
+pub(super) fn radial_mask_node(scene: &mut Scene) -> NodeId {
     let inner = Function {
         kind: FunctionKind::Type2 {
             domain: [0.0, 1.0],
