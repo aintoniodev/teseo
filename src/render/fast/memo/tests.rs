@@ -66,6 +66,7 @@ const BLENDS: [Blend; 16] = [
 fn page_view(side: u32) -> View {
     let page = PageInfo {
         media_box: Rect::new(0.0, 0.0, 1000.0, 1000.0),
+        crop_box: Rect::new(0.0, 0.0, 1000.0, 1000.0),
         rotate: Rotate::Deg0,
         user_unit: 1.0,
         resources: Arc::new(Dict::new()),
