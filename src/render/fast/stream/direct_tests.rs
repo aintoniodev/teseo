@@ -592,7 +592,7 @@ fn check_streamed(label: &str, got: Option<&Image>, expected: &Result<Option<Ima
 }
 
 #[test]
-fn fonts_with_their_own_outlines_are_not_left_to_the_direct_reader() {
+fn the_direct_reader_draws_embedded_truetype_but_not_substitutes() {
     let content = "BT /F1 9 Tf 2 50 Td (Sustituida) Tj ET\n".repeat(40);
     let packed = zlib_stored(content.as_bytes(), &mut Rng::new(1));
     let mut stream = format!(
@@ -611,11 +611,8 @@ fn fonts_with_their_own_outlines_are_not_left_to_the_direct_reader() {
     let fonts = [
         ("/Type1 /BaseFont /Helvetica", true),
         ("/Type1 /BaseFont /Times-BoldItalic", false),
-        // Incrustada: su nombre no dice que lleva contornos propios.
-        (
-            "/TrueType /BaseFont /Helvetica /FontDescriptor 6 0 R",
-            false,
-        ),
+        // Incrustada: se dibuja con sus contornos (véase `embedded_tests`).
+        ("/TrueType /BaseFont /Helvetica /FontDescriptor 6 0 R", true),
     ];
     for (font, expected) in fonts {
         let pdf = classic_pdf(&[
