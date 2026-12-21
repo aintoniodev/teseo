@@ -1287,6 +1287,47 @@ fn center_sampling_needs_strips_of_a_pixel_or_more() {
 }
 
 #[test]
+fn a_continuous_line_among_dashed_ones_is_not_sampled_by_its_center() {
+    let view = identity_view(200, 200);
+    let mut scene = Scene::new();
+    let state = scene.add_state(State::default());
+    let paint = scene.add_paint(Paint::Rgb([0.0, 0.0, 0.0]));
+    let line = |scene: &mut Scene, x: f64, style: StrokeStyle| {
+        push_line(
+            scene,
+            Point::new(x, -10.0),
+            Point::new(x, 210.0),
+            style,
+            paint,
+            state,
+        );
+    };
+    line(&mut scene, 100.0, dash_style(2.0, vec![1e-5, 1e-5], 0.0));
+    line(&mut scene, 102.3, dash_style(2.6, vec![], 0.0));
+    let hatch = recognize(&scene, &view).expect("trama");
+    assert!(
+        !hatch.center,
+        "una línea continua no se muestrea por su centro"
+    );
+    let exact = crate::render::render(
+        &scene,
+        &view,
+        &Options {
+            mode: Mode::Exact {
+                samples: 16_384,
+                seed: 5,
+            },
+        },
+    )
+    .unwrap();
+    let (mean, p99, max) = metrics(&hatch.render(), &exact);
+    assert!(
+        mean <= 1.0 && p99 <= 8,
+        "trama: mean={mean} p99={p99} max={max}"
+    );
+}
+
+#[test]
 fn gaps_between_strips_must_be_empty_or_a_pixel_wide() {
     let view = base_view();
     let centered = |gap: f64| {

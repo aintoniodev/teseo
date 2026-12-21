@@ -29,7 +29,8 @@ pub(super) fn eligible(families: &[Family]) -> bool {
             family.g.is_some()
                 && !family.strips.is_empty()
                 && family.strips.iter().all(|strip| {
-                    strip.hi - strip.lo >= MIN_STRIP_WIDTH
+                    strip.dashed
+                        && strip.hi - strip.lo >= MIN_STRIP_WIDTH
                         && strip.ink.is_finite()
                         && (0.0..=1.0).contains(&strip.ink)
                         && strip.color.iter().all(|c| c.is_finite())

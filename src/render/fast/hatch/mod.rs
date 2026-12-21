@@ -66,6 +66,8 @@ struct Strip {
     color: [f64; 3],
     relation_shift: f64,
     intervals: Option<Vec<(f64, f64)>>,
+    /// La línea lleva guiones (`false`: trazo continuo).
+    dashed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1162,6 +1164,7 @@ fn add_line(families: &mut Vec<RawFamily>, line: LineInfo, last: &mut Option<usi
         color: line.color,
         relation_shift: 0.0,
         intervals,
+        dashed: line.g.is_some(),
     });
     Some(())
 }
