@@ -642,9 +642,9 @@ impl DecodeTables {
             }
             // Los campos de la longitud y de la distancia no se pisan: la
             // entrada completa es la suma de las dos partes.
-            let length_part = u64::from(total_l) * 0x41
-                | (length as u64) << COMBINED_LEN_SHIFT
-                | short_copy_limit(length) << COMBINED_LIT_SHIFT;
+            let length_part = (u64::from(total_l) * 0x41)
+                | ((length as u64) << COMBINED_LEN_SHIFT)
+                | (short_copy_limit(length) << COMBINED_LIT_SHIFT);
             for dist in fitting {
                 let entry = length_part + dist.part;
                 let step = 1usize << (total_l + u32::from(dist.len));

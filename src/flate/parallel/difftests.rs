@@ -680,3 +680,118 @@ fn fixed_output_config_bounds_chunk_and_estimate() {
     let none = config(10, 64, 1 << 20).for_fixed_output(1000, None);
     assert_eq!(none.expansion_percent, 300);
 }
+
+/// Símbolos de un bloque casi todo literales de un alfabeto diminuto (códigos
+/// de 1 a 4 bits): cada consulta de la tabla combinada entrega una pareja, y
+/// el fin de bloque, una copia o el límite de la salida caen tras el primer
+/// literal con frecuencia.
+fn tiny_alphabet_symbols(rng: &mut Rng, text: &mut Vec<u8>, count: usize) -> Vec<Symbol> {
+    let alphabet = 1 + rng.below(6);
+    let literal_pct = [100, 97, 85][rng.below(3)];
+    let mut symbols = Vec::with_capacity(count);
+    for _ in 0..count {
+        if text.len() < 3 || rng.below(100) < literal_pct {
+            let byte = rng.below(alphabet + 1) as u8;
+            text.push(byte);
+            symbols.push(Symbol::Literal(byte));
+            continue;
+        }
+        let length = 3 + rng.below(30);
+        let dist = 1 + rng.below(text.len().min(HISTORY));
+        for _ in 0..length {
+            text.push(text[text.len() - dist]);
+        }
+        symbols.push(Symbol::Match { length, dist });
+    }
+    symbols
+}
+
+/// Escribe un bloque guardado, fijo o dinámico de alfabeto diminuto.
+fn write_tiny_block(w: &mut BitWriter, rng: &mut Rng, text: &mut Vec<u8>, last: bool) {
+    let size = [6, 40, 700, 9000][rng.below(4)];
+    let count = 1 + rng.below(size);
+    if rng.below(8) == 0 {
+        w.bits(last as u32, 1);
+        w.bits(0, 2);
+        w.align();
+        w.bits(count as u32, 16);
+        w.bits(!count as u32 & 0xFFFF, 16);
+        for _ in 0..count {
+            let byte = rng.next() as u8;
+            text.push(byte);
+            w.bits(byte as u32, 8);
+        }
+        return;
+    }
+    let symbols = tiny_alphabet_symbols(rng, text, count);
+    if rng.below(6) == 0 {
+        w.bits(last as u32, 1);
+        w.bits(1, 2);
+        let (lit, dist) = fixed_lengths();
+        let (lit_codes, dist_codes) = (canonical(&lit), canonical(&dist));
+        write_symbols(w, &symbols, (&lit_codes, &lit), (&dist_codes, &dist));
+    } else {
+        write_dynamic_block(w, rng, &symbols, last);
+    }
+}
+
+/// Flujos de alfabeto diminuto con bloques guardados, fijos y dinámicos
+/// mezclados: la misma salida en serie, por trozos, en paralelo y por el
+/// camino de referencia; cortados o estropeados, el mismo error.
+#[test]
+fn literal_pair_streams_match_in_every_path() {
+    let mut rng = Rng(0x510E_527F_ADE6_82D1);
+    for case in 0..1500 {
+        let mut w = BitWriter::default();
+        w.out.extend_from_slice(&[0x78, 0x9c]);
+        let mut text = Vec::new();
+        let blocks = 1 + rng.below(6);
+        for b in 0..blocks {
+            write_tiny_block(&mut w, &mut rng, &mut text, b + 1 == blocks);
+        }
+        let mut input = finish_stream(w, &text);
+        assert_eq!(reference(&input).as_deref(), Ok(&text[..]), "caso {case}");
+        check_valid(&mut rng, case, &input, &text);
+        mutate(&mut rng, &mut input);
+        assert_eq!(serial(&input), reference(&input), "caso {case} estropeado");
+    }
+}
+
+/// Un solo bloque de literales cuyo final cae justo en el límite del búfer de
+/// trabajo, con un literal de pareja a cada lado: la pareja no puede dejar
+/// escrito de menos ni de más, y la entrada cortada en cualquier punto da el
+/// mismo error que el camino de referencia.
+#[test]
+fn literal_pairs_at_the_buffer_edge_match_reference() {
+    let mut rng = Rng(0x1F83_D9AB_FB41_BD6B);
+    let limits = [
+        super::super::BUF_SIZE - super::super::HUFFMAN_SLACK,
+        super::super::BUF_SIZE - super::super::HISTORY_SIZE - super::super::HUFFMAN_SLACK,
+        super::super::BUF_SIZE,
+    ];
+    for limit in limits {
+        for count in limit - 6..limit + 6 {
+            let mut text = Vec::new();
+            let symbols: Vec<Symbol> = (0..count)
+                .map(|_| {
+                    let byte = rng.below(3) as u8;
+                    text.push(byte);
+                    Symbol::Literal(byte)
+                })
+                .collect();
+            let mut w = BitWriter::default();
+            w.out.extend_from_slice(&[0x78, 0x9c]);
+            write_dynamic_block(&mut w, &mut rng, &symbols, true);
+            let input = finish_stream(w, &text);
+            assert_eq!(serial(&input).as_deref(), Ok(&text[..]), "{count}");
+            assert_eq!(streamed(&input, 4096).as_deref(), Ok(&text[..]), "{count}");
+            for cut in [input.len() - 1, input.len() / 2, 9, 3] {
+                assert_eq!(
+                    serial(&input[..cut]),
+                    reference(&input[..cut]),
+                    "{count} {cut}"
+                );
+            }
+        }
+    }
+}
