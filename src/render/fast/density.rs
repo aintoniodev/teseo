@@ -57,8 +57,9 @@ const LEVEL_SHIFT: u32 = 3;
 const LEVELS_PER_AREA: f32 = UNIT / (1 << LEVEL_SHIFT) as f32;
 /// Verbos por tanda de trabajo, redondeados al subtrazado siguiente.
 const JOB: usize = 8192;
-/// Huecos para las rejillas de los hilos.
-const SLOTS: usize = 64;
+/// Juegos de rejillas como mucho: cada uno son 8 bytes por píxel, y con más
+/// hilos los que sobran esperan turno.
+const SLOTS: usize = 6;
 
 /// Escena reconocida, con la densidad ya acumulada.
 pub struct Density {
