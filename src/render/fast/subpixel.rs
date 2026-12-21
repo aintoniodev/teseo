@@ -101,6 +101,33 @@ pub(super) fn try_prepare(scene: &Scene, view: &View) -> Result<Option<SimplePla
     let boxes = super::bbox::compute_simple_boxes_compact(scene, &glyph_bbox, view);
     let band_height = SIMPLE_BAND_HEIGHT;
     let band_count = (view.height as usize).div_ceil(band_height);
+    let Some(stroke_fast) = prepare_strokes(scene, view, band_count, band_height) else {
+        return Ok(None);
+    };
+    if view.height > 0 && band_count == 0 {
+        return Ok(None);
+    }
+    let bands = super::plan::route_compact_bands(&boxes, band_count, band_height);
+    Ok(Some(SimplePlan {
+        boxes,
+        bands,
+        band_height,
+        glyph_bbox,
+        stroke_fast,
+        node_to_device: view.page_to_pixel,
+    }))
+}
+
+/// Rejillas rápidas de los trazos de la raíz, por índice de operación. El
+/// trazo que no es rejilla se queda sin entrada y lo dibuja el trazador
+/// general; `None` si alguno tampoco cabe en él.
+fn prepare_strokes(
+    scene: &Scene,
+    view: &View,
+    band_count: usize,
+    band_height: usize,
+) -> Option<HashMap<u32, Arc<RectStroke>>> {
+    let node = &scene.nodes[0];
     let stroke_indices: Vec<usize> = node
         .ops
         .iter()
@@ -127,23 +154,21 @@ pub(super) fn try_prepare(scene: &Scene, view: &View) -> Result<Option<SimplePla
         });
     let mut stroke_fast = HashMap::with_capacity(prepared.len());
     for (op_index, fast) in prepared {
-        let Some(fast) = fast else {
-            return Ok(None);
-        };
-        stroke_fast.insert(op_index as u32, fast);
+        match fast {
+            Some(fast) => {
+                stroke_fast.insert(op_index as u32, fast);
+            }
+            None => {
+                let Op::Stroke { path, .. } = node.ops[op_index] else {
+                    return None;
+                };
+                if !scene.paths.get(path).is_some_and(general_stroke_fits) {
+                    return None;
+                }
+            }
+        }
     }
-    if view.height > 0 && band_count == 0 {
-        return Ok(None);
-    }
-    let bands = super::plan::route_compact_bands(&boxes, band_count, band_height);
-    Ok(Some(SimplePlan {
-        boxes,
-        bands,
-        band_height,
-        glyph_bbox,
-        stroke_fast,
-        node_to_device: view.page_to_pixel,
-    }))
+    Some(stroke_fast)
 }
 
 /// Dibuja con el plano compacto de una escena simple.
@@ -213,12 +238,26 @@ fn render_simple_band(
                     color,
                 );
             }
-            Op::Stroke { paint, .. } => {
-                let Some(fast) = plan.stroke_fast.get(&op_index) else {
-                    return Err(Error::Invalid("trazo sin rejilla rápida".into()));
+            Op::Stroke {
+                path,
+                to_node,
+                style,
+                paint,
+                ..
+            } => {
+                let data = scene
+                    .paths
+                    .get(path)
+                    .ok_or_else(|| Error::Invalid("trazado inexistente".into()))?;
+                let target = StrokeTarget {
+                    scene,
+                    data,
+                    to_node,
+                    style,
+                    node_to_device: plan.node_to_device,
                 };
-                let color = paint_color(scene, paint);
-                draw_rect_stroke(worker, fast, band, color);
+                let fast = plan.stroke_fast.get(&op_index).map(|f| f.as_ref());
+                draw_stroke_op(worker, &target, fast, band, hint, paint)?;
             }
             Op::Glyphs { run, .. } => {
                 draw_glyphs(
@@ -276,9 +315,10 @@ pub(super) fn eligible(scene: &Scene, plan: &Plan) -> bool {
                         .get(path)
                         .is_some_and(|p| p.segments().next().is_some())
             }
-            Op::Stroke { to_node, .. } => {
+            Op::Stroke { path, to_node, .. } => {
                 invertible(&scene.matrices[to_node.index()])
-                    && plan.stroke_fast.contains_key(&(index as u32))
+                    && (plan.stroke_fast.contains_key(&(index as u32))
+                        || scene.paths.get(path).is_some_and(general_stroke_fits))
             }
             Op::Glyphs { run, .. } => scene
                 .runs
@@ -738,12 +778,19 @@ fn render_band(
                 paint,
                 ..
             } => {
-                let Some(fast) = plan.stroke_fast.get(&step_index) else {
-                    return Err(Error::Invalid("trazo sin rejilla rápida".into()));
+                let data = scene
+                    .paths
+                    .get(path)
+                    .ok_or_else(|| Error::Invalid("trazado inexistente".into()))?;
+                let target = StrokeTarget {
+                    scene,
+                    data,
+                    to_node,
+                    style,
+                    node_to_device: context.node_to_device,
                 };
-                let color = paint_color(scene, paint);
-                let _ = (path, to_node, style);
-                draw_rect_stroke(worker, fast, band, color);
+                let fast = plan.stroke_fast.get(&step_index).map(|f| f.as_ref());
+                draw_stroke_op(worker, &target, fast, band, hint, paint)?;
             }
             Op::Glyphs { run, .. } => {
                 draw_glyphs(
@@ -880,6 +927,64 @@ fn draw_coverage(
             }
         }
     }
+}
+
+/// Lo que hace falta para trazar una operación con el trazador general.
+struct StrokeTarget<'a> {
+    scene: &'a Scene,
+    data: crate::scene::PathRef<'a>,
+    to_node: crate::scene::MatrixId,
+    style: crate::scene::StrokeId,
+    node_to_device: Matrix,
+}
+
+/// Puntos como mucho de un trazo que se dibuja con el trazador general: cada
+/// banda recorre el trazado entero para recortarlo.
+pub(super) const MAX_GENERAL_STROKE_POINTS: usize = 1 << 14;
+
+/// El trazo se puede dibujar por subpíxeles aunque no sea una rejilla de
+/// rectángulos: tiene tramos y no es tan grande que cada banda pague por él.
+pub(super) fn general_stroke_fits(data: crate::scene::PathRef<'_>) -> bool {
+    data.segments().next().is_some() && data.point_count() <= MAX_GENERAL_STROKE_POINTS
+}
+
+/// Dibuja un trazo en una banda y en su sitio del orden de pintado: con la
+/// rejilla rápida si la hay y, si no (guiones, curvas, otra matriz), con el
+/// trazador general sobre la misma banda.
+fn draw_stroke_op(
+    worker: &mut Worker,
+    target: &StrokeTarget<'_>,
+    fast: Option<&RectStroke>,
+    band: usize,
+    hint: Region,
+    paint: crate::scene::PaintId,
+) -> Result<(), Error> {
+    let color = paint_color(target.scene, paint);
+    if let Some(fast) = fast {
+        draw_rect_stroke(worker, fast, band, color);
+        return Ok(());
+    }
+    let region = super::canvas::intersect(worker.band.band_region, hint);
+    if region.is_empty() {
+        return Ok(());
+    }
+    let style = target
+        .scene
+        .strokes
+        .get(target.style.index())
+        .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
+    let m = target.scene.matrices[target.to_node.index()].then(target.node_to_device);
+    super::stroke::stroke(target.data, style, &m, &region, &mut worker.lines)?;
+    worker.rasterizer.fill(
+        &worker.lines,
+        FillRule::NonZero,
+        &region,
+        &mut worker.coverage,
+    );
+    let coverage = std::mem::take(&mut worker.coverage);
+    draw_coverage(worker, &coverage, &region, color);
+    worker.coverage = coverage;
+    Ok(())
 }
 
 fn draw_rect_stroke(worker: &mut Worker, fast: &RectStroke, band: usize, color: [f32; 3]) {
@@ -1370,12 +1475,31 @@ impl StreamBands {
                         color,
                     );
                 }
-                Op::Stroke { paint, .. } => {
-                    let Some(Some(fast)) = strokes.get(op_index) else {
-                        return Err(Error::Invalid("trazo sin rejilla rápida".into()));
+                Op::Stroke {
+                    path,
+                    to_node,
+                    style,
+                    paint,
+                    ..
+                } => {
+                    let data = match path_override {
+                        Some((pid, data)) if pid == path => data.path_ref(),
+                        _ => scene
+                            .paths
+                            .get(path)
+                            .ok_or_else(|| Error::Invalid("trazado inexistente".into()))?,
                     };
-                    let color = paint_color(scene, paint);
-                    draw_rect_stroke(worker, fast, band, color);
+                    let Some(fast) = strokes.get(op_index) else {
+                        return Err(Error::Invalid("trazo fuera de la lista".into()));
+                    };
+                    let target = StrokeTarget {
+                        scene,
+                        data,
+                        to_node,
+                        style,
+                        node_to_device: view.page_to_pixel,
+                    };
+                    draw_stroke_op(worker, &target, fast.as_deref(), band, hint, paint)?;
                 }
                 Op::Glyphs { run, .. } => {
                     draw_glyphs(worker, scene, glyph_bbox, view.page_to_pixel, run, hint)?;

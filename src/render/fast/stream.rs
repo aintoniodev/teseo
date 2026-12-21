@@ -11,7 +11,7 @@ use super::flatten::Region;
 use super::glyphs::GlyphBBoxes;
 use super::plan;
 use super::rect_stroke::{GridSpill, RectStroke};
-use super::subpixel::{MIN_OPS, SIMPLE_BAND_HEIGHT, StreamBands};
+use super::subpixel::{self, MIN_OPS, SIMPLE_BAND_HEIGHT, StreamBands};
 use super::tiny::invertible;
 use crate::content::parallel::OutputChunk;
 use crate::content::parallel::render::{OpenPath, Phase, ScenePool, add_phase, reset_phases};
@@ -244,17 +244,17 @@ fn prepare_chunk(
                 }
                 strokes.push(None);
             }
-            Op::Stroke { path, to_node, .. } => {
+            Op::Stroke { to_node, .. } => {
                 if !invertible(&scene.matrices[to_node.index()]) {
                     return None;
                 }
-                let spill = match ov {
-                    Some((pid, _)) if pid == path => prefix.take(),
-                    _ => None,
+                let layout = BandLayout {
+                    height: band_height,
+                    count: band_count,
                 };
                 let (fast, whole_page) =
-                    prepare_stroke(&scene, op, view, ov, spill, band_count, band_height)?;
-                strokes.push(Some(fast));
+                    prepare_stroke_any(&scene, op, view, ov, &mut prefix, layout)?;
+                strokes.push(fast);
                 if whole_page {
                     // Los rectángulos ya leídos no están en el trazado: la
                     // caja es la página entera y cada banda mira los suyos.
@@ -289,6 +289,53 @@ fn prepare_chunk(
         band_ops,
         path_override,
     })
+}
+
+/// Un trazo que no es rejilla se puede dibujar en flujo con el trazador
+/// general: su trazado existe, no es tan grande que cada banda pague por
+/// recorrerlo entero y no hay rejilla ya leída que dependa de él.
+fn general_stroke_fits(
+    scene: &Scene,
+    path: PathId,
+    ov: Option<(PathId, &PathData)>,
+    has_spill: bool,
+) -> bool {
+    if has_spill {
+        return false;
+    }
+    let data = match ov {
+        Some((pid, data)) if pid == path => Some(data.path_ref()),
+        _ => scene.paths.get(path),
+    };
+    data.is_some_and(subpixel::general_stroke_fits)
+}
+
+/// Plan de un trazo: la rejilla rápida si lo es y, si no, `None` en su sitio
+/// (guiones, curvas de verdad, otra matriz): se dibuja con el trazador
+/// general en su lugar del orden de pintado. De `prefix` se lleva los
+/// rectángulos ya leídos de su trazado, si es el abierto; el trazador general
+/// no los ve, así que con alguno pendiente no se usa.
+fn prepare_stroke_any(
+    scene: &Scene,
+    op: &Op,
+    view: &View,
+    ov: Option<(PathId, &PathData)>,
+    prefix: &mut Option<GridSpill>,
+    layout: BandLayout,
+) -> Option<(Option<Arc<RectStroke>>, bool)> {
+    let Op::Stroke { path, .. } = *op else {
+        return None;
+    };
+    let pending = prefix.is_some();
+    let spill = match ov {
+        Some((pid, _)) if pid == path => prefix.take(),
+        _ => None,
+    };
+    let fast = prepare_stroke(scene, op, view, ov, spill, layout.count, layout.height);
+    if let Some((fast, whole_page)) = fast {
+        return Some((Some(fast), whole_page));
+    }
+    general_stroke_fits(scene, path, ov, pending).then_some((None, false))
 }
 
 /// Plan de un trazo de rectángulos. Con `spill`, los rectángulos ya leídos
