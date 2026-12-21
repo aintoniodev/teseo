@@ -338,6 +338,8 @@ impl<'a> Bands<'a> {
 struct Gate {
     state: std::sync::Mutex<Option<Option<std::sync::Arc<Plan>>>>,
     opened: std::sync::Condvar,
+    /// Espejo de `state.is_some()` para girar sin cerrojo antes de dormir.
+    is_open: std::sync::atomic::AtomicBool,
 }
 
 impl Gate {
@@ -345,11 +347,16 @@ impl Gate {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.is_none() {
             *state = Some(data);
+            // Release: quien gira y ve la puerta abierta ya puede leer `state`.
+            self.is_open
+                .store(true, std::sync::atomic::Ordering::Release);
             self.opened.notify_all();
         }
     }
 
     fn wait(&self) -> Option<std::sync::Arc<Plan>> {
+        // El que reconoce suele tardar poco: se le espera girando.
+        crate::sys::threads::spin_wait(|| self.is_open.load(std::sync::atomic::Ordering::Acquire));
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(data) = state.as_ref() {

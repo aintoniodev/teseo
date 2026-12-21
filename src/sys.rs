@@ -1617,10 +1617,10 @@ pub(crate) mod metal {
 /// y las regiones pueden anidarse sin bloquearse.
 pub(crate) mod threads {
     use std::any::Any;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
     use std::thread::Builder;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     type Job = dyn Fn(usize) + Sync;
     type Panic = Box<dyn Any + Send>;
@@ -1744,16 +1744,331 @@ pub(crate) mod threads {
         born: Instant,
     }
 
+    /// Lo que guarda el cerrojo de un hilo: la tarea y si duerme.
+    #[derive(Default)]
+    struct SlotState {
+        task: Option<Task>,
+        /// Duerme en `wake`: quien reparte debe avisarle. Solo cambia con el
+        /// cerrojo cogido, así el aviso no se pierde.
+        asleep: bool,
+        /// Orden de volver a girar aunque no haya tarea (`rouse`).
+        rouse: bool,
+        /// Cuándo se avisó al hilo dormido, para aprender lo que tarda en volver.
+        notified_at: Option<Instant>,
+    }
+
     #[derive(Default)]
     struct Slot {
-        task: Mutex<Option<Task>>,
+        state: Mutex<SlotState>,
         wake: Condvar,
+        /// Hay tarea esperando. Los hilos que giran miran solo esto, sin
+        /// cerrojo ni llamadas al sistema.
+        pending: AtomicBool,
+        /// Espejo de `SlotState::asleep` para elegir a quién repartir antes;
+        /// es una pista, no sincroniza nada.
+        asleep_hint: AtomicBool,
     }
 
     /// Tareas pendientes de una región y el primer pánico.
     struct Region {
         state: Mutex<(usize, Option<Panic>)>,
         done: Condvar,
+        /// Ya no quedan tareas: quien espera la región gira sobre esto antes
+        /// de dormir.
+        finished: AtomicBool,
+    }
+
+    /// Despertar que no compensa esperar girando: el pool no gira.
+    const CHEAP_WAKE_NS: u64 = 400_000;
+    /// Tope de lo que gira cualquier espera, por mucho que cueste despertar.
+    pub(crate) const MAX_SPIN: Duration = Duration::from_millis(20);
+    /// Tiempo máximo de la calibración al arrancar.
+    const CALIBRATION_LIMIT: Duration = Duration::from_millis(60);
+
+    /// Lo que cuesta despertar a un hilo dormido en esta máquina, en
+    /// nanosegundos: la mediana de `RECENT_NS`. Cero hasta saberlo: no se
+    /// gira. Solo es una pista, no sincroniza nada.
+    static WAKE_COST_NS: AtomicU64 = AtomicU64::new(0);
+    /// Los últimos despertares: los llena `calibrate_wake` y los renuevan
+    /// los reales (`learn_wake`). Con la mediana, un despertar suelto que
+    /// llega tarde (el sistema dio el núcleo a otro) no enciende el giro;
+    /// una máquina donde todos tardan sí, en cuanto lo hacen tres.
+    static RECENT_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static RECENT_AT: AtomicUsize = AtomicUsize::new(0);
+    /// Lo que midió la calibración inicial, en nanosegundos (0: sin calibrar).
+    static MEASURED_NS: AtomicU64 = AtomicU64::new(0);
+
+    /// Lo que cuesta ahora despertar a un hilo dormido.
+    pub(crate) fn wake_cost() -> Duration {
+        Duration::from_nanos(WAKE_COST_NS.load(Ordering::Relaxed))
+    }
+
+    /// Lo que midió la calibración inicial, en microsegundos.
+    pub(crate) fn measured_wake_us() -> u64 {
+        MEASURED_NS.load(Ordering::Relaxed) / 1000
+    }
+
+    /// Anota lo que tardó un hilo en volver tras un aviso.
+    pub(crate) fn learn_wake(ns: u64) {
+        #[cfg(test)]
+        if FROZEN.load(Ordering::Relaxed) {
+            return;
+        }
+        let seen = ns.min(u64::try_from(MAX_SPIN.as_nanos()).unwrap_or(u64::MAX));
+        // Relaxed: son pistas; una carrera entre dos hilos pierde una muestra.
+        let at = RECENT_AT.fetch_add(1, Ordering::Relaxed) % RECENT_NS.len();
+        RECENT_NS[at].store(seen, Ordering::Relaxed);
+        let recent = RECENT_NS.each_ref().map(|v| v.load(Ordering::Relaxed));
+        WAKE_COST_NS.store(median(recent), Ordering::Relaxed);
+    }
+
+    fn median(mut values: [u64; 5]) -> u64 {
+        values.sort_unstable();
+        values[values.len() / 2]
+    }
+
+    /// Cuánto gira una espera antes de dormir: nada si despertar es barato
+    /// (girar solo le quita el núcleo a quien trabaja) y, si no, el doble de lo
+    /// que cuesta despertar, con tope: dormir solo compensa si el trabajo tarda
+    /// más que eso y nunca cuesta más del doble que acertar.
+    pub(crate) fn spin_budget() -> Duration {
+        // Sin núcleos libres tampoco giran las esperas de las tuberías.
+        if congested(nanos_since(base())) {
+            Duration::ZERO
+        } else {
+            budget_for(wake_cost())
+        }
+    }
+
+    fn budget_for(cost: Duration) -> Duration {
+        if cost.as_nanos() < u128::from(CHEAP_WAKE_NS) {
+            Duration::ZERO
+        } else {
+            (cost * 2).min(MAX_SPIN)
+        }
+    }
+
+    /// Con el coste fijado a mano, los despertares de otras pruebas no lo
+    /// cambian.
+    #[cfg(test)]
+    static FROZEN: AtomicBool = AtomicBool::new(false);
+
+    /// Fija el coste a mano (pruebas) hasta `unfreeze_for_tests`.
+    #[cfg(test)]
+    pub(crate) fn set_wake_cost_for_tests(ns: u64) {
+        FROZEN.store(true, Ordering::Relaxed);
+        WAKE_COST_NS.store(ns, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unfreeze_for_tests() {
+        FROZEN.store(false, Ordering::Relaxed);
+    }
+
+    /// Duerme un hilo de verdad y lo despierta `rounds` veces, dejándolo
+    /// dormir `dwell` antes de cada aviso. Da lo que tardó en volver cada vez
+    /// (mediana de las que cupieron antes de `limit`), o `None` si ninguna.
+    fn measure_wake(dwell: Duration, rounds: usize, limit: Duration) -> Option<u64> {
+        let deadline = Instant::now() + limit;
+        // (turno, instante en que volvió el hilo)
+        let shared = Arc::new((Mutex::new((0usize, None::<Instant>)), Condvar::new()));
+        let echo = Arc::clone(&shared);
+        let sleeper = Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let (state, condvar) = &*echo;
+                let mut guard = lock(state);
+                let mut handled = 0;
+                loop {
+                    while guard.0 == handled {
+                        guard = wait(condvar, guard).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    if guard.0 == usize::MAX {
+                        return;
+                    }
+                    handled = guard.0;
+                    guard.1 = Some(Instant::now());
+                    condvar.notify_all();
+                }
+            })
+            .ok()?;
+        let (state, condvar) = &*shared;
+        let mut samples = Vec::with_capacity(rounds);
+        for round in 1..=rounds {
+            std::thread::sleep(dwell);
+            let mut guard = lock(state);
+            let sent = Instant::now();
+            guard.0 = round;
+            guard.1 = None;
+            condvar.notify_all();
+            // Si no vuelve a tiempo, cuenta lo esperado y se acaba.
+            while guard.1.is_none() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                guard = condvar
+                    .wait_timeout(guard, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            let back = guard.1.unwrap_or_else(Instant::now);
+            samples.push(u64::try_from(back.duration_since(sent).as_nanos()).unwrap_or(u64::MAX));
+            if guard.1.is_none() || Instant::now() >= deadline {
+                break;
+            }
+        }
+        lock(state).0 = usize::MAX;
+        condvar.notify_all();
+        // Un hilo que sigue dormido por `slow-wake` se desprende: acabará solo.
+        drop(sleeper);
+        samples.sort_unstable();
+        samples.get(samples.len() / 2).copied()
+    }
+
+    /// Mide al arrancar lo que cuesta despertar un hilo y fija con ello el
+    /// coste inicial. Dura como mucho 60 ms. Va antes de poner el reloj.
+    pub fn calibrate_wake() {
+        let dwell = Duration::from_millis(2);
+        if let Some(ns) = measure_wake(dwell, 7, CALIBRATION_LIMIT) {
+            MEASURED_NS.store(ns.max(1), Ordering::Relaxed);
+            // Lo que pasa del tope de giro no es el coste de despertar sino
+            // una máquina sin núcleos libres: girar allí estorba. El coste se
+            // queda sin saber y lo fijan los despertares reales.
+            if Duration::from_nanos(ns) < MAX_SPIN {
+                for slot in &RECENT_NS {
+                    slot.store(ns.max(1), Ordering::Relaxed);
+                }
+                WAKE_COST_NS.store(ns.max(1), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Última orden de `rouse`, en nanosegundos desde `base`. Los hilos que
+    /// giran alargan con ella su presupuesto sin ninguna llamada al sistema.
+    static ROUSED_NS: AtomicU64 = AtomicU64::new(0);
+
+    fn base() -> Instant {
+        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *BASE.get_or_init(Instant::now)
+    }
+
+    /// Gira hasta que `ready` sea cierto o pase `budget` desde que empezó o
+    /// desde el último `rouse`. Con muchos más hilos que núcleos cede el turno
+    /// de vez en cuando, para no quitarle el núcleo al hilo que sí tiene
+    /// trabajo.
+    fn spin_until(budget: Duration, rousable: bool, ready: impl Fn() -> bool) -> bool {
+        if budget.is_zero() {
+            return ready();
+        }
+        // Relaxed: es un simple contador de cupo, no ordena otros datos.
+        let taken = SPINNING.fetch_add(1, Ordering::Relaxed);
+        let found = if taken < spin_cap() {
+            spin_loop_until(budget, rousable, &ready)
+        } else {
+            ready()
+        };
+        SPINNING.fetch_sub(1, Ordering::Relaxed);
+        found
+    }
+
+    /// Hilos girando ahora mismo. Con más hilos que núcleos, los que giran
+    /// de más le quitan el núcleo al que sí trabaja (medido con 20 hilos en
+    /// 10 núcleos: `babel` p2 un 39 % más lento).
+    static SPINNING: AtomicUsize = AtomicUsize::new(0);
+
+    /// Cuántos hilos pueden girar a la vez: tantos como núcleos (los del
+    /// pool más el que lanza la región, que también gira al esperar).
+    fn spin_cap() -> usize {
+        static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *CAP.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
+
+    /// Un hilo que gira y no vuelve a correr en este tiempo es que el sistema
+    /// lo sacó del núcleo para dar paso a otro: hay más trabajo que núcleos.
+    const PREEMPTED_NS: u64 = 200_000;
+    /// Tres de esas expulsiones seguidas, con menos de 10 ms entre ellas,
+    /// apagan el giro durante 200 ms: girar entonces solo le quita el núcleo
+    /// a quien trabaja (con 10 procesos ajenos compitiendo, `oraculo` iba un
+    /// 25 % más lento).
+    const CONGESTION_WINDOW_NS: u64 = 10_000_000;
+    const CONGESTION_HOLD_NS: u64 = 200_000_000;
+    static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
+    static LAST_PREEMPTION_NS: AtomicU64 = AtomicU64::new(0);
+    static CONGESTED_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
+
+    fn congested(now: u64) -> bool {
+        // Relaxed: son pistas estadísticas; equivocarse un poco no rompe nada.
+        now < CONGESTED_UNTIL_NS.load(Ordering::Relaxed)
+    }
+
+    fn note_preemption(now: u64) {
+        let last = LAST_PREEMPTION_NS.swap(now, Ordering::Relaxed);
+        let count = if now.saturating_sub(last) < CONGESTION_WINDOW_NS {
+            PREEMPTIONS.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            PREEMPTIONS.store(1, Ordering::Relaxed);
+            1
+        };
+        if count >= 3 {
+            CONGESTED_UNTIL_NS.store(now + CONGESTION_HOLD_NS, Ordering::Relaxed);
+        }
+    }
+
+    fn spin_loop_until(budget: Duration, rousable: bool, ready: &impl Fn() -> bool) -> bool {
+        let start = nanos_since(base());
+        let budget = u64::try_from(budget.as_nanos()).unwrap_or(u64::MAX);
+        let mut last = start;
+        let mut rounds = 0u32;
+        loop {
+            for _ in 0..32 {
+                if ready() {
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
+            let now = nanos_since(base());
+            if now - last > PREEMPTED_NS {
+                note_preemption(now);
+            }
+            last = now;
+            // Relaxed: es solo un plazo, no ordena nada más.
+            let from = if rousable {
+                start.max(ROUSED_NS.load(Ordering::Relaxed))
+            } else {
+                start
+            };
+            if now >= from.saturating_add(budget) || congested(now) {
+                return false;
+            }
+            rounds += 1;
+            if rounds.is_multiple_of(64) {
+                std::thread::yield_now();
+                // Ceder el turno ya puede tardar: no cuenta como expulsión.
+                last = nanos_since(base());
+            }
+        }
+    }
+
+    /// Gira hasta que `ready` sea cierto o se acabe el presupuesto de giro.
+    /// Para esperas cortas de un hilo a otro: evita dormir si el aviso llega
+    /// enseguida. Devuelve si `ready` se cumplió.
+    pub(crate) fn spin_wait(ready: impl Fn() -> bool) -> bool {
+        spin_until(spin_budget(), false, ready)
+    }
+
+    impl Region {
+        /// Descuenta una tarea con el cerrojo de `state` cogido.
+        fn finish_one(&self, state: &mut (usize, Option<Panic>)) {
+            state.0 -= 1;
+            if state.0 == 0 {
+                // Release: quien gira y lo ve cierto ya ve los efectos de
+                // todas las tareas (las escrituras de cada una están
+                // ordenadas por el cerrojo de `state`).
+                self.finished.store(true, Ordering::Release);
+                self.done.notify_one();
+            }
+        }
     }
 
     /// Espera a todas las tareas de la región, también si quien las lanzó
@@ -1762,6 +2077,10 @@ pub(crate) mod threads {
 
     impl Drop for Wait<'_> {
         fn drop(&mut self) {
+            // Los rezagados suelen acabar enseguida: se les espera girando.
+            spin_until(spin_budget(), false, || {
+                self.0.finished.load(Ordering::Acquire)
+            });
             let mut state = lock(&self.0.state);
             while state.0 > 0 {
                 state = wait(&self.0.done, state).unwrap_or_else(PoisonError::into_inner);
@@ -1773,41 +2092,144 @@ pub(crate) mod threads {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Espera la siguiente tarea: primero girando, luego dormido.
+    fn next_task(slot: &Slot) -> Task {
+        loop {
+            slot.asleep_hint.store(false, Ordering::Relaxed);
+            // Acquire: empareja con el Release de quien reparte.
+            spin_until(spin_budget(), true, || slot.pending.load(Ordering::Acquire));
+            let mut state = lock(&slot.state);
+            loop {
+                if let Some(task) = state.task.take() {
+                    slot.pending.store(false, Ordering::Relaxed);
+                    return task;
+                }
+                if state.rouse {
+                    state.rouse = false;
+                    break;
+                }
+                state.asleep = true;
+                state.notified_at = None;
+                slot.asleep_hint.store(true, Ordering::Relaxed);
+                state = slot
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+                #[cfg(feature = "slow-wake")]
+                {
+                    state = oversleep(&slot.wake, state);
+                }
+                // Solo ahora ha despertado de verdad: `rouse_and_wait` mira
+                // la pista para saber cuándo puede seguir.
+                state.asleep = false;
+                slot.asleep_hint.store(false, Ordering::Relaxed);
+                if let Some(at) = state.notified_at.take() {
+                    learn_wake(nanos_since(at));
+                }
+            }
+        }
+    }
+
     fn work(slot: Arc<Slot>) {
         loop {
-            let task = {
-                let mut task = lock(&slot.task);
-                loop {
-                    match task.take() {
-                        Some(task) => break task,
-                        None => {
-                            task = slot.wake.wait(task).unwrap_or_else(PoisonError::into_inner);
-                            #[cfg(feature = "slow-wake")]
-                            {
-                                task = oversleep(&slot.wake, task);
-                            }
-                        }
-                    }
-                }
-            };
             let Task {
                 job,
                 index,
                 region,
                 born,
-            } = task;
+            } = next_task(&slot);
             woke(born);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(index)));
             // Libre antes de avisar: la región siguiente ya lo encuentra.
             lock(&IDLE).push(Arc::clone(&slot));
             let mut state = lock(&region.state);
-            state.0 -= 1;
             if let Err(payload) = result {
                 state.1.get_or_insert(payload);
             }
-            if state.0 == 0 {
-                region.done.notify_one();
+            region.finish_one(&mut state);
+        }
+    }
+
+    /// Da la tarea a un hilo. Si gira no hay ninguna llamada al sistema: solo
+    /// se avisa al que duerme.
+    fn deliver(slot: &Slot, task: Task) {
+        let notify = {
+            let mut state = lock(&slot.state);
+            state.task = Some(task);
+            // Release: el hilo que gira ve la tarea ya escrita.
+            slot.pending.store(true, Ordering::Release);
+            if state.asleep && state.notified_at.is_none() {
+                state.notified_at = Some(Instant::now());
             }
+            state.asleep
+        };
+        if notify {
+            slot.wake.notify_one();
+        }
+    }
+
+    /// Despierta a los hilos libres que duermen para que ya estén girando
+    /// cuando llegue la región. Llámese al empezar una fase larga en serie.
+    pub(crate) fn rouse() {
+        if spin_budget().is_zero() {
+            return;
+        }
+        ROUSED_NS.store(nanos_since(base()), Ordering::Relaxed);
+        let idle: Vec<_> = lock(&IDLE).clone();
+        for slot in idle
+            .iter()
+            .filter(|s| s.asleep_hint.load(Ordering::Relaxed))
+        {
+            let notify = {
+                let mut state = lock(&slot.state);
+                // Con la orden ya dada no se repite el aviso: el hilo aún
+                // está despertando.
+                let notify = state.asleep && !state.rouse;
+                state.rouse |= notify;
+                if notify && state.notified_at.is_none() {
+                    state.notified_at = Some(Instant::now());
+                }
+                notify
+            };
+            if notify {
+                slot.wake.notify_one();
+            }
+        }
+    }
+
+    /// `rouse` y, además, espera a que los hilos libres estén girando, como
+    /// mucho `limit`. Para los puntos donde esperar no cuesta o cuesta menos
+    /// que encontrarse a los hilos dormidos en la primera región: al acabar
+    /// el calentamiento y al acabar de abrir un documento. Devuelve si todos
+    /// giran.
+    pub(crate) fn rouse_and_wait(limit: Duration) -> bool {
+        if spin_budget().is_zero() {
+            return true;
+        }
+        // Con más hilos libres que cupo de giro, los que sobran vuelven a
+        // dormirse enseguida: esperarlos sería despertarlos una y otra vez
+        // hasta agotar el plazo.
+        if lock(&IDLE).len() > spin_cap() {
+            rouse();
+            return false;
+        }
+        let deadline = Instant::now() + limit;
+        loop {
+            rouse();
+            let asleep = lock(&IDLE)
+                .iter()
+                .any(|slot| slot.asleep_hint.load(Ordering::Relaxed));
+            if !asleep {
+                // Presupuesto de giro entero desde ahora.
+                ROUSED_NS.store(nanos_since(base()), Ordering::Relaxed);
+                return true;
+            }
+            // Con el giro apagado los hilos vuelven a dormir enseguida:
+            // esperarlos no sirve.
+            if congested(nanos_since(base())) || Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
         }
     }
 
@@ -1832,10 +2254,18 @@ pub(crate) mod threads {
     /// Retira las tareas que ningún hilo ha empezado todavía.
     fn revoke(workers: &[Arc<Slot>], region: &Arc<Region>) {
         for slot in workers {
-            let taken = lock(&slot.task).take_if(|task| Arc::ptr_eq(&task.region, region));
+            let taken = {
+                let mut state = lock(&slot.state);
+                let taken = state.task.take_if(|task| Arc::ptr_eq(&task.region, region));
+                if taken.is_some() {
+                    slot.pending.store(false, Ordering::Relaxed);
+                }
+                taken
+            };
             if taken.is_some() {
                 lock(&IDLE).push(Arc::clone(slot));
-                lock(&region.state).0 -= 1;
+                let mut state = lock(&region.state);
+                region.finish_one(&mut state);
             }
         }
     }
@@ -1866,12 +2296,16 @@ pub(crate) mod threads {
         let region = Arc::new(Region {
             state: Mutex::new((count, None)),
             done: Condvar::new(),
+            finished: AtomicBool::new(count == 0),
         });
         let workers: Vec<_> = {
             let mut idle = lock(&IDLE);
             while idle.len() < count {
                 idle.push(spawn());
             }
+            // Los que giran van al final: son los que se reparten primero. La
+            // pista cambia mientras se ordena, así que se lee una vez por hilo.
+            idle.sort_by_cached_key(|slot| !slot.asleep_hint.load(Ordering::Relaxed));
             let keep = idle.len() - count;
             idle.split_off(keep)
         };
@@ -1880,13 +2314,13 @@ pub(crate) mod threads {
         let result = {
             let _wait = Wait(&region);
             for (index, slot) in workers.iter().enumerate() {
-                *lock(&slot.task) = Some(Task {
+                let task = Task {
                     job,
                     index,
                     region: Arc::clone(&region),
                     born,
-                });
-                slot.wake.notify_one();
+                };
+                deliver(slot, task);
             }
             let result = caller();
             if latecomers == Latecomers::Revoke {
@@ -1899,6 +2333,107 @@ pub(crate) mod threads {
             std::panic::resume_unwind(payload);
         }
         result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Mutex;
+
+        /// Las pruebas que fijan el coste a mano no corren a la vez.
+        static COST: Mutex<()> = Mutex::new(());
+
+        /// Fija el coste mientras vive; al soltarse devuelve el que había,
+        /// para no dejar girando a las demás pruebas del proceso.
+        struct FixedCost(u64);
+
+        impl FixedCost {
+            fn new(ns: u64) -> Self {
+                let old = WAKE_COST_NS.load(Ordering::Relaxed);
+                set_wake_cost_for_tests(ns);
+                Self(old)
+            }
+        }
+
+        impl Drop for FixedCost {
+            fn drop(&mut self) {
+                WAKE_COST_NS.store(self.0, Ordering::Relaxed);
+                unfreeze_for_tests();
+            }
+        }
+
+        #[test]
+        fn calibration_ends_even_under_load() {
+            let _own = COST.lock().unwrap_or_else(PoisonError::into_inner);
+            let start = Instant::now();
+            calibrate_wake();
+            // El plazo es de 60 ms; el margen es para una máquina cargada,
+            // donde dormir 2 ms puede tardar mucho más. Lo que se comprueba
+            // es que no se queda esperando al hilo.
+            assert!(start.elapsed() < CALIBRATION_LIMIT + Duration::from_secs(5));
+            assert!(MEASURED_NS.load(Ordering::Relaxed) > 0);
+        }
+
+        #[test]
+        fn cheap_cost_means_no_spinning() {
+            let _own = COST.lock().unwrap_or_else(PoisonError::into_inner);
+            let _cost = FixedCost::new(50_000);
+            assert!(budget_for(wake_cost()).is_zero());
+            assert!(spin_budget().is_zero());
+            // Sin presupuesto no se gira ni se despierta a nadie: `ready` se
+            // mira una sola vez.
+            let looks = AtomicUsize::new(0);
+            let found = spin_wait(|| {
+                looks.fetch_add(1, Ordering::Relaxed);
+                false
+            });
+            assert!(!found);
+            assert_eq!(looks.load(Ordering::Relaxed), 1);
+            assert!(rouse_and_wait(Duration::from_secs(1)));
+            rouse();
+        }
+
+        #[test]
+        fn expensive_cost_spins_twice_the_cost() {
+            let budget = budget_for(Duration::from_millis(3));
+            assert_eq!(budget, Duration::from_millis(6));
+            assert_eq!(budget_for(Duration::from_secs(10)), MAX_SPIN);
+            // Nunca se cumple: gira el presupuesto entero. Solo lo acorta el
+            // detector de expulsiones (máquina cargada): entonces se espera a
+            // que pase el apagado y se reintenta.
+            for _ in 0..40 {
+                let from = nanos_since(base());
+                let start = Instant::now();
+                assert!(!spin_loop_until(budget, false, &|| false));
+                if start.elapsed() >= Duration::from_millis(5) {
+                    break;
+                }
+                assert!(
+                    CONGESTED_UNTIL_NS.load(Ordering::Relaxed) > from,
+                    "giró menos que el presupuesto sin que hubiera congestión"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        #[test]
+        fn one_late_wake_does_not_change_the_cost_but_three_do() {
+            let late = 20_000_000;
+            assert_eq!(median([7_000, 7_000, late, 7_000, 7_000]), 7_000);
+            assert_eq!(median([late, 7_000, late, 7_000, 7_000]), 7_000);
+            assert_eq!(median([late, 7_000, late, 7_000, late]), late);
+        }
+
+        /// Cuánto cuesta despertar según cuánto lleva dormido el hilo:
+        /// `cargo test --lib -- --ignored --nocapture dwell`.
+        #[test]
+        #[ignore]
+        fn dwell_dependence() {
+            for dwell_us in [300, 3000, 30_000] {
+                let ns = measure_wake(Duration::from_micros(dwell_us), 9, Duration::from_secs(2));
+                println!("dormido {dwell_us} us: {:?} us", ns.map(|n| n / 1000));
+            }
+        }
     }
 }
 

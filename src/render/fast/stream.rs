@@ -11,20 +11,21 @@ use super::flatten::Region;
 use super::glyphs::GlyphBBoxes;
 use super::plan;
 use super::rect_stroke::{GridSpill, RectStroke};
-use super::subpixel::{MIN_OPS, SIMPLE_BAND_HEIGHT, StreamBands};
+use super::subpixel::{self, MIN_OPS, SIMPLE_BAND_HEIGHT, StreamBands};
 use super::tiny::invertible;
 use crate::content::parallel::OutputChunk;
 use crate::content::parallel::render::{OpenPath, Phase, ScenePool, add_phase, reset_phases};
 use crate::document::Document;
 use crate::error::Error;
+use crate::handoff::Signal;
 use crate::image::Image;
 use crate::pages::PageInfo;
 use crate::scene::{Blend, Op, Paint, PathData, PathId, Scene, VERB_CUBIC, VERB_MOVE};
 use crate::view::View;
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod direct_tests;
@@ -32,6 +33,9 @@ mod direct_tests;
 const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
 /// Bloques preparados que puede tener en cola cada hilo de bandas.
 const QUEUE_PER_WORKER: usize = 4;
+/// Lo que gira un hilo de bandas sin trabajo antes de dormir, además de lo
+/// que cuesta despertar.
+const SPIN: Duration = Duration::ZERO;
 /// Puntos como mucho de un relleno dibujado en flujo.
 const MAX_FILL_POINTS: usize = 1 << 14;
 /// Bloques tras los que se exige un mínimo de operaciones: con pocas, el
@@ -66,7 +70,10 @@ struct InboxState {
 
 struct Inbox {
     state: Mutex<InboxState>,
-    cond: Condvar,
+    /// Para el hilo de bandas: llegó un bloque, o se acabó o se abortó.
+    work: Signal,
+    /// Para quien reparte: la cola bajó a la mitad, o se abortó.
+    space: Signal,
 }
 
 impl Inbox {
@@ -77,7 +84,8 @@ impl Inbox {
                 done: false,
                 aborted: false,
             }),
-            cond: Condvar::new(),
+            work: Signal::default(),
+            space: Signal::default(),
         }
     }
 }
@@ -86,22 +94,37 @@ fn push_all(inboxes: &[Arc<Inbox>], chunk: &Arc<PreparedChunk>) -> bool {
     for inbox in inboxes {
         let mut st = inbox.state.lock().unwrap();
         while st.queue.len() >= QUEUE_PER_WORKER && !st.aborted {
-            st = crate::sys::threads::wait(&inbox.cond, st).unwrap();
+            st = inbox.space.wait(&inbox.state, st, SPIN);
         }
         if st.aborted {
             return false;
         }
         st.queue.push_back(chunk.clone());
-        inbox.cond.notify_one();
+        inbox.work.notify_one();
     }
     true
 }
 
+/// Si el hilo muere por un pánico, aborta las colas: los demás terminan en
+/// vez de esperar un bloque que no llegará.
+struct AbortOnPanic<'a>(&'a [Arc<Inbox>]);
+
+impl Drop for AbortOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            abort_all(self.0);
+        }
+    }
+}
+
 fn abort_all(inboxes: &[Arc<Inbox>]) {
     for inbox in inboxes {
-        let mut st = inbox.state.lock().unwrap();
+        // Se llama también mientras un hilo muere por un pánico: un cerrojo
+        // envenenado no puede provocar otro, que abortaría el proceso.
+        let mut st = inbox.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.aborted = true;
-        inbox.cond.notify_all();
+        inbox.work.notify();
+        inbox.space.notify();
     }
 }
 
@@ -109,7 +132,8 @@ fn close_all(inboxes: &[Arc<Inbox>]) {
     for inbox in inboxes {
         let mut st = inbox.state.lock().unwrap();
         st.done = true;
-        inbox.cond.notify_all();
+        inbox.work.notify();
+        inbox.space.notify();
     }
 }
 
@@ -220,17 +244,17 @@ fn prepare_chunk(
                 }
                 strokes.push(None);
             }
-            Op::Stroke { path, to_node, .. } => {
+            Op::Stroke { to_node, .. } => {
                 if !invertible(&scene.matrices[to_node.index()]) {
                     return None;
                 }
-                let spill = match ov {
-                    Some((pid, _)) if pid == path => prefix.take(),
-                    _ => None,
+                let layout = BandLayout {
+                    height: band_height,
+                    count: band_count,
                 };
                 let (fast, whole_page) =
-                    prepare_stroke(&scene, op, view, ov, spill, band_count, band_height)?;
-                strokes.push(Some(fast));
+                    prepare_stroke_any(&scene, op, view, ov, &mut prefix, layout)?;
+                strokes.push(fast);
                 if whole_page {
                     // Los rectángulos ya leídos no están en el trazado: la
                     // caja es la página entera y cada banda mira los suyos.
@@ -265,6 +289,53 @@ fn prepare_chunk(
         band_ops,
         path_override,
     })
+}
+
+/// Un trazo que no es rejilla se puede dibujar en flujo con el trazador
+/// general: su trazado existe, no es tan grande que cada banda pague por
+/// recorrerlo entero y no hay rejilla ya leída que dependa de él.
+fn general_stroke_fits(
+    scene: &Scene,
+    path: PathId,
+    ov: Option<(PathId, &PathData)>,
+    has_spill: bool,
+) -> bool {
+    if has_spill {
+        return false;
+    }
+    let data = match ov {
+        Some((pid, data)) if pid == path => Some(data.path_ref()),
+        _ => scene.paths.get(path),
+    };
+    data.is_some_and(subpixel::general_stroke_fits)
+}
+
+/// Plan de un trazo: la rejilla rápida si lo es y, si no, `None` en su sitio
+/// (guiones, curvas de verdad, otra matriz): se dibuja con el trazador
+/// general en su lugar del orden de pintado. De `prefix` se lleva los
+/// rectángulos ya leídos de su trazado, si es el abierto; el trazador general
+/// no los ve, así que con alguno pendiente no se usa.
+fn prepare_stroke_any(
+    scene: &Scene,
+    op: &Op,
+    view: &View,
+    ov: Option<(PathId, &PathData)>,
+    prefix: &mut Option<GridSpill>,
+    layout: BandLayout,
+) -> Option<(Option<Arc<RectStroke>>, bool)> {
+    let Op::Stroke { path, .. } = *op else {
+        return None;
+    };
+    let pending = prefix.is_some();
+    let spill = match ov {
+        Some((pid, _)) if pid == path => prefix.take(),
+        _ => None,
+    };
+    let fast = prepare_stroke(scene, op, view, ov, spill, layout.count, layout.height);
+    if let Some((fast, whole_page)) = fast {
+        return Some((Some(fast), whole_page));
+    }
+    general_stroke_fits(scene, path, ov, pending).then_some((None, false))
 }
 
 /// Plan de un trazo de rectángulos. Con `spill`, los rectángulos ya leídos
@@ -332,6 +403,13 @@ fn split_threads(threads: usize) -> Splits {
     }
 }
 
+fn finish_bands(bands: StreamBands) -> BandResults {
+    let start = Instant::now();
+    let out = bands.finish();
+    add_phase(Phase::Finish, start);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_band_worker(
     worker_id: usize,
@@ -342,6 +420,7 @@ fn run_band_worker(
     band_height: usize,
     glyph_bbox: &GlyphBBoxes,
 ) -> Option<BandResults> {
+    let _guard = AbortOnPanic(inboxes);
     let stride = inboxes.len();
     let mut bands = StreamBands::new(view, first, end, stride, band_height);
     let inbox = &inboxes[worker_id];
@@ -353,17 +432,22 @@ fn run_band_worker(
                     return None;
                 }
                 if let Some(chunk) = st.queue.pop_front() {
-                    inbox.cond.notify_all();
-                    break chunk;
+                    // A la mitad, no con cada bloque: quien reparte trabaja
+                    // de una tirada en vez de despertar una vez por bloque.
+                    if st.queue.len() <= QUEUE_PER_WORKER / 2 {
+                        inbox.space.notify();
+                    }
+                    break Some(chunk);
                 }
                 if st.done {
-                    let start = Instant::now();
-                    let out = bands.finish();
-                    add_phase(Phase::Finish, start);
-                    return Some(out);
+                    break None;
                 }
-                st = crate::sys::threads::wait(&inbox.cond, st).unwrap();
+                st = inbox.work.wait(&inbox.state, st, SPIN);
             }
+        };
+        // Sin el cerrojo de la cola: un pánico al terminar no lo envenena.
+        let Some(chunk) = chunk else {
+            return Some(finish_bands(bands));
         };
         let start = Instant::now();
         let ok = draw_prepared(&mut bands, &chunk, glyph_bbox, view);
@@ -841,6 +925,7 @@ fn render_parallel(
                 .expect("no se pudo crear un hilo de bandas");
             handles.push(handle);
         }
+        let _guard = AbortOnPanic(&inboxes);
         let mut progress = Progress::new(run.tuning);
         let mut spill = PathSpill::default();
         let read = read_parallel(
@@ -872,4 +957,132 @@ fn render_parallel(
         read?;
         Some(results.and_then(|r| assemble_bands(view, layout.count, layout.height, r)))
     })
+}
+
+#[cfg(test)]
+mod inbox_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn empty_chunk() -> Arc<PreparedChunk> {
+        Arc::new(PreparedChunk {
+            scene: None,
+            pool: crate::content::parallel::render::new_scene_pool(),
+            ops: Vec::new(),
+            boxes: Vec::new(),
+            strokes: Vec::new(),
+            band_offsets: Vec::new(),
+            band_ops: Vec::new(),
+            path_override: None,
+        })
+    }
+
+    /// Falla si `body` no acaba: un hilo colgado es lo que se vigila.
+    fn finishes<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, wait) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(body());
+        });
+        wait.recv_timeout(Duration::from_secs(30))
+            .expect("la cola se ha quedado colgada")
+    }
+
+    /// Toma de una bandeja lo que haya, como un hilo de bandas, hasta cerrar.
+    fn take_all(inbox: &Inbox) -> usize {
+        let mut taken = 0;
+        let mut st = inbox.state.lock().unwrap();
+        loop {
+            if st.queue.pop_front().is_some() {
+                taken += 1;
+                if st.queue.len() <= QUEUE_PER_WORKER / 2 {
+                    inbox.space.notify();
+                }
+            } else if st.done || st.aborted {
+                return taken;
+            } else {
+                st = inbox.work.wait(&inbox.state, st, SPIN);
+            }
+        }
+    }
+
+    #[test]
+    fn a_producer_far_ahead_of_the_band_thread_delivers_every_chunk() {
+        let taken = finishes(|| {
+            let inboxes = vec![Arc::new(Inbox::new())];
+            let total = QUEUE_PER_WORKER * 50;
+            thread::scope(|scope| {
+                let reader = scope.spawn(|| take_all(&inboxes[0]));
+                for _ in 0..total {
+                    assert!(push_all(&inboxes, &empty_chunk()));
+                }
+                close_all(&inboxes);
+                reader.join().unwrap()
+            })
+        });
+        assert_eq!(taken, QUEUE_PER_WORKER * 50);
+    }
+
+    #[test]
+    fn a_thread_dying_with_the_queue_locked_still_aborts_the_others() {
+        let inboxes = vec![Arc::new(Inbox::new())];
+        let died = thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = AbortOnPanic(&inboxes);
+                    let _st = inboxes[0].state.lock().unwrap();
+                    panic!("muere con el cerrojo de la cola tomado");
+                })
+                .join()
+                .is_err()
+        });
+        assert!(died);
+        // El guardián abortó la cola con el cerrojo ya envenenado, sin un
+        // segundo pánico (que habría abortado el proceso).
+        let st = inboxes[0]
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(st.aborted);
+    }
+
+    #[test]
+    fn aborting_frees_a_producer_waiting_for_room() {
+        finishes(|| {
+            let inboxes = vec![Arc::new(Inbox::new())];
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(30));
+                    abort_all(&inboxes);
+                });
+                // Nadie toma: la cola se llena y el reparto espera hasta el aborto.
+                let mut delivered = true;
+                for _ in 0..QUEUE_PER_WORKER * 3 {
+                    delivered &= push_all(&inboxes, &empty_chunk());
+                }
+                assert!(!delivered);
+            });
+        });
+    }
+
+    #[test]
+    fn a_panicking_band_thread_aborts_the_queues_it_shares() {
+        finishes(|| {
+            let inboxes = vec![Arc::new(Inbox::new())];
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                thread::scope(|scope| {
+                    scope.spawn(|| {
+                        let _guard = AbortOnPanic(&inboxes);
+                        panic!("fallo de prueba en el hilo de bandas");
+                    });
+                    // Sin el aborto, este reparto esperaría para siempre.
+                    for _ in 0..QUEUE_PER_WORKER * 3 {
+                        if !push_all(&inboxes, &empty_chunk()) {
+                            break;
+                        }
+                    }
+                });
+            }));
+            assert!(outcome.is_err());
+        });
+    }
 }
