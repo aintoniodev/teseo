@@ -604,13 +604,28 @@ fn fonts_with_their_own_outlines_are_not_left_to_the_direct_reader() {
     stream.extend_from_slice(b"\nendstream");
     let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
                 /Resources << /Font << /F1 5 0 R >> >> >>";
-    for (base, expected) in [("Helvetica", true), ("Times-BoldItalic", false)] {
+    let program = include_bytes!("../../../../assets/liberation-sans/LiberationSans-Regular.ttf");
+    let mut file = format!("<< /Length {} >>\nstream\n", program.len()).into_bytes();
+    file.extend_from_slice(program);
+    file.extend_from_slice(b"\nendstream");
+    let fonts = [
+        ("/Type1 /BaseFont /Helvetica", true),
+        ("/Type1 /BaseFont /Times-BoldItalic", false),
+        // Incrustada: su nombre no dice que lleva contornos propios.
+        (
+            "/TrueType /BaseFont /Helvetica /FontDescriptor 6 0 R",
+            false,
+        ),
+    ];
+    for (font, expected) in fonts {
         let pdf = classic_pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
             page.into(),
             stream.clone(),
-            format!("<< /Type /Font /Subtype /Type1 /BaseFont /{base} >>").into_bytes(),
+            format!("<< /Type /Font /Subtype {font} >>").into_bytes(),
+            b"<< /Type /FontDescriptor /FontName /Helvetica /Flags 32 /FontFile2 7 0 R >>".to_vec(),
+            file.clone(),
         ]);
         let doc = Document::from_bytes(pdf).unwrap();
         let tree = PageTree::open(&doc).unwrap();
@@ -625,7 +640,7 @@ fn fonts_with_their_own_outlines_are_not_left_to_the_direct_reader() {
         };
         let raws = raw_contents(&doc, &page);
         let (_, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
-        assert_eq!(direct, expected, "{base}");
+        assert_eq!(direct, expected, "{font}");
     }
 }
 

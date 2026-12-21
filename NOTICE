@@ -61,3 +61,21 @@ Teseo incluye material de terceros.
    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
    SOFTWARE.
+
+5. Métricas «Core 14» de Adobe (src/fonts/metrics.rs): anchos de glifo extraídos
+   de Times-Roman, Times-Bold, Times-Italic, Times-BoldItalic, Helvetica-Bold y
+   Symbol (.afm), en la copia que distribuye matplotlib
+   (mpl-data/fonts/pdfcorefonts). Modificación: solo se conservan el código, el
+   nombre y el ancho de cada glifo, convertidos a tablas de Rust.
+
+   Copyright (c) 1985, 1987, 1989, 1990, 1993, 1997 Adobe Systems Incorporated.
+   All Rights Reserved. Times is a trademark of Linotype-Hell AG and/or its
+   subsidiaries.
+
+   This file and the 14 PostScript(R) AFM files it accompanies may be used,
+   copied, and distributed for any purpose and without charge, with or without
+   modification, provided that all copyright notices are retained; that the AFM
+   files are not distributed without this file; that all modifications to this
+   file or any of the AFM files are prominently noted in the modified file(s);
+   and that this paragraph is not modified. Adobe Systems has no responsibility
+   or obligation to support the use of the AFM files.
