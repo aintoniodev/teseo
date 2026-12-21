@@ -76,8 +76,9 @@ pub(super) struct Plan {
     pub boxes: Vec<Region>,
     pub bands: Vec<Vec<u32>>,
     pub band_height: usize,
-    /// Página pequeña de rellenos lisos: se dibuja entera en el hilo que llama.
-    pub serial: bool,
+    /// Página pequeña de rellenos lisos y texto: bandas altas, y un solo hilo si
+    /// despertar a los demás sale más caro (véase `adaptive`).
+    pub small: bool,
     pub width: u32,
     pub height: u32,
     pub glyph_bbox: GlyphBBoxes,
@@ -857,7 +858,7 @@ pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<
         boxes: Vec::new(),
         bands: Vec::new(),
         band_height,
-        serial: false,
+        small: false,
         width: view.width,
         height: view.height,
         glyph_bbox,

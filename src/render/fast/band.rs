@@ -655,11 +655,28 @@ pub(super) fn render_bands(
     view: &View,
     base: Option<&[f32]>,
 ) -> Result<Image, Error> {
+    if !plan.small {
+        return render_bands_with(scene, plan, view, base, false);
+    }
+    let serial = super::adaptive::choose_serial();
+    let start = std::time::Instant::now();
+    let image = render_bands_with(scene, plan, view, base, serial);
+    super::adaptive::record(serial, start.elapsed());
+    image
+}
+
+fn render_bands_with(
+    scene: &Scene,
+    plan: &Plan,
+    view: &View,
+    base: Option<&[f32]>,
+    serial: bool,
+) -> Result<Image, Error> {
     let band_count = plan.bands.len();
     if band_count == 0 {
         return Image::new(view.width, view.height, Vec::new());
     }
-    let workers = if plan.serial {
+    let workers = if serial {
         1
     } else {
         pool::thread_count().min(band_count).max(1)

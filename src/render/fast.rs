@@ -4,6 +4,7 @@
 //! horizontales, y cada banda los recorre en orden sobre su región.
 
 mod accum;
+mod adaptive;
 pub mod coverage;
 pub mod density;
 pub mod flatten;
@@ -197,7 +198,7 @@ const SMALL_PAGE_BAND_HEIGHT: usize = 128;
 /// sigue cabiendo en la caché.
 fn tune_small_page(scene: &Scene, plan: &mut plan::Plan) {
     if band::is_small_page(scene, plan) {
-        plan.serial = true;
+        plan.small = true;
         plan::relayout(plan, SMALL_PAGE_BAND_HEIGHT);
     }
 }

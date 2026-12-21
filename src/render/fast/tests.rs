@@ -1021,13 +1021,13 @@ fn band_height_changes_the_image_by_at_most_one_level() {
 }
 
 #[test]
-fn small_page_is_drawn_serially_in_tall_bands() {
+fn small_page_is_drawn_in_tall_bands() {
     let mut scene = Scene::new();
     let star = star_path(&mut scene, (40.0, 40.0), 30.0, 15, 7);
     push_star(&mut scene, star, FillRule::NonZero, [0.9, 0.1, 0.1], 1.0);
     let view = view(96, 96);
     let mut plan = super::plan::prepare(&scene, &view, super::plan::BAND_HEIGHT).unwrap();
     super::tune_small_page(&scene, &mut plan);
-    assert!(plan.serial);
+    assert!(plan.small);
     assert_eq!(plan.band_height, super::SMALL_PAGE_BAND_HEIGHT);
 }
