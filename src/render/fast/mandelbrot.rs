@@ -526,7 +526,6 @@ mod tests {
                 knockout: false,
             }),
             ops: vec![shade],
-            ..Node::default()
         });
         let state = scene.add_state(State::default());
         scene.nodes[root].ops.push(Op::Child {
