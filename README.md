@@ -27,7 +27,8 @@ escribir un número lleva a una página. Para medir sin ventana:
 
 Código propio, sin dependencias. Lo que se tomó de fuera:
 
-- **Ovillo:** el modelo de cobertura por agujas al azar, `1 − exp(−área)`, y la ganancia de 1,1 salen de `ref_ovillo` en `medir/referencia.py` de pdf-arena (`src/render/fast/density.rs`, `src/render/fast/ovillo.rs`). Es propio el reparto con DDA, la suma en enteros, las familias de dirección y el barrido exacto.
+- **Ovillo:** el modelo de cobertura por agujas, `1 − exp(−área / área del píxel)` con el área de cada aguja repartida a lo largo de su eje con peso `1 − s`, y el color `1 + cobertura · (tinta − 1)` salen de `ref_ovillo` en `medir/referencia.py` de pdf-arena (`src/render/fast/density.rs`, `src/render/fast/ovillo.rs`), sin ganancia ni familias de dirección. Es propio el reparto con DDA, el reparto exacto entre las dos filas que cruza una celda y la suma en enteros.
+- **Guiones:** el tono de cada píxel por la franja que contiene su centro, sin suavizar entre franjas, y la composición de las familias en orden, `im·(1 − d) + d·color`, salen de `ref_guiones` en `medir/referencia.py` de pdf-arena (`src/render/fast/hatch/center.rs`). Es propio el recorrido por filas en tramos de un solo color y el tono de los guiones más finos que el píxel fuera de todo modelo (`src/render/fast/stroke.rs`).
 - **Babel:** la rejilla de 4×4 muestras por píxel sale de `ref_babel` en `medir/referencia.py` de pdf-arena (`src/render/fast/nest/mod.rs`). El umbral de 0,6 celdas de esa referencia no se usa. Es propio el compilado por celdas y el color medio.
 - **Adobe Glyph List:** un extracto de los nombres de glifo en `src/fonts/encoding.rs` y `src/text/unicode.rs`, con su aviso en la cabecera de cada tabla (BSD de 3 cláusulas); ver `NOTICE`.
 - **Liberation Sans 2.1.5:** SIL Open Font License 1.1; ver `NOTICE` y `assets/liberation-sans/LICENSE`.
