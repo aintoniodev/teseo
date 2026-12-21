@@ -7,6 +7,7 @@
 //! del orden de llegada de los trozos ni del número de hilos.
 
 use crate::error::Error;
+use crate::geom::Matrix;
 use crate::image::Image;
 use crate::scene::{Blend, ImageData, ImageSource, Op, Scene};
 use crate::source::Source;
@@ -16,6 +17,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+mod placed;
 
 /// Bits fraccionarios de los pesos. El producto de dos pesos máximos suma
 /// como mucho `4 * 255 * WEIGHT_SCALE^2 = 4,59e18 < u64::MAX`; el margen
@@ -51,6 +54,8 @@ enum Front {
     Layer,
     /// Bytes RGB de una imagen reducida para el camino general.
     RawImage,
+    /// Bytes RGB y cobertura de un recuadro de la página.
+    Placed,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -642,6 +647,7 @@ impl Reducer {
             Front::Alone => FinishResult::Image(ctx.alone()),
             Front::Layer => FinishResult::Layer(ctx.layer()),
             Front::RawImage => FinishResult::Reduced(ctx.raw_image()),
+            Front::Placed => FinishResult::Placed(ctx.raw_image(), ctx.coverage()),
         }
     }
 }
@@ -701,6 +707,17 @@ impl FinishCtx<'_> {
             }
         }
         rgba
+    }
+
+    fn coverage(&self) -> Vec<u8> {
+        let mut alpha = Vec::with_capacity(self.out_w * self.out_h);
+        for row in 0..self.out_h {
+            for col in 0..self.out_w {
+                let (_, cov) = self.values(row, col);
+                alpha.push((cov * 255.0).round() as u8);
+            }
+        }
+        alpha
     }
 
     fn raw_image(&self) -> Vec<u8> {
@@ -786,6 +803,16 @@ enum FinishResult {
     Image(Image),
     Layer(Vec<f32>),
     Reduced(Vec<u8>),
+    Placed(Vec<u8>, Vec<u8>),
+}
+
+impl FinishResult {
+    fn into_placed(self) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        match self {
+            Self::Placed(rgb, alpha) => Ok((rgb, alpha)),
+            _ => Err(Error::Invalid("resultado inesperado de la imagen".into())),
+        }
+    }
 }
 
 /// Bytes de un bloque de suma con acumuladores de 32 bits: 16 millones de
@@ -1075,6 +1102,51 @@ pub(super) struct StreamJob {
     expected_bytes: u64,
 }
 
+/// Cómo caen los píxeles de la página, contados desde `(x0, y0)`, en el
+/// cuadrado de una imagen alineada con los ejes.
+struct AxisMap {
+    transposed: bool,
+    ax: f64,
+    cx: f64,
+    ay: f64,
+    cy: f64,
+    pixel_area: f64,
+}
+
+impl AxisMap {
+    fn new(op_to_device: &Matrix, x0: usize, y0: usize) -> Option<Self> {
+        let inv = op_to_device.invert()?;
+        if ![inv.a, inv.b, inv.c, inv.d, inv.e, inv.f]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let normal = inv.a != 0.0 && inv.d != 0.0 && inv.b == 0.0 && inv.c == 0.0;
+        let transposed = inv.a == 0.0 && inv.d == 0.0 && inv.b != 0.0 && inv.c != 0.0;
+        if !normal && !transposed {
+            return None;
+        }
+        let (x0, y0) = (x0 as f64, y0 as f64);
+        let (ax, cx, ay, cy) = if normal {
+            let cy = 1.0 - (inv.f + inv.d * y0);
+            (inv.a, inv.e + inv.a * x0, -inv.d, cy)
+        } else {
+            let cy = 1.0 - (inv.f + inv.b * x0);
+            (inv.c, inv.e + inv.c * y0, -inv.b, cy)
+        };
+        let pixel_area = (inv.a * inv.d - inv.b * inv.c).abs();
+        (pixel_area.is_finite() && pixel_area > 0.0).then_some(Self {
+            transposed,
+            ax,
+            cx,
+            ay,
+            cy,
+            pixel_area,
+        })
+    }
+}
+
 /// Reconoce una primera operación de imagen Flate reducible en streaming.
 pub(super) fn recognize(scene: &Scene, view: &View) -> Result<Option<StreamJob>, Error> {
     let root = &scene.nodes[scene.root.index()];
@@ -1104,60 +1176,23 @@ pub(super) fn recognize(scene: &Scene, view: &View) -> Result<Option<StreamJob>,
     let ImageData::Flate { source, range } = &image_src.data else {
         return Ok(None);
     };
-    let to_mat = scene.matrices[to_node.index()];
-    let op_to_device = to_mat.then(view.page_to_pixel);
-    let Some(inv) = op_to_device.invert() else {
+    let op_to_device = scene.matrices[to_node.index()].then(view.page_to_pixel);
+    let Some(map) = AxisMap::new(&op_to_device, 0, 0) else {
         return Ok(None);
     };
-    if !inv.a.is_finite()
-        || !inv.b.is_finite()
-        || !inv.c.is_finite()
-        || !inv.d.is_finite()
-        || !inv.e.is_finite()
-        || !inv.f.is_finite()
-    {
-        return Ok(None);
-    }
-    let normal = inv.a != 0.0 && inv.d != 0.0 && inv.b == 0.0 && inv.c == 0.0;
-    let transposed = inv.a == 0.0 && inv.d == 0.0 && inv.b != 0.0 && inv.c != 0.0;
-    if !normal && !transposed {
-        return Ok(None);
-    }
-    let (ax, cx, ay, cy) = if normal {
-        (inv.a, inv.e, -inv.d, 1.0 - inv.f)
-    } else {
-        (inv.c, inv.e, -inv.b, 1.0 - inv.f)
-    };
-    let pixel_area = (inv.a * inv.d - inv.b * inv.c).abs();
-    if !pixel_area.is_finite() || pixel_area <= 0.0 {
-        return Ok(None);
-    }
-    build_stream_job(
-        image_src,
-        source,
-        range,
-        view,
-        transposed,
-        (ax, cx, ay, cy),
-        pixel_area,
-    )
-    .map(Some)
+    build_stream_job(image_src, source, range, view, map).map(Some)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_stream_job(
     image_src: &ImageSource,
     source: &Source,
     range: &Range<usize>,
     view: &View,
-    transposed: bool,
-    axes: (f64, f64, f64, f64),
-    pixel_area: f64,
+    map: AxisMap,
 ) -> Result<StreamJob, Error> {
     let src_w = image_src.width as usize;
     let src_h = image_src.height as usize;
     let expected_bytes = expected_bytes(image_src.width, image_src.height)?;
-    let (ax, cx, ay, cy) = axes;
     Ok(StreamJob {
         source: source.clone(),
         range: range.clone(),
@@ -1165,12 +1200,12 @@ fn build_stream_job(
         src_h,
         out_w: view.width as usize,
         out_h: view.height as usize,
-        transposed,
-        ax,
-        cx,
-        ay,
-        cy,
-        pixel_area,
+        transposed: map.transposed,
+        ax: map.ax,
+        cx: map.cx,
+        ay: map.ay,
+        cy: map.cy,
+        pixel_area: map.pixel_area,
         expected_bytes,
     })
 }
@@ -1275,6 +1310,7 @@ fn replacement_for_fast(
     index: usize,
     scene: &Scene,
     view: &View,
+    limit: u64,
 ) -> Result<Option<ImageSource>, Error> {
     let image = &scene.images[index];
     if image.width == 0 || image.height == 0 || !matches!(&image.data, ImageData::Flate { .. }) {
@@ -1284,7 +1320,6 @@ fn replacement_for_fast(
         return Ok(None);
     };
     let expected = expected_bytes(image.width, image.height)?;
-    let limit = FAST_MEMORY_LIMIT as u64;
     if expected <= limit {
         let bytes = decode_in_memory(expected as usize, source, range.clone())?;
         return Ok(Some(ImageSource {
@@ -1343,6 +1378,11 @@ fn reduce_fallback(
 
 /// Decodifica o reduce las imágenes Flate que no van por el camino streaming.
 pub(crate) fn materialize(scene: &Scene, view: &View) -> Result<Option<Scene>, Error> {
+    materialize_within(scene, view, FAST_MEMORY_LIMIT as u64)
+}
+
+/// Como `materialize`, con `limit` como tope de una imagen descomprimida.
+fn materialize_within(scene: &Scene, view: &View, limit: u64) -> Result<Option<Scene>, Error> {
     if !scene
         .images
         .iter()
@@ -1353,7 +1393,16 @@ pub(crate) fn materialize(scene: &Scene, view: &View) -> Result<Option<Scene>, E
     let used = used_images(scene);
     let mut cloned: Option<Scene> = None;
     for index in used {
-        let Some(replacement) = replacement_for_fast(index, scene, view)? else {
+        let image = &scene.images[index];
+        if matches!(&image.data, ImageData::Flate { .. })
+            && expected_bytes(image.width, image.height)? > limit
+        {
+            let target = cloned.get_or_insert_with(|| scene.clone());
+            if placed::place(target, index, view)? {
+                continue;
+            }
+        }
+        let Some(replacement) = replacement_for_fast(index, scene, view, limit)? else {
             continue;
         };
         let target = cloned.get_or_insert_with(|| scene.clone());
@@ -1401,7 +1450,7 @@ pub(crate) fn materialize_exact(scene: &Scene) -> Result<Option<Scene>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geom::{Matrix, Rect};
+    use crate::geom::Rect;
     use crate::render::{self, Mode, Options};
     use crate::scene::State;
     use crate::scene::{FillRule, Paint, PathBuilder};
