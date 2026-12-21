@@ -57,6 +57,9 @@ pub(super) struct Accum {
     pub(super) rejected: u64,
     /// Celdas resueltas sueltas y filas que acabaron en el exacto.
     pub(super) resolved: u64,
+    stat_cells: u64,
+    stat_long: u64,
+    stat_long3: u64,
     pub(super) exact_rows: u64,
 }
 
@@ -440,7 +443,8 @@ impl Accum {
                 let col = (w << 6) + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let owner = std::mem::replace(&mut self.owner[base + col][1], NONE);
-                self.owner[base + col][0] = NONE;
+                let first_of = std::mem::replace(&mut self.owner[base + col][0], NONE);
+                if owner != NONE && owner & (ENTRY | CLOSED) == 0 { self.stat_cells += 1; if owner - first_of >= 2 { self.stat_long += 1; } if owner - first_of >= 3 { self.stat_long3 += 1; } } else if owner != NONE { self.stat_cells += 1; }
                 if x0 + col as u32 >= right {
                     self.cells[base + col] = 0.0;
                     continue;
@@ -615,6 +619,7 @@ impl Accum {
             exact,
         };
         self.emit(&mut ctx);
+        eprintln!("STAT cells {} long3 {} long4 {} entries {}", self.stat_cells, self.stat_long, self.stat_long3, self.entries.len());
         true
     }
 }
@@ -687,9 +692,16 @@ mod tests {
     /// Un nivel de 8 bits en la escala de 16 bits de la cobertura.
     const LEVEL: u16 = FULL_ALPHA / 255 + 1;
 
-    /// Compara `fill_shape` con el rasterizador exacto; devuelve si la
-    /// acumulación se usó.
-    fn check(contours: &[Contour], rule: FillRule, size: (i32, i32)) -> bool {
+    /// Lo que hizo la acumulación con una figura.
+    #[derive(Default, Clone, Copy)]
+    struct Stats {
+        accepted: u64,
+        resolved: u64,
+        exact_rows: u64,
+    }
+
+    /// Compara `fill_shape` con el rasterizador exacto.
+    fn compare(contours: &[Contour], rule: FillRule, size: (i32, i32)) -> Stats {
         let region = Region {
             x0: 0,
             y0: 0,
@@ -711,7 +723,44 @@ mod tests {
                 i / w
             );
         }
-        rasterizer.accum.accepted > 0
+        let accum = &rasterizer.accum;
+        Stats {
+            accepted: accum.accepted,
+            resolved: accum.resolved,
+            exact_rows: accum.exact_rows,
+        }
+    }
+
+    /// Como `compare`; devuelve si la acumulación se usó.
+    fn check(contours: &[Contour], rule: FillRule, size: (i32, i32)) -> bool {
+        compare(contours, rule, size).accepted > 0
+    }
+
+    /// Reparte cada lado en `parts` tramos para que la figura pase de
+    /// `MIN_LINES` y cada celda reciba varios tramos seguidos.
+    fn subdivide(contour: &[(f64, f64)], parts: usize) -> Contour {
+        let n = contour.len();
+        let mut out = Vec::new();
+        for i in 0..n {
+            let (a, b) = (contour[i], contour[(i + 1) % n]);
+            for j in 0..parts {
+                let t = j as f64 / parts as f64;
+                out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        }
+        out
+    }
+
+    /// Los dos signos de regla sobre una figura que debe resolver celdas.
+    fn check_both(contours: &[Contour], size: (i32, i32)) -> Stats {
+        let a = compare(contours, FillRule::NonZero, size);
+        let b = compare(contours, FillRule::EvenOdd, size);
+        assert!(a.accepted > 0 && b.accepted > 0, "la acumulación se usa");
+        Stats {
+            accepted: a.accepted + b.accepted,
+            resolved: a.resolved + b.resolved,
+            exact_rows: a.exact_rows + b.exact_rows,
+        }
     }
 
     #[test]
@@ -784,5 +833,173 @@ mod tests {
             })
             .collect();
         check(&[left], FillRule::EvenOdd, (20, 20));
+    }
+
+    /// Dos aspas finas del mismo sentido que se cruzan en el centro de una celda.
+    fn cross(center: (f64, f64), opposite: bool) -> Vec<Contour> {
+        let (cx, cy) = center;
+        let a = vec![
+            (cx - 8.0, cy - 8.0),
+            (cx + 8.0, cy + 8.0),
+            (cx + 8.0, cy + 9.0),
+            (cx - 8.0, cy - 7.0),
+        ];
+        let mut b = vec![
+            (cx + 8.0, cy - 8.0),
+            (cx - 8.0, cy + 8.0),
+            (cx - 8.0, cy + 9.0),
+            (cx + 8.0, cy - 7.0),
+        ];
+        if opposite {
+            b.reverse();
+        }
+        vec![subdivide(&a, 4), subdivide(&b, 4)]
+    }
+
+    #[test]
+    fn same_direction_edges_crossing_at_cell_center() {
+        let stats = check_both(&cross((10.5, 10.5), false), (24, 24));
+        assert!(stats.resolved > 0);
+    }
+
+    #[test]
+    fn opposite_direction_edges_crossing_make_a_figure_eight() {
+        let stats = check_both(&cross((10.5, 10.5), true), (24, 24));
+        assert!(stats.resolved > 0);
+        // Un ocho con aspas anchas: caras 0, +1, -1, 0.
+        let bowtie = subdivide(&[(2.5, 2.5), (18.5, 18.5), (18.5, 2.5), (2.5, 18.5)], 4);
+        let stats = check_both(&[bowtie], (24, 24));
+        assert!(stats.resolved > 0);
+    }
+
+    #[test]
+    fn crossing_exactly_on_a_corner_or_on_a_side_of_a_cell() {
+        let corner = subdivide(&[(2.0, 2.0), (18.0, 18.0), (18.0, 2.0), (2.0, 18.0)], 4);
+        check_both(&[corner], (24, 24));
+        let side = subdivide(&[(2.5, 2.0), (18.5, 18.0), (18.5, 2.0), (2.5, 18.0)], 4);
+        check_both(&[side], (24, 24));
+        let vertical_side = subdivide(&[(2.0, 2.5), (18.0, 18.5), (18.0, 2.5), (2.0, 18.5)], 4);
+        check_both(&[vertical_side], (24, 24));
+        check_both(&cross((10.0, 10.0), false), (24, 24));
+        check_both(&cross((10.0, 10.5), true), (24, 24));
+        check_both(&cross((10.5, 10.0), false), (24, 24));
+    }
+
+    #[test]
+    fn three_chains_through_one_cell() {
+        let spokes: Vec<Contour> = (0..3)
+            .map(|i| {
+                let a = i as f64 * std::f64::consts::PI / 3.0 + 0.1;
+                let (c, s) = (a.cos(), a.sin());
+                let quad = [
+                    (12.5 - 9.0 * c, 12.5 - 9.0 * s),
+                    (12.5 + 9.0 * c, 12.5 + 9.0 * s),
+                    (12.5 + 9.0 * c - 0.5 * s, 12.5 + 9.0 * s + 0.5 * c),
+                    (12.5 - 9.0 * c - 0.5 * s, 12.5 - 9.0 * s + 0.5 * c),
+                ];
+                subdivide(&quad, 4)
+            })
+            .collect();
+        let stats = check_both(&spokes, (26, 26));
+        assert!(stats.resolved > 0);
+    }
+
+    #[test]
+    fn vertex_inside_a_dirty_cell_and_tangency_without_crossing() {
+        // Dos polígonos que se tocan en un vértice común, sin cruzarse.
+        let left = ngon((9.5, 12.5), 8.0, 24, 1.0);
+        let right = ngon((25.5, 12.5), 8.0, 24, 1.0);
+        let touching = [left.clone(), right.clone()];
+        check_both(&touching, (36, 26));
+        // Un vértice del segundo cae dentro de una celda con el primero.
+        let inside = ngon((24.9, 12.5), 8.0, 24, 1.0);
+        check_both(&[left, inside], (36, 26));
+    }
+
+    #[test]
+    fn vertical_on_the_left_side_and_horizontal_on_the_bottom_side_of_a_dirty_cell() {
+        let square = subdivide(&[(10.0, 4.0), (22.0, 4.0), (22.0, 20.0), (10.0, 20.0)], 6);
+        let needle_a = subdivide(&[(6.5, 9.5), (14.5, 12.5), (14.5, 13.0), (6.5, 10.0)], 4);
+        let needle_b = subdivide(&[(17.5, 17.5), (25.5, 22.0), (25.5, 22.5), (17.5, 18.0)], 4);
+        let stats = check_both(&[square.clone(), needle_a.clone()], (30, 26));
+        assert!(stats.resolved > 0);
+        check_both(&[square, needle_a, needle_b], (30, 26));
+    }
+
+    /// Generador congruencial fijo para los polígonos al azar.
+    fn random_unit(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*state >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    #[test]
+    fn two_hundred_random_self_crossing_polygons() {
+        let mut state = 0x5eed_u64;
+        let (mut resolved, mut accepted) = (0, 0);
+        for _ in 0..200 {
+            let n = 12 + (random_unit(&mut state) * 29.0) as usize;
+            let scale = 0.5 * 100f64.powf(random_unit(&mut state));
+            let size = (scale * n as f64).clamp(24.0, 96.0) as i32;
+            let (mut x, mut y) = (f64::from(size) / 2.0, f64::from(size) / 2.0);
+            let mut points = Vec::new();
+            for _ in 0..n {
+                points.push((x, y));
+                let a = random_unit(&mut state) * std::f64::consts::TAU;
+                x += scale * a.cos();
+                y += scale * a.sin();
+            }
+            eprintln!("POLY {size} {points:?}");
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let stats = compare(std::slice::from_ref(&points), rule, (size, size));
+                resolved += stats.resolved;
+                accepted += stats.accepted;
+            }
+        }
+        assert!(resolved > 100 && accepted > 100, "{resolved} {accepted}");
+    }
+
+    #[test]
+    fn rosette_of_crossing_petals_sends_no_rows_to_the_exact_rasterizer() {
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 120,
+            y1: 120,
+        };
+        let mut builder = PathBuilder::new();
+        let polar = |r: f64, a: f64| Point::new(60.0 + r * a.cos(), 60.0 + r * a.sin());
+        let step = std::f64::consts::TAU / 80.0;
+        builder.move_to(polar(30.0, 0.0));
+        for i in 0..80 {
+            let a = f64::from(i) * step;
+            builder.cubic_to(
+                polar(44.0, a + 3.0 * step),
+                polar(44.0, a + 6.0 * step),
+                polar(30.0, a + step),
+            );
+        }
+        builder.close();
+        let mut store = PathStore::new();
+        let id = store.add(builder.finish());
+        let mut lines = Vec::new();
+        flatten(
+            store.get(id).expect("trazado"),
+            &Matrix::identity(),
+            &region,
+            &mut lines,
+        );
+        let mut rasterizer = Rasterizer::new();
+        let (mut fast, mut exact) = (Coverage::new(), Coverage::new());
+        rasterizer.fill_shape(&lines, FillRule::NonZero, &region, &mut fast);
+        rasterizer.fill(&lines, FillRule::NonZero, &region, &mut exact);
+        for (x, y) in dense(&fast, 120, 120).iter().zip(dense(&exact, 120, 120)) {
+            assert!(x.abs_diff(y) <= LEVEL);
+        }
+        let accum = &rasterizer.accum;
+        assert_eq!(accum.accepted, 1);
+        assert!(accum.resolved > 20, "celdas con cruces: {}", accum.resolved);
+        assert_eq!(accum.exact_rows, 0);
     }
 }
