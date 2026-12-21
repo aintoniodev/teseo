@@ -171,9 +171,10 @@ pub(super) fn resolve(loops: &[Loops], grid: Grid, doubtful: &[bool]) -> Option<
                 wanted[t] = true;
                 entries += 1;
             });
-        }
-        if entries > MAX_ENTRIES {
-            return None;
+            // Dentro del bucle: un lazo grande toca miles de baldosas.
+            if entries > MAX_ENTRIES {
+                return None;
+            }
         }
     }
     entries += (0..count)
@@ -321,7 +322,7 @@ fn fill(mask: &mut [u128; SAMPLES], points: &[[f32; 2]], origin: [f32; 2]) {
 
 /// Cuenta las muestras marcadas de cada píxel.
 fn count(mask: &[u128; SAMPLES], levels: &mut [u8; TILE * TILE]) {
-    for (row, line) in levels.chunks_exact_mut(TILE).enumerate() {
+    for (row, line) in levels.as_chunks_mut::<TILE>().0.iter_mut().enumerate() {
         for (column, level) in line.iter_mut().enumerate() {
             let bits: u32 = mask[row * SUB..][..SUB]
                 .iter()
