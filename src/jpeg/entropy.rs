@@ -76,7 +76,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    fn fill(&mut self) {
+    pub(super) fn fill(&mut self) {
         while self.bits <= 56 {
             let byte = match self.data.get(self.pos..) {
                 Some([0xFF, 0x00, ..]) => {
@@ -98,7 +98,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Consume `count` bits (de 0 a 16) ya cargados.
-    fn take(&mut self, count: u32) -> Result<u32, Error> {
+    pub(super) fn take(&mut self, count: u32) -> Result<u32, Error> {
         let value = (self.buffer >> 32) as u32 >> (31 - count) >> 1;
         self.buffer <<= count;
         self.bits -= count;
@@ -108,7 +108,7 @@ impl<'a> BitReader<'a> {
         Ok(value)
     }
 
-    fn symbol(&mut self, table: &Huffman) -> Result<u8, Error> {
+    pub(super) fn symbol(&mut self, table: &Huffman) -> Result<u8, Error> {
         let prefix = (self.buffer >> (64 - FAST_BITS)) as usize;
         let entry = table.fast[prefix];
         if entry != 0 {
@@ -130,7 +130,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Entero con signo de `size` bits (T.81, EXTEND).
-    fn signed(&mut self, size: u32) -> Result<i32, Error> {
+    pub(super) fn signed(&mut self, size: u32) -> Result<i32, Error> {
         if size == 0 {
             return Ok(0);
         }
@@ -140,6 +140,12 @@ impl<'a> BitReader<'a> {
         } else {
             value
         })
+    }
+
+    /// Un bit suelto.
+    pub(super) fn bit(&mut self) -> Result<bool, Error> {
+        self.fill();
+        Ok(self.take(1)? != 0)
     }
 
     /// Lee un bloque y lo deja descuantizado en orden natural.

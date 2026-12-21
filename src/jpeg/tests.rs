@@ -304,10 +304,10 @@ fn bad_data_is_an_error() {
     let frame = huge.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
     huge[frame + 5..frame + 9].copy_from_slice(&[0x3F, 0xFF, 0x3F, 0xFF]);
     assert!(decode_header_only(&huge).is_err());
-    let mut progressive = data.clone();
-    progressive[frame_marker(&data) + 1] = 0xC2;
+    let mut arithmetic = data.clone();
+    arithmetic[frame_marker(&data) + 1] = 0xC9;
     assert!(matches!(
-        Decoder::new(&progressive),
+        Decoder::new(&arithmetic),
         Err(Error::Unsupported(_))
     ));
 }
