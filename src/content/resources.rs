@@ -14,6 +14,7 @@ use crate::fonts::PdfFont;
 use crate::geom::{Matrix, Rect};
 use crate::pages::parse_group_value;
 use crate::scene::{Blend, Group, ImageData, ImageSource, LineCap, LineJoin};
+use crate::source::Source;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 use std::sync::Arc;
 
@@ -831,6 +832,14 @@ fn plain_data(
 
 /// El flujo se queda en el archivo y lo descomprime quien dibuja.
 fn flate_range(doc: &Document, stream: &Stream) -> Result<ImageData, Error> {
+    // Cifrado, los bytes del archivo no sirven: se quedan los descifrados.
+    if doc.is_encrypted() {
+        let plain = doc.raw_stream(stream)?.to_vec();
+        return Ok(ImageData::Flate {
+            range: 0..plain.len(),
+            source: Source::from(plain),
+        });
+    }
     let bad = |_| Error::Invalid("rango de imagen no válido".into());
     let start = usize::try_from(stream.range.start).map_err(bad)?;
     let end = usize::try_from(stream.range.end).map_err(bad)?;

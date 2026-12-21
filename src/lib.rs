@@ -2,6 +2,7 @@
 
 pub mod color;
 pub mod content;
+mod crypt;
 pub mod diag;
 pub mod document;
 pub mod error;
