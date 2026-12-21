@@ -133,6 +133,10 @@ impl Accum {
                 while bits != 0 {
                     let col = (w << 6) + bits.trailing_zeros() as usize;
                     bits &= bits - 1;
+                    if x0 + col as u32 >= right {
+                        self.cells[base + col] = 0.0;
+                        continue;
+                    }
                     if col > prev {
                         out.push_alpha_repeat(
                             y,

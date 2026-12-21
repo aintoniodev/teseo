@@ -1229,45 +1229,90 @@ fn composite_normal_spans(
         color[1].clamp(0.0, 1.0),
         color[2].clamp(0.0, 1.0),
     ];
-    let opaque = alpha_base >= 1.0;
-    let lw = layer.width() as usize;
-    let (lx, ly) = (layer.rect.x0, layer.rect.y0);
     let clip_rect = match clip {
         ClipMask::Rect(r) => Some(*r),
+        ClipMask::Frac { bounds, .. } => Some(*bounds),
         _ => None,
     };
-    let solid = [cs[0], cs[1], cs[2], 1.0];
     for span in cov.spans() {
         let row_abs = region.y0 + span.y as i32;
         let mut x0 = region.x0 + span.x as i32;
         let mut x1 = x0 + span.len as i32;
-        let mut skip = 0usize;
         if let Some(r) = clip_rect {
             if row_abs < r.y0 || row_abs >= r.y1 {
                 continue;
             }
-            skip = (r.x0 - x0).max(0) as usize;
             x0 = x0.max(r.x0);
             x1 = x1.min(r.x1);
         }
         if x1 <= x0 {
             continue;
         }
-        let row = (row_abs - ly) as usize * lw;
-        let first = row + (x0 - lx) as usize;
-        let count = (x1 - x0) as usize;
-        if span.is_full() && opaque {
-            for px in layer.rgba[first * 4..(first + count) * 4].chunks_exact_mut(4) {
-                px.copy_from_slice(&solid);
+        let origin = region.x0 + span.x as i32;
+        let run = |layer: &mut super::canvas::Layer, a: i32, b: i32, factor: f32| {
+            if b > a {
+                paint_run(
+                    layer,
+                    cov,
+                    span,
+                    (a - origin) as u32,
+                    (a, b, row_abs),
+                    cs,
+                    alpha_base * factor,
+                );
             }
-            continue;
+        };
+        match clip.frac_row(row_abs) {
+            Some((inner, fy)) => {
+                let (ia, ib) = (inner.x0.clamp(x0, x1), inner.x1.clamp(x0, x1));
+                if ia >= ib {
+                    for x in x0..x1 {
+                        run(layer, x, x + 1, clip.alpha_at(x, row_abs, 0, 0));
+                    }
+                    continue;
+                }
+                for x in x0..ia {
+                    run(layer, x, x + 1, clip.alpha_at(x, row_abs, 0, 0));
+                }
+                run(layer, ia, ib, fy);
+                for x in ib..x1 {
+                    run(layer, x, x + 1, clip.alpha_at(x, row_abs, 0, 0));
+                }
+            }
+            None => run(layer, x0, x1, 1.0),
         }
-        for i in 0..count {
-            let cov_a = cov.alpha_of(span, (skip + i) as u32) as f32 / 65535.0;
-            let alpha = cov_a * alpha_base;
-            if alpha > 0.0 {
-                composite_normal(&mut layer.rgba, first + i, cs, alpha);
-            }
+    }
+}
+
+/// Pinta `b - a` píxeles de la fila `row` empezando por el desplazamiento
+/// `skip` del tramo.
+fn paint_run(
+    layer: &mut super::canvas::Layer,
+    cov: &Coverage,
+    span: &super::coverage::Span,
+    skip: u32,
+    (a, b, row): (i32, i32, i32),
+    cs: [f32; 3],
+    alpha: f32,
+) {
+    let first =
+        (row - layer.rect.y0) as usize * layer.width() as usize + (a - layer.rect.x0) as usize;
+    let count = (b - a) as usize;
+    if span.is_full() && alpha >= 1.0 {
+        let solid = [cs[0], cs[1], cs[2], 1.0];
+        for px in layer.rgba[first * 4..(first + count) * 4]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            *px = solid;
+        }
+        return;
+    }
+    for i in 0..count {
+        let cov_a = cov.alpha_of(span, skip + i as u32) as f32 / 65535.0;
+        let value = cov_a * alpha;
+        if value > 0.0 {
+            composite_normal(&mut layer.rgba, first + i, cs, value);
         }
     }
 }

@@ -49,6 +49,19 @@ pub(super) enum ClipMask {
         bounds: Region,
         cov: Arc<Vec<f32>>,
     },
+    /// Rectángulo alineado con los ejes con algún borde en medio píxel: la
+    /// cobertura es el área exacta del rectángulo `[x0, y0, x1, y1]` en cada
+    /// píxel, sin reservar una máscara por píxel.
+    Frac {
+        bounds: Region,
+        rect: [f64; 4],
+    },
+}
+
+/// Cobertura de un píxel `[p, p + 1)` por un tramo `[lo, hi]`.
+#[inline]
+fn overlap_1d(p: i32, lo: f64, hi: f64) -> f64 {
+    (f64::from(p + 1).min(hi) - f64::from(p).max(lo)).clamp(0.0, 1.0)
 }
 
 impl ClipMask {
@@ -65,7 +78,9 @@ impl ClipMask {
             ClipMask::Full => band,
             ClipMask::Empty => return None,
             ClipMask::Rect(r) => intersect(*r, band),
-            ClipMask::Mask { bounds, .. } => intersect(*bounds, band),
+            ClipMask::Mask { bounds, .. } | ClipMask::Frac { bounds, .. } => {
+                intersect(*bounds, band)
+            }
         };
         if r.is_empty() { None } else { Some(r) }
     }
@@ -90,6 +105,31 @@ impl ClipMask {
                 let row = (row_abs - band_top) as usize;
                 cov[row * width + col]
             }
+            ClipMask::Frac { bounds, rect } => {
+                if x < bounds.x0 || x >= bounds.x1 || row_abs < bounds.y0 || row_abs >= bounds.y1 {
+                    return 0.0;
+                }
+                (overlap_1d(x, rect[0], rect[2]) * overlap_1d(row_abs, rect[1], rect[3])) as f32
+            }
+        }
+    }
+
+    /// Cobertura vertical de una fila y rango de columnas sin borde: para el
+    /// pintado por tramos. `None` si el recorte no es de tipo `Frac`.
+    #[inline]
+    pub fn frac_row(&self, row_abs: i32) -> Option<(Region, f32)> {
+        match self {
+            ClipMask::Frac { bounds, rect } => {
+                let fy = overlap_1d(row_abs, rect[1], rect[3]) as f32;
+                let inner = Region {
+                    x0: (rect[0].ceil() as i32).max(bounds.x0),
+                    x1: (rect[2].floor() as i32).min(bounds.x1),
+                    y0: bounds.y0,
+                    y1: bounds.y1,
+                };
+                Some((inner, fy))
+            }
+            _ => None,
         }
     }
 }
@@ -263,7 +303,67 @@ impl BandWorker<'_> {
         self.compute_clip_mask(clips)
     }
 
+    /// Cadena de rectángulos alineados con los ejes y con bordes fraccionarios:
+    /// se resuelve sin máscara por píxel. `None` si no es el caso.
+    fn frac_rect_mask(&self, clips: &[ResolvedClip]) -> Option<ClipMask> {
+        let band = self.band_region;
+        let mut dev = [
+            f64::from(band.x0),
+            f64::from(band.y0),
+            f64::from(band.x1),
+            f64::from(band.y1),
+        ];
+        let mut fractional = false;
+        for rc in clips {
+            if !matrix_axis_aligned(&rc.to_device) {
+                return None;
+            }
+            let rect = match rc.source {
+                ClipSource::Rect(r) => r,
+                ClipSource::Path(p) => rect_of_path(self.scene, p)?,
+            };
+            let d = rect.transform_bbox(&rc.to_device);
+            let edges = [d.x0(), d.y0(), d.x1(), d.y1()];
+            if edges.iter().any(|v| !v.is_finite() || v.abs() > 1.0e9) {
+                return None;
+            }
+            dev = [
+                dev[0].max(edges[0]),
+                dev[1].max(edges[1]),
+                dev[2].min(edges[2]),
+                dev[3].min(edges[3]),
+            ];
+        }
+        for v in &mut dev {
+            let r = v.round();
+            if (*v - r).abs() < 1.0e-9 {
+                *v = r;
+            } else {
+                fractional = true;
+            }
+        }
+        if !fractional {
+            return None;
+        }
+        let bounds = intersect(
+            band,
+            Region {
+                x0: dev[0].floor() as i32,
+                y0: dev[1].floor() as i32,
+                x1: dev[2].ceil() as i32,
+                y1: dev[3].ceil() as i32,
+            },
+        );
+        if bounds.is_empty() || dev[0] >= dev[2] || dev[1] >= dev[3] {
+            return Some(ClipMask::Empty);
+        }
+        Some(ClipMask::Frac { bounds, rect: dev })
+    }
+
     fn compute_clip_mask(&mut self, clips: &[ResolvedClip]) -> Result<ClipMask, Error> {
+        if let Some(mask) = self.frac_rect_mask(clips) {
+            return Ok(mask);
+        }
         let band = self.band_region;
         let width = self.width;
         let band_top = self.band_top;
