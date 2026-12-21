@@ -23,6 +23,7 @@ mod clip;
 mod draw;
 mod glyphs;
 mod image;
+mod image_masked;
 mod layers;
 mod mandelbrot;
 mod mask;

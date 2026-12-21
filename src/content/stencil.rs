@@ -18,7 +18,7 @@ pub(crate) fn is_mask(doc: &Document, dict: &Dict) -> Result<bool, Error> {
     Ok(get_optional(doc, dict, b"ImageMask")?.is_some_and(|v| v.as_bool() == Some(true)))
 }
 
-fn size(doc: &Document, dict: &Dict) -> Result<(usize, usize), Error> {
+pub(crate) fn size(doc: &Document, dict: &Dict) -> Result<(usize, usize), Error> {
     let side = |key: &[u8], what| -> Result<u64, Error> {
         required(doc, dict, key, what)?
             .as_i64()
@@ -49,7 +49,7 @@ pub(crate) fn inline_samples(doc: &Document, dict: &Dict, data: &[u8]) -> Result
 }
 
 /// Con `/Decode [0 1]`, el valor por omisión, pinta el 0; con `[1 0]`, el 1.
-fn painted_bit(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+pub(crate) fn painted_bit(doc: &Document, dict: &Dict) -> Result<bool, Error> {
     let Some(decode) = get_optional(doc, dict, b"Decode")? else {
         return Ok(false);
     };
