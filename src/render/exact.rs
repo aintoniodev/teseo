@@ -1,6 +1,7 @@
 //! Modo exacto: evalúa la página punto a punto sin aceleraciones.
 
 pub mod geometry;
+mod knockout;
 
 use crate::error::Error;
 use crate::font;
@@ -226,6 +227,12 @@ struct Canvas {
     rgba: Vec<f32>,
     own_alpha: Vec<f32>,
     track_own: bool,
+    /// Fondo inicial de un grupo knockout.
+    initial: Vec<f32>,
+    knockout: bool,
+    /// Muestras tocadas, si el grupo o quien lo contiene es knockout.
+    shape: Vec<bool>,
+    track_shape: bool,
 }
 
 impl Canvas {
@@ -234,6 +241,7 @@ impl Canvas {
         self.rgba.resize(len * 4, 0.0);
         self.own_alpha.clear();
         self.track_own = false;
+        (self.knockout, self.track_shape) = (false, false);
     }
 
     fn init_non_isolated(&mut self, len: usize, parent: &Canvas, parent_offset: usize) {
@@ -247,10 +255,14 @@ impl Canvas {
         self.own_alpha.clear();
         self.own_alpha.resize(len, 0.0);
         self.track_own = true;
+        (self.knockout, self.track_shape) = (false, false);
     }
 
     fn composite(&mut self, index: usize, source: [f32; 3], alpha: f32, mode: Blend) {
         let alpha = alpha.clamp(0.0, 1.0);
+        if self.track_shape {
+            self.touch(index);
+        }
         if alpha <= 0.0 {
             return;
         }
@@ -732,15 +744,14 @@ impl<'a> Renderer<'a> {
 
     fn render_root(&mut self, run: &Run<'_>, sums: &mut [f64]) -> Result<(), Error> {
         let root = self.scene.root;
-        if let Some(group) = self.scene.nodes[root.index()].group
-            && group.knockout
-        {
-            return Err(Error::Unsupported("grupo knockout".into()));
-        }
+        let group = self.scene.nodes[root.index()].group;
         let len = run.t.len();
         self.ensure_frame(0);
         self.ensure_canvases(0);
         self.worker.canvases[0].init_isolated(len);
+        if group.is_some_and(|g| g.knockout) {
+            self.worker.canvases[0].start_knockout();
+        }
         self.eval_node(0, 0, 0, root, run, false)?;
         let canvas = &self.worker.canvases[0];
         for i in 0..len {
@@ -1207,13 +1218,12 @@ impl<'a> Renderer<'a> {
             return Ok(());
         };
         let run_mask = run.transform(&inv);
-        if let Some(group) = self.scene.nodes[mask.node.index()].group
-            && group.knockout
-        {
-            return Err(Error::Unsupported("grupo knockout".into()));
-        }
+        let group = self.scene.nodes[mask.node.index()].group;
         self.ensure_canvases(canvas_depth + 1);
         self.worker.canvases[canvas_depth + 1].init_isolated(len);
+        if group.is_some_and(|g| g.knockout) {
+            self.worker.canvases[canvas_depth + 1].start_knockout();
+        }
         self.eval_node(
             depth + 1,
             canvas_depth + 1,
@@ -1336,7 +1346,7 @@ impl<'a> Renderer<'a> {
             if self.worker.frames[ctx.depth].clip.is_empty() {
                 continue;
             }
-            if base_alpha <= 0.0 {
+            if base_alpha <= 0.0 && !self.shaped(ctx.canvas_depth) {
                 return Ok(());
             }
             if has_mask
@@ -1407,7 +1417,7 @@ impl<'a> Renderer<'a> {
         if self.worker.frames[ctx.depth].clip.is_empty() {
             return Ok(());
         }
-        if base_alpha <= 0.0 {
+        if base_alpha <= 0.0 && !self.shaped(ctx.canvas_depth) {
             return Ok(());
         }
         if let Some((_, paint_to_node, _, _, _)) = paint.tiling
@@ -1486,7 +1496,7 @@ impl<'a> Renderer<'a> {
                             1.0
                         };
                         let alpha = paint.alpha * mask;
-                        if alpha > 0.0 {
+                        if canvas.takes(alpha) {
                             canvas.composite(offset + idx, paint.color, alpha, paint.blend);
                         }
                     }
@@ -1508,6 +1518,7 @@ impl<'a> Renderer<'a> {
             return Err(Error::Invalid("el paso del patrón es cero".into()));
         }
         let run_pat = ctx.run.transform(&inv);
+        self.reject_shaped_tiling(ctx.canvas_depth)?;
         {
             let frame = &mut self.worker.frames[ctx.depth];
             let Frame {
@@ -1755,7 +1766,7 @@ impl<'a> Renderer<'a> {
         if self.worker.frames[ctx.depth].clip.is_empty() {
             return Ok(());
         }
-        if state.fill_alpha <= 0.0 {
+        if state.fill_alpha <= 0.0 && !self.shaped(ctx.canvas_depth) {
             return Ok(());
         }
         let run_sh = ctx.run.transform(&inv);
@@ -1824,7 +1835,7 @@ impl<'a> Renderer<'a> {
                     };
                     let m = mask_slice.map_or(1.0, |values| values[idx]);
                     let alpha = state.fill_alpha * m;
-                    if alpha > 0.0 {
+                    if canvas.takes(alpha) {
                         canvas.composite(ctx.offset + idx, color, alpha, state.blend);
                     }
                 }
@@ -1868,7 +1879,7 @@ impl<'a> Renderer<'a> {
                     if let Some(color) = shading.color_at(run_shade.point(idx)) {
                         let m = mask_slice.map_or(1.0, |values| values[idx]);
                         let alpha = state.fill_alpha * m;
-                        if alpha > 0.0 {
+                        if canvas.takes(alpha) {
                             canvas.composite(ctx.offset + idx, color, alpha, state.blend);
                         }
                     }
@@ -1898,7 +1909,7 @@ impl<'a> Renderer<'a> {
         if self.worker.frames[ctx.depth].clip.is_empty() {
             return Ok(());
         }
-        if state.fill_alpha <= 0.0 {
+        if state.fill_alpha <= 0.0 && !self.shaped(ctx.canvas_depth) {
             return Ok(());
         }
         let run_img = ctx.run.transform(&inv);
@@ -1951,8 +1962,11 @@ impl<'a> Renderer<'a> {
                     f32::from(bytes[offset_bytes + 2]) / 255.0,
                 ];
                 let m = mask_slice.map_or(1.0, |values| values[idx]);
-                let alpha = state.fill_alpha * m * own.map_or(1.0, |a| a.at(p.x, p.y));
-                if alpha > 0.0 {
+                let own_alpha = own.map_or(1.0, |a| a.at(p.x, p.y));
+                // `/Mask` recorta la forma de la imagen; `/SMask`, su opacidad.
+                let shaped = own_alpha > 0.0 || own.is_some_and(|a| a.replaces_soft_mask);
+                let alpha = state.fill_alpha * m * own_alpha;
+                if shaped && canvas.takes(alpha) {
                     canvas.composite(ctx.offset + idx, color, alpha, state.blend);
                 }
             }
@@ -2019,8 +2033,8 @@ impl<'a> Renderer<'a> {
             }
             return Ok(());
         };
-        if group.knockout {
-            return Err(Error::Unsupported("grupo knockout".into()));
+        if group.knockout || self.shaped(ctx.canvas_depth) {
+            return self.eval_shaped_group(ctx, node, &inv, group, &state);
         }
         let base_alpha = state.fill_alpha;
         if base_alpha <= 0.0 {
