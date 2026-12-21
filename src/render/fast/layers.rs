@@ -169,12 +169,6 @@ fn try_core(
     view: &View,
     (under, core, over): (&[Op], &[Op], &[Op]),
 ) -> Result<Option<Image>, Error> {
-    dbg(&format!(
-        "try {} {} {}",
-        under.len(),
-        core.len(),
-        over.len()
-    ));
     let (found, clip) = match recognize(scene, core, None, view)? {
         Some(found) => (found, None),
         None => {
