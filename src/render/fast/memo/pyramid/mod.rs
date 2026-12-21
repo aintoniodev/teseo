@@ -11,7 +11,8 @@ mod plan;
 mod render;
 mod tiled;
 
-pub(crate) use plan::{Plan, compile};
+pub(crate) use lod::{cacheable, render_over};
+pub(crate) use plan::{Plan, compile, compile_parts};
 pub use render::Timings;
 pub(crate) use render::{render_plan, render_timed};
 

@@ -236,6 +236,9 @@ pub(super) fn render_general_subset(
 
 /// Entrada del dibujo memorizado.
 pub(super) fn render(scene: &Scene, view: &View, plan: &MemoPlan) -> Result<Image, Error> {
+    if let Some(stack) = &plan.stack {
+        return super::layered::render(scene, view, stack);
+    }
     if let Some(pyramid) = &plan.pyramid {
         return super::pyramid::render_plan(scene, view, &plan.before, &plan.after, pyramid);
     }

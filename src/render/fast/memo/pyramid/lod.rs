@@ -603,13 +603,33 @@ fn straight(premul: Sample) -> Sample {
     [premul[0] / a, premul[1] / a, premul[2] / a, a].map(|c| c.clamp(0.0, 1.0))
 }
 
+/// Lo que rodea a la cadena en la página.
+#[derive(Clone, Copy)]
+struct Roots<'a> {
+    before: &'a RootOps<'a>,
+    after: &'a RootOps<'a>,
+    /// RGB opaco ya pintado debajo de la cadena; `None`: papel blanco.
+    below: Option<&'a [u8]>,
+}
+
+/// El píxel `index` de `below` como color opaco.
+#[inline]
+fn opaque(below: &[u8], index: usize) -> Sample {
+    let byte = |k: usize| f32::from(below[index * 3 + k]) / 255.0;
+    [byte(0), byte(1), byte(2), 1.0]
+}
+
 /// Dibuja la página directamente a RGB sobre fondo blanco: las operaciones de
 /// la raíz anteriores, la cadena encima (media de cada píxel) y después las
 /// posteriores, evaluadas en el centro del píxel sobre lo ya compuesto.
 fn page_rgb(
     ctx: &EvalCtx<'_>,
     pass: &Pass<'_>,
-    (before, after): (&RootOps<'_>, &RootOps<'_>),
+    Roots {
+        before,
+        after,
+        below,
+    }: Roots<'_>,
 ) -> Vec<u8> {
     let width = pass.width;
     let mut rgb = vec![0u8; width * pass.height * 3];
@@ -624,6 +644,11 @@ fn page_rgb(
             pass.compose(row as f64 + 0.5, &mut line, &mut buffers);
             for (col, (texel, pixel)) in line.iter().zip(out.as_chunks_mut::<3>().0).enumerate() {
                 let mut canvas = [texel[0], texel[1], texel[2], texel[3]];
+                if let Some(below) = below {
+                    let mut under = opaque(below, row * width + col);
+                    over(&mut under, canvas, Blend::Normal);
+                    canvas = under;
+                }
                 if before.covers(col, row) || after.covers(col, row) {
                     canvas = paint_roots(ctx, before, after, (col, row), canvas, &mut worker);
                 }
@@ -698,12 +723,7 @@ fn paint_roots(
 /// Dibuja la página con el nivel más alto sin textura: cada colocación de la
 /// plantilla en la página es un grupo que compone, píxel a píxel, las
 /// colocaciones de `top` (el nivel inferior) en su propio espacio.
-fn fused_page_rgb(
-    ctx: &EvalCtx<'_>,
-    view: &View,
-    top: &Texture,
-    roots: (&RootOps<'_>, &RootOps<'_>),
-) -> Vec<u8> {
+fn fused_page_rgb(ctx: &EvalCtx<'_>, view: &View, top: &Texture, roots: Roots<'_>) -> Vec<u8> {
     let plan = ctx.plan;
     let inner: Vec<(Matrix, Vec<Placement<'_>>)> = plan
         .template
@@ -756,7 +776,7 @@ fn page_pass<'a>(
 
 /// Indica si la cadena encaja en las texturas: la plantilla no recorta (el
 /// estimador puntual tampoco lo admite) y hay al menos un nivel.
-fn supported(plan: &Plan) -> bool {
+pub(crate) fn cacheable(plan: &Plan) -> bool {
     let unclipped = plan.template.iter().all(|op| op.state.clips.is_empty());
     unclipped && plan.template_count > 0
 }
@@ -794,7 +814,30 @@ pub(super) fn render_timed(
     view: &View,
     plan: &Plan,
 ) -> Option<Result<(Image, Timings), Error>> {
-    if !supported(plan) {
+    render_on(scene, view, plan, None)
+}
+
+/// Dibuja la cadena sobre `below` (RGB opaco) o, sin él, sobre papel blanco;
+/// `None` si no cabe en texturas y había algo debajo.
+pub(crate) fn render_over(
+    scene: &Scene,
+    view: &View,
+    plan: &Plan,
+    below: Option<&[u8]>,
+) -> Option<Result<Image, Error>> {
+    if below.is_none() {
+        return Some(super::render::render_plan(scene, view, &[], &[], plan));
+    }
+    render_on(scene, view, plan, below).map(|result| result.map(|(image, _)| image))
+}
+
+fn render_on(
+    scene: &Scene,
+    view: &View,
+    plan: &Plan,
+    below: Option<&[u8]>,
+) -> Option<Result<(Image, Timings), Error>> {
+    if !cacheable(plan) {
         return None;
     }
     let start = Instant::now();
@@ -814,7 +857,11 @@ pub(super) fn render_timed(
         prune: false,
         batches: &[],
     };
-    let roots = (&before, &after);
+    let roots = Roots {
+        before: &before,
+        after: &after,
+        below,
+    };
     let rgb = if fused {
         fused_page_rgb(&ctx, view, &top, roots)
     } else {
