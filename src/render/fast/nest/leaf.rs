@@ -48,17 +48,20 @@ pub(super) fn footprint_of((_, quanta): TableKey, cell: &Cell) -> [f64; 4] {
     std::array::from_fn(|k| quanta[k] as f64 / QUANTA * steps[k])
 }
 
-/// Ancho menor, en celdas, del paralelogramo de lados `(a, b)` y `(c, d)`.
-pub(super) fn width(cell: &Cell, [a, b, c, d]: [f64; 4]) -> f64 {
+/// Cuadrado del ancho menor, en celdas, del paralelogramo de lados `(a, b)` y
+/// `(c, d)`.
+#[inline(always)]
+pub(super) fn width_squared(cell: &Cell, [a, b, c, d]: [f64; 4]) -> f64 {
     let (ux, uy) = (a * cell.inv_step_x, b * cell.inv_step_y);
     let (vx, vy) = (c * cell.inv_step_x, d * cell.inv_step_y);
-    let longest = ux.hypot(uy).max(vx.hypot(vy));
-    (ux * vy - uy * vx).abs() / longest
+    let longest = (ux * ux + uy * uy).max(vx * vx + vy * vy);
+    let cross = ux * vy - uy * vx;
+    cross * cross / longest
 }
 
-/// Nodos por lado para una huella de `width` celdas de ancho.
+/// Nodos por lado para una huella de ancho (al cuadrado, en celdas) `width`.
 pub(super) fn grid_for(width: f64) -> usize {
-    ((NODES_PER_SIDE / width).ceil() as usize).clamp(MIN_GRID, MAX_GRID)
+    ((NODES_PER_SIDE / width.sqrt()).ceil() as usize).clamp(MIN_GRID, MAX_GRID)
 }
 
 pub(super) struct Table {

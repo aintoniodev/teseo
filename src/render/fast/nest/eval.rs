@@ -173,13 +173,16 @@ impl<'a> Instance<'a> {
     fn table(&self, frame: &Frame, tables: &mut Tables) -> Option<Arc<Table>> {
         let cell = &self.cells[frame.cell as usize];
         let footprint = [frame.a, frame.b, frame.c, frame.d];
-        if leaf::width(cell, footprint) < MIN_WIDTH {
+        if leaf::width_squared(cell, footprint) < MIN_WIDTH * MIN_WIDTH {
             return None;
         }
         let key = leaf::key(frame.cell, cell, footprint);
         Some(tables.get(self.model, key, || {
             let footprint = leaf::footprint_of(key, cell);
-            Table::new(footprint, leaf::grid_for(leaf::width(cell, footprint)))
+            Table::new(
+                footprint,
+                leaf::grid_for(leaf::width_squared(cell, footprint)),
+            )
         }))
     }
 
@@ -282,7 +285,8 @@ impl<'a> Instance<'a> {
         }
         // Las líneas se reparten a lo largo de `(c, d)`. El margen evita que un
         // lado de una celda justa pida una línea de más.
-        let side = (c * cell.inv_step_x).hypot(d * cell.inv_step_y);
+        let (w, h) = (c * cell.inv_step_x, d * cell.inv_step_y);
+        let side = (w * w + h * h).sqrt();
         let count = (LINES * side - 1e-6).ceil().max(LINES) as usize;
         for line in 0..count {
             let v = (line as f64 + 0.5) / count as f64 - 0.5;
