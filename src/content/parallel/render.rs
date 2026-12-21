@@ -105,11 +105,12 @@ pub(crate) const STREAM_BLOCK: usize = 512 << 10;
 
 /// Límites para dibujar en flujo: bloques medianos y cola acotada, para que
 /// la memoria viva no dependa del tamaño del contenido. Con menos cola, un
-/// hilo retrasado por otros procesos frena toda la tubería.
+/// hilo retrasado por otros procesos, o un arranque de bloques pesados de
+/// dibujar, frena toda la tubería (ver `docs/medidas/abismo17.md`).
 pub(super) const STREAM_LIMITS: PipelineLimits = PipelineLimits {
     target_block: STREAM_BLOCK,
-    max_queue_bytes: 3 << 20,
-    max_ahead: 8,
+    max_queue_bytes: 8 << 20,
+    max_ahead: 16,
     checked_cuts: true,
 };
 

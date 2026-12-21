@@ -103,6 +103,11 @@ mod imp {
 #[cfg(not(feature = "trace"))]
 mod imp {
     pub struct Span;
+    /// Vacío: existe para que `drop(span)` valga igual con y sin `trace`.
+    impl Drop for Span {
+        #[inline(always)]
+        fn drop(&mut self) {}
+    }
     #[inline(always)]
     pub fn role(_: &'static str) {}
     #[inline(always)]

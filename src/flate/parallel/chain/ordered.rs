@@ -26,7 +26,7 @@ const CHUNK_BYTES: usize = 384 << 10;
 /// Tope de salida por plan.
 const MAX_OUTPUT: usize = 1 << 20;
 /// Tope de bytes inflados sin consumir, contando las decodificaciones en curso.
-const AHEAD: usize = 8 << 20;
+const AHEAD: usize = 16 << 20;
 /// Reserva por decodificación en curso.
 const DECODE_RESERVE: usize = 1536 << 10;
 /// Hilos que inflan mientras el consumidor interpreta.
@@ -326,7 +326,11 @@ pub fn inflate_ordered<T>(
     input: &[u8],
     consume: impl FnOnce(&mut OrderedReader<'_, '_>) -> T,
 ) -> T {
-    inflate_ordered_with_ahead(input, crate::trace::knob("AHEAD", AHEAD >> 20) << 20, consume)
+    inflate_ordered_with_ahead(
+        input,
+        crate::trace::knob("AHEAD", AHEAD >> 20) << 20,
+        consume,
+    )
 }
 
 /// Igual que `inflate_ordered`, con un tope propio de bytes por delante.

@@ -31,11 +31,16 @@ use std::time::{Duration, Instant};
 mod direct_tests;
 
 const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
-/// Bloques preparados que puede tener en cola cada hilo de bandas.
-const QUEUE_DEFAULT: usize = 16;
+/// Bloques preparados que puede tener en cola cada hilo de bandas. Con más
+/// cola, un bloque pesado de dibujar (los primeros de una página llenan de
+/// trazos todas las bandas) no frena a quien reparte mientras los demás hilos
+/// de bandas esperan.
+const QUEUE_PER_WORKER: usize = 16;
+
+/// `QUEUE_PER_WORKER`, o el valor de `TESEO_X_Q` en una compilación `trace`.
 fn queue_per_worker() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| crate::trace::knob("Q", QUEUE_DEFAULT))
+    *CAP.get_or_init(|| crate::trace::knob("Q", QUEUE_PER_WORKER))
 }
 /// Lo que gira un hilo de bandas sin trabajo antes de dormir, además de lo
 /// que cuesta despertar.
