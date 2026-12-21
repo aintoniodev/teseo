@@ -348,7 +348,7 @@ impl Ovillo {
                 }
             }
             let mut rgb = vec![0u8; len * 3];
-            for (pixel, &area) in rgb.chunks_exact_mut(3).zip(&sum) {
+            for (pixel, &area) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(&sum) {
                 let coverage = 1.0 - (-f64::from(area)).exp();
                 for (byte, tint) in pixel.iter_mut().zip(color) {
                     let value = (1.0 + coverage * (tint - 1.0)) * 255.0;

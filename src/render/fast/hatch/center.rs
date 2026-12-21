@@ -96,7 +96,7 @@ impl Center {
         for (lane, cursor) in self.lanes.iter().zip(&mut cursors) {
             *cursor = Cursor::start(lane, 0.5 * lane.nx + y * lane.ny);
         }
-        for pixel in out.chunks_exact_mut(3).take(width) {
+        for pixel in out.as_chunks_mut::<3>().0.iter_mut().take(width) {
             let mut color = [1.0f32; 3];
             for (lane, cursor) in self.lanes.iter().zip(&mut cursors) {
                 if let Some(band) = cursor.active(lane) {

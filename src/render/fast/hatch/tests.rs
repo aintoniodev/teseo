@@ -1337,5 +1337,5 @@ fn fine_dashes_outside_a_pattern_draw_as_tone() {
     // Tono 0,5 de [0,8; 0,2; 0,1] sobre blanco, en las filas 9 y 10.
     let pixel = &image.rgb[(10 * 32 + 20) * 3..][..3];
     assert!(pixel[0].abs_diff(230) <= 1, "{pixel:?}");
-    assert!(pixel[1].abs_diff(166) <= 1, "{pixel:?}");
+    assert!(pixel[1].abs_diff(153) <= 1, "{pixel:?}");
 }

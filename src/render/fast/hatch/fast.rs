@@ -48,7 +48,7 @@ struct Band {
 
 /// Lo que dibujan los hilos: el modelo de coberturas o el del centro de píxel.
 enum Plan {
-    Fast(FastData),
+    Fast(Box<FastData>),
     Center(super::center::Center),
 }
 
@@ -146,7 +146,7 @@ fn render_fast_with(hatch: &Hatch, force_threads: Option<usize>) -> Image {
     if width == 0 || height == 0 {
         return image_of(hatch, rgb);
     }
-    let plan = Plan::Fast(build_fast_data(hatch));
+    let plan = Plan::Fast(Box::new(build_fast_data(hatch)));
     draw_plan(hatch, &plan, force_threads, rgb)
 }
 
@@ -260,7 +260,7 @@ pub(super) fn render_recognizing(
                 None
             }
             Some(hatch) if hatch.fast && phases_synchronized(&hatch) => {
-                let plan = std::sync::Arc::new(Plan::Fast(build_fast_data(&hatch)));
+                let plan = std::sync::Arc::new(Plan::Fast(Box::new(build_fast_data(&hatch))));
                 gate.open(Some(plan.clone()));
                 bands.render(&plan);
                 None

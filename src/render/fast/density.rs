@@ -466,10 +466,10 @@ impl Line {
             if let Some(cell) = cells.get_mut(high * major + column) {
                 *cell = cell.saturating_add(upper as u32);
             }
-            if low != high {
-                if let Some(cell) = cells.get_mut(low * major + column) {
-                    *cell = cell.saturating_add((amount - upper) as u32);
-                }
+            if low != high
+                && let Some(cell) = cells.get_mut(low * major + column)
+            {
+                *cell = cell.saturating_add((amount - upper) as u32);
             }
             v += dv;
             weight -= fall;
