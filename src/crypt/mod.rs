@@ -25,6 +25,9 @@ enum Method {
     Aes256,
 }
 
+/// Un filtro de `/CF` y su método; `None` si no se conoce.
+type NamedFilter = (Vec<u8>, Option<Method>);
+
 /// Lo que dice `/Encrypt` una vez abierto.
 struct Security {
     /// Clave del fichero.
@@ -33,7 +36,7 @@ struct Security {
     stm: Method,
     strf: Method,
     /// Filtros de `/CF`; sin método, el que no sabemos aplicar.
-    filters: Vec<(Vec<u8>, Option<Method>)>,
+    filters: Vec<NamedFilter>,
     encrypt_metadata: bool,
 }
 

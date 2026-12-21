@@ -20,7 +20,9 @@ use crate::syntax::{Dict, Obj, ObjRef, Stream};
 /// muchas imágenes pequeñas pueden compartir una máscara enorme. El plano va
 /// aparte, en débil; el booleano distingue `/SMask` de `/Mask`.
 #[derive(Default)]
-pub(crate) struct MaskCache(Mutex<HashMap<(ObjRef, bool), (ImageAlpha, Weak<[u8]>)>>);
+pub(crate) struct MaskCache(Mutex<HashMap<(ObjRef, bool), CachedMask>>);
+
+type CachedMask = (ImageAlpha, Weak<[u8]>);
 
 impl MaskCache {
     /// La máscara `stream`, decodificada con `decode` si nadie la tiene ya. Se
@@ -31,7 +33,7 @@ impl MaskCache {
         decode: impl FnOnce() -> Result<ImageAlpha, Error>,
     ) -> Result<ImageAlpha, Error> {
         let key = (stream.id, soft);
-        let live = |cached: &(ImageAlpha, Weak<[u8]>)| {
+        let live = |cached: &CachedMask| {
             let data = cached.1.upgrade()?;
             Some(ImageAlpha {
                 data,

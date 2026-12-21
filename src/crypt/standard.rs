@@ -4,7 +4,7 @@
 
 use super::aes::Aes;
 use super::sha2::{sha256, sha384, sha512};
-use super::{Method, Security, md5::md5, rc4};
+use super::{Method, NamedFilter, Security, md5::md5, rc4};
 use crate::error::Error;
 use crate::syntax::{Dict, Obj};
 
@@ -85,7 +85,7 @@ fn crypt_filters(
     dict: &Dict,
     version: i64,
     deref: &mut Deref<'_>,
-) -> Result<Vec<(Vec<u8>, Option<Method>)>, Error> {
+) -> Result<Vec<NamedFilter>, Error> {
     let Obj::Dict(filters) = get(dict, b"CF", deref)? else {
         return Ok(Vec::new());
     };
