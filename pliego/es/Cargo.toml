@@ -1,0 +1,12 @@
+[package]
+name = "pliego-es"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Entrada y salida de Pliego: PDF, JPEG y PPM, con Teseo como lector"
+
+[dependencies]
+teseo = { path = "../.." }
+
+[lints.rust]
+unsafe_code = "deny"

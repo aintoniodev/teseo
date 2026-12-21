@@ -14,12 +14,14 @@ use crate::content::interp::PathState;
 use crate::content::state::GraphicsState;
 use crate::document::Document;
 use crate::error::Error;
+use crate::handoff::Signal;
 use crate::pages::PageInfo;
 use crate::scene::Scene;
 use crate::source::Source;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 /// Tamaño de bloque del contenido ya inflado en paralelo.
 const SLICE_BLOCK: usize = 1 << 20;
@@ -78,11 +80,21 @@ impl<R> Default for QueueState<R> {
     }
 }
 
+/// Lo que gira el productor con la cola llena antes de interpretar él mismo
+/// un bloque. Las demás esperas giran lo que cuesta despertar, que aprenden.
+const HELP_AFTER: Duration = Duration::from_micros(30);
+const SPIN: Duration = Duration::ZERO;
+
 /// Tubería de bloques inflados: un productor, varios intérpretes que dejan
 /// un resultado `R` por bloque y un consumidor que los toma en orden.
 pub(super) struct Pipeline<R = SpecTry> {
     state: Mutex<QueueState<R>>,
-    cond: Condvar,
+    /// Para los intérpretes: hay un bloque, avanzó la ventana o se acabó.
+    work: Signal,
+    /// Para el productor: la cola bajó a la mitad o se abortó.
+    space: Signal,
+    /// Para quien toma los resultados en orden.
+    results: Signal,
     limits: PipelineLimits,
     /// Búferes de bloques ya interpretados, para no pedir memoria nueva por
     /// cada bloque.
@@ -96,7 +108,9 @@ impl<R> Pipeline<R> {
     pub(super) fn new(limits: PipelineLimits) -> Self {
         Self {
             state: Mutex::new(QueueState::default()),
-            cond: Condvar::new(),
+            work: Signal::default(),
+            space: Signal::default(),
+            results: Signal::default(),
             limits,
             spare: Mutex::new(Vec::new()),
         }
@@ -110,36 +124,85 @@ impl<R> Pipeline<R> {
         }
     }
 
-    fn push_block(&self, block: Vec<u8>) {
+    /// Avisa a todas las etapas.
+    fn notify_all(&self) {
+        self.work.notify();
+        self.space.notify();
+        self.results.notify();
+    }
+
+    /// Mientras viva, si el hilo muere por un pánico aborta la tubería: así
+    /// las demás etapas terminan en vez de esperar un bloque que no llegará.
+    pub(super) fn abort_on_panic(&self) -> AbortOnPanic<'_, R> {
+        AbortOnPanic(self)
+    }
+
+    /// Entrega un bloque. Con la cola llena, en vez de dormir hasta que haya
+    /// sitio, el productor interpreta él mismo un bloque con `help`; solo
+    /// duerme si no hay ninguno que pueda tomar.
+    fn push_block(&self, block: Vec<u8>, help: &dyn Fn(usize, Vec<u8>)) {
         let mut st = self.state.lock().unwrap();
-        while !st.aborted && st.queued_bytes >= self.limits.max_queue_bytes && !st.queue.is_empty()
-        {
-            st = crate::sys::threads::wait(&self.cond, st).unwrap();
-        }
-        if st.aborted {
-            return;
+        loop {
+            if st.aborted {
+                return;
+            }
+            if st.queued_bytes < self.limits.max_queue_bytes || st.queue.is_empty() {
+                break;
+            }
+            let (guard, notified) = self.space.spin_wait(&self.state, st, HELP_AFTER);
+            st = guard;
+            if notified {
+                continue;
+            }
+            if let Some((index, taken)) = self.poll_block(&mut st) {
+                drop(st);
+                help(index, taken);
+                st = self.state.lock().unwrap();
+            } else {
+                st = self.space.wait(&self.state, st, SPIN);
+            }
         }
         let index = st.produced;
         st.produced += 1;
         st.queued_bytes += block.len();
         st.queue.push_back((index, block));
-        self.cond.notify_all();
+        self.work.notify_one();
     }
 
     pub(super) fn finish(&self) {
         let mut st = self.state.lock().unwrap();
         st.finished = true;
-        self.cond.notify_all();
+        self.notify_all();
     }
 
     pub(super) fn fail(&self) {
-        let mut st = self.state.lock().unwrap();
+        // Se llama también mientras un hilo muere por un pánico: un cerrojo
+        // envenenado no puede provocar otro, que abortaría el proceso.
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.aborted = true;
-        self.cond.notify_all();
+        self.notify_all();
     }
 
     pub(super) fn aborted(&self) -> bool {
         self.state.lock().unwrap().aborted
+    }
+
+    /// Toma el primer bloque si la ventana de lectura por delante del
+    /// consumidor lo permite.
+    fn poll_block(&self, st: &mut QueueState<R>) -> Option<(usize, Vec<u8>)> {
+        let (index, _) = st.queue.front()?;
+        if *index >= st.consumed + self.limits.max_ahead {
+            return None;
+        }
+        let (index, block) = st.queue.pop_front()?;
+        st.queued_bytes -= block.len();
+        st.active += 1;
+        // Al productor solo se le despierta con la cola a la mitad: así
+        // trabaja de una tirada en vez de una vez por bloque.
+        if st.queued_bytes <= self.limits.max_queue_bytes / 2 {
+            self.space.notify_one();
+        }
+        Some((index, block))
     }
 
     pub(super) fn pop_block(&self) -> Option<(usize, Vec<u8>)> {
@@ -148,36 +211,52 @@ impl<R> Pipeline<R> {
             if st.aborted {
                 return None;
             }
-            if let Some((index, _)) = st.queue.front()
-                && *index >= st.consumed + self.limits.max_ahead
-            {
-                st = crate::sys::threads::wait(&self.cond, st).unwrap();
-                continue;
+            if let Some(block) = self.poll_block(&mut st) {
+                return Some(block);
             }
-            if let Some((index, block)) = st.queue.pop_front() {
-                st.queued_bytes -= block.len();
-                st.active += 1;
-                self.cond.notify_all();
-                return Some((index, block));
-            }
-            if st.finished {
+            if st.finished && st.queue.is_empty() {
                 return None;
             }
-            st = crate::sys::threads::wait(&self.cond, st).unwrap();
+            st = self.work.wait(&self.state, st, SPIN);
+        }
+    }
+
+    /// Hilo intérprete: toma bloques y los trabaja con `work` hasta que no
+    /// quedan.
+    pub(super) fn serve(&self, work: &dyn Fn(usize, Vec<u8>)) {
+        let _guard = self.abort_on_panic();
+        while let Some((index, block)) = self.pop_block() {
+            work(index, block);
         }
     }
 
     pub(super) fn mark_consumed(&self, next: usize) {
         let mut st = self.state.lock().unwrap();
         st.consumed = next;
-        self.cond.notify_all();
+        self.work.notify();
+        // Con la cola llena, la ventana abierta le da al productor un bloque
+        // que interpretar.
+        if st.queued_bytes >= self.limits.max_queue_bytes {
+            self.space.notify();
+        }
     }
 
     pub(super) fn put_result(&self, index: usize, result: R) {
         let mut st = self.state.lock().unwrap();
         st.results.insert(index, result);
         st.active -= 1;
-        self.cond.notify_all();
+        self.results.notify();
+    }
+}
+
+/// Ver `Pipeline::abort_on_panic`.
+pub(super) struct AbortOnPanic<'a, R>(&'a Pipeline<R>);
+
+impl<R> Drop for AbortOnPanic<'_, R> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.fail();
+        }
     }
 }
 
@@ -199,7 +278,7 @@ pub(super) fn take_next<R>(pipeline: &Pipeline<R>, expected: usize) -> Wait<R> {
         if st.finished && st.queue.is_empty() && st.active == 0 && expected >= st.produced {
             return Wait::Done;
         }
-        st = crate::sys::threads::wait(&pipeline.cond, st).unwrap();
+        st = pipeline.results.wait(&pipeline.state, st, SPIN);
     }
 }
 
@@ -249,14 +328,26 @@ impl<F: FnMut(Vec<u8>) -> Option<Vec<u8>>> BlockSink for SinkFn<F> {
     }
 }
 
-impl<R> BlockSink for &Pipeline<R> {
+/// Destino de bloques que es la tubería: con la cola llena, el productor
+/// interpreta bloques con `help` en vez de dormir.
+pub(super) struct Feeder<'a, R> {
+    pipeline: &'a Pipeline<R>,
+    help: &'a dyn Fn(usize, Vec<u8>),
+}
+
+impl<R> BlockSink for Feeder<'_, R> {
     fn push(&mut self, block: Vec<u8>) -> bool {
-        self.push_block(block);
-        !self.aborted()
+        self.pipeline.push_block(block, self.help);
+        !self.pipeline.aborted()
     }
 
     fn spare(&mut self) -> Vec<u8> {
-        self.spare.lock().unwrap().pop().unwrap_or_default()
+        self.pipeline
+            .spare
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_default()
     }
 }
 
@@ -426,15 +517,17 @@ pub(super) fn inflate_blocks(
 }
 
 /// Productor de la tubería: infla, corta y avisa del final o del fallo.
-pub(super) fn produce_blocks<R>(source: &Source, raws: &[&[u8]], pipeline: &Pipeline<R>) {
+pub(super) fn produce_blocks<R>(
+    source: &Source,
+    raws: &[&[u8]],
+    pipeline: &Pipeline<R>,
+    help: &dyn Fn(usize, Vec<u8>),
+) {
+    let _guard = pipeline.abort_on_panic();
     let limits = pipeline.limits;
-    if inflate_blocks(
-        source,
-        raws,
-        limits.target_block,
-        limits.checked_cuts,
-        pipeline,
-    ) && !pipeline.aborted()
+    let sink = Feeder { pipeline, help };
+    if inflate_blocks(source, raws, limits.target_block, limits.checked_cuts, sink)
+        && !pipeline.aborted()
     {
         pipeline.finish();
     } else {
@@ -471,8 +564,14 @@ pub(super) fn inflate_raws(raws: &[&[u8]]) -> Option<Vec<u8>> {
 
 /// Reparte un contenido ya inflado en bloques seguros y los entrega al
 /// intérprete; evita la descompresión en serie cuando el flujo es pequeño.
-pub(super) fn produce_blocks_slice(data: &[u8], pipeline: &Pipeline) {
-    if slice_blocks(data, pipeline) && !pipeline.aborted() {
+pub(super) fn produce_blocks_slice(
+    data: &[u8],
+    pipeline: &Pipeline,
+    help: &dyn Fn(usize, Vec<u8>),
+) {
+    let _guard = pipeline.abort_on_panic();
+    let sink = Feeder { pipeline, help };
+    if slice_blocks(data, sink) && !pipeline.aborted() {
         pipeline.finish();
     } else {
         pipeline.fail();
@@ -562,20 +661,21 @@ pub(crate) fn build_scene_streaming(
     let recycled: Mutex<Vec<Scene>> = Mutex::new(Vec::new());
     let mut merger = IncrementalMerge::new();
     let pipeline_ref = &pipeline;
+    let work = |index: usize, block: Vec<u8>| {
+        let scene = recycled.lock().unwrap().pop().unwrap_or_default();
+        let (result, block) = run_stream_block(doc, page, block, &predicted, scene);
+        pipeline.recycle(block);
+        pipeline.put_result(index, result);
+    };
+    let work = &work;
     let completed = std::thread::scope(|scope| {
         // En flujo y no inflado entero de antemano: el contenido inflado
         // sería lo más grande de la memoria y no acorta la página.
-        scope.spawn(move || produce_blocks(doc.source(), raws, pipeline_ref));
+        scope.spawn(move || produce_blocks(doc.source(), raws, pipeline_ref, work));
         for _ in 0..threads.clamp(1, SCENE_LIMITS.max_ahead) {
-            scope.spawn(|| {
-                while let Some((index, block)) = pipeline.pop_block() {
-                    let scene = recycled.lock().unwrap().pop().unwrap_or_default();
-                    let (result, block) = run_stream_block(doc, page, block, &predicted, scene);
-                    pipeline.recycle(block);
-                    pipeline.put_result(index, result);
-                }
-            });
+            scope.spawn(move || pipeline_ref.serve(work));
         }
+        let _guard = pipeline.abort_on_panic();
         let ok = consume_results(&pipeline, &predicted, &mut session, &mut merger, &recycled);
         pipeline.fail();
         ok
@@ -646,5 +746,190 @@ fn consume_results(
             Wait::Done => return true,
             Wait::Abort => return false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const BLOCK: usize = 1000;
+
+    /// Tubería de cola corta: cuatro bloques llenan la cola.
+    fn small() -> Pipeline<usize> {
+        Pipeline::new(PipelineLimits {
+            target_block: BLOCK,
+            max_queue_bytes: 4 * BLOCK,
+            max_ahead: 8,
+            checked_cuts: false,
+        })
+    }
+
+    /// Corre `body` en un hilo y falla si no acaba: un hilo colgado es el
+    /// fallo que estas pruebas vigilan.
+    fn finishes<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, wait) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(body());
+        });
+        wait.recv_timeout(Duration::from_secs(30))
+            .expect("la tubería se ha quedado colgada")
+    }
+
+    /// Entrega `count` bloques como lo haría el productor de la tubería.
+    fn feed(pipeline: &Pipeline<usize>, count: usize, help: &dyn Fn(usize, Vec<u8>)) {
+        let _guard = pipeline.abort_on_panic();
+        let mut sink = Feeder { pipeline, help };
+        for n in 0..count {
+            if !sink.push(vec![n as u8; BLOCK]) {
+                return;
+            }
+        }
+        pipeline.finish();
+    }
+
+    /// Toma resultados en orden hasta el final; devuelve los que llegaron.
+    fn drain(pipeline: &Pipeline<usize>) -> Vec<usize> {
+        let mut got = Vec::new();
+        loop {
+            match take_next(pipeline, got.len()) {
+                Wait::Result(value) => {
+                    got.push(value);
+                    pipeline.mark_consumed(got.len());
+                }
+                Wait::Done | Wait::Abort => return got,
+            }
+        }
+    }
+
+    #[test]
+    fn producer_interprets_when_the_queue_is_full_and_nobody_else_does() {
+        // Sin intérpretes, la cola llena no puede bloquear al productor: él
+        // mismo toma bloques. Si durmiera, esta prueba no acabaría.
+        let got = finishes(|| {
+            let pipeline = small();
+            let helped = AtomicUsize::new(0);
+            let help = |index: usize, block: Vec<u8>| {
+                helped.fetch_add(1, Ordering::Relaxed);
+                pipeline.put_result(index, usize::from(block[0]));
+            };
+            let got = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    feed(&pipeline, 40, &help);
+                    // Lo que queda en la cola al acabar lo toma el mismo hilo.
+                    pipeline.serve(&help);
+                });
+                drain(&pipeline)
+            });
+            assert_eq!(helped.load(Ordering::Relaxed), 40);
+            got
+        });
+        assert_eq!(got, (0..40).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn interpreters_and_producer_share_the_blocks_once_each_in_order() {
+        let got = finishes(|| {
+            let pipeline = small();
+            let work = |index: usize, block: Vec<u8>| {
+                pipeline.recycle(block.clone());
+                pipeline.put_result(index, usize::from(block[0]) * 2);
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| feed(&pipeline, 200, &work));
+                for _ in 0..3 {
+                    scope.spawn(|| pipeline.serve(&work));
+                }
+                drain(&pipeline)
+            })
+        });
+        let want: Vec<usize> = (0..200).map(|n| (n % 256) * 2).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn producer_wakes_only_once_the_queue_is_half_empty() {
+        let pipeline = small();
+        // Cola llena: cuatro bloques y ninguno que tomar para ayudar.
+        let mut st = pipeline.state.lock().unwrap();
+        for index in 0..4 {
+            st.queue.push_back((index, vec![0; BLOCK]));
+            st.queued_bytes += BLOCK;
+        }
+        st.produced = 4;
+        // Se retira el primero: queda por encima de la mitad.
+        assert!(pipeline.poll_block(&mut st).is_some());
+        let before = pipeline.space.epoch_for_tests();
+        assert!(pipeline.poll_block(&mut st).is_some());
+        // Dos bloques son la mitad: ahora sí avisa, una sola vez.
+        assert_eq!(pipeline.space.epoch_for_tests(), before + 1);
+        assert!(pipeline.poll_block(&mut st).is_some());
+        assert_eq!(pipeline.space.epoch_for_tests(), before + 2);
+    }
+
+    #[test]
+    fn stopping_midway_releases_every_stage() {
+        finishes(|| {
+            let pipeline = small();
+            let work = |index: usize, block: Vec<u8>| {
+                pipeline.put_result(index, usize::from(block[0]));
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| feed(&pipeline, 10_000, &work));
+                for _ in 0..3 {
+                    scope.spawn(|| pipeline.serve(&work));
+                }
+                let mut seen = 0;
+                while let Wait::Result(_) = take_next(&pipeline, seen) {
+                    seen += 1;
+                    pipeline.mark_consumed(seen);
+                    if seen == 25 {
+                        pipeline.fail();
+                    }
+                }
+                assert!(seen >= 25);
+            });
+        });
+    }
+
+    #[test]
+    fn a_panic_in_an_interpreter_stops_the_pipeline_and_comes_out() {
+        let outcome = finishes(|| {
+            let pipeline = small();
+            let work = |index: usize, block: Vec<u8>| {
+                assert!(index != 5, "fallo de prueba en el intérprete");
+                pipeline.put_result(index, usize::from(block[0]));
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| feed(&pipeline, 1000, &work));
+                    scope.spawn(|| pipeline.serve(&work));
+                    let _guard = pipeline.abort_on_panic();
+                    drain(&pipeline).len()
+                })
+            }))
+        });
+        assert!(outcome.is_err(), "el pánico debe llegar a quien llama");
+    }
+
+    #[test]
+    fn a_panic_in_the_producer_while_helping_comes_out() {
+        let outcome = finishes(|| {
+            let pipeline = small();
+            let help = |index: usize, _block: Vec<u8>| {
+                panic!("fallo de prueba al ayudar en el bloque {index}");
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| feed(&pipeline, 1000, &help));
+                    let _guard = pipeline.abort_on_panic();
+                    drain(&pipeline).len()
+                })
+            }))
+        });
+        assert!(outcome.is_err());
     }
 }
