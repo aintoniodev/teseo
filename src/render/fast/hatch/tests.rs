@@ -5,8 +5,8 @@ use crate::geom::{Matrix, Point};
 use crate::image::Image;
 use crate::render::{Mode, Options};
 use crate::scene::{
-    FillRule, LineCap, LineJoin, MatrixId, PaintId, PathBuilder, PathId, PathStore, Scene,
-    SoftMask, State, StateId, StrokeStyle, TilingId,
+    FillRule, LineCap, LineJoin, MatrixId, Node, NodeId, PaintId, PathBuilder, PathId, PathStore,
+    Scene, SoftMask, State, StateId, StrokeStyle, TilingId,
 };
 
 struct Random(u64);
@@ -1453,4 +1453,26 @@ fn uneven_periods_are_sampled_by_pixel_center() {
 fn uneven_periods_need_strips_of_a_pixel() {
     let (scene, _) = uneven_periods(0.6);
     assert!(recognize(&scene, &identity_view(64, 64)).is_none());
+}
+
+#[test]
+fn a_hatch_inside_a_page_form_is_drawn_like_the_bare_one() {
+    let (bare, _) = uneven_periods(3.7);
+    let view = identity_view(64, 64);
+    let expected = recognize(&bare, &view).expect("trama").render();
+    let mut wrapped = bare.clone();
+    let ops = std::mem::take(&mut wrapped.nodes[0].ops);
+    let node = NodeId(wrapped.nodes.len() as u32);
+    wrapped.nodes.push(Node {
+        bbox: Some(crate::geom::Rect::new(-1.0, -1.0, 65.0, 65.0)),
+        group: None,
+        ops,
+    });
+    wrapped.nodes[0].ops.push(Op::Child {
+        node,
+        to_node: MatrixId(0),
+        state: StateId(0),
+    });
+    let drawn = crate::render::fast::render(&wrapped, &view, &Default::default()).unwrap();
+    assert_eq!(drawn.rgb, expected.rgb);
 }

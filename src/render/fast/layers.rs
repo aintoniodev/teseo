@@ -12,6 +12,8 @@
 //! si P no deja nada visible. Nada se copia: P y S son escenas pequeñas que
 //! solo llevan lo que usan sus operaciones.
 
+mod form;
+
 use super::{band, density, hatch, mandelbrot, mesh, plan, shrink, stream_image};
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
@@ -126,6 +128,9 @@ impl Core<'_> {
 /// Dibuja la escena como capas si algún corte de sus operaciones deja un
 /// núcleo que una ruta rápida reconoce. `None` si no hay tal corte.
 pub(super) fn render(scene: &Scene, view: &View) -> Result<Option<Image>, Error> {
+    if let Some((ops, inner)) = form::page_hatch(scene, view) {
+        return form::render(scene, &inner, ops);
+    }
     let Some(root) = scene.nodes.get(scene.root.index()) else {
         return Ok(None);
     };
@@ -137,7 +142,11 @@ pub(super) fn render(scene: &Scene, view: &View) -> Result<Option<Image>, Error>
     {
         return Ok(None);
     }
-    let ops = &root.ops;
+    peel(scene, view, &root.ops)
+}
+
+/// Aparta piezas de los extremos de `ops` hasta reconocer el núcleo.
+fn peel(scene: &Scene, view: &View, ops: &[Op]) -> Result<Option<Image>, Error> {
     let below = ops
         .iter()
         .take(MAX_PIECES)

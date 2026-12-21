@@ -1491,7 +1491,7 @@ fn segment_covers_view(
     min_u.is_finite() && max_u.is_finite() && min_u > 0.0 && max_u < length_obj
 }
 
-fn clip_chain_covers(scene: &Scene, clip: Option<ClipId>, view: &View) -> bool {
+pub(super) fn clip_chain_covers(scene: &Scene, clip: Option<ClipId>, view: &View) -> bool {
     let mut current = clip;
     let mut steps = scene.clips.len() + 1;
     while let Some(id) = current {
