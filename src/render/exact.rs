@@ -1875,6 +1875,7 @@ impl<'a> Renderer<'a> {
         if let Some(mask) = state.mask {
             self.compute_mask_values(ctx.depth, ctx.canvas_depth, mask, ctx.run, ctx.in_cell)?;
         }
+        let cut = self.shaped_shade(ctx.canvas_depth, shading_id, &state)?;
         let len = ctx.run.t.len();
         let is_mesh = matches!(
             self.scene.shadings[shading_id.index()].kind,
@@ -1936,7 +1937,7 @@ impl<'a> Renderer<'a> {
                     };
                     let m = mask_slice.map_or(1.0, |values| values[idx]);
                     let alpha = state.fill_alpha * m;
-                    if canvas.takes(alpha) {
+                    if canvas.takes(alpha) && !(cut && m <= 0.0) {
                         canvas.composite(ctx.offset + idx, color, alpha, state.blend);
                     }
                 }
@@ -1980,7 +1981,7 @@ impl<'a> Renderer<'a> {
                     if let Some(color) = shading.color_at(run_shade.point(idx)) {
                         let m = mask_slice.map_or(1.0, |values| values[idx]);
                         let alpha = state.fill_alpha * m;
-                        if canvas.takes(alpha) {
+                        if canvas.takes(alpha) && !(cut && m <= 0.0) {
                             canvas.composite(ctx.offset + idx, color, alpha, state.blend);
                         }
                     }
@@ -2132,7 +2133,7 @@ impl<'a> Renderer<'a> {
             return Ok(());
         };
         if group.knockout || self.shaped(ctx.canvas_depth) {
-            return self.eval_shaped_group(ctx, node, &inv, group, &state);
+            return self.eval_shaped_group(ctx, node, &to_node, group, &state);
         }
         let base_alpha = state.fill_alpha;
         if base_alpha <= 0.0 {

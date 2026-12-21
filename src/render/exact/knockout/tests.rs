@@ -208,3 +208,49 @@ fn a_tiling_pattern_inside_knockout_is_unsupported() {
         }
     }
 }
+
+/// Grupo knockout con un patrón de sombreado rojo liso `/P0` y lo que añada `extra`.
+fn with_shading(extra: &str) -> String {
+    format!(
+        "{KO} /Resources << /ExtGState << {STATES} >> /Pattern << /P0 << /PatternType 2 \
+         /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 20 0] \
+         /Extend [true true] {extra} /Function << /FunctionType 2 /Domain [0 1] \
+         /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >> >> >> >>"
+    )
+}
+
+#[test]
+fn hairlines_inside_knockout_keep_their_width_under_scale() {
+    let body = "0 w 0 2 m 4 2 l 2 0 m 2.5 4 l S";
+    let page = "q 5 0 0 5 0 0 cm /F0 Do Q";
+    for mode in [Mode::exact(16), Mode::Fast] {
+        let knockout = draw(pdf("", page, &[(KO, body)]), mode).unwrap();
+        let plain = draw(pdf("", page, &[(PLAIN, body)]), mode).unwrap();
+        assert_eq!(knockout.rgb, plain.rgb);
+    }
+}
+
+#[test]
+fn a_shading_pattern_stroke_only_knocks_out_the_stroke() {
+    let group = with_shading("");
+    for (state, stroked) in [("/Full gs", [255, 0, 0]), ("/Half gs", [230, 77, 51])] {
+        let body = format!("0 g 0 0 20 20 re f {state} /Pattern CS /P0 SCN 4 w 4 4 m 16 16 l S");
+        let image = both(pdf("", PAGE, &[(&group, &body)]));
+        assert_color(&image, 2, 16, [0, 0, 0]);
+        assert_color(&image, 10, 10, stroked);
+    }
+}
+
+#[test]
+fn a_translucent_pattern_background_is_unsupported_in_knockout() {
+    let group = with_shading("/Background [0 1 0]");
+    let body = "/Half gs /Pattern cs /P0 scn 0 0 20 20 re f";
+    for mode in [Mode::exact(4), Mode::Fast] {
+        match draw(pdf("", PAGE, &[(&group, body)]), mode) {
+            Err(Error::Unsupported(text)) => assert!(text.contains("Background"), "{text}"),
+            other => panic!("se esperaba Unsupported: {:?}", other.map(|_| ())),
+        }
+    }
+    let opaque = "/Pattern cs /P0 scn 0 0 20 20 re f";
+    assert_color(&both(pdf("", PAGE, &[(&group, opaque)])), 8, 8, [255, 0, 0]);
+}

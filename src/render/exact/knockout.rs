@@ -11,7 +11,7 @@
 use super::{Canvas, OpCtx, Renderer, StateInfo, Worker, filter_active};
 use crate::error::Error;
 use crate::geom::Matrix;
-use crate::scene::{Group, NodeId};
+use crate::scene::{Blend, Group, NodeId, Op, ShadingId};
 use std::ops::Range;
 
 impl Canvas {
@@ -111,15 +111,62 @@ impl Renderer<'_> {
         Ok(())
     }
 
+    /// Cómo entra un sombreado en un lienzo con forma. Sale `true` si su
+    /// máscara es el trazo de un patrón, que recorta la forma en vez de
+    /// atenuar la opacidad.
+    pub(super) fn shaped_shade(
+        &self,
+        canvas_depth: usize,
+        shading: ShadingId,
+        state: &StateInfo,
+    ) -> Result<bool, Error> {
+        if !self.shaped(canvas_depth) {
+            return Ok(false);
+        }
+        let cuts = match state.mask {
+            Some(mask) => self.is_stroke_mask(mask.node)?,
+            None => false,
+        };
+        // El `/Background` se pinta aparte, debajo: solo con el sombreado
+        // opaco da lo mismo que un único elemento.
+        let opaque = state.fill_alpha >= 1.0
+            && state.blend == Blend::Normal
+            && (cuts || state.mask.is_none());
+        if self.scene.shadings[shading.index()].background.is_some() && !opaque {
+            return Err(Error::Unsupported(
+                "sombreado con /Background transparente en grupo knockout".into(),
+            ));
+        }
+        Ok(cuts)
+    }
+
+    /// El trazo de un patrón de sombreado es un nodo sin grupo (el de un
+    /// `/SMask` lo tiene) con ese único trazo.
+    fn is_stroke_mask(&self, node: NodeId) -> Result<bool, Error> {
+        let node = &self.scene.nodes[node.index()];
+        let (None, [Op::Stroke { state, .. }]) = (node.group, node.ops.as_slice()) else {
+            return Ok(false);
+        };
+        if self.scene.states[state.index()].soft_mask.is_some() {
+            return Err(Error::Unsupported(
+                "trazo con patrón y máscara en grupo knockout".into(),
+            ));
+        }
+        Ok(true)
+    }
+
     /// Dibuja un grupo que es knockout o que cae dentro de uno.
     pub(super) fn eval_shaped_group(
         &mut self,
         ctx: OpCtx<'_, '_>,
         node: NodeId,
-        inv: &Matrix,
+        to_node: &Matrix,
         group: Group,
         state: &StateInfo,
     ) -> Result<(), Error> {
+        let Some(inv) = to_node.invert() else {
+            return Ok(());
+        };
         self.ensure_clip(ctx.depth, state.clip, ctx.run)?;
         if self.worker.frames[ctx.depth].clip.is_empty() {
             return Ok(());
@@ -127,6 +174,8 @@ impl Renderer<'_> {
         if let Some(mask) = state.mask {
             self.compute_mask_values(ctx.depth, ctx.canvas_depth, mask, ctx.run, ctx.in_cell)?;
         }
+        // Después de la máscara, que también escribe el marco del hijo.
+        self.enter(ctx.depth, to_node);
         let frame = &mut self.worker.frames[ctx.depth];
         filter_active(
             &frame.start_op,
@@ -140,7 +189,7 @@ impl Renderer<'_> {
             if range.is_empty() {
                 continue;
             }
-            let sub_child = ctx.run.slice(range.clone()).transform(inv);
+            let sub_child = ctx.run.slice(range.clone()).transform(&inv);
             self.ensure_canvases(ctx.canvas_depth + 1);
             let (left, right) = self.worker.canvases.split_at_mut(ctx.canvas_depth + 1);
             let parent = &left[ctx.canvas_depth];
