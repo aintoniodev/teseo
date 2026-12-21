@@ -133,10 +133,9 @@ impl Rounds {
                 }
             }
             self.run(&mut a, &mut b, threads);
-            let m = self.modulus();
-            for v in a.iter_mut().chain(&mut b) {
-                *v = v.rem_euclid(m);
-            }
+            let [first, second] = self.moduli();
+            a.iter_mut().for_each(|v| *v = v.rem_euclid(first));
+            b.iter_mut().for_each(|v| *v = v.rem_euclid(second));
             States {
                 low: [low_a, low_b],
                 width,
@@ -276,7 +275,7 @@ mod tests {
     }
 
     fn reduced(rounds: &Rounds, (a, b): (Vec<i32>, Vec<i32>)) -> Vec<i32> {
-        let m = rounds.modulus();
+        let [m, _] = rounds.moduli();
         a.iter().chain(&b).map(|v| v.rem_euclid(m)).collect()
     }
 

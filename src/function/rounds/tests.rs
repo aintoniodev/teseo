@@ -267,3 +267,32 @@ fn a_negative_coefficient_is_not_recognized() {
         "dup -5 mul 9 add 3 -1 roll add 3001 mod".to_owned()
     })));
 }
+
+/// El penúltimo valor se reduce con el módulo de su ronda, no con el de la
+/// última, tanto punto a punto como en la tabla calculada de antemano.
+#[test]
+fn each_exit_value_keeps_the_modulus_of_its_round() {
+    for [before, last] in [["4093", "251"], ["251", "4093"]] {
+        let source = program(40_000, |i| {
+            let m = match 40_000 - i {
+                2 => before,
+                1 => last,
+                _ => "4093",
+            };
+            standard(i).replace("4093", m)
+        });
+        assert_matches(&source);
+        let f = function(&source, 300.0);
+        let rounds = Rounds::recognize(&f).expect("se reconoce");
+        rounds.precompute(301 * 301, 4);
+        assert!(rounds.states.get().is_some(), "la tabla se calcula");
+        let flat: Vec<f64> = (0..600u32).map(|i| f64::from(i * 37 % 301)).collect();
+        let mut got = vec![None; flat.len() / 2];
+        rounds.eval_flat(&flat, &mut got);
+        for (point, got) in flat.chunks(2).zip(got) {
+            let mut expected = [0.0; 3];
+            f.eval(point, &mut expected).unwrap();
+            assert_eq!(got, Some(expected.map(|v| v as f32)), "{point:?}");
+        }
+    }
+}
