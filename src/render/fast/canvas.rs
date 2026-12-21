@@ -121,6 +121,45 @@ impl Layer {
         self.composite_index(idx, color, alpha, mode);
     }
 
+    /// Pinta un color opaco con mezcla normal sobre el píxel `(x, y)`: lo mismo
+    /// que `composite` con alfa 1, sin leer lo que había debajo.
+    #[inline]
+    pub fn paint_opaque(&mut self, x: i32, y: i32, color: [f32; 3]) {
+        if !self.contains(x, y) {
+            return;
+        }
+        let idx = self.index_of(x, y);
+        let base = idx * 4;
+        self.rgba[base..base + 4].copy_from_slice(&[color[0], color[1], color[2], 1.0]);
+        if self.track_own {
+            self.own_alpha[idx] = 1.0;
+        }
+    }
+
+    /// Pinta un tramo opaco de la fila `y` desde `x0` con los colores RGB de
+    /// `bytes`, pasados a `[0, 1]` con `lut`. Sale `false` sin pintar si el
+    /// tramo no cabe entero en la capa.
+    pub fn paint_opaque_run(&mut self, x0: i32, y: i32, bytes: &[u8], lut: &[f32; 256]) -> bool {
+        let len = (bytes.len() / 3) as i32;
+        if len == 0 || !self.contains(x0, y) || !self.contains(x0 + len - 1, y) {
+            return false;
+        }
+        let first = self.index_of(x0, y);
+        for (i, rgb) in bytes.as_chunks::<3>().0.iter().enumerate() {
+            let base = (first + i) * 4;
+            self.rgba[base..base + 4].copy_from_slice(&[
+                lut[usize::from(rgb[0])],
+                lut[usize::from(rgb[1])],
+                lut[usize::from(rgb[2])],
+                1.0,
+            ]);
+        }
+        if self.track_own {
+            self.own_alpha[first..first + len as usize].fill(1.0);
+        }
+        true
+    }
+
     /// Mezcla en el píxel de índice local `idx`.
     #[inline]
     pub fn composite_index(&mut self, idx: usize, color: [f32; 3], alpha: f32, mode: Blend) {

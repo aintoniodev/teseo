@@ -85,6 +85,8 @@ pub(super) struct Plan {
     pub batches: Vec<Option<BatchFunction>>,
     pub mesh_cache: Mutex<HashMap<MeshKey, Arc<MeshPartition>>>,
     pub stroke_fast: HashMap<u32, Arc<RectStroke>>,
+    /// Mosaicos anidados que se pintan con `nest` en vez de celda a celda.
+    pub nest: super::nest::Model,
 }
 
 pub(super) fn matrix_bits(m: &Matrix) -> [u64; 6] {
@@ -136,7 +138,7 @@ fn op_is_tiling(scene: &Scene, op: &Op) -> Option<TilingId> {
 }
 
 /// Peso de cada nodo al expandir hijos y mosaicos, sin expandirlos.
-pub(super) fn node_weights(scene: &Scene) -> Result<Vec<u64>, Error> {
+pub(super) fn node_weights(scene: &Scene, nest: &super::nest::Model) -> Result<Vec<u64>, Error> {
     let n = scene.nodes.len();
     let mut indegree = vec![0usize; n];
     let mut parents: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -151,7 +153,9 @@ pub(super) fn node_weights(scene: &Scene) -> Result<Vec<u64>, Error> {
             match *op {
                 Op::Child { node, .. } => add_dep(node.index()),
                 Op::Fill { paint, .. } | Op::Stroke { paint, .. } => {
-                    if let Paint::Tiling(t) = &scene.paints[paint.index()] {
+                    if let Paint::Tiling(t) = &scene.paints[paint.index()]
+                        && nest.root(*t).is_none()
+                    {
                         add_dep(scene.tilings[t.index()].cell.index());
                     }
                 }
@@ -637,7 +641,7 @@ fn check_tilings(
         let Step::Draw { op, ctx, .. } = plan.steps[step_index as usize] else {
             continue;
         };
-        let Some(tid) = op_is_tiling(scene, &op) else {
+        let Some(tid) = op_is_tiling(scene, &op).filter(|t| plan.nest.root(*t).is_none()) else {
             continue;
         };
         let context = &plan.contexts[ctx as usize];
@@ -784,8 +788,18 @@ fn precompute_tables(scene: &Scene, view: &View, batches: &[Option<BatchFunction
 }
 
 pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<Plan, Error> {
+    prepare_with(scene, view, band_height, super::nest::Model::build(scene))
+}
+
+/// Como `prepare`, con los mosaicos anidados ya compilados.
+pub(super) fn prepare_with(
+    scene: &Scene,
+    view: &View,
+    band_height: usize,
+    nest: super::nest::Model,
+) -> Result<Plan, Error> {
     mesh::validate_scene(scene)?;
-    let weights = node_weights(scene)?;
+    let weights = node_weights(scene, &nest)?;
     if weights.get(scene.root.index()).copied().unwrap_or(0) > OP_BUDGET {
         return Err(Error::Unsupported(BUDGET_MESSAGE.into()));
     }
@@ -865,6 +879,7 @@ pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<
         batches,
         mesh_cache: Mutex::new(HashMap::new()),
         stroke_fast: HashMap::new(),
+        nest,
     };
     plan.boxes = bbox::compute_boxes(&plan, scene, view);
     plan.stroke_fast = prepare_stroke_fast(&plan, scene, &stroke_steps);
