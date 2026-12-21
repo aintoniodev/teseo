@@ -163,10 +163,10 @@ fn similar_functions_are_not_recognized() {
 fn mixed_writings_of_any_step_are_rolled() {
     // Pila: x y. La aplicación logística, que no es ninguna ruta especial.
     let forms = [
-        "exch dup 1 exch sub mul 3.7 mul exch 0.5 mul 1 index add",
-        "exch dup 1 exch sub mul 3.7 exch mul exch 0.5 exch mul 1 index exch add",
-        "exch dup 1 1 index sub exch pop mul 3.7 mul exch 0.5 mul 1 index add",
-        "2 1 roll 0 index 1 sub neg mul 3.7 mul 2 -1 roll 0.5 mul 1 index add",
+        "exch dup 1 exch sub mul 3.7 mul exch 0.5 mul 1 index add dup 1 gt {1 sub} if",
+        "exch dup 1 exch sub mul 3.7 exch mul exch 0.5 exch mul 1 index exch add dup 1 le not {-1 add} if",
+        "exch dup 1 1 index sub exch pop mul 3.7 mul exch 0.5 mul 1 index add 1 1 index lt {1 sub} if",
+        "2 1 roll 0 index 1 sub neg mul 3.7 mul 2 -1 roll 0.5 mul 1 index add 0 index 1 exch lt {-1 add} if",
     ];
     let points: Vec<[f64; 2]> = (0..144)
         .map(|i| [f64::from(i % 12) / 12.0, f64::from(i / 12) / 12.0])
@@ -183,12 +183,28 @@ fn mixed_writings_of_any_step_are_rolled() {
         let f = Function::from_type4(text.as_bytes(), &domain, &[[0.0, 1.0]; 3])
             .expect("función de prueba");
         let compiled = compile(&f, Options::default()).expect("compila");
-        let looped = compiled
+        // Un solo bucle con todas las iteraciones. Con `atan` se ve el signo
+        // de un cero, `sub neg` se queda como está y solo se enrollan trozos.
+        let whole = compiled
             .ops
             .iter()
-            .any(|op| matches!(op, OuterOp::Loop { .. }));
-        // Con `atan` se ve el signo de un cero: `sub neg` se queda como está.
-        assert_eq!(looped, rolls, "{tail:?}");
+            .any(|op| matches!(op, OuterOp::Loop { body, .. } if body.count >= 199));
+        assert_eq!(whole, rolls, "{tail:?}");
         assert_matches_eval(&f, &points, tail);
     }
+}
+
+/// `ge not` es `lt`, así que las dos ramas quedan iguales y la condición sobra;
+/// su error, no: con `x < 0` la raíz falla y no hay color.
+#[test]
+fn a_merged_branch_keeps_the_errors_of_its_condition() {
+    let text = "{ 1 index sqrt 0 gt {2 copy lt} {2 copy ge not} ifelse \
+                {1} {0} ifelse 3 1 roll pop pop }";
+    let domain = [[-1.0, 1.0]; 2];
+    let f = Function::from_type4(text.as_bytes(), &domain, &[[0.0, 1.0]]).expect("función");
+    let mut out = [None; 2];
+    f.batch().eval_flat(&[-0.5, 0.5, 0.25, 0.5], &mut out);
+    assert!(f.eval(&[-0.5, 0.5], &mut [0.0]).is_err());
+    assert_eq!(out[0], None);
+    assert!(out[1].is_some());
 }
