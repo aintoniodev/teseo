@@ -141,7 +141,7 @@ pub(super) fn recognize_ops(
     if !check::compare(&samples, &sheets, grid).passes() {
         return None;
     }
-    let exact = zones::resolve(&loops, grid, &[])?;
+    let exact = zones::resolve(&loops, grid)?;
     Some(Density {
         width: view.width,
         height: view.height,
@@ -489,7 +489,7 @@ impl Worker {
         self.octants[octant] += 1;
         self.needles += 1;
         self.samples.push(&p, grid);
-        self.loops.needle(&p, grid);
+        self.loops.needle(&p, (dx, dy), grid);
         self.deposit(base, dx, dy, cross.abs(), grid);
         Some(())
     }
