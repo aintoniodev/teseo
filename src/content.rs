@@ -15,6 +15,7 @@ mod prefetch;
 pub use parallel::{ParallelOptions, ParallelStats};
 pub use parallel::{StreamPhases, last_stream_phases};
 pub(crate) mod resources;
+mod soft_mask;
 mod state;
 mod stencil;
 mod text;

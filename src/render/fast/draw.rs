@@ -421,11 +421,10 @@ impl<'a> BandWorker<'a> {
         let Some(m) = &state.soft_mask else {
             return Ok(MaskMul::None);
         };
-        if m.to_node.invert().is_none() {
+        if m.is_blank() {
             return Ok(MaskMul::Zero);
         }
-        let device = m.to_node.then(dctx.node_to_device);
-        let values = self.mask_values(m.node, &device, dctx.in_cell, dctx.depth, needed)?;
+        let values = self.mask_values(m, &dctx.node_to_device, dctx.in_cell, dctx.depth, needed)?;
         Ok(MaskMul::Values(values))
     }
 

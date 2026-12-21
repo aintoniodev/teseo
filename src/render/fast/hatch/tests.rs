@@ -561,6 +561,7 @@ fn recognition_rejects_broken_conditions() {
 
     let mut mask = base_scene();
     mask.states[0].soft_mask = Some(SoftMask {
+        params: None,
         node: mask.root,
         to_node: Matrix::identity(),
     });

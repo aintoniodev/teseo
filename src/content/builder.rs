@@ -21,6 +21,7 @@ use crate::scene::{
     Blend, Clip, ClipId, ImageId, ImageSource, MatrixId, Node, NodeId, Op, Paint, PaintId, PathId,
     Scene, ShadingId, SoftMask, State, StateId, StrokeId, StrokeStyle, Tiling, TilingId,
 };
+use crate::soft_mask::MaskParams;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -72,6 +73,9 @@ pub enum PatternInfo {
     },
 }
 
+/// Nodo, matriz y parámetros de la máscara heredada.
+type SoftMaskKey = (u32, [u64; 6], Option<Arc<MaskParams>>);
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct InheritedKey {
     line_width: u64,
@@ -95,7 +99,7 @@ struct InheritedKey {
     blend: u8,
     fill_alpha: u32,
     stroke_alpha: u32,
-    soft_mask: Option<(u32, [u64; 6])>,
+    soft_mask: Option<SoftMaskKey>,
 }
 
 impl InheritedKey {
@@ -125,7 +129,7 @@ impl InheritedKey {
             soft_mask: state
                 .soft_mask
                 .as_ref()
-                .map(|m| (m.node.0, matrix_bits(m.to_node))),
+                .map(|m| (m.node.0, matrix_bits(m.to_node), m.params.clone())),
         }
     }
 }
@@ -172,6 +176,7 @@ fn form_inputs(
     } else if let Some(mask) = &parent_state.soft_mask {
         if let Some(inverse) = placement.invert() {
             initial.soft_mask = Some(SoftMask {
+                params: mask.params.clone(),
                 node: mask.node,
                 to_node: mask.to_node.then(inverse),
             });
@@ -1033,13 +1038,14 @@ impl<'d> Builder<'d> {
                 state.soft_mask = None;
                 Ok(())
             }
-            SoftMaskAction::Mask { form } => {
+            SoftMaskAction::Mask { form, params } => {
                 let def = self.get_form_def(*form)?;
                 let placement = def.matrix.then(ctm);
                 let node = self.build_form_node(&def, scope, state, placement, depth)?;
                 state.soft_mask = Some(SoftMask {
                     node,
                     to_node: placement,
+                    params: params.clone(),
                 });
                 Ok(())
             }

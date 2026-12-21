@@ -82,7 +82,9 @@ fn same_soft_mask(
     match (ma, mb) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            matrix_bits_eq(&x.to_node, &y.to_node) && same_node(a, x.node, b, y.node, depth + 1)
+            x.params == y.params
+                && matrix_bits_eq(&x.to_node, &y.to_node)
+                && same_node(a, x.node, b, y.node, depth + 1)
         }
         _ => false,
     }

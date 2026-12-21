@@ -3,6 +3,7 @@
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::shading::Shading;
+use crate::soft_mask::MaskParams;
 use crate::source::Source;
 use std::ops::Range;
 use std::sync::Arc;
@@ -574,6 +575,16 @@ pub struct Clip {
 pub struct SoftMask {
     pub node: NodeId,
     pub to_node: Matrix,
+    /// `None`: luminosidad sobre negro y sin función de transferencia.
+    pub params: Option<Arc<MaskParams>>,
+}
+
+impl SoftMask {
+    /// La máscara vale 0 en todas partes: su matriz aplasta el grupo y fuera
+    /// de él no queda nada.
+    pub fn is_blank(&self) -> bool {
+        self.params.is_none() && self.to_node.invert().is_none()
+    }
 }
 
 /// Datos de una imagen: RGB ya decodificado o un rango Flate del archivo.
@@ -1240,6 +1251,7 @@ mod tests {
             soft_mask: Some(SoftMask {
                 node: NodeId(99),
                 to_node: Matrix::identity(),
+                params: None,
             }),
             ..State::default()
         });
@@ -1253,6 +1265,7 @@ mod tests {
         scene.states[1].soft_mask = Some(SoftMask {
             node: mask_node,
             to_node: Matrix::identity(),
+            params: None,
         });
         scene.nodes[mask_node.index()].ops.push(Op::Shade {
             shading: ShadingId(0),

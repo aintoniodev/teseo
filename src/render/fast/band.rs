@@ -240,16 +240,19 @@ impl<'a> BandWorker<'a> {
             self.st.free.push(child);
             return Ok(());
         }
-        if let Some(m) = gp.mask
-            && !m.invertible
-        {
+        let scene = self.scene;
+        let soft = gp.mask.and_then(|m| {
+            let mask = scene.states[m.state.index()].soft_mask.as_ref()?;
+            Some((mask, m.node_to_device))
+        });
+        if soft.is_some_and(|(mask, _)| mask.is_blank()) {
             self.st.free.push(child);
             return Ok(());
         }
-        let mask = match gp.mask {
-            Some(m) => Some(self.mask_values(
-                m.node,
-                &m.to_device,
+        let mask = match soft {
+            Some((mask, node_to_device)) => Some(self.mask_values(
+                mask,
+                &node_to_device,
                 gp.in_cell,
                 gp.depth as usize,
                 child.rect,
@@ -476,10 +479,9 @@ impl<'a> BandWorker<'a> {
                                     rule: FillRule::NonZero,
                                 });
                             }
-                            let mask = state.soft_mask.as_ref().map(|m| MaskPlan {
-                                node: m.node,
-                                to_device: m.to_node.then(node_to_device),
-                                invertible: m.to_node.invert().is_some(),
+                            let mask = state.soft_mask.as_ref().map(|_| MaskPlan {
+                                state: op_state(op),
+                                node_to_device,
                             });
                             let bounds = child_node.bbox.map(|b| b.transform_bbox(&child_m));
                             let gp = GroupPlan {

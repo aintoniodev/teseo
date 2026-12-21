@@ -268,6 +268,9 @@ impl Compiler<'_> {
             st.fill_alpha
         };
         let mask = if let Some(m) = &st.soft_mask {
+            if m.params.is_some() {
+                return Err(());
+            }
             let mask_index = self.get_mask(m.node.index())?;
             let combined = m.to_node.then(lift);
             let inv = combined.invert().ok_or(())?;
