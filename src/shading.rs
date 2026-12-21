@@ -463,8 +463,11 @@ fn decode_flate_stream(
     let vpr = params.vertices_per_row as usize;
     let estimate = raw.len().saturating_mul(13) / 10;
     let builder = compact::CompactBuilder::new(vpr);
+    // Los productores solo despiertan cuando los bytes en vuelo bajan a la
+    // mitad del tope: la mitad (8 MiB) cubre unos 6 ms de lo que consume
+    // el relleno a unos 1,2 GB/s.
     let total_bytes =
-        crate::flate::inflate_chunks_bounded(raw, Some(estimate), 12 << 20, |off, bytes| {
+        crate::flate::inflate_chunks_bounded(raw, Some(estimate), 16 << 20, |off, bytes| {
             builder.push_chunk(off, bytes);
         })? as usize;
     crate::flate::clear_pools();
