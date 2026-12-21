@@ -139,6 +139,8 @@ impl BandWorker<'_> {
         }
         let grid: usize = if to_domain.is_none() {
             8
+        } else if self.plan.samples_once(shading_id) {
+            1
         } else {
             const THRESHOLD: f32 = 0.05;
             let mut sampled: Vec<(i32, i32)> = Vec::new();

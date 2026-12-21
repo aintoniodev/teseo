@@ -86,6 +86,14 @@ pub(super) struct Plan {
     pub nest: super::nest::Model,
 }
 
+impl Plan {
+    /// Sombreados que se muestrean una vez por píxel.
+    pub(super) fn samples_once(&self, shading: crate::scene::ShadingId) -> bool {
+        let batch = self.batches.get(shading.index()).and_then(Option::as_ref);
+        batch.is_some_and(BatchFunction::is_escape_iteration)
+    }
+}
+
 pub(super) fn matrix_bits(m: &Matrix) -> [u64; 6] {
     [
         m.a.to_bits(),
