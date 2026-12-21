@@ -109,6 +109,7 @@ impl Core<'_> {
         view: &View,
         under: Option<&Image>,
         flat: Option<[f32; 3]>,
+        tone: Option<[f32; 3]>,
     ) -> Result<Option<Image>, Error> {
         let paper = under.map_or(Paper::WHITE, Paper::of);
         Ok(match self {
@@ -124,10 +125,11 @@ impl Core<'_> {
                 Some(under) => hatch.render_over(under),
             }),
             Core::Mesh(mut mesh) => {
-                let under = match (under, flat) {
-                    (None, _) => mesh::Under::Clear,
-                    (Some(_), Some(color)) => mesh::Under::Solid(color),
-                    (Some(image), None) => mesh::Under::Over(image),
+                let under = match (under, flat, tone) {
+                    (None, ..) => mesh::Under::Clear,
+                    (Some(_), Some(color), _) => mesh::Under::Solid(color),
+                    (Some(image), None, Some(color)) => mesh::Under::Tone(color, image),
+                    (Some(image), None, None) => mesh::Under::Over(image),
                 };
                 mesh.render(scene, view, under)?
             }
@@ -208,7 +210,12 @@ fn try_core(
         [op] => page_fill(scene, op, view),
         _ => None,
     };
-    let Some(mut image) = found.render(scene, view, below.as_ref(), flat)? else {
+    let tone = if flat.is_none() {
+        single_tone(scene, under, view)
+    } else {
+        None
+    };
+    let Some(mut image) = found.render(scene, view, below.as_ref(), flat, tone)? else {
         return Ok(None);
     };
     if let Some(rect) = clip {
@@ -218,6 +225,16 @@ fn try_core(
         return Ok(Some(image));
     }
     compose(scene, view, over, Some(image))
+}
+
+/// El color común de unas operaciones que son todas rellenos de rectángulos
+/// opacos, lisos y sin mezcla (lo de debajo descrito por lo que pintan).
+fn single_tone(scene: &Scene, ops: &[Op], view: &View) -> Option<[f32; 3]> {
+    let (first, rest) = ops.split_first()?;
+    let (_, tone) = solid_rect(scene, first, view)?;
+    rest.iter()
+        .all(|op| solid_rect(scene, op, view).is_some_and(|(_, c)| c == tone))
+        .then_some(tone)
 }
 
 /// Dibuja las operaciones sobre `onto` (papel blanco si no hay): los

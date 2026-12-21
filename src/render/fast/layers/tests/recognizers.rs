@@ -287,3 +287,22 @@ fn mesh_over_a_solid_background_and_over_nothing_is_drawn_by_layers() {
     piece(&mut scene, (30.0, 30.5, 61.2, 61.7), [0.9, 0.1, 0.6]);
     assert!(never_wrong(&scene));
 }
+
+#[test]
+fn single_tone_partially_under_a_blending_mesh_is_layered() {
+    let tile = (7.3, 11.6, 41.2, 52.9, [0.2, 0.6, 0.3], 1.0);
+    let second = (30.0, 5.0, 58.4, 20.5, [0.2, 0.6, 0.3], 1.0);
+    for blend in [Blend::Hue, Blend::Screen, Blend::Difference, Blend::Normal] {
+        for below in [&[tile][..], &[tile, second][..]] {
+            let scene = mesh_over(below, blend);
+            layered(&scene);
+        }
+    }
+}
+
+#[test]
+fn two_tones_under_a_blending_mesh_are_not_layered_as_one() {
+    let a = (0.0, 0.0, 40.0, 64.0, [0.9, 0.1, 0.1], 1.0);
+    let b = (20.0, 10.0, 64.0, 50.0, [0.1, 0.2, 0.9], 1.0);
+    assert!(!never_wrong(&mesh_over(&[a, b], Blend::Hue)));
+}

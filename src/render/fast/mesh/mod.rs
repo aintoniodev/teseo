@@ -41,7 +41,29 @@ pub(super) struct Mesh(accel::MeshAccel);
 pub(super) enum Under<'a> {
     Clear,
     Solid([f32; 3]),
+    /// Rectángulos opacos de un mismo color sobre la página transparente, ya
+    /// dibujados en la imagen: la cobertura de cada píxel sale de ella.
+    Tone([f32; 3], &'a Image),
     Over(&'a Image),
+}
+
+/// Menor distancia al blanco del canal que fija la cobertura de un tono.
+const MIN_TONE_GAP: f32 = 64.0;
+
+/// Cobertura de cada píxel de `image`, dibujada con `tone` sobre blanco.
+/// `None` si el tono es tan claro que no la distingue del papel.
+fn tone_cover(tone: [f32; 3], image: &Image) -> Option<Vec<f32>> {
+    let gaps = tone.map(|c| 255.0 - c * 255.0);
+    let (channel, gap) = (0..3)
+        .map(|ch| (ch, gaps[ch]))
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    (gap >= MIN_TONE_GAP).then(|| {
+        let pixels = image.rgb.as_chunks::<3>().0;
+        pixels
+            .iter()
+            .map(|p| ((255.0 - f32::from(p[channel])) / gap).clamp(0.0, 1.0))
+            .collect()
+    })
 }
 
 impl Mesh {
@@ -66,6 +88,26 @@ impl Mesh {
         Ok(Some(match under {
             Under::Clear => draw(None)?,
             Under::Solid(color) => draw(Some(color))?,
+            Under::Tone(color, image) => {
+                let Some(cover) = tone_cover(color, image) else {
+                    return Ok(None);
+                };
+                // Con un solo tono, el resultado es afín en la cobertura de lo
+                // de debajo en cualquier modo de mezcla: se interpola entre
+                // el dibujo sin fondo y el dibujo con el tono opaco.
+                let mut out = draw(None)?;
+                let solid = draw(Some(color))?;
+                let pixels = out.rgb.as_chunks_mut::<3>().0.iter_mut();
+                for ((clear, full), t) in pixels.zip(solid.rgb.as_chunks::<3>().0).zip(cover) {
+                    for ch in 0..3 {
+                        let c = f32::from(clear[ch]);
+                        clear[ch] = (c + (f32::from(full[ch]) - c) * t)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                }
+                out
+            }
             Under::Over(image) => {
                 if !normal {
                     return Ok(None);
