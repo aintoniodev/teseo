@@ -114,7 +114,7 @@ impl<R> Pipeline<R> {
         let mut st = self.state.lock().unwrap();
         while !st.aborted && st.queued_bytes >= self.limits.max_queue_bytes && !st.queue.is_empty()
         {
-            st = self.cond.wait(st).unwrap();
+            st = crate::sys::threads::wait(&self.cond, st).unwrap();
         }
         if st.aborted {
             return;
@@ -151,7 +151,7 @@ impl<R> Pipeline<R> {
             if let Some((index, _)) = st.queue.front()
                 && *index >= st.consumed + self.limits.max_ahead
             {
-                st = self.cond.wait(st).unwrap();
+                st = crate::sys::threads::wait(&self.cond, st).unwrap();
                 continue;
             }
             if let Some((index, block)) = st.queue.pop_front() {
@@ -163,7 +163,7 @@ impl<R> Pipeline<R> {
             if st.finished {
                 return None;
             }
-            st = self.cond.wait(st).unwrap();
+            st = crate::sys::threads::wait(&self.cond, st).unwrap();
         }
     }
 
@@ -199,7 +199,7 @@ pub(super) fn take_next<R>(pipeline: &Pipeline<R>, expected: usize) -> Wait<R> {
         if st.finished && st.queue.is_empty() && st.active == 0 && expected >= st.produced {
             return Wait::Done;
         }
-        st = pipeline.cond.wait(st).unwrap();
+        st = crate::sys::threads::wait(&pipeline.cond, st).unwrap();
     }
 }
 

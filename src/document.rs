@@ -1041,7 +1041,12 @@ impl Document {
 
     /// Abre un documento desde un archivo mapeado en memoria.
     pub fn open(path: &Path) -> Result<Self, Error> {
-        Self::from_parts(Source::open(path)?)
+        let source = Source::open(path)?;
+        // Si el archivo no está en la caché del sistema, que el disco empiece
+        // ya a leerlo en tramos grandes, antes de que cada hilo lo pida
+        // página a página.
+        source.read_ahead();
+        Self::from_parts(source)
     }
 
     /// Abre un documento desde bytes ya leídos.

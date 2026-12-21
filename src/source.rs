@@ -81,6 +81,14 @@ impl Source {
         }
     }
 
+    /// Pide al sistema que vaya leyendo el archivo entero hacia su caché; ver
+    /// `sys::read_ahead`. En memoria no hace nada.
+    pub(crate) fn read_ahead(&self) {
+        if let Inner::Mapped(mmap, file) = &*self.inner {
+            crate::sys::read_ahead(file, mmap.len());
+        }
+    }
+
     /// Da un consejo al sistema sobre un rango. En memoria no hace nada.
     pub fn advise(&self, advice: Advice, range: Range<usize>) -> Result<(), Error> {
         match &*self.inner {

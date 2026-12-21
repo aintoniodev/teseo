@@ -292,7 +292,8 @@ impl Gate {
             if let Some(data) = state.as_ref() {
                 return data.clone();
             }
-            state = self.opened.wait(state).unwrap_or_else(|e| e.into_inner());
+            state =
+                crate::sys::threads::wait(&self.opened, state).unwrap_or_else(|e| e.into_inner());
         }
     }
 }

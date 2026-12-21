@@ -24,6 +24,11 @@ path = "src/bin/teseo-verify.rs"
 
 [dependencies]
 
+[features]
+# Solo para medir: retrasa cada despertar de hilo lo que diga
+# `TESEO_WAKE_DELAY_US`. No se usa en la arena.
+slow-wake = []
+
 [lints.rust]
 unsafe_code = "deny"
 

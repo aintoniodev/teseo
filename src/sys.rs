@@ -52,27 +52,137 @@ unsafe extern "C" {
     fn getrusage(who: c_int, usage: *mut i64) -> c_int;
 }
 
+/// `F_RDADVISE` de `<sys/fcntl.h>` en macOS.
+#[cfg(target_os = "macos")]
+const F_RDADVISE: c_int = 44;
+
+/// `struct radvisory` de `<sys/fcntl.h>` en macOS.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ReadAdvisory {
+    offset: i64,
+    count: c_int,
+}
+
+// SAFETY: firma de `<fcntl.h>` en macOS; con `F_RDADVISE` el tercer argumento
+// es un puntero a `struct radvisory` que solo se lee durante la llamada.
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+}
+
+/// `POSIX_FADV_WILLNEED` de `<fcntl.h>` en Linux.
+#[cfg(target_os = "linux")]
+const POSIX_FADV_WILLNEED: c_int = 3;
+
+// SAFETY: firma de `<fcntl.h>` en Linux de 64 bits; no recibe punteros.
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
+}
+
+/// Pide al sistema que vaya trayendo a su caché los primeros `len` bytes de
+/// `file`, sin mapearlos ni copiarlos: no cuentan como memoria del proceso.
+/// Con el archivo ya en caché cuesta microsegundos; si no lo estaba, el disco
+/// se lee en tramos grandes en vez de página a página con cada fallo. Es un
+/// consejo: si el sistema lo rechaza, la lectura llega igual con los fallos.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_ahead(file: &File, len: usize) {
+    // `ra_count` es un `int`: el archivo se pide en tramos de 1 GiB.
+    const STEP: usize = 1 << 30;
+    let mut offset = 0usize;
+    while offset < len {
+        let count = (len - offset).min(STEP);
+        let advisory = ReadAdvisory {
+            offset: offset as i64,
+            count: count as c_int,
+        };
+        // SAFETY: el descriptor está abierto y `advisory` vive durante la
+        // llamada, que solo lo lee.
+        let status = unsafe { fcntl(file.as_raw_fd(), F_RDADVISE, &raw const advisory) };
+        if status != 0 {
+            return;
+        }
+        offset += count;
+    }
+}
+
+/// Ver la versión de macOS: aquí con `posix_fadvise`.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_ahead(file: &File, len: usize) {
+    // SAFETY: el descriptor está abierto y la llamada no recibe punteros. Su
+    // resultado no importa: es un consejo.
+    unsafe { posix_fadvise(file.as_raw_fd(), 0, len as i64, POSIX_FADV_WILLNEED) };
+}
+
 /// `RUSAGE_SELF` en macOS y Linux.
 const RUSAGE_SELF: c_int = 0;
 
-/// Tiempo de CPU del proceso (usuario más sistema), para los bancos de medida.
-/// Devuelve cero si el sistema no lo da.
-pub fn process_cpu_time() -> std::time::Duration {
-    // `struct rusage` ocupa 144 bytes en macOS y Linux de 64 bits; empieza por
-    // dos `timeval` de 16 bytes (segundos en 64 bits y microsegundos en los 32
-    // bits bajos del segundo campo).
+/// `struct rusage` del proceso: 144 bytes en macOS y Linux de 64 bits. Empieza
+/// por dos `timeval` de 16 bytes (segundos en 64 bits y microsegundos en los
+/// 32 bits bajos del segundo campo) y sigue con 14 contadores de 64 bits.
+fn raw_usage() -> Option<[i64; 18]> {
     let mut usage = [0i64; 18];
     // SAFETY: el búfer tiene el tamaño y la alineación de `struct rusage` y
     // `getrusage` solo escribe en él durante la llamada.
     let status = unsafe { getrusage(RUSAGE_SELF, usage.as_mut_ptr()) };
-    if status != 0 {
+    (status == 0).then_some(usage)
+}
+
+/// Tiempo de CPU del proceso (usuario más sistema), para los bancos de medida.
+/// Devuelve cero si el sistema no lo da.
+pub fn process_cpu_time() -> std::time::Duration {
+    let Some(usage) = raw_usage() else {
         return std::time::Duration::ZERO;
-    }
+    };
     let micros = |sec: i64, usec: i64| {
         let usec = (usec & 0xFFFF_FFFF) as u64;
         std::time::Duration::from_secs(sec.max(0) as u64) + std::time::Duration::from_micros(usec)
     };
     micros(usage[0], usage[1]) + micros(usage[2], usage[3])
+}
+
+/// Lo que el sistema cuenta del proceso, para diagnosticar una medida.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Usage {
+    /// CPU de usuario más sistema, en segundos.
+    pub cpu: f64,
+    /// Fallos de página resueltos sin leer del disco.
+    pub faults: u64,
+    /// Fallos de página que leyeron del disco.
+    pub disk_faults: u64,
+    /// Bloques leídos del disco.
+    pub blocks_in: u64,
+    /// Cambios de contexto, voluntarios e involuntarios.
+    pub switches: u64,
+}
+
+impl Usage {
+    /// Lo gastado por el proceso hasta ahora; ceros si el sistema no lo da.
+    pub fn now() -> Self {
+        let Some(raw) = raw_usage() else {
+            return Self::default();
+        };
+        let count = |value: i64| value.max(0) as u64;
+        Self {
+            cpu: process_cpu_time().as_secs_f64(),
+            faults: count(raw[8]),
+            disk_faults: count(raw[9]),
+            blocks_in: count(raw[11]),
+            switches: count(raw[16]) + count(raw[17]),
+        }
+    }
+
+    /// Lo gastado desde `earlier`.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            cpu: (self.cpu - earlier.cpu).max(0.0),
+            faults: self.faults.saturating_sub(earlier.faults),
+            disk_faults: self.disk_faults.saturating_sub(earlier.disk_faults),
+            blocks_in: self.blocks_in.saturating_sub(earlier.blocks_in),
+            switches: self.switches.saturating_sub(earlier.switches),
+        }
+    }
 }
 
 /// Consejo de acceso para el sistema operativo.
@@ -1507,8 +1617,10 @@ pub(crate) mod metal {
 /// y las regiones pueden anidarse sin bloquearse.
 pub(crate) mod threads {
     use std::any::Any;
-    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
     use std::thread::Builder;
+    use std::time::Instant;
 
     type Job = dyn Fn(usize) + Sync;
     type Panic = Box<dyn Any + Send>;
@@ -1520,10 +1632,116 @@ pub(crate) mod threads {
 
     static IDLE: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
 
+    /// Lo que han hecho los hilos desde la última lectura, para diagnosticar
+    /// una medida.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Stats {
+        /// Regiones paralelas del pool.
+        pub regions: u64,
+        /// Tareas que arrancó un hilo del pool.
+        pub tasks: u64,
+        /// Suma de lo que tardó cada tarea en arrancar desde que se repartió.
+        pub wake_ns: u64,
+        /// La tarea que más tardó en arrancar.
+        pub wake_max_ns: u64,
+        /// Veces que un hilo durmió esperando a otro.
+        pub waits: u64,
+        /// Tiempo dormido en esas esperas, sumado entre hilos.
+        pub wait_ns: u64,
+    }
+
+    static REGIONS: AtomicU64 = AtomicU64::new(0);
+    static TASKS: AtomicU64 = AtomicU64::new(0);
+    static WAKE_NS: AtomicU64 = AtomicU64::new(0);
+    static WAKE_MAX_NS: AtomicU64 = AtomicU64::new(0);
+    static WAITS: AtomicU64 = AtomicU64::new(0);
+    static WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+    /// Lee los contadores y los pone a cero.
+    pub fn take_stats() -> Stats {
+        let take = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
+        Stats {
+            regions: take(&REGIONS),
+            tasks: take(&TASKS),
+            wake_ns: take(&WAKE_NS),
+            wake_max_ns: take(&WAKE_MAX_NS),
+            waits: take(&WAITS),
+            wait_ns: take(&WAIT_NS),
+        }
+    }
+
+    fn nanos_since(start: Instant) -> u64 {
+        u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// Apunta lo que tardó en arrancar una tarea repartida en `born`.
+    fn woke(born: Instant) {
+        let nanos = nanos_since(born);
+        TASKS.fetch_add(1, Ordering::Relaxed);
+        WAKE_NS.fetch_add(nanos, Ordering::Relaxed);
+        WAKE_MAX_NS.fetch_max(nanos, Ordering::Relaxed);
+    }
+
+    /// Retraso artificial tras cada despertar, solo con la feature
+    /// `slow-wake`: emula una máquina donde un hilo dormido tarda en volver a
+    /// correr. Lo fija `TESEO_WAKE_DELAY_US`, en microsegundos.
+    #[cfg(feature = "slow-wake")]
+    fn wake_delay() -> std::time::Duration {
+        static DELAY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+        *DELAY.get_or_init(|| {
+            let micros = std::env::var("TESEO_WAKE_DELAY_US")
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            std::time::Duration::from_micros(micros)
+        })
+    }
+
+    /// Alarga una espera ya terminada como si el hilo hubiera despertado
+    /// tarde: sigue dormido, con el cerrojo suelto, hasta cumplir el retraso.
+    /// Si en ese rato se traga un aviso que iba para otro hilo, lo repite.
+    #[cfg(feature = "slow-wake")]
+    fn oversleep<'a, T>(condvar: &Condvar, mut guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+        let deadline = Instant::now() + wake_delay();
+        let mut swallowed = false;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (next, timeout) = condvar
+                .wait_timeout(guard, left)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+            swallowed |= !timeout.timed_out();
+        }
+        if swallowed {
+            condvar.notify_all();
+        }
+        guard
+    }
+
+    /// `Condvar::wait` que apunta cuánto durmió el hilo. Para las esperas de
+    /// un hilo a otro dentro de una página, no para los hilos libres del pool.
+    pub(crate) fn wait<'a, T>(
+        condvar: &Condvar,
+        guard: MutexGuard<'a, T>,
+    ) -> LockResult<MutexGuard<'a, T>> {
+        let start = Instant::now();
+        let result = condvar.wait(guard);
+        #[cfg(feature = "slow-wake")]
+        let result = result.map(|guard| oversleep(condvar, guard));
+        WAITS.fetch_add(1, Ordering::Relaxed);
+        WAIT_NS.fetch_add(nanos_since(start), Ordering::Relaxed);
+        result
+    }
+
     struct Task {
         job: &'static Job,
         index: usize,
         region: Arc<Region>,
+        /// Cuándo se repartió, para el diagnóstico.
+        born: Instant,
     }
 
     #[derive(Default)]
@@ -1546,11 +1764,7 @@ pub(crate) mod threads {
         fn drop(&mut self) {
             let mut state = lock(&self.0.state);
             while state.0 > 0 {
-                state = self
-                    .0
-                    .done
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+                state = wait(&self.0.done, state).unwrap_or_else(PoisonError::into_inner);
             }
         }
     }
@@ -1568,11 +1782,21 @@ pub(crate) mod threads {
                         Some(task) => break task,
                         None => {
                             task = slot.wake.wait(task).unwrap_or_else(PoisonError::into_inner);
+                            #[cfg(feature = "slow-wake")]
+                            {
+                                task = oversleep(&slot.wake, task);
+                            }
                         }
                     }
                 }
             };
-            let Task { job, index, region } = task;
+            let Task {
+                job,
+                index,
+                region,
+                born,
+            } = task;
+            woke(born);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(index)));
             // Libre antes de avisar: la región siguiente ya lo encuentra.
             lock(&IDLE).push(Arc::clone(&slot));
@@ -1651,6 +1875,8 @@ pub(crate) mod threads {
             let keep = idle.len() - count;
             idle.split_off(keep)
         };
+        REGIONS.fetch_add(1, Ordering::Relaxed);
+        let born = Instant::now();
         let result = {
             let _wait = Wait(&region);
             for (index, slot) in workers.iter().enumerate() {
@@ -1658,6 +1884,7 @@ pub(crate) mod threads {
                     job,
                     index,
                     region: Arc::clone(&region),
+                    born,
                 });
                 slot.wake.notify_one();
             }

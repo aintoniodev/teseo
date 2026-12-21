@@ -205,7 +205,8 @@ impl Queue {
             if state.closed {
                 return None;
             }
-            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+            state =
+                crate::sys::threads::wait(&self.ready, state).unwrap_or_else(|e| e.into_inner());
         }
     }
 
