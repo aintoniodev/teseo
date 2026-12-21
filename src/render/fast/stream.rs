@@ -11,7 +11,7 @@ use super::flatten::Region;
 use super::glyphs::GlyphBBoxes;
 use super::plan;
 use super::rect_stroke::{GridSpill, RectStroke};
-use super::subpixel::{MIN_OPS, SIMPLE_BAND_HEIGHT, StreamBands};
+use super::subpixel::{self, MIN_OPS, SIMPLE_BAND_HEIGHT, StreamBands};
 use super::tiny::invertible;
 use crate::content::parallel::OutputChunk;
 use crate::content::parallel::render::{OpenPath, Phase, ScenePool, add_phase, reset_phases};
@@ -303,26 +303,23 @@ fn prepare_chunk(
     })
 }
 
-/// Un trazo general se puede dibujar en flujo: su trazado existe y no es tan
-/// grande que cada banda pague por recorrerlo entero, y no hay rejilla ya
-/// leída que dependa de él.
+/// Un trazo que no es rejilla se puede dibujar en flujo con el trazador
+/// general: su trazado existe, no es tan grande que cada banda pague por
+/// recorrerlo entero y no hay rejilla ya leída que dependa de él.
 fn general_stroke_fits(
     scene: &Scene,
     path: PathId,
     ov: Option<(PathId, &PathData)>,
-    has_prefix: bool,
+    has_spill: bool,
 ) -> bool {
-    if has_prefix {
+    if has_spill {
         return false;
     }
     let data = match ov {
-        Some((pid, data)) if pid == path => data.path_ref(),
-        _ => match scene.paths.get(path) {
-            Some(data) => data,
-            None => return false,
-        },
+        Some((pid, data)) if pid == path => Some(data.path_ref()),
+        _ => scene.paths.get(path),
     };
-    data.segments().next().is_some() && data.point_count() <= MAX_FILL_POINTS
+    data.is_some_and(subpixel::general_stroke_fits)
 }
 
 /// Plan de un trazo de rectángulos. Con `spill`, los rectángulos ya leídos
