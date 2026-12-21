@@ -2040,13 +2040,7 @@ impl<'d> Builder<'d> {
                 let reference = reference
                     .ok_or_else(|| Error::Invalid("Image sin referencia indirecta".into()))?;
                 let image = self.get_image_id(reference)?;
-                let state = self.intern_state(exec.state.scene_state());
-                let to_node = self.intern_matrix(exec.state.ctm);
-                exec.ops.push(Op::Image {
-                    image,
-                    to_node,
-                    state,
-                });
+                self.paint_image(exec, image);
             }
             other => {
                 return Err(Error::Unsupported(format!(

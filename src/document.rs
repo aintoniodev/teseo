@@ -1,5 +1,6 @@
 //! Documento PDF: tabla de referencias cruzadas, flujos de objetos y caché.
 
+use crate::content::image_mask::MaskCache;
 use crate::crypt::Decryption;
 use crate::error::Error;
 use crate::filters::{self, Cap};
@@ -531,6 +532,7 @@ pub struct Document {
     incremental: bool,
     /// `None` si el fichero no está cifrado.
     crypt: Option<Box<Decryption>>,
+    pub(crate) image_masks: MaskCache,
 }
 
 struct Section {
@@ -1099,6 +1101,7 @@ impl Document {
             }),
             incremental,
             crypt: None,
+            image_masks: MaskCache::default(),
         };
         // Se resuelve con `crypt` aún vacío: `/Encrypt` no va cifrado.
         doc.crypt = Decryption::open(&doc.trailer, doc.source.len(), &mut |obj| doc.deref(obj))?;

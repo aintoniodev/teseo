@@ -95,17 +95,17 @@ fn unwrap_aes(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
         return Ok(Vec::new());
     }
     let (iv, body) = data.split_first_chunk::<16>().ok_or_else(bad)?;
-    if !body.len().is_multiple_of(16) {
-        return Err(bad());
-    }
-    let mut out = body.to_vec();
+    // Un `/Length` que cuenta el salto de línea final deja un bloque a medias.
+    let mut out = body[..body.len() / 16 * 16].to_vec();
     aes::Aes::decryptor(key).cbc_decrypt(iv, &mut out);
-    if let Some(&pad) = out.last() {
-        let keep = out.len().checked_sub(usize::from(pad)).ok_or_else(bad)?;
-        if pad == 0 || pad > 16 || out[keep..].iter().any(|&b| b != pad) {
-            return Err(bad());
-        }
-        out.truncate(keep);
+    // Sin un relleno válido, todo es dato: hay quien no lo escribe.
+    let pad = out.last().map_or(0, |&b| usize::from(b));
+    if (1..=16).contains(&pad)
+        && out[out.len() - pad..]
+            .iter()
+            .all(|&b| usize::from(b) == pad)
+    {
+        out.truncate(out.len() - pad);
     }
     Ok(out)
 }

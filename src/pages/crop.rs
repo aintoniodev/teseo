@@ -1,7 +1,6 @@
 //! `/CropBox`: la región de la página que se ve (ISO 32000-1, 7.7.3.3 y 14.11.2).
 
 use crate::document::Document;
-use crate::error::Error;
 use crate::geom::Rect;
 use crate::syntax::Obj;
 
@@ -12,22 +11,23 @@ fn unusable() -> Rect {
 }
 
 /// La `/CropBox` que define un nodo. `None` si es nula, y entonces se hereda.
-pub(super) fn parse_crop_box(doc: &Document, value: &Obj) -> Result<Option<Rect>, Error> {
-    let obj = doc.deref(value)?;
+/// Una referencia ilegible cuenta como mal formada: no tumba la página.
+pub(super) fn parse_crop_box(doc: &Document, value: &Obj) -> Option<Rect> {
+    let obj = doc.deref(value);
     let array = match &obj {
-        Obj::Null => return Ok(None),
-        Obj::Array(array) if array.len() == 4 => array,
-        _ => return Ok(Some(unusable())),
+        Ok(Obj::Null) => return None,
+        Ok(Obj::Array(array)) if array.len() == 4 => array,
+        _ => return Some(unusable()),
     };
     let mut values = [0.0f64; 4];
     for (slot, item) in values.iter_mut().zip(array.iter()) {
-        match doc.deref(item)?.as_f64() {
+        match doc.deref(item).ok().and_then(|v| v.as_f64()) {
             Some(v) if v.is_finite() => *slot = v,
-            _ => return Ok(Some(unusable())),
+            _ => return Some(unusable()),
         }
     }
     let [x0, y0, x1, y1] = values;
-    Ok(Some(Rect::new(x0, y0, x1, y1)))
+    Some(Rect::new(x0, y0, x1, y1))
 }
 
 /// La CropBox recortada con la MediaBox; sin área común, la MediaBox.

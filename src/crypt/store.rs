@@ -5,8 +5,8 @@ use super::{Method, Security, standard};
 use crate::error::Error;
 use crate::filters;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Holgura sobre el tamaño del fichero para los flujos descifrados guardados.
 const HELD_SLACK: usize = 1 << 20;
@@ -16,6 +16,9 @@ const HELD_SLACK: usize = 1 << 20;
 #[derive(Default)]
 struct Slot {
     data: OnceLock<Box<[u8]>>,
+    /// Lo tiene quien descifra: si varios hilos piden el mismo flujo, se
+    /// descifra y se cuenta una sola vez.
+    busy: Mutex<()>,
     children: [OnceLock<Box<Slot>>; 16],
 }
 
@@ -141,6 +144,10 @@ impl Decryption {
         let method = self.stream_method(&stream.dict, deref)?;
         if method == Method::Identity {
             return Ok(raw);
+        }
+        let _busy = slot.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(data) = slot.data.get() {
+            return Ok(data);
         }
         let plain = self.security.decrypt(method, stream.id, raw)?;
         let held = self.held.fetch_add(plain.len(), Ordering::Relaxed);

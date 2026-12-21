@@ -8,7 +8,7 @@ use crate::content::lexer::Lexer;
 use crate::content::resources::{ImageInput, ResourceScopeId, parse_image_source};
 use crate::content::stencil;
 use crate::error::Error;
-use crate::scene::{FillRule, Op};
+use crate::scene::{FillRule, ImageData, ImageId, Op};
 use crate::syntax::{Dict, Stream};
 
 impl Builder<'_> {
@@ -56,14 +56,26 @@ impl Builder<'_> {
         }
         let image = parse_image_source(self.doc, &dict, ImageInput::Inline(data))?;
         let image = self.scene.add_image(image);
-        let state = self.intern_state(exec.graphics().scene_state());
+        self.paint_image(exec, image);
+        Ok(())
+    }
+
+    /// Pinta la imagen con el estado actual. Una `/SMask` propia sustituye a
+    /// la máscara del estado (ISO 32000-1, tabla 89).
+    pub(crate) fn paint_image(&mut self, exec: &mut Exec<'_>, image: ImageId) {
+        let mut state = exec.graphics().scene_state();
+        if let ImageData::Masked { alpha, .. } = &self.scene.images[image.index()].data
+            && alpha.replaces_soft_mask
+        {
+            state.soft_mask = None;
+        }
+        let state = self.intern_state(state);
         let to_node = self.intern_matrix(exec.graphics().ctm);
         exec.push(Op::Image {
             image,
             to_node,
             state,
         });
-        Ok(())
     }
 
     /// `/CS` puede nombrar un recurso de la página. Devuelve las componentes
@@ -122,4 +134,4 @@ impl Builder<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -3,9 +3,10 @@
 
 use super::band::BandWorker;
 use super::draw::{DrawCtx, MaskMul};
+use super::image_masked::sample_masked;
 use crate::error::Error;
 use crate::geom::{Matrix, Point};
-use crate::scene::{Blend, ImageData, ImageId, StateId};
+use crate::scene::{Blend, ImageId, StateId};
 
 fn clip_halfplane(
     src: &[Point; 12],
@@ -54,7 +55,8 @@ fn clip_halfplane(
     out_n
 }
 
-fn clipped_area(poly: &[Point], c: usize, r: usize, w: usize, h: usize) -> f64 {
+/// Área de la huella `poly` dentro del rectángulo `[x0, x1] x [y0, y1]`.
+pub(super) fn clipped_area(poly: &[Point], [x0, x1, y0, y1]: [f64; 4]) -> f64 {
     let mut a = [Point::default(); 12];
     let mut b = [Point::default(); 12];
     let mut scratch = [Point::default(); 12];
@@ -62,10 +64,6 @@ fn clipped_area(poly: &[Point], c: usize, r: usize, w: usize, h: usize) -> f64 {
         a[i] = *p;
     }
     let n = 4usize;
-    let x0 = c as f64 / w as f64;
-    let x1 = (c + 1) as f64 / w as f64;
-    let y0 = r as f64 / h as f64;
-    let y1 = (r + 1) as f64 / h as f64;
     let n = clip_halfplane(&a, n, &mut b, 0, x0, true);
     let n = clip_halfplane(&b, n, &mut scratch, 0, x1, false);
     let n = clip_halfplane(&scratch, n, &mut a, 1, y0, true);
@@ -87,15 +85,16 @@ pub(super) struct ImagePixel {
     pub coverage: f32,
 }
 
-/// Muestrea un píxel en coordenadas absolutas de dispositivo.
-pub(super) fn sample_pixel(
-    inv: &Matrix,
-    bytes: &[u8],
-    width: usize,
-    height: usize,
-    col: i32,
-    row_abs: i32,
-) -> Option<ImagePixel> {
+/// Huella de un píxel en el cuadrado de la imagen, con `y` hacia abajo.
+pub(super) struct Footprint {
+    pub poly: [Point; 4],
+    pub area: f64,
+    /// `[x0, x1, y0, y1]` de la huella.
+    pub bounds: [f64; 4],
+}
+
+/// `None` si el píxel no toca la imagen.
+pub(super) fn footprint(inv: &Matrix, col: i32, row_abs: i32) -> Option<Footprint> {
     let mut poly = [Point::default(); 4];
     let corners = [
         (col as f64, row_abs as f64),
@@ -107,8 +106,8 @@ pub(super) fn sample_pixel(
         let p = inv.apply(Point::new(x, y));
         poly[i] = Point::new(p.x, 1.0 - p.y);
     }
-    let pixel_area = (inv.a * inv.d - inv.b * inv.c).abs();
-    if !pixel_area.is_finite() || pixel_area <= 0.0 {
+    let area = (inv.a * inv.d - inv.b * inv.c).abs();
+    if !area.is_finite() || area <= 0.0 {
         return None;
     }
     let mut min_u = f64::INFINITY;
@@ -124,28 +123,56 @@ pub(super) fn sample_pixel(
     if max_u <= 0.0 || min_u >= 1.0 || max_y <= 0.0 || min_y >= 1.0 {
         return None;
     }
-    let w = width;
-    let h = height;
-    let c0 = (min_u * w as f64).floor().clamp(0.0, (w - 1) as f64) as i64;
-    let c1 = (max_u * w as f64).floor().clamp(0.0, (w - 1) as f64) as i64;
-    let r0 = (min_y * h as f64).floor().clamp(0.0, (h - 1) as f64) as i64;
-    let r1 = (max_y * h as f64).floor().clamp(0.0, (h - 1) as f64) as i64;
+    Some(Footprint {
+        poly,
+        area,
+        bounds: [min_u, max_u, min_y, max_y],
+    })
+}
+
+/// Primera y última de `count` celdas que toca el intervalo `[low, high]`.
+pub(super) fn cells(low: f64, high: f64, count: usize) -> (usize, usize) {
+    let last = (count - 1) as f64;
+    let at = |v: f64| (v * count as f64).floor().clamp(0.0, last) as usize;
+    (at(low), at(high))
+}
+
+/// Muestrea un píxel en coordenadas absolutas de dispositivo.
+pub(super) fn sample_pixel(
+    inv: &Matrix,
+    bytes: &[u8],
+    width: usize,
+    height: usize,
+    col: i32,
+    row_abs: i32,
+) -> Option<ImagePixel> {
+    let Footprint {
+        poly,
+        area: pixel_area,
+        bounds: [min_u, max_u, min_y, max_y],
+    } = footprint(inv, col, row_abs)?;
+    let (c0, c1) = cells(min_u, max_u, width);
+    let (r0, r1) = cells(min_y, max_y, height);
     let count = ((c1 - c0 + 1) as u128).saturating_mul((r1 - r0 + 1) as u128);
     if count > 4096 {
-        return sample_pixel_supersampled(
-            inv, bytes, width, height, col, row_abs, &poly, pixel_area,
-        );
+        return sample_pixel_supersampled(inv, bytes, width, height, col, row_abs);
     }
     let mut total = 0.0f64;
     let mut sums = [0.0f64; 3];
     for r in r0..=r1 {
         for c in c0..=c1 {
-            let area = clipped_area(&poly, c as usize, r as usize, w, h);
+            let cell = [
+                c as f64 / width as f64,
+                (c + 1) as f64 / width as f64,
+                r as f64 / height as f64,
+                (r + 1) as f64 / height as f64,
+            ];
+            let area = clipped_area(&poly, cell);
             if area <= 0.0 {
                 continue;
             }
             total += area;
-            let off = ((r as usize) * w + c as usize) * 3;
+            let off = (r * width + c) * 3;
             if off + 2 < bytes.len() {
                 sums[0] += f64::from(bytes[off]) * area;
                 sums[1] += f64::from(bytes[off + 1]) * area;
@@ -165,7 +192,6 @@ pub(super) fn sample_pixel(
     Some(ImagePixel { color, coverage })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sample_pixel_supersampled(
     inv: &Matrix,
     bytes: &[u8],
@@ -173,10 +199,7 @@ fn sample_pixel_supersampled(
     height: usize,
     col: i32,
     row_abs: i32,
-    poly: &[Point; 4],
-    _pixel_area: f64,
 ) -> Option<ImagePixel> {
-    let _ = poly;
     let mut sums = [0.0f64; 3];
     let mut count = 0u32;
     for sy in 0..4 {
@@ -258,27 +281,12 @@ impl BandWorker<'_> {
             .apply_vector(Point::new(1.0, 0.0))
             .x
             .hypot(inv.apply_vector(Point::new(1.0, 0.0)).y);
-        if image.interpolate {
-            let max_dim = f64::from(image.width.max(image.height));
-            if scale * max_dim < 1.0 {
-                return Err(Error::Unsupported("imagen interpolada ampliada".into()));
-            }
+        if image.magnifies_interpolated(scale) {
+            return Err(Error::Unsupported("imagen interpolada ampliada".into()));
         }
-        let bytes = match &image.data {
-            ImageData::Rgb(data) => data.clone(),
-            ImageData::Flate { .. } => {
-                return Err(Error::Unsupported("imagen con datos Flate".into()));
-            }
-        };
+        let (bytes, own) = image.decoded()?;
         let width = image.width as usize;
         let height = image.height as usize;
-        let needed = width
-            .checked_mul(height)
-            .and_then(|n| n.checked_mul(3))
-            .ok_or_else(|| Error::Invalid("dimensiones de imagen desbordadas".into()))?;
-        if bytes.len() < needed {
-            return Err(Error::Invalid("datos de imagen incompletos".into()));
-        }
         let Some(region) = self.visible_region(dctx, &clip) else {
             return Ok(());
         };
@@ -292,7 +300,11 @@ impl BandWorker<'_> {
         let mut layer = self.st.stack.pop().expect("capa");
         for row_abs in region.y0..region.y1 {
             for col in region.x0..region.x1 {
-                let Some(sample) = sample_pixel(&inv, &bytes, width, height, col, row_abs) else {
+                let sample = match own {
+                    None => sample_pixel(&inv, bytes, width, height, col, row_abs),
+                    Some(a) => sample_masked(&inv, bytes, (width, height), a, col, row_abs),
+                };
+                let Some(sample) = sample else {
                     continue;
                 };
                 let clip_a = clip.alpha_at(col, row_abs, band_top, full_width);

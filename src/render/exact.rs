@@ -10,8 +10,8 @@ use crate::pool;
 use crate::render::Options;
 use crate::render::blend;
 use crate::scene::{
-    Blend, ClipId, FillRule, GlyphId, ImageData, ImageId, Node, NodeId, Op, Paint, PaintId, PathId,
-    RunId, Scene, ShadingId, StateId, StrokeId,
+    Blend, ClipId, FillRule, GlyphId, ImageId, Node, NodeId, Op, Paint, PaintId, PathId, RunId,
+    Scene, ShadingId, StateId, StrokeId,
 };
 use crate::shading::ShadingKind;
 use crate::view::View;
@@ -1906,28 +1906,13 @@ impl<'a> Renderer<'a> {
         if image.width == 0 || image.height == 0 {
             return Ok(());
         }
-        if image.interpolate {
-            let scale = (run_img.dir.x * run_img.dir.x + run_img.dir.y * run_img.dir.y).sqrt();
-            let max_dim = f64::from(image.width.max(image.height));
-            if scale * max_dim < 1.0 {
-                return Err(Error::Unsupported("imagen interpolada ampliada".into()));
-            }
+        let scale = (run_img.dir.x * run_img.dir.x + run_img.dir.y * run_img.dir.y).sqrt();
+        if image.magnifies_interpolated(scale) {
+            return Err(Error::Unsupported("imagen interpolada ampliada".into()));
         }
         let width = image.width as usize;
         let height = image.height as usize;
-        let bytes: &[u8] = match &image.data {
-            ImageData::Rgb(data) => data,
-            ImageData::Flate { .. } => {
-                return Err(Error::Unsupported("imagen con datos Flate".into()));
-            }
-        };
-        let needed = width
-            .checked_mul(height)
-            .and_then(|n| n.checked_mul(3))
-            .ok_or_else(|| Error::Invalid("dimensiones de imagen desbordadas".into()))?;
-        if bytes.len() < needed {
-            return Err(Error::Invalid("datos de imagen incompletos".into()));
-        }
+        let (bytes, own) = image.decoded()?;
         let has_mask = state.mask.is_some();
         if let Some(mask) = state.mask {
             self.compute_mask_values(ctx.depth, ctx.canvas_depth, mask, ctx.run, ctx.in_cell)?;
@@ -1966,7 +1951,7 @@ impl<'a> Renderer<'a> {
                     f32::from(bytes[offset_bytes + 2]) / 255.0,
                 ];
                 let m = mask_slice.map_or(1.0, |values| values[idx]);
-                let alpha = state.fill_alpha * m;
+                let alpha = state.fill_alpha * m * own.map_or(1.0, |a| a.at(p.x, p.y));
                 if alpha > 0.0 {
                     canvas.composite(ctx.offset + idx, color, alpha, state.blend);
                 }
@@ -2347,6 +2332,7 @@ mod tests {
     use crate::geom::{Matrix, Point, Rect};
     use crate::image::Image;
     use crate::render::Mode;
+    use crate::scene::ImageData;
     use crate::scene::{
         Clip, FillRule, GlyphRun, Group, MatrixId, Node, Op, Paint, PathBuilder, PathId, RunGlyph,
         SoftMask, State, StrokeStyle, Tiling,

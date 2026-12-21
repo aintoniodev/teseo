@@ -2,6 +2,7 @@
 //! espacios de color.
 
 use crate::color::Space;
+use crate::content::image_mask;
 use crate::content::pixels;
 use crate::content::state::{
     ColorSpace, DeviceSpace, SharedSpace, clamp_unit, parse_blend_name, parse_line_cap,
@@ -13,7 +14,7 @@ use crate::filters::{self, Cap};
 use crate::fonts::PdfFont;
 use crate::geom::{Matrix, Rect};
 use crate::pages::parse_group_value;
-use crate::scene::{Blend, Group, ImageData, ImageSource, LineCap, LineJoin};
+use crate::scene::{Blend, Group, ImageAlpha, ImageData, ImageSource, LineCap, LineJoin};
 use crate::source::Source;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 use std::sync::Arc;
@@ -637,7 +638,7 @@ fn predictor_is_identity(doc: &Document, parms: &Dict) -> Result<bool, Error> {
     }
 }
 
-fn parse_interpolate(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+pub(crate) fn parse_interpolate(doc: &Document, dict: &Dict) -> Result<bool, Error> {
     match get_optional(doc, dict, b"Interpolate")? {
         None => Ok(false),
         Some(v) => v
@@ -759,6 +760,37 @@ impl ImageInput<'_> {
 /// Bytes de una imagen RGB que se monta entera en memoria como mucho.
 const MAX_IMAGE_BYTES: u64 = 3 << 29;
 
+/// `/Width` y `/Height` de una imagen.
+pub(crate) fn image_size(doc: &Document, dict: &Dict) -> Result<(u32, u32), Error> {
+    let width_obj = required(doc, dict, b"Width", "Image /Width")?;
+    let height_obj = required(doc, dict, b"Height", "Image /Height")?;
+    let width_i = as_integer(&width_obj, "Width")?;
+    let height_i = as_integer(&height_obj, "Height")?;
+    if width_i <= 0 || height_i <= 0 || width_i > u32::MAX as i64 || height_i > u32::MAX as i64 {
+        return Err(Error::Invalid("dimensiones de imagen no válidas".into()));
+    }
+    Ok((width_i as u32, height_i as u32))
+}
+
+/// Imagen con máscara propia: las muestras se decodifican ya, nunca al dibujar.
+fn masked_data(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    size: (u32, u32),
+    bits: i64,
+    alpha: ImageAlpha,
+) -> Result<ImageData, Error> {
+    let data = match plain_components(doc, dict, bits)? {
+        Some(components) => load_image(doc, dict, input, size, components, bits)?,
+        None => pixels::decode_image(doc, dict, input, size, bits)?,
+    };
+    match data {
+        ImageData::Rgb(rgb) => Ok(ImageData::Masked { rgb, alpha }),
+        _ => Err(Error::Unsupported("Image con máscara sin muestras".into())),
+    }
+}
+
 pub fn parse_image(
     doc: &Document,
     _reference: ObjRef,
@@ -775,30 +807,19 @@ pub(crate) fn parse_image_source(
     if crate::content::stencil::is_mask(doc, dict)? {
         return Err(Error::Unsupported("Image /ImageMask".into()));
     }
-    if get_optional(doc, dict, b"Mask")?.is_some() {
-        return Err(Error::Unsupported("Image /Mask".into()));
-    }
-    if get_optional(doc, dict, b"SMask")?.is_some() {
-        return Err(Error::Unsupported("Image /SMask".into()));
-    }
-    let width_obj = required(doc, dict, b"Width", "Image /Width")?;
-    let height_obj = required(doc, dict, b"Height", "Image /Height")?;
-    let width_i = as_integer(&width_obj, "Width")?;
-    let height_i = as_integer(&height_obj, "Height")?;
-    if width_i <= 0 || height_i <= 0 || width_i > u32::MAX as i64 || height_i > u32::MAX as i64 {
-        return Err(Error::Invalid("dimensiones de imagen no válidas".into()));
-    }
-    let width = width_i as u32;
-    let height = height_i as u32;
+    let (width, height) = image_size(doc, dict)?;
     let bits = match get_optional(doc, dict, b"BitsPerComponent")? {
         None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
         Some(v) => as_integer(&v, "BitsPerComponent")?,
     };
     let interpolate = parse_interpolate(doc, dict)?;
     let size = (width, height);
-    let data = match plain_components(doc, dict, bits)? {
-        Some(components) => plain_data(doc, dict, &input, size, components, bits)?,
-        None => pixels::decode_image(doc, dict, &input, size, bits)?,
+    let data = match image_mask::parse(doc, dict, &input, size, bits)? {
+        Some(alpha) => masked_data(doc, dict, &input, size, bits, alpha)?,
+        None => match plain_components(doc, dict, bits)? {
+            Some(components) => plain_data(doc, dict, &input, size, components, bits)?,
+            None => pixels::decode_image(doc, dict, &input, size, bits)?,
+        },
     };
     Ok(ImageSource {
         width,

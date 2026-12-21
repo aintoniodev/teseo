@@ -198,3 +198,33 @@ fn user_password_is_reported() {
         }
     }
 }
+
+/// El flujo ocupa casi todo el fichero: contarlo una vez por hilo pasaría del
+/// tope de lo descifrado.
+#[test]
+fn threads_asking_for_the_same_stream_share_it() {
+    let v = vectors::R3;
+    let big = vec![7u8; 8 << 20];
+    let doc = Document::from_bytes(pdf(&v, &big, "")).unwrap();
+    let obj = object(&doc, 4);
+    let stream = obj.as_stream().unwrap();
+    let start = std::sync::Barrier::new(8);
+    let read = || {
+        start.wait();
+        doc.raw_stream(stream).unwrap().as_ptr() as usize
+    };
+    let seen: Vec<usize> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8).map(|_| scope.spawn(read)).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert!(seen.iter().all(|&ptr| ptr == seen[0]));
+}
+
+#[test]
+fn stream_length_with_a_trailing_newline_is_accepted() {
+    let v = vectors::R4_AES;
+    let mut data = hex(v.stream);
+    data.push(b'\n');
+    let doc = Document::from_bytes(pdf(&v, &data, "")).unwrap();
+    assert_eq!(plain_stream(&doc), STREAM);
+}

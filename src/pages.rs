@@ -364,7 +364,7 @@ impl NodeAttrs {
             own.media = Some(parse_rect(doc, v)?);
         }
         if let Some(v) = dict.get(b"CropBox") {
-            own.crop = parse_crop_box(doc, v)?;
+            own.crop = parse_crop_box(doc, v);
         }
         if let Some(v) = dict.get(b"Rotate")
             && !matches!(doc.deref(v)?, Obj::Null)

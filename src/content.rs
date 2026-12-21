@@ -3,6 +3,7 @@
 mod builder;
 pub mod compare;
 mod embedded_text;
+pub(crate) mod image_mask;
 mod images;
 mod inline;
 mod interp;

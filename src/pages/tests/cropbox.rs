@@ -59,6 +59,11 @@ fn indirect_crop_box_and_numbers_are_resolved() {
     let page = page_of("/CropBox 4 0 R", &["[5 0 R 50 140 250]", "40"]);
     assert_eq!(page.crop_box, rect((40.0, 50.0, 140.0, 250.0)));
     assert_eq!(page_of("/CropBox 99 0 R", &[]).crop_box, rect(MEDIA));
+    // Una referencia que no se puede leer no tumba la página.
+    for broken in [["4 0 R", "40"], ["[5 0 R 50 140 250]", "5 0 R"]] {
+        let page = page_of("/CropBox 4 0 R", &broken);
+        assert_eq!(page.crop_box, rect(MEDIA), "{broken:?}");
+    }
 }
 
 #[test]

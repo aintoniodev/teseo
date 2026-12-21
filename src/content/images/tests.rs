@@ -4,7 +4,7 @@ use crate::error::Error;
 use crate::pages::PageTree;
 use crate::scene::{ImageData, Op, Scene};
 
-fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+pub(crate) fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
     let mut body = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
     body.extend_from_slice(data);
     body.extend_from_slice(b"\nendstream");
@@ -12,7 +12,7 @@ fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
 }
 
 /// Página con `content`, los recursos dados y los objetos `extras` desde el 5.
-fn page(content: &[u8], resources: &str, extras: &[Vec<u8>]) -> Result<Scene, Error> {
+pub(crate) fn page(content: &[u8], resources: &str, extras: &[Vec<u8>]) -> Result<Scene, Error> {
     page_in("", content, resources, extras)
 }
 

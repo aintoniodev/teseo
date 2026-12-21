@@ -580,7 +580,40 @@ pub struct SoftMask {
 #[derive(Clone)]
 pub enum ImageData {
     Rgb(Arc<[u8]>),
-    Flate { source: Source, range: Range<usize> },
+    Flate {
+        source: Source,
+        range: Range<usize>,
+    },
+    /// RGB ya decodificado con la máscara propia de la imagen.
+    Masked {
+        rgb: Arc<[u8]>,
+        alpha: ImageAlpha,
+    },
+}
+
+/// Alfa propio de una imagen (`/SMask` o `/Mask`): un plano de 8 bits que
+/// cubre el mismo cuadrado unidad, con su propio tamaño.
+#[derive(Clone)]
+pub struct ImageAlpha {
+    pub width: u32,
+    pub height: u32,
+    pub interpolate: bool,
+    /// Viene de `/SMask`, que sustituye a la máscara del estado.
+    pub replaces_soft_mask: bool,
+    /// `width * height` bytes, de arriba abajo.
+    pub data: Arc<[u8]>,
+}
+
+impl ImageAlpha {
+    /// Muestra más cercana al punto `(x, y)` del cuadrado unidad.
+    pub(crate) fn at(&self, x: f64, y: f64) -> f32 {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let col = ((x * width as f64) as usize).min(width.saturating_sub(1));
+        let row = (((1.0 - y) * height as f64) as usize).min(height.saturating_sub(1));
+        self.data
+            .get(row * width + col)
+            .map_or(0.0, |&v| f32::from(v) / 255.0)
+    }
 }
 
 /// Imagen de la escena, siempre RGB de 8 bits por canal.
@@ -590,6 +623,39 @@ pub struct ImageSource {
     pub height: u32,
     pub interpolate: bool,
     pub data: ImageData,
+}
+
+impl ImageSource {
+    /// Las muestras RGB en memoria y el alfa propio, si lo hay.
+    pub(crate) fn decoded(&self) -> Result<(&[u8], Option<&ImageAlpha>), Error> {
+        let (rgb, alpha) = match &self.data {
+            ImageData::Rgb(rgb) => (rgb, None),
+            ImageData::Masked { rgb, alpha } => (rgb, Some(alpha)),
+            ImageData::Flate { .. } => {
+                return Err(Error::Unsupported("imagen con datos Flate".into()));
+            }
+        };
+        let needed = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| Error::Invalid("dimensiones de imagen desbordadas".into()))?;
+        if rgb.len() < needed {
+            return Err(Error::Invalid("datos de imagen incompletos".into()));
+        }
+        Ok((rgb, alpha))
+    }
+
+    /// Indica si, con `scale` unidades de imagen por píxel, se amplía una
+    /// imagen o una máscara que pide `/Interpolate`.
+    pub(crate) fn magnifies_interpolated(&self, scale: f64) -> bool {
+        let small = |width: u32, height: u32| scale * f64::from(width.max(height)) < 1.0;
+        let mask = match &self.data {
+            ImageData::Masked { alpha, .. } => Some(alpha),
+            _ => None,
+        };
+        (self.interpolate && small(self.width, self.height))
+            || mask.is_some_and(|m| m.interpolate && small(m.width, m.height))
+    }
 }
 
 /// Grafo sin ciclos que describe una página.

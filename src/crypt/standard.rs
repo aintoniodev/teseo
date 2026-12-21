@@ -121,6 +121,12 @@ fn legacy_key(
         2 => integer(dict, b"Length", deref)?.unwrap_or(40),
         _ => 40,
     };
+    // Hay quien escribe `/Length` en bytes.
+    let bits = if (5..=16).contains(&bits) {
+        bits * 8
+    } else {
+        bits
+    };
     if !(40..=128).contains(&bits) || bits % 8 != 0 {
         return Err(Error::Invalid("/Length de /Encrypt no válido".into()));
     }
