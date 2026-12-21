@@ -53,20 +53,37 @@ pub(super) struct Axis {
     inner: Vec<f64>,
 }
 
-const LUT_SIZE: usize = 256;
+const LUT_SIZE: usize = 512;
+/// Marca de un tramo de la tabla que contiene algún corte.
+const AMBIGUOUS: u16 = 0x8000;
 
 impl Axis {
     fn new(cuts: &[f64]) -> Self {
         let (lo, hi) = (cuts[0], cuts[cuts.len() - 1]);
         let scale = LUT_SIZE as f64 / (hi - lo);
+        let width = 1.0 / scale;
+        let margin = width * 1e-6;
         let mut inner: Vec<f64> = cuts[1..cuts.len() - 1].to_vec();
-        inner.push(f64::INFINITY);
+        let (mut below, mut upto) = (0, 0);
         let lut = (0..LUT_SIZE)
             .map(|bucket| {
-                let edge = lo + bucket as f64 / scale;
-                inner.iter().take_while(|&&cut| edge >= cut).count() as u16
+                let from = lo + bucket as f64 * width - margin;
+                let to = lo + (bucket + 1) as f64 * width + margin;
+                while below < inner.len() && inner[below] <= from {
+                    below += 1;
+                }
+                upto = upto.max(below);
+                while upto < inner.len() && inner[upto] <= to {
+                    upto += 1;
+                }
+                if upto > below {
+                    below as u16 | AMBIGUOUS
+                } else {
+                    below as u16
+                }
             })
             .collect();
+        inner.push(f64::INFINITY);
         Self {
             lo,
             scale,
@@ -79,10 +96,11 @@ impl Axis {
     #[inline(always)]
     pub fn index(&self, value: f64) -> usize {
         let bucket = (((value - self.lo) * self.scale) as usize).min(LUT_SIZE - 1);
-        let mut index = usize::from(self.lut[bucket]);
-        // Dos pasos sin saltos y, solo si hay cortes muy juntos, un bucle.
-        index += usize::from(value >= self.inner[index]);
-        index += usize::from(value >= self.inner[index]);
+        let entry = self.lut[bucket];
+        if entry & AMBIGUOUS == 0 {
+            return usize::from(entry);
+        }
+        let mut index = usize::from(entry & !AMBIGUOUS);
         while value >= self.inner[index] {
             index += 1;
         }
@@ -98,6 +116,7 @@ pub(super) struct Cell {
     pub inv_step_x: f64,
     pub inv_step_y: f64,
     pub xs: Vec<f64>,
+    pub ys: Vec<f64>,
     pub axis_x: Axis,
     pub axis_y: Axis,
     pub slots: Vec<Slot>,
@@ -361,6 +380,7 @@ impl Builder<'_> {
             axis_x: Axis::new(&xs),
             axis_y: Axis::new(&ys),
             xs,
+            ys,
             slots,
             children,
             mean: mean.map(|sum| (sum / area) as f32),

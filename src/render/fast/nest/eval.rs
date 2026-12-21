@@ -156,26 +156,37 @@ impl<'a> Instance<'a> {
     fn uniform(&self, cell: &Cell, frame: &Frame, area: [i32; 4]) -> Option<(Slot, (f64, f64))> {
         let [x0, y0, x1, y1] = area;
         let lo_x = f64::from(x0) + HULL_MARGIN - self.origin.0;
-        let hi_x = f64::from(x1) - HULL_MARGIN - self.origin.0;
         let lo_y = f64::from(y0) + HULL_MARGIN - self.origin.1;
-        let hi_y = f64::from(y1) - HULL_MARGIN - self.origin.1;
-        let mut tile = None;
-        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-        for (ux, uy) in [(lo_x, lo_y), (hi_x, lo_y), (hi_x, hi_y), (lo_x, hi_y)] {
-            let (px, py) = frame.point(ux, uy);
-            let (tx, qx) = local(px, cell.bbox.x0(), cell.step_x, cell.inv_step_x);
-            let (ty, qy) = local(py, cell.bbox.y0(), cell.step_y, cell.inv_step_y);
-            if *tile.get_or_insert((tx, ty)) != (tx, ty) {
-                return None;
-            }
-            (min_x, max_x) = (min_x.min(qx), max_x.max(qx));
-            (min_y, max_y) = (min_y.min(qy), max_y.max(qy));
+        let (w, h) = (
+            f64::from(x1 - x0) - 2.0 * HULL_MARGIN,
+            f64::from(y1 - y0) - 2.0 * HULL_MARGIN,
+        );
+        let (bx, by) = frame.point(lo_x, lo_y);
+        let (ex, ey) = (frame.a * w, frame.b * w);
+        let (fx, fy) = (frame.c * h, frame.d * h);
+        // Las cuatro esquinas de las muestras; basta su caja y la baldosa de
+        // sus extremos, porque la baldosa crece con la coordenada.
+        let (min_x, max_x) = hull(bx, ex, fx);
+        let (min_y, max_y) = hull(by, ey, fy);
+        let (tx, ty) = (
+            tile_of(min_x, cell.bbox.x0(), cell.inv_step_x),
+            tile_of(min_y, cell.bbox.y0(), cell.inv_step_y),
+        );
+        if tx != tile_of(max_x, cell.bbox.x0(), cell.inv_step_x)
+            || ty != tile_of(max_y, cell.bbox.y0(), cell.inv_step_y)
+        {
+            return None;
         }
-        let (tx, ty) = tile?;
+        let (off_x, off_y) = (offset(tx, cell.step_x), offset(ty, cell.step_y));
         let nx = cell.xs.len() - 1;
-        let (ix0, ix1) = (cell.axis_x.index(min_x), cell.axis_x.index(max_x));
-        let (iy0, iy1) = (cell.axis_y.index(min_y), cell.axis_y.index(max_y));
+        let (ix0, ix1) = (
+            cell.axis_x.index(min_x - off_x),
+            cell.axis_x.index(max_x - off_x),
+        );
+        let (iy0, iy1) = (
+            cell.axis_y.index(min_y - off_y),
+            cell.axis_y.index(max_y - off_y),
+        );
         let first = cell.slots[iy0 * nx + ix0];
         for iy in iy0..=iy1 {
             for ix in ix0..=ix1 {
@@ -184,7 +195,7 @@ impl<'a> Instance<'a> {
                 }
             }
         }
-        Some((first, (offset(tx, cell.step_x), offset(ty, cell.step_y))))
+        Some((first, (off_x, off_y)))
     }
 
     fn pixel_from(&self, frame: &Frame, x: i32, y: i32) -> [u8; 3] {
@@ -195,10 +206,14 @@ impl<'a> Instance<'a> {
         let (step_x, step_y) = (0.25 * frame.a, 0.25 * frame.b);
         let (next_x, next_y) = (0.25 * frame.c, 0.25 * frame.d);
         let mut sum = [0.0f64; 3];
+        let mut hit = Hit::NONE;
         for _ in 0..4 {
             let (mut px, mut py) = (row_x, row_y);
             for _ in 0..4 {
-                let color = self.sample(cell, frame.area, px, py);
+                let color = match hit.get(px, py) {
+                    Some(color) => color,
+                    None => self.sample_first(cell, frame.area, px, py, &mut hit),
+                };
                 for (total, value) in sum.iter_mut().zip(color) {
                     *total += f64::from(value);
                 }
@@ -209,6 +224,47 @@ impl<'a> Instance<'a> {
             row_y += next_y;
         }
         to_bytes(sum.map(|total| total / 16.0))
+    }
+
+    /// Primera muestra en una casilla: igual que `sample`, pero deja en `hit`
+    /// la casilla si su color ya es el final, para las muestras vecinas.
+    #[inline(always)]
+    fn sample_first(&self, cell: &Cell, area: f64, px: f64, py: f64, hit: &mut Hit) -> [f32; 3] {
+        if area > STOP_AREA * cell.area {
+            return cell.mean;
+        }
+        let (tx, qx) = local(px, cell.bbox.x0(), cell.step_x, cell.inv_step_x);
+        let (ty, qy) = local(py, cell.bbox.y0(), cell.step_y, cell.inv_step_y);
+        let nx = cell.xs.len() - 1;
+        let (ix, iy) = (cell.axis_x.index(qx), cell.axis_y.index(qy));
+        let color = match cell.slots[iy * nx + ix] {
+            Slot::Solid(color) => color,
+            Slot::Child(index) => {
+                let child = &cell.children[index as usize];
+                if area > child.stop_area {
+                    child.mean
+                } else {
+                    let inv = &child.inv;
+                    let (cx, cy) = (
+                        inv.a * qx + inv.c * qy + inv.e,
+                        inv.b * qx + inv.d * qy + inv.f,
+                    );
+                    return self.sample(
+                        &self.cells[child.cell as usize],
+                        area * child.det_abs,
+                        cx,
+                        cy,
+                    );
+                }
+            }
+        };
+        *hit = Hit {
+            off: (offset(tx, cell.step_x), offset(ty, cell.step_y)),
+            x: (cell.xs[ix], cell.xs[ix + 1]),
+            y: (cell.ys[iy], cell.ys[iy + 1]),
+            color,
+        };
+        color
     }
 
     /// Color de una muestra: baja por los hijos hasta una casilla lisa o hasta
@@ -242,6 +298,31 @@ impl<'a> Instance<'a> {
     }
 }
 
+/// Última casilla de color final que visitó una muestra del píxel.
+struct Hit {
+    off: (f64, f64),
+    x: (f64, f64),
+    y: (f64, f64),
+    color: [f32; 3],
+}
+
+impl Hit {
+    const NONE: Hit = Hit {
+        off: (0.0, 0.0),
+        x: (0.0, 0.0),
+        y: (0.0, 0.0),
+        color: [0.0; 3],
+    };
+
+    /// Color si el punto cae en la casilla guardada, con la misma cuenta de
+    /// coordenada local que el camino largo.
+    #[inline(always)]
+    fn get(&self, px: f64, py: f64) -> Option<[f32; 3]> {
+        let (qx, qy) = (px - self.off.0, py - self.off.1);
+        (qx >= self.x.0 && qx < self.x.1 && qy >= self.y.0 && qy < self.y.1).then_some(self.color)
+    }
+}
+
 /// Destino de un bloque de colores.
 pub struct Block<'a> {
     pub out: &'a mut [u8],
@@ -264,21 +345,31 @@ impl Block<'_> {
     }
 }
 
-/// Baldosa y coordenada local. Con la baldosa cero no se resta nada, para
-/// conservar las cifras de un punto muy cerca del origen.
+/// Mínimo y máximo de `base`, `base + e`, `base + f` y `base + e + f`.
+#[inline(always)]
+fn hull(base: f64, e: f64, f: f64) -> (f64, f64) {
+    let (lo_e, hi_e) = (e.min(0.0), e.max(0.0));
+    let (lo_f, hi_f) = (f.min(0.0), f.max(0.0));
+    (base + lo_e + lo_f, base + hi_e + hi_f)
+}
+
+/// Baldosa que contiene `point`.
+#[inline(always)]
+fn tile_of(point: f64, lo: f64, inv_step: f64) -> f64 {
+    ((point - lo) * inv_step).floor()
+}
+
+/// Baldosa y coordenada local. En la baldosa cero la resta no cambia nada
+/// (`0 * paso = 0`), así que se conservan las cifras cerca del origen.
 #[inline(always)]
 fn local(point: f64, lo: f64, step: f64, inv_step: f64) -> (f64, f64) {
     let tile = ((point - lo) * inv_step).floor();
-    if tile == 0.0 {
-        (0.0, point)
-    } else {
-        (tile, point - tile * step)
-    }
+    (tile, point - tile * step)
 }
 
 #[inline(always)]
 fn offset(tile: f64, step: f64) -> f64 {
-    if tile == 0.0 { 0.0 } else { tile * step }
+    tile * step
 }
 
 fn to_bytes(color: [f64; 3]) -> [u8; 3] {
