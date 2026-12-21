@@ -32,7 +32,16 @@ pub(super) struct Child {
     pub cell: u32,
     pub inv: Matrix,
     pub det_abs: f64,
+    /// Color medio de la celda child_cell.
+    pub mean: [f32; 3],
+    /// Área de píxel (en la celda madre) a partir de la cual la muestra para
+    /// en la child_cell con su color medio.
+    pub stop_area: f64,
 }
+
+/// Fracción de celda (en área) a partir de la cual un píxel usa el color medio:
+/// `pixel <= 60` sobre celdas de 100 es un lado de 0,6 celdas.
+pub(super) const STOP_AREA: f64 = 0.36;
 
 /// Búsqueda rápida del intervalo de un eje: una tabla por tramos de igual
 /// ancho da un índice de partida y unos pocos cortes lo afinan.
@@ -64,8 +73,8 @@ impl Axis {
     /// Intervalo que contiene `value`, acotado a los extremos.
     #[inline(always)]
     pub fn index(&self, value: f64) -> usize {
-        let bucket = (((value - self.lo) * self.scale) as isize).clamp(0, LUT_SIZE as isize - 1);
-        let mut index = usize::from(self.lut[bucket as usize]);
+        let bucket = (((value - self.lo) * self.scale) as usize).min(LUT_SIZE - 1);
+        let mut index = usize::from(self.lut[bucket]);
         while value >= self.inner[index] {
             index += 1;
         }
@@ -295,7 +304,14 @@ impl Builder<'_> {
         let cell = self.compile(tiling, depth + 1)?;
         let inv = self.scene.tilings.get(tiling.index())?.to_node.invert()?;
         let det_abs = inv.determinant().abs();
-        (det_abs.is_finite() && det_abs > 0.0).then_some(Child { cell, inv, det_abs })
+        let child_cell = self.cells.get(cell as usize)?;
+        (det_abs.is_finite() && det_abs > 0.0).then_some(Child {
+            cell,
+            inv,
+            det_abs,
+            mean: child_cell.mean,
+            stop_area: STOP_AREA * child_cell.area / det_abs,
+        })
     }
 
     fn finish_cell(&self, bbox: Rect, layers: &[Layer], children: Vec<Child>) -> Option<Cell> {

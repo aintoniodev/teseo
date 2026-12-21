@@ -1,9 +1,8 @@
 //! Banco de `nest`: el mosaico anidado de `babel` como pintura de un relleno.
-use std::sync::atomic::Ordering::Relaxed;
 use teseo::content::build_scene;
 use teseo::document::Document;
 use teseo::pages::PageTree;
-use teseo::render::fast::nest::eval::{Block, Instance, DEPTHSUM, FILL, LEAF};
+use teseo::render::fast::nest::eval::{Block, Instance};
 use teseo::render::fast::nest::model::Model;
 use teseo::scene::{Op, Paint};
 use teseo::view::View;
@@ -34,7 +33,6 @@ fn main() {
                 best = best.min(t.elapsed().as_secs_f64() * 1000.0);
                 }
                 println!("render 1 hilo min {best:.2} ms");
-                println!("leaf {} fill {} depthsum {}", LEAF.load(Relaxed), FILL.load(Relaxed), DEPTHSUM.load(Relaxed));
             }
         }
     }

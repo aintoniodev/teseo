@@ -12,15 +12,9 @@
 //! Si la casilla es lisa, o el bloque ya pasó del umbral, el bloque entero
 //! tiene un solo color y no hacen falta las 16 muestras de cada píxel.
 
-use super::model::{Cell, Model, Slot};
+use super::model::{Cell, Model, Slot, STOP_AREA};
 use crate::geom::Matrix;
 
-/// Fracción de celda (en área) a partir de la cual un píxel usa el color medio:
-/// `pixel <= 60` sobre celdas de 100 es un lado de 0,6 celdas.
-pub static LEAF: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub static FILL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub static DEPTHSUM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const STOP_AREA: f64 = 0.36;
 /// Muestras por lado de píxel: `(i + 0,5) / 4`.
 const SAMPLE_OFFSETS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
 /// Margen de las muestras extremas respecto al borde del píxel.
@@ -188,30 +182,36 @@ impl<'a> Instance<'a> {
     }
 
     fn pixel_from(&self, frame: &Frame, x: i32, y: i32) -> [u8; 3] {
-        LEAF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cell = &self.cells[frame.cell as usize];
+        let ux = f64::from(x) + SAMPLE_OFFSETS[0] - self.origin.0;
+        let uy = f64::from(y) + SAMPLE_OFFSETS[0] - self.origin.1;
+        let (mut row_x, mut row_y) = frame.point(ux, uy);
+        let (step_x, step_y) = (0.25 * frame.a, 0.25 * frame.b);
+        let (next_x, next_y) = (0.25 * frame.c, 0.25 * frame.d);
         let mut sum = [0.0f64; 3];
-        for oy in SAMPLE_OFFSETS {
-            let uy = f64::from(y) + oy - self.origin.1;
-            for ox in SAMPLE_OFFSETS {
-                let ux = f64::from(x) + ox - self.origin.0;
-                let color = self.sample(frame, ux, uy);
+        for _ in 0..4 {
+            let (mut px, mut py) = (row_x, row_y);
+            for _ in 0..4 {
+                let color = self.sample(cell, frame.area, px, py);
                 for (total, value) in sum.iter_mut().zip(color) {
                     *total += f64::from(value);
                 }
+                px += step_x;
+                py += step_y;
             }
+            row_x += next_x;
+            row_y += next_y;
         }
         to_bytes(sum.map(|total| total / 16.0))
     }
 
     /// Color de una muestra: baja por los hijos hasta una casilla lisa o hasta
     /// que el píxel pase del umbral.
-    fn sample(&self, frame: &Frame, ux: f64, uy: f64) -> [f32; 3] {
-        let (mut px, mut py) = frame.point(ux, uy);
-        let mut area = frame.area;
-        let mut id = frame.cell as usize;
+    #[inline(always)]
+    fn sample(&self, first: &Cell, first_area: f64, mut px: f64, mut py: f64) -> [f32; 3] {
+        let mut area = first_area;
+        let mut cell = first;
         loop {
-            let cell = &self.cells[id];
-            DEPTHSUM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if area > STOP_AREA * cell.area {
                 return cell.mean;
             }
@@ -222,11 +222,14 @@ impl<'a> Instance<'a> {
                 Slot::Solid(color) => return color,
                 Slot::Child(index) => {
                     let child = &cell.children[index as usize];
+                    if area > child.stop_area {
+                        return child.mean;
+                    }
                     let inv = &child.inv;
                     px = inv.a * qx + inv.c * qy + inv.e;
                     py = inv.b * qx + inv.d * qy + inv.f;
                     area *= child.det_abs;
-                    id = child.cell as usize;
+                    cell = &self.cells[child.cell as usize];
                 }
             }
         }
@@ -244,7 +247,6 @@ pub struct Block<'a> {
 impl Block<'_> {
     fn fill(&mut self, area: [i32; 4], color: [u8; 3]) {
         let [x0, y0, x1, y1] = area;
-        FILL.fetch_add(((x1-x0)*(y1-y0)) as usize, std::sync::atomic::Ordering::Relaxed);
         for y in y0..y1 {
             let row = (y - self.y_base) as usize * self.stride;
             let from = (row + (x0 - self.x_base) as usize) * 3;

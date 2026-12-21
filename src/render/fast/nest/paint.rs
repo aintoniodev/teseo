@@ -45,10 +45,19 @@ impl BandWorker<'_> {
         };
         let (width, band_top) = (self.width, self.band_top);
         let layer = self.st.stack.last_mut().expect("capa");
+        let lut: [f32; 256] = std::array::from_fn(|v| v as f32 / 255.0);
+        let opaque = alpha_base >= 1.0 && blend == Blend::Normal && mask.is_none();
         for span in shape.spans() {
             let row_abs = region.y0 + span.y as i32;
             let col0 = region.x0 + span.x as i32;
             let row = (row_abs - band_top) as usize * width;
+            if opaque && span.is_full() && matches!(clip, ClipMask::Full) && col0 >= 0 {
+                let from = (row + col0 as usize) * 3;
+                let to = from + span.len as usize * 3;
+                if to <= colors.len() && layer.paint_opaque_run(col0, row_abs, &colors[from..to], &lut) {
+                    continue;
+                }
+            }
             for i in 0..span.len {
                 let col = col0 + i as i32;
                 let clip_a = clip.alpha_at(col, row_abs, band_top, width);
@@ -57,8 +66,12 @@ impl BandWorker<'_> {
                 let alpha = cov_a * alpha_base * clip_a * mask_a;
                 if alpha > 0.0 {
                     let at = (row + col as usize) * 3;
-                    let color = [colors[at], colors[at + 1], colors[at + 2]];
-                    layer.composite(col, row_abs, color.map(|v| f32::from(v) / 255.0), alpha, blend);
+                    let color = [colors[at], colors[at + 1], colors[at + 2]].map(|v| f32::from(v) / 255.0);
+                    if alpha >= 1.0 && blend == Blend::Normal {
+                        layer.paint_opaque(col, row_abs, color);
+                    } else {
+                        layer.composite(col, row_abs, color, alpha, blend);
+                    }
                 }
             }
         }
