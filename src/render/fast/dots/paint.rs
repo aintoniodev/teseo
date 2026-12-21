@@ -1,0 +1,301 @@
+//! Cobertura de los trazos sueltos: una máscara de 8×8 muestras por píxel y
+//! capa de color. La unión de trazos del mismo color opaco es un «o» de bits,
+//! conmutativo, así que el resultado no depende del reparto entre hilos; el
+//! orden entre colores lo dan las capas.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+/// Muestras por lado de píxel.
+pub(super) const SAMPLES: i64 = 8;
+/// Lado de una tesela, en píxeles.
+const TILE: usize = 64;
+/// Tope de teselas entre todas las capas (32 KiB cada una).
+const MAX_TILES: usize = 8192;
+
+/// Rectángulo de muestras, con los extremos altos sin incluir.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct SampleRect {
+    pub(super) x0: i64,
+    pub(super) y0: i64,
+    pub(super) x1: i64,
+    pub(super) y1: i64,
+}
+
+impl SampleRect {
+    pub(super) fn intersect(self, other: SampleRect) -> SampleRect {
+        SampleRect {
+            x0: self.x0.max(other.x0),
+            y0: self.y0.max(other.y0),
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+        }
+    }
+}
+
+/// Lienzo compartido: tamaño, teselas gastadas y aviso de haber renunciado.
+pub(super) struct Canvas {
+    pub(super) width: usize,
+    pub(super) height: usize,
+    used: AtomicUsize,
+    pub(super) failed: AtomicBool,
+}
+
+type Tile = Box<[AtomicU64]>;
+
+/// Muestras cubiertas por un color.
+pub(super) struct Layer {
+    pub(super) color: [f32; 3],
+    across: usize,
+    tiles: Vec<OnceLock<Option<Tile>>>,
+}
+
+impl Canvas {
+    pub(super) fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            used: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn bounds(&self) -> SampleRect {
+        SampleRect {
+            x0: 0,
+            y0: 0,
+            x1: self.width as i64 * SAMPLES,
+            y1: self.height as i64 * SAMPLES,
+        }
+    }
+
+    pub(super) fn layer(&self, color: [f32; 3]) -> Layer {
+        let across = self.width.div_ceil(TILE);
+        let count = across * self.height.div_ceil(TILE);
+        Layer {
+            color,
+            across,
+            tiles: (0..count).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    fn new_tile(&self) -> Option<Tile> {
+        if self.used.fetch_add(1, Ordering::Relaxed) >= MAX_TILES {
+            self.failed.store(true, Ordering::Relaxed);
+            return None;
+        }
+        Some((0..TILE * TILE).map(|_| AtomicU64::new(0)).collect())
+    }
+}
+
+impl Layer {
+    /// Añade `mask` al píxel `(x, y)`, que está dentro del lienzo.
+    #[inline(always)]
+    fn or(&self, canvas: &Canvas, x: usize, y: usize, mask: u64) {
+        let slot = &self.tiles[y / TILE * self.across + x / TILE];
+        let Some(tile) = slot.get_or_init(|| canvas.new_tile()) else {
+            return;
+        };
+        let word = &tile[(y % TILE) * TILE + x % TILE];
+        // Un píxel ya macizo, o que ya tiene estas muestras, no se escribe:
+        // así los hilos no se pelean la línea de caché.
+        if word.load(Ordering::Relaxed) & mask != mask {
+            // Relaxed: los bits no publican otros datos, y la composición
+            // empieza después de unir los hilos.
+            word.fetch_or(mask, Ordering::Relaxed);
+        }
+    }
+
+    /// Muestras cubiertas del píxel.
+    pub(super) fn coverage(&self, x: usize, y: usize) -> u64 {
+        match self.tiles[y / TILE * self.across + x / TILE].get() {
+            Some(Some(tile)) => tile[(y % TILE) * TILE + x % TILE].load(Ordering::Relaxed),
+            _ => 0,
+        }
+    }
+}
+
+/// Acumula las filas de una figura y escribe una vez por píxel seguido.
+struct Writer<'a> {
+    canvas: &'a Canvas,
+    layer: &'a Layer,
+    x: usize,
+    y: usize,
+    mask: u64,
+}
+
+impl<'a> Writer<'a> {
+    fn new(canvas: &'a Canvas, layer: &'a Layer) -> Self {
+        Self {
+            canvas,
+            layer,
+            x: 0,
+            y: 0,
+            mask: 0,
+        }
+    }
+
+    /// Muestras `[i0, i1)` de la fila `j`, ya recortadas al lienzo.
+    #[inline(always)]
+    fn span(&mut self, j: i64, i0: i64, i1: i64) {
+        let y = (j / SAMPLES) as usize;
+        let shift = (j % SAMPLES) * SAMPLES;
+        let mut i = i0;
+        while i < i1 {
+            let x = (i / SAMPLES) as usize;
+            let end = i1.min((i / SAMPLES + 1) * SAMPLES);
+            let bits = ((1u64 << (end - i)) - 1) << (shift + i % SAMPLES);
+            if x != self.x || y != self.y {
+                self.flush();
+                self.x = x;
+                self.y = y;
+            }
+            self.mask |= bits;
+            i = end;
+        }
+    }
+
+    #[inline(always)]
+    fn flush(&mut self) {
+        if self.mask != 0 {
+            self.layer.or(self.canvas, self.x, self.y, self.mask);
+            self.mask = 0;
+        }
+    }
+}
+
+/// Primera muestra cuyo centro está en `lo` o después.
+#[inline(always)]
+fn first_sample(lo: f64) -> i64 {
+    (lo - 0.5).ceil() as i64
+}
+
+/// Muestra siguiente a la última cuyo centro está en `hi` o antes.
+#[inline(always)]
+fn end_sample(hi: f64) -> i64 {
+    (hi - 0.5).floor() as i64 + 1
+}
+
+/// Disco de centro y radio en muestras.
+#[inline(always)]
+pub(super) fn disc(canvas: &Canvas, layer: &Layer, clip: SampleRect, c: [f64; 2], r: f64) {
+    let rows = first_sample(c[1] - r).max(clip.y0)..end_sample(c[1] + r).min(clip.y1);
+    let mut writer = Writer::new(canvas, layer);
+    for j in rows {
+        let dy = j as f64 + 0.5 - c[1];
+        let half = (r * r - dy * dy).max(0.0).sqrt();
+        let i0 = first_sample(c[0] - half).max(clip.x0);
+        let i1 = end_sample(c[0] + half).min(clip.x1);
+        if i0 < i1 {
+            writer.span(j, i0, i1);
+        }
+    }
+    writer.flush();
+}
+
+/// Tramo de `x` en el que `lo <= k * x + m <= hi`.
+fn solve(k: f64, m: f64, lo: f64, hi: f64) -> (f64, f64) {
+    if k == 0.0 {
+        return if m >= lo && m <= hi {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else {
+            (f64::INFINITY, f64::NEG_INFINITY)
+        };
+    }
+    let (a, b) = ((lo - m) / k, (hi - m) / k);
+    (a.min(b), a.max(b))
+}
+
+/// Segmento de `p` a `q` con extremos redondos y medio grosor `r`, en
+/// muestras. La figura es convexa: cada fila es un solo tramo.
+pub(super) fn capsule(
+    canvas: &Canvas,
+    layer: &Layer,
+    clip: SampleRect,
+    p: [f64; 2],
+    q: [f64; 2],
+    r: f64,
+) {
+    let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+    let len = dx.hypot(dy);
+    let (ux, uy) = (dx / len, dy / len);
+    let top = first_sample(p[1].min(q[1]) - r).max(clip.y0);
+    let bottom = end_sample(p[1].max(q[1]) + r).min(clip.y1);
+    let mut writer = Writer::new(canvas, layer);
+    for j in top..bottom {
+        let y = j as f64 + 0.5;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for end in [p, q] {
+            let d = y - end[1];
+            if d.abs() <= r {
+                let half = (r * r - d * d).sqrt();
+                lo = lo.min(end[0] - half);
+                hi = hi.max(end[0] + half);
+            }
+        }
+        // Cuerpo: proyección en [0, len] y distancia al eje hasta r, con
+        // x relativa a p.
+        let wy = y - p[1];
+        let along = solve(ux, wy * uy, 0.0, len);
+        let across = solve(-uy, wy * ux, -r, r);
+        let (a, b) = (along.0.max(across.0), along.1.min(across.1));
+        if a <= b {
+            lo = lo.min(p[0] + a);
+            hi = hi.max(p[0] + b);
+        }
+        if lo <= hi {
+            let i0 = first_sample(lo).max(clip.x0);
+            let i1 = end_sample(hi).min(clip.x1);
+            if i0 < i1 {
+                writer.span(j, i0, i1);
+            }
+        }
+    }
+    writer.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Muestras del lienzo de 16×16 píxeles que cumplen `inside`.
+    fn check(layer: &Layer, inside: impl Fn(f64, f64) -> bool) {
+        for j in 0..128 {
+            for i in 0..128 {
+                let got = layer.coverage(i / 8, j / 8) >> ((j % 8) * 8 + i % 8) & 1 == 1;
+                let want = inside(i as f64 + 0.5, j as f64 + 0.5);
+                assert_eq!(got, want, "muestra {i},{j}");
+            }
+        }
+    }
+
+    #[test]
+    fn disc_and_capsule_cover_exactly_the_samples_inside() {
+        let canvas = Canvas::new(16, 16);
+        let clip = SampleRect {
+            x0: 3,
+            y0: 0,
+            x1: 100,
+            y1: 128,
+        };
+        let layer = canvas.layer([0.0; 3]);
+        disc(&canvas, &layer, clip, [40.3, 50.7], 13.1);
+        check(&layer, |x, y| {
+            (x - 40.3).powi(2) + (y - 50.7).powi(2) <= 13.1 * 13.1 && (3.0..100.0).contains(&x)
+        });
+        for (p, q) in [
+            ([10.2, 20.1], [90.7, 77.3]),
+            ([60.0, 9.0], [60.0, 80.0]),
+            ([5.0, 40.2], [120.0, 40.2]),
+        ] {
+            let layer = canvas.layer([0.0; 3]);
+            capsule(&canvas, &layer, clip, p, q, 6.3);
+            check(&layer, |x, y| {
+                let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+                let t = (((x - p[0]) * dx + (y - p[1]) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                (x - p[0] - t * dx).hypot(y - p[1] - t * dy) <= 6.3 && (3.0..100.0).contains(&x)
+            });
+        }
+    }
+}

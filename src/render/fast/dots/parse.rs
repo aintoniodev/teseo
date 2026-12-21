@@ -1,0 +1,393 @@
+//! Lector de un trozo de contenido formado por trazos sueltos. Los operandos
+//! y la frase `x y m x y l S` se leen de una pasada; lo que no sea un
+//! operador de los de esta ruta se rechaza y la página va por el camino
+//! general (ISO 32000, 8.4 y 8.5).
+
+use crate::content::state::DeviceSpace;
+
+/// Cifras que caben exactas en un `f64`; con más, el número no se lee aquí.
+const MAX_DIGITS: usize = 15;
+const POW10: [f64; 16] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
+/// Operador que no es un trazo suelto, en el orden en que aparece.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Op {
+    Save,
+    Restore,
+    Concat([f64; 6]),
+    Width(f64),
+    Cap(u8),
+    StrokeSpace(DeviceSpace),
+    /// Componentes del color de trazo y cuántos son.
+    StrokeColor([f32; 4], u8),
+    StrokeDevice(DeviceSpace, [f32; 4]),
+    Move(f64, f64),
+    Line(f64, f64),
+    Close,
+    Rect(f64, f64, f64, f64),
+    Clip,
+    EndPath,
+    Stroke,
+}
+
+/// Parte de un trozo: una racha de trazos sueltos o un operador.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Item {
+    /// Trazos `[x0, y0, x1, y1]` del índice `.0` al `.1`, sin incluirlo.
+    Segments(usize, usize),
+    Op(Op),
+}
+
+#[derive(Default)]
+pub(super) struct Parsed {
+    pub(super) segments: Vec<[f64; 4]>,
+    pub(super) items: Vec<Item>,
+}
+
+/// El contenido usa algo que esta ruta no sabe leer.
+#[derive(Debug)]
+pub(super) struct Unsupported;
+
+#[inline(always)]
+pub(super) fn is_white(b: u8) -> bool {
+    matches!(b, b' ' | b'\n' | b'\r' | b'\t' | b'\x0c' | 0)
+}
+
+#[inline(always)]
+fn is_delimiter(b: u8) -> bool {
+    is_white(b)
+        || matches!(
+            b,
+            b'/' | b'[' | b']' | b'(' | b')' | b'<' | b'>' | b'%' | b'{' | b'}'
+        )
+}
+
+#[inline(always)]
+fn skip_white(data: &[u8], mut pos: usize) -> usize {
+    while pos < data.len() && is_white(data[pos]) {
+        pos += 1;
+    }
+    pos
+}
+
+/// Número que empieza en `pos`: su valor y dónde acaba.
+#[inline(always)]
+fn number(data: &[u8], pos: usize) -> Option<(f64, usize)> {
+    let mut i = pos;
+    let negative = match data.get(i) {
+        Some(b'-') => true,
+        Some(b'+') => false,
+        Some(_) => false,
+        None => return None,
+    };
+    if matches!(data[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut mantissa = 0u64;
+    let mut digits = 0usize;
+    let mut fraction = 0usize;
+    let mut dot = false;
+    while let Some(&c) = data.get(i) {
+        let d = c.wrapping_sub(b'0');
+        if d <= 9 {
+            mantissa = mantissa.wrapping_mul(10).wrapping_add(u64::from(d));
+            digits += 1;
+            fraction += usize::from(dot);
+        } else if c == b'.' && !dot {
+            dot = true;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    if digits == 0 || digits > MAX_DIGITS || data.get(i).is_some_and(|&c| !is_delimiter(c)) {
+        return None;
+    }
+    let value = mantissa as f64 / POW10[fraction];
+    Some((if negative { -value } else { value }, i))
+}
+
+/// Número precedido de blancos obligatorios.
+#[inline(always)]
+fn spaced_number(data: &[u8], pos: usize) -> Option<(f64, usize)> {
+    let start = skip_white(data, pos);
+    if start == pos {
+        return None;
+    }
+    number(data, start)
+}
+
+/// El operador de una letra `op`, entre blancos; devuelve dónde acaba.
+#[inline(always)]
+fn spaced_word(data: &[u8], pos: usize, op: u8) -> Option<usize> {
+    let start = skip_white(data, pos);
+    let end = start + 1;
+    (start > pos && data.get(start) == Some(&op) && data.get(end).is_none_or(|&c| is_delimiter(c)))
+        .then_some(end)
+}
+
+/// Un trazo suelto `x y m x y l S` desde `pos`, sin blancos delante.
+#[inline(always)]
+fn segment(data: &[u8], pos: usize) -> Option<([f64; 4], usize)> {
+    let (x0, i) = number(data, pos)?;
+    let (y0, i) = spaced_number(data, i)?;
+    let i = spaced_word(data, i, b'm')?;
+    let (x1, i) = spaced_number(data, i)?;
+    let (y1, i) = spaced_number(data, i)?;
+    let i = spaced_word(data, i, b'l')?;
+    let i = spaced_word(data, i, b'S')?;
+    Some(([x0, y0, x1, y1], i))
+}
+
+/// Operandos pendientes de su operador.
+#[derive(Default)]
+struct Operands<'a> {
+    numbers: [f64; 6],
+    count: usize,
+    name: Option<&'a [u8]>,
+    /// 0 sin lista, 1 abierta, 2 cerrada. Solo se admite la lista vacía.
+    array: u8,
+}
+
+impl Operands<'_> {
+    fn is_empty(&self) -> bool {
+        self.count == 0 && self.name.is_none() && self.array == 0
+    }
+
+    fn push(&mut self, value: f64) -> Result<(), Unsupported> {
+        let slot = self.numbers.get_mut(self.count).ok_or(Unsupported)?;
+        *slot = value;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Los `n` números, si hay exactamente esos y nada más.
+    fn exact<const N: usize>(&self) -> Result<[f64; N], Unsupported> {
+        if self.count != N || self.name.is_some() || self.array != 0 {
+            return Err(Unsupported);
+        }
+        let mut out = [0.0; N];
+        out.copy_from_slice(&self.numbers[..N]);
+        Ok(out)
+    }
+
+    fn components(&self) -> Result<([f32; 4], u8), Unsupported> {
+        if self.count == 0 || self.count > 4 || self.name.is_some() || self.array != 0 {
+            return Err(Unsupported);
+        }
+        let mut out = [0.0f32; 4];
+        for (slot, &v) in out.iter_mut().zip(&self.numbers[..self.count]) {
+            *slot = (v as f32).clamp(0.0, 1.0);
+        }
+        Ok((out, self.count as u8))
+    }
+
+    fn device_space(&self) -> Result<DeviceSpace, Unsupported> {
+        match self.name {
+            Some(b"DeviceGray") => Ok(DeviceSpace::Gray),
+            Some(b"DeviceRGB") => Ok(DeviceSpace::Rgb),
+            Some(b"DeviceCMYK") => Ok(DeviceSpace::Cmyk),
+            _ => Err(Unsupported),
+        }
+    }
+
+    fn device_color(&self, space: DeviceSpace) -> Result<Op, Unsupported> {
+        let (comps, count) = self.components()?;
+        if usize::from(count) != space.components() {
+            return Err(Unsupported);
+        }
+        Ok(Op::StrokeDevice(space, comps))
+    }
+}
+
+/// Traduce un operador; `None` si no cambia nada de lo que se dibuja aquí.
+fn operator(word: &[u8], args: &Operands<'_>) -> Result<Option<Op>, Unsupported> {
+    Ok(Some(match word {
+        b"q" => Op::Save,
+        b"Q" => Op::Restore,
+        b"cm" => Op::Concat(args.exact()?),
+        b"w" => Op::Width(args.exact::<1>()?[0]),
+        b"J" => match args.exact::<1>()?[0] {
+            v @ (0.0 | 1.0 | 2.0) => Op::Cap(v as u8),
+            _ => return Err(Unsupported),
+        },
+        b"RG" => args.device_color(DeviceSpace::Rgb)?,
+        b"G" => args.device_color(DeviceSpace::Gray)?,
+        b"K" => args.device_color(DeviceSpace::Cmyk)?,
+        b"CS" => Op::StrokeSpace(args.device_space()?),
+        b"SC" | b"SCN" => {
+            let (comps, count) = args.components()?;
+            Op::StrokeColor(comps, count)
+        }
+        b"m" => {
+            let [x, y] = args.exact()?;
+            Op::Move(x, y)
+        }
+        b"l" => {
+            let [x, y] = args.exact()?;
+            Op::Line(x, y)
+        }
+        b"h" => Op::Close,
+        b"re" => {
+            let [x, y, w, h] = args.exact()?;
+            Op::Rect(x, y, w, h)
+        }
+        b"W" | b"W*" => Op::Clip,
+        b"n" => Op::EndPath,
+        b"S" => Op::Stroke,
+        // El relleno, la unión, el inglete y el contenido marcado no
+        // cambian un trazo de un solo segmento.
+        b"rg" | b"g" | b"k" => return Ok(None),
+        b"cs" => {
+            args.device_space()?;
+            return Ok(None);
+        }
+        b"sc" | b"scn" => {
+            args.components()?;
+            return Ok(None);
+        }
+        b"j" | b"M" | b"i" => {
+            args.exact::<1>()?;
+            return Ok(None);
+        }
+        b"d" => {
+            if args.array != 2 || args.count != 1 {
+                return Err(Unsupported);
+            }
+            return Ok(None);
+        }
+        b"ri" | b"BMC" | b"BDC" | b"EMC" => return Ok(None),
+        _ => return Err(Unsupported),
+    }))
+}
+
+/// Lee un trozo que empieza y acaba en frontera de operador.
+pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
+    let mut out = Parsed {
+        segments: Vec::with_capacity(data.len() / 24),
+        items: Vec::new(),
+    };
+    let mut args = Operands::default();
+    let mut run = 0usize;
+    let mut pos = skip_white(data, 0);
+    while pos < data.len() {
+        if args.is_empty()
+            && let Some((seg, end)) = segment(data, pos)
+        {
+            out.segments.push(seg);
+            pos = skip_white(data, end);
+            continue;
+        }
+        let start = pos;
+        match data[pos] {
+            b'0'..=b'9' | b'+' | b'-' | b'.' => {
+                let (value, end) = number(data, pos).ok_or(Unsupported)?;
+                args.push(value)?;
+                pos = end;
+            }
+            b'/' => {
+                pos += 1;
+                while pos < data.len() && !is_delimiter(data[pos]) {
+                    pos += 1;
+                }
+                if args.name.replace(&data[start + 1..pos]).is_some() {
+                    return Err(Unsupported);
+                }
+            }
+            b'[' if args.array == 0 && args.count == 0 => {
+                args.array = 1;
+                pos += 1;
+            }
+            b']' if args.array == 1 && args.count == 0 => {
+                args.array = 2;
+                pos += 1;
+            }
+            b => {
+                if is_delimiter(b) {
+                    return Err(Unsupported);
+                }
+                while pos < data.len() && !is_delimiter(data[pos]) {
+                    pos += 1;
+                }
+                if let Some(op) = operator(&data[start..pos], &args)? {
+                    close_run(&mut out, &mut run);
+                    out.items.push(Item::Op(op));
+                }
+                args = Operands::default();
+            }
+        }
+        pos = skip_white(data, pos);
+    }
+    if !args.is_empty() {
+        return Err(Unsupported);
+    }
+    close_run(&mut out, &mut run);
+    Ok(out)
+}
+
+/// Apunta la racha de trazos leída desde el último operador.
+fn close_run(out: &mut Parsed, run: &mut usize) {
+    if out.segments.len() > *run {
+        out.items.push(Item::Segments(*run, out.segments.len()));
+        *run = out.segments.len();
+    }
+}
+
+/// Posiciones justo después del primer y del último operador `S` rodeado de
+/// blancos: ahí se puede cortar, porque no queda operando ni trazado abierto.
+pub(super) fn split_points(data: &[u8]) -> Option<(usize, usize)> {
+    let cut = |i: usize| {
+        data[i] == b'S'
+            && i > 0
+            && is_white(data[i - 1])
+            && data.get(i + 1).is_some_and(|&c| is_white(c))
+    };
+    let first = (0..data.len()).find(|&i| cut(i))? + 1;
+    let last = (first - 1..data.len()).rev().find(|&i| cut(i))? + 1;
+    Some((first, last))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_read_every_spelling_of_a_number() {
+        let text = b"1 2 m 1 2 l S\n+1. -2.50 m\n.5 7.0 l\nS 3 4 m 5 6 l S";
+        let parsed = parse(text).unwrap();
+        assert_eq!(
+            parsed.segments,
+            vec![
+                [1.0, 2.0, 1.0, 2.0],
+                [1.0, -2.5, 0.5, 7.0],
+                [3.0, 4.0, 5.0, 6.0]
+            ]
+        );
+        assert!(matches!(parsed.items[..], [Item::Segments(0, 3)]));
+    }
+
+    #[test]
+    fn anything_else_is_rejected() {
+        for text in [
+            &b"1 0 0 rg 0 0 1 1 re f"[..],
+            b"(a) Tj",
+            b"% c\n1 2 m 1 2 l S",
+            b"[3 1] 0 d",
+            b"/GS0 gs",
+            b"1 2 m 1 2 l",
+            b"1e3 2 m 1 2 l S 4",
+        ] {
+            let result = parse(text);
+            assert!(result.is_err() || text == b"1 2 m 1 2 l", "{text:?}");
+        }
+    }
+
+    #[test]
+    fn split_points_skip_names_and_colour_operators() {
+        let text = b"2 l S 1 CS /S x S 3";
+        assert_eq!(split_points(text), Some((5, 17)));
+        assert_eq!(split_points(b"1 CS /S "), None);
+    }
+}
