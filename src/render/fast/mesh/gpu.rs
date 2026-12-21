@@ -527,11 +527,6 @@ pub(super) fn render(
         return None;
     }
     let shades = gpu_program(program).or_else(|| None)?;
-    if std::env::var_os("TESEO_GPU_DEBUG").is_some() {
-        for g in geoms {
-            eprintln!("geom {}x{}", g.cols, g.rows);
-        }
-    }
     let (meshes, of_geom) = collect_meshes(scene, geoms).or_else(|| None)?;
     if !positions_are_tame(&meshes, geoms, &of_geom) {
         return None;

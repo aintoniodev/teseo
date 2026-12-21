@@ -13,6 +13,10 @@
 
 Inflar en la GPU **no gana** (cifras en `docs/medidas/gigagpu1.md`). Un hilo por bloque Deflate, sin ventana y con marcas, da bytes idénticos a los de la CPU pero rinde unos 2 GB/s de salida (la CPU entera, 6,5 GB/s) y el 93 % de la salida son marcas que hay que guardar en `u16`. Hacen falta 10,7 GB/s para 0,6 s y 39 GB/s para 164 ms. `gigapixel` sigue en la CPU y no hay camino con GPU en `src/`. La sonda (`examples/gpu_inflate_probe.rs` y el envoltorio `sys::metal::Compute`) no se fusionó: está en la rama `feat/gigagpu-1`, commit 19fa2d3.
 
+## Resultado de `malla`
+
+La GPU dibuja `malla` (cifras en `docs/medidas/malla6.md`): 137,5 ms frente a 146,8 ms, con un 67 % menos de instrucciones de CPU (4,3 G frente a 13,2 G) y 161 MB de memoria frente a 106 MB. Cumple la tolerancia estricta con y sin GPU. No llega a 10×: inflar (77 ms) es el suelo y no se solapa con la GPU. Siguiente paso: dibujar por losas mientras se infla.
+
 ## Opciones descartadas
 
 - Solo CPU. Las ideas que quedan (dos flujos Huffman intercalados por hilo, NEON en el refinado) se estiman en un 30 %, lejos de 10×.
