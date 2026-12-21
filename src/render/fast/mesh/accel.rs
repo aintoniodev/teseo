@@ -228,6 +228,10 @@ impl<'a> Compiler<'a> {
         node_to_device: &Matrix,
         depth: usize,
     ) -> Option<MaskOutcome> {
+        // `/BC`, `/TR` y `/Alpha` quedan para el camino general.
+        if mask.params.is_some() {
+            return None;
+        }
         if mask.to_node.invert().is_none() {
             return Some(MaskOutcome::Zero);
         }

@@ -320,6 +320,7 @@ struct Renderer<'a> {
 struct MaskSpec {
     node: NodeId,
     to_node: Matrix,
+    state: StateId,
 }
 
 #[derive(Clone, Copy)]
@@ -738,6 +739,7 @@ impl<'a> Renderer<'a> {
             mask: state.soft_mask.as_ref().map(|m| MaskSpec {
                 node: m.node,
                 to_node: m.to_node,
+                state: id,
             }),
         })
     }
@@ -1211,18 +1213,33 @@ impl<'a> Renderer<'a> {
         in_cell: bool,
     ) -> Result<(), Error> {
         let len = run.t.len();
+        let scene = self.scene;
+        let params = scene.states[mask.state.index()]
+            .soft_mask
+            .as_ref()
+            .and_then(|m| m.params.as_deref());
         let Some(inv) = mask.to_node.invert() else {
             let frame = &mut self.worker.frames[depth];
             frame.mask_values.clear();
-            frame.mask_values.resize(len, 0.0);
+            frame
+                .mask_values
+                .resize(len, params.map_or(0.0, |p| p.outside()));
             return Ok(());
         };
         let run_mask = run.transform(&inv);
         let group = self.scene.nodes[mask.node.index()].group;
         self.ensure_canvases(canvas_depth + 1);
-        self.worker.canvases[canvas_depth + 1].init_isolated(len);
+        let canvas = &mut self.worker.canvases[canvas_depth + 1];
+        canvas.init_isolated(len);
+        let isolated = group.is_some_and(|g| g.isolated);
+        if let Some([r, g, b]) = params.and_then(|p| p.seed(isolated)) {
+            for pixel in canvas.rgba.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[r, g, b, 1.0]);
+            }
+        }
+        // Después del fondo: es el inicial que ven los elementos.
         if group.is_some_and(|g| g.knockout) {
-            self.worker.canvases[canvas_depth + 1].start_knockout();
+            canvas.start_knockout();
         }
         self.eval_node(
             depth + 1,
@@ -1247,8 +1264,10 @@ impl<'a> Renderer<'a> {
                 let g = canvas.rgba[base + 1];
                 let b = canvas.rgba[base + 2];
                 let a = canvas.rgba[base + 3];
-                let lum = 0.30 * r * a + 0.59 * g * a + 0.11 * b * a;
-                *slot = lum.clamp(0.0, 1.0);
+                *slot = match params {
+                    Some(p) => p.value([r * a, g * a, b * a], a),
+                    None => (0.30 * r * a + 0.59 * g * a + 0.11 * b * a).clamp(0.0, 1.0),
+                };
             }
         }
         Ok(())
@@ -2839,6 +2858,7 @@ mod tests {
             });
             let masked_state = scene.add_state(State {
                 soft_mask: Some(SoftMask {
+                    params: None,
                     node: mask_node,
                     to_node: Matrix::identity(),
                 }),

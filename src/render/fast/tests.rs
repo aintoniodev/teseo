@@ -125,6 +125,7 @@ fn coverage_multiplies_clip_alpha_and_luminance_mask() {
         clip: Some(clip),
         fill_alpha: 0.5,
         soft_mask: Some(SoftMask {
+            params: None,
             node: mask_node,
             to_node: Matrix::identity(),
         }),
@@ -370,6 +371,7 @@ fn luminance_soft_mask_is_cached_for_consecutive_ops() {
     let blue = scene.add_paint(Paint::Rgb([0.0, 0.0, 1.0]));
     let masked = scene.add_state(State {
         soft_mask: Some(SoftMask {
+            params: None,
             node: mask_node,
             to_node: Matrix::identity(),
         }),

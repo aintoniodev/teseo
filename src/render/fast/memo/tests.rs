@@ -182,6 +182,7 @@ fn random_state(
     let alpha = rng.pick(&[0.35, 0.5, 0.7, 0.85, 1.0]);
     let soft_mask = if rng.b(0.3) {
         mask.map(|node| SoftMask {
+            params: None,
             node,
             to_node: Matrix::identity(),
         })
@@ -702,6 +703,7 @@ fn pyramid_scene(blend: Blend, with_mask: bool, depth: usize) -> Scene {
         ops: base_ops,
     });
     let soft_mask = mask_node.map(|node| SoftMask {
+        params: None,
         node,
         to_node: Matrix::identity(),
     });

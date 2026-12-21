@@ -186,7 +186,9 @@ fn same_optional_mask(
 ) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.node == b.node && same_matrix(&a.to_node, &b.to_node),
+        (Some(a), Some(b)) => {
+            a.node == b.node && a.params == b.params && same_matrix(&a.to_node, &b.to_node)
+        }
         _ => false,
     }
 }
@@ -365,6 +367,9 @@ pub(super) fn compile_state(
         return None;
     }
     let mask = if let Some(m) = &st.soft_mask {
+        if m.params.is_some() {
+            return None;
+        }
         let idx = mask_index(scene, m.node, masks, map)?;
         Some(MaskRef {
             mask: idx,

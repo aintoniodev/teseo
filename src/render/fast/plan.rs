@@ -33,9 +33,9 @@ pub(super) const MOSAIC_MESSAGE: &str = "mosaico con celdas menores que el píxe
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MaskPlan {
-    pub node: NodeId,
-    pub to_device: Matrix,
-    pub invertible: bool,
+    /// Estado que lleva la máscara y matriz del nodo que la usa.
+    pub state: StateId,
+    pub node_to_device: Matrix,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -456,10 +456,9 @@ impl<'a> Expander<'a> {
                         if pop_clip == CLIP_EMPTY {
                             return Ok(());
                         }
-                        let mask = state.soft_mask.as_ref().map(|m| MaskPlan {
-                            node: m.node,
-                            to_device: m.to_node.then(node_to_device),
-                            invertible: m.to_node.invert().is_some(),
+                        let mask = state.soft_mask.as_ref().map(|_| MaskPlan {
+                            state: op_state(&op),
+                            node_to_device,
                         });
                         let bounds = intersect_bounds(
                             outer_bounds,

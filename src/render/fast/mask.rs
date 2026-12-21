@@ -2,12 +2,13 @@
 //! que las usa y guardadas para operaciones seguidas de la misma banda.
 
 use super::band::BandWorker;
-use super::canvas::intersect;
+use super::canvas::{Layer, intersect};
 use super::flatten::Region;
 use super::plan::matrix_bits;
 use crate::error::Error;
 use crate::geom::Matrix;
-use crate::scene::NodeId;
+use crate::scene::{NodeId, SoftMask};
+use crate::soft_mask::MaskParams;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -15,12 +16,16 @@ pub(super) struct MaskKey {
     pub node: NodeId,
     pub device: [u64; 6],
     pub in_cell: bool,
+    /// Dirección de los `MaskParams` de la escena (0 sin ellos).
+    pub params: usize,
 }
 
 /// Valores de luminosidad en el rectángulo donde se calcularon.
 pub(super) struct MaskData {
     pub rect: Region,
     values: Vec<f32>,
+    /// Valor fuera de `rect`; no es 0 con `/BC` o `/TR`.
+    outside: f32,
 }
 
 impl MaskData {
@@ -31,7 +36,7 @@ impl MaskData {
             || row_abs < self.rect.y0
             || row_abs >= self.rect.y1
         {
-            return 0.0;
+            return self.outside;
         }
         let w = (self.rect.x1 - self.rect.x0) as usize;
         let idx = ((row_abs - self.rect.y0) as usize) * w + (col - self.rect.x0) as usize;
@@ -51,23 +56,33 @@ impl BandWorker<'_> {
     /// devuelve su luminosidad multiplicadora.
     pub(super) fn mask_values(
         &mut self,
-        node: NodeId,
-        to_device: &Matrix,
+        mask: &SoftMask,
+        node_to_device: &Matrix,
         in_cell: bool,
         depth: usize,
         needed: Region,
     ) -> Result<Arc<MaskData>, Error> {
         let needed = intersect(needed, self.band_region);
-        if needed.is_empty() {
+        let node = mask.node;
+        let params = mask.params.as_deref();
+        let outside = params.map_or(0.0, |p| p.outside());
+        if needed.is_empty() || mask.to_node.invert().is_none() {
+            // Sin nada que dibujar: la máscara es constante.
             return Ok(Arc::new(MaskData {
-                rect: needed,
+                rect: Region {
+                    x1: needed.x0,
+                    ..needed
+                },
                 values: Vec::new(),
+                outside,
             }));
         }
+        let to_device = mask.to_node.then(*node_to_device);
         let key = MaskKey {
             node,
-            device: matrix_bits(to_device),
+            device: matrix_bits(&to_device),
             in_cell,
+            params: params.map_or(0, |p| std::ptr::from_ref(p).addr()),
         };
         if let Some((_, data)) = self.st.mask_cache.iter().find(|(k, _)| *k == key)
             && data.contains_rect(&needed)
@@ -87,8 +102,14 @@ impl BandWorker<'_> {
         let base_len = self.st.stack.len();
         let mut layer = self.st.free.pop().unwrap_or_default();
         layer.init_isolated(needed);
+        let isolated = mask_node.group.is_some_and(|g| g.isolated);
+        if let Some([r, g, b]) = params.and_then(|p| p.seed(isolated)) {
+            for pixel in layer.rgba.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[r, g, b, 1.0]);
+            }
+        }
         self.st.stack.push(layer);
-        let res = self.render_node_direct(node, *to_device, &[], in_cell, depth + 1, false);
+        let res = self.render_node_direct(node, to_device, &[], in_cell, depth + 1, false);
         if let Err(e) = res {
             while self.st.stack.len() > base_len {
                 let l = self.st.stack.pop().expect("capa temporal");
@@ -97,28 +118,12 @@ impl BandWorker<'_> {
             return Err(e);
         }
         let layer = self.st.stack.pop().expect("capa de máscara");
-        let w = (needed.x1 - needed.x0) as usize;
-        let h = (needed.y1 - needed.y0) as usize;
-        let mut values = vec![0.0f32; w * h];
-        for y in 0..h {
-            let abs_y = needed.y0 + y as i32;
-            for x in 0..w {
-                let col = needed.x0 + x as i32;
-                if !layer.contains(col, abs_y) {
-                    continue;
-                }
-                let idx = layer.index_of(col, abs_y);
-                let base = idx * 4;
-                let lum = 0.30 * layer.rgba[base]
-                    + 0.59 * layer.rgba[base + 1]
-                    + 0.11 * layer.rgba[base + 2];
-                values[y * w + x] = lum.clamp(0.0, 1.0);
-            }
-        }
+        let values = mask_from_layer(&layer, needed, params);
         self.st.free.push(layer);
         let data = Arc::new(MaskData {
             rect: needed,
             values,
+            outside,
         });
         if let Some(index) = self.st.mask_cache.iter().position(|(k, _)| *k == key) {
             self.st.mask_cache[index] = (key, data.clone());
@@ -130,4 +135,27 @@ impl BandWorker<'_> {
         }
         Ok(data)
     }
+}
+
+/// Valor de la máscara en cada píxel de `rect`, a partir de la capa del grupo.
+fn mask_from_layer(layer: &Layer, rect: Region, params: Option<&MaskParams>) -> Vec<f32> {
+    let w = (rect.x1 - rect.x0) as usize;
+    let h = (rect.y1 - rect.y0) as usize;
+    let mut values = vec![params.map_or(0.0, MaskParams::outside); w * h];
+    for y in 0..h {
+        let abs_y = rect.y0 + y as i32;
+        for x in 0..w {
+            let col = rect.x0 + x as i32;
+            if !layer.contains(col, abs_y) {
+                continue;
+            }
+            let base = layer.index_of(col, abs_y) * 4;
+            let p = &layer.rgba[base..base + 4];
+            values[y * w + x] = match params {
+                Some(m) => m.value([p[0], p[1], p[2]], p[3]),
+                None => (0.30 * p[0] + 0.59 * p[1] + 0.11 * p[2]).clamp(0.0, 1.0),
+            };
+        }
+    }
+    values
 }

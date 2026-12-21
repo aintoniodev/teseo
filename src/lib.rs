@@ -20,6 +20,7 @@ pub mod pool;
 pub mod render;
 pub mod scene;
 pub mod shading;
+pub mod soft_mask;
 pub mod source;
 pub mod syntax;
 pub mod sys;

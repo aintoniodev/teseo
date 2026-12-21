@@ -1,6 +1,7 @@
 //! Lectura de recursos PDF: formularios, patrones, fuentes, estados, imágenes y
 //! espacios de color.
 
+use super::soft_mask::parse_soft_mask;
 use crate::color::Space;
 use crate::content::image_mask;
 use crate::content::pixels;
@@ -15,6 +16,7 @@ use crate::fonts::PdfFont;
 use crate::geom::{Matrix, Rect};
 use crate::pages::parse_group_value;
 use crate::scene::{Blend, Group, ImageAlpha, ImageData, ImageSource, LineCap, LineJoin};
+use crate::soft_mask::MaskParams;
 use crate::source::Source;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 use std::sync::Arc;
@@ -288,7 +290,10 @@ pub fn parse_tiling_pattern_header(
 #[derive(Debug, Clone)]
 pub enum SoftMaskAction {
     None,
-    Mask { form: ObjRef },
+    Mask {
+        form: ObjRef,
+        params: Option<Arc<MaskParams>>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -341,70 +346,6 @@ fn parse_blend(doc: &Document, obj: &Obj) -> Result<Blend, Error> {
             }
         }
         _ => Err(Error::Invalid("BM no es nombre ni array".into())),
-    }
-}
-
-fn parse_soft_mask(doc: &Document, obj: &Obj) -> Result<SoftMaskAction, Error> {
-    let resolved = doc.deref(obj)?;
-    match resolved {
-        Obj::Null => Ok(SoftMaskAction::None),
-        Obj::Name(n) => {
-            if n.as_ref() == b"None" {
-                Ok(SoftMaskAction::None)
-            } else {
-                Err(Error::Unsupported(format!(
-                    "SMask /{}",
-                    String::from_utf8_lossy(&n)
-                )))
-            }
-        }
-        Obj::Dict(d) => {
-            let s = required(doc, &d, b"S", "SMask /S")?;
-            let sname = s
-                .as_name()
-                .ok_or_else(|| Error::Invalid("SMask /S no es nombre".into()))?;
-            if sname != b"Luminosity" {
-                return Err(Error::Unsupported(format!(
-                    "SMask /S /{}",
-                    String::from_utf8_lossy(sname)
-                )));
-            }
-            if let Some(bc) = get_optional(doc, &d, b"BC")? {
-                let arr = bc
-                    .as_array()
-                    .ok_or_else(|| Error::Invalid("SMask /BC no es array".into()))?;
-                let mut components = Vec::with_capacity(arr.len());
-                for item in arr.iter() {
-                    let v = doc.deref(item)?;
-                    components.push(as_number(&v, "SMask /BC")?);
-                }
-                let black = components.iter().all(|&v| v == 0.0)
-                    || (components.len() == 4
-                        && components[0] == 0.0
-                        && components[1] == 0.0
-                        && components[2] == 0.0
-                        && components[3] == 1.0);
-                if !black {
-                    return Err(Error::Unsupported("SMask /BC no negro".into()));
-                }
-            }
-            if let Some(tr) = get_optional(doc, &d, b"TR")? {
-                match &tr {
-                    Obj::Name(n) if n.as_ref() == b"Identity" => {}
-                    _ => return Err(Error::Unsupported("SMask /TR distinto de /Identity".into())),
-                }
-            }
-            let raw_g = d.get(b"G").ok_or(Error::Missing("SMask /G"))?;
-            let form = raw_g
-                .as_ref()
-                .ok_or_else(|| Error::Invalid("SMask /G no es referencia".into()))?;
-            let g = doc.deref(raw_g)?;
-            if !matches!(g, Obj::Stream(_)) {
-                return Err(Error::Invalid("SMask /G no es un flujo".into()));
-            }
-            Ok(SoftMaskAction::Mask { form })
-        }
-        _ => Err(Error::Invalid("SMask no válido".into())),
     }
 }
 
