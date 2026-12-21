@@ -28,6 +28,6 @@ escribir un número lleva a una página. Para medir sin ventana:
 Código propio, sin dependencias. Lo que se tomó de fuera:
 
 - **Ovillo:** el modelo de cobertura por agujas al azar, `1 − exp(−área)`, y la ganancia de 1,1 salen de `ref_ovillo` en `medir/referencia.py` de pdf-arena (`src/render/fast/density.rs`, `src/render/fast/ovillo.rs`). Es propio el reparto con DDA, la suma en enteros, las familias de dirección y el barrido exacto.
-- **Babel:** la rejilla de 4×4 muestras por píxel sale de `ref_babel` en `medir/referencia.py` de pdf-arena (`src/render/fast/nest/mod.rs`). El umbral de 0,6 celdas de esa referencia no se usa. Es propio el compilado por celdas y el color medio.
+- **Babel:** el modelo de color sale de `ref_babel` en `medir/referencia.py` de pdf-arena (`src/render/fast/nest/eval.rs`): 16 muestras por píxel en `((i + 0,5)/4, (j + 0,5)/4)`, cada una baja de nivel mientras el píxel mida 0,6 celdas o menos y, al parar, toma el color medio de la celda de ese nivel y variante. Es propio el cálculo de ese color medio por áreas, de dentro afuera, desde el contenido de cada celda (`model.rs`), la bajada por bloques de píxeles y el pintado como relleno de cualquier trazado dentro del camino general por bandas.
 - **Adobe Glyph List:** un extracto de los nombres de glifo en `src/fonts/encoding.rs` y `src/text/unicode.rs`, con su aviso en la cabecera de cada tabla (BSD de 3 cláusulas); ver `NOTICE`.
 - **Liberation Sans 2.1.5:** SIL Open Font License 1.1; ver `NOTICE` y `assets/liberation-sans/LICENSE`.
