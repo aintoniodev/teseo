@@ -611,11 +611,9 @@ fn fonts_with_their_own_outlines_are_not_left_to_the_direct_reader() {
     let fonts = [
         ("/Type1 /BaseFont /Helvetica", true),
         ("/Type1 /BaseFont /Times-BoldItalic", false),
-        // Incrustada: su nombre no dice que lleva contornos propios.
-        (
-            "/TrueType /BaseFont /Helvetica /FontDescriptor 6 0 R",
-            false,
-        ),
+        // Incrustada: la dibuja el directo con sus contornos, no con los de la
+        // Helvetica incluida, diga lo que diga su nombre.
+        ("/TrueType /BaseFont /Helvetica /FontDescriptor 6 0 R", true),
     ];
     for (font, expected) in fonts {
         let pdf = classic_pdf(&[
