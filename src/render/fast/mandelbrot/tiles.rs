@@ -213,9 +213,10 @@ impl Grid<'_> {
     fn color_rows(&self, first_row: usize, out: &mut [u8], table: &[[u8; 3]], paper: Paper<'_>) {
         let start = first_row * self.width;
         let cells = &self.cells[start..start + out.len() / 3];
+        let flat = paper.uniform_bytes();
         for (i, (cell, rgb)) in cells.iter().zip(out.as_chunks_mut::<3>().0).enumerate() {
             let color = match cell.load(Ordering::Relaxed) {
-                WHITE => paper.bytes(start + i),
+                WHITE => flat.unwrap_or_else(|| paper.bytes(start + i)),
                 UNKNOWN | BLACK => [0, 0, 0],
                 v => {
                     let n = v - ESCAPED;

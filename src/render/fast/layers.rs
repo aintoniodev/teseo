@@ -65,6 +65,12 @@ impl<'a> Paper<'a> {
         }
     }
 
+    /// El color en bytes, si el papel es liso.
+    pub(crate) fn uniform_bytes(self) -> Option<[u8; 3]> {
+        self.uniform()
+            .map(|color| color.map(|c| (c * 255.0).round().clamp(0.0, 255.0) as u8))
+    }
+
     /// Color del píxel `index` en bytes.
     pub(crate) fn bytes(self, index: usize) -> [u8; 3] {
         match self {
