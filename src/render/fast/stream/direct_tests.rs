@@ -1176,3 +1176,39 @@ fn a_straight_curve_after_a_closed_subpath_draws_the_same_at_any_block_size() {
         }
     }
 }
+
+/// Página de `rects` rectángulos opacos y un trazo de guiones de 1/50 pt
+/// (menos de 1/16 px a esta escala), que da tono en vez de guiones.
+fn fine_dash_content(rects: u32) -> String {
+    let mut content = String::from("1 1 1 rg 0 0 200 150 re f\n0 1 0 rg\n");
+    for i in 0..rects {
+        let (x, y) = (f64::from(i % 200), f64::from(i / 200 % 50));
+        content.push_str(&format!("{x} {y} 0.3 0.3 re f\n"));
+    }
+    content.push_str("0 0 0 RG 20 w [0.01 0.01] 0 d 0 75 m 200 75 l S\n");
+    content
+}
+
+#[test]
+fn fine_dashes_keep_their_tone_in_the_subpixel_and_stream_paths() {
+    // Con pocos rectángulos va por el camino por bandas: es la referencia.
+    let few = stream_pixels(&fine_dash_content(10), 1 << 20, 1);
+    let expected = pixel_at(&few, 100.0, 75.0);
+    assert!((125..=131).contains(&expected[0]), "{expected:?}");
+    let content = fine_dash_content(25_000);
+    for (block, threads) in [(1 << 20, 1), (512, 4)] {
+        let streamed = stream_pixels(&content, block, threads);
+        assert_eq!(pixel_at(&streamed, 100.0, 75.0), expected);
+    }
+    // Escena entera: más de `MIN_OPS` operaciones.
+    let mut rng = Rng::new(1);
+    let pdf = page_pdf(content.as_bytes(), &[], &mut rng, false);
+    let doc = Document::from_bytes(pdf).unwrap();
+    let tree = PageTree::open(&doc).unwrap();
+    let page = tree.page(&doc, 1).unwrap();
+    let view = View::new(&page, SIDE);
+    let scene = crate::content::build_scene(&doc, &page).unwrap();
+    let options = crate::render::Options::default();
+    let whole = crate::render::fast::render(&scene, &view, &options).unwrap();
+    assert_eq!(pixel_at(&whole, 100.0, 75.0), expected);
+}
