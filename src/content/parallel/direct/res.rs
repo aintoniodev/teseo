@@ -8,6 +8,7 @@ use crate::content::state::{ColorSpace, FontDefId};
 use crate::document::Document;
 use crate::pages::PageInfo;
 use crate::render::fast::font_glyphs::{CodeTable, FontStore};
+use crate::scene::GlyphId;
 use std::sync::{Arc, Mutex};
 
 /// Fuente ya leída: su identificador en esta tabla y sus anchuras.
@@ -58,7 +59,7 @@ impl<'d> Resources<'d> {
         let codes = match &def.embedded {
             Some(font) => {
                 let registered = self.glyphs.register(tables.fonts.len(), font);
-                Some(registered.ok().flatten().ok_or(Fail::Unsupported)?)
+                Some(registered.ok_or(Fail::Unsupported)?)
             }
             None => None,
         };
@@ -78,6 +79,12 @@ impl<'d> Resources<'d> {
             Some((_, entry)) => Ok(entry.clone()),
             None => Err(Fail::Unsupported),
         }
+    }
+
+    /// Si el glifo de una fuente del PDF tiene tinta; lo prepara la primera
+    /// vez.
+    pub(super) fn inked(&self, glyph: GlyphId) -> Result<bool, Fail> {
+        self.glyphs.inked(glyph).map_err(|_| Fail::Unsupported)
     }
 
     /// Nombre del recurso con el que se leyó la fuente `id`.
