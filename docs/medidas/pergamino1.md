@@ -10,37 +10,31 @@ Rama `feat/pergamino-1`, desde 4f816f5. Sesión `singularidad_pergamino` (1000 p
 - **Conversión a 8 bits** escrita directamente en la salida, y atajo en `emit_clipped` para segmentos dentro de la región.
 - **Página pequeña** (`band::is_small_page`, coste estimado de solo rellenos lisos y texto): bandas de 128 filas, cajas de pasos sin hilos y elección medida (`adaptive.rs`) entre un hilo y el reparto. No reconoce el pergamino: cualquier página de rellenos lisos y texto con coste estimado bajo 3,5 ms entra.
 
-## Cifras
+## Corrección de la acumulación (segunda vuelta)
 
-`inter.py` con 9 procesos, carga 16 en ese momento:
+La acumulación da el promedio del índice de giro de cada píxel, y eso solo es la cobertura si dentro del píxel el índice toma dos valores consecutivos. Ahora cada celda guarda el primer y el último tramo que la tocó, y vale si los tramos forman una sola tirada de tramos consecutivos de una cadena (el cierre con el primero cuenta como consecutivo; las verticales sobre el borde entre celdas no cuentan como toque). Las filas con alguna celda que no cumple se dibujan con el rasterizador exacto, por tiradas de filas; si más de tres quintos de las filas o más de 64 tiradas quedan sucias, toda la figura va al exacto. El cuadro degenerado (todas las verticales en x = 0) ya no devuelve una cobertura vacía.
 
-| | base (m110) | rama | meta |
+## Cifras (después de la corrección, con Babel 10 fusionado)
+
+`inter.py`, 9 procesos, carga 14–16:
+
+| | base (m111) | rama | meta |
 | --- | --- | --- | --- |
-| scroll | 4,38 ms | **1,18 ms** | ≤ 1,4 |
-| salto | 4,36 ms | **1,80 ms** | ≤ 5 |
-| zoom 4000 px | 20,8 ms | **6,28 ms** | ≤ 10 |
+| scroll | 2,80 ms | 2,74 ms | ≤ 1,4 (**no**) |
+| salto | 3,26 ms | 3,72 ms | ≤ 5 |
+| zoom 4000 px | 19,0 ms | 7,66 ms | ≤ 10 |
 
-Instrucciones y CPU por página (páginas 2 a 31):
+Instrucciones por página, un hilo: base 294 M, rama 129 M (antes de la corrección, 46,7 M). La comprobación de las celdas cuesta unos 11 M (58,4 M con las filas sucias sin repintar); el resto son las filas sucias por el exacto: un rosetón de 80 curvas tiene unas 100 celdas donde se cruzan los pétalos, y marcan del 35 al 55 % de sus filas.
 
-| | instrucciones | CPU, 1 hilo | CPU, todos los hilos |
-| --- | --- | --- | --- |
-| base | 294 M | 12,0–13,3 ms | 18–21 ms |
-| rama | 46,7 M | 2,3–2,7 ms | 4,0–4,7 ms |
-
-Con `slow-wake` y `TESEO_WAKE_DELAY_US` de 5000 y de 2000, scroll sale en **2,8–3,1 ms** (base: 27 ms). `regiones` vale 0 en esa página.
+Con `slow-wake`, scroll 12,2 ms (5000 µs) y 8,2 ms (2000 µs), frente a 27,9 y 14,0 de la base.
 
 ## Lo que no se alcanzó
 
-- **Scroll con despertar lento ≤ 2 ms**: la página pequeña se dibuja en un solo hilo y eso cuesta unos 2,2 ms de dibujo más 0,23 ms de montar, y con la carga de la máquina sale cerca de 3 ms. Hace falta bajar otro 30 %.
-- **CPU por página ≤ 3 ms** con todos los hilos: 4,0–4,7 ms. La elección medida prefiere el reparto cuando gana en tiempo, y repartir cuesta CPU extra. Con un hilo sí cumple (2,3–2,7 ms).
-
-## Dónde se va el tiempo (un hilo, 1000 px)
-
-Perfil por muestreo del dibujo, 1900 muestras: `fill_shape` 27 %, conversión e inicio de banda 16 %, `paint_run` 13 %, `process_row_small` 5 % (texto y rellenos pequeños, aún por el rasterizador antiguo), `bzero` 5 %, aplanado 10 %.
+- Scroll ≤ 1,4 ms: con la acumulación correcta el pergamino vuelve a rondar la base. La vía para recuperarlo es resolver por celda, no por fila, las celdas con cruces: con dos cadenas que se cruzan hay cuatro caras con índices k, k+a, k+b, k+a+b, y el área de cada una sale de recortar el cuadrado de la celda con los tramos que la tocan (el índice k se recupera del promedio, que la acumulación sí da exacto). Son unas 1500 celdas por página; hace falta que cada una cueste menos de 100 ns.
+- Scroll y CPU con despertar lento y con todos los hilos, como en la primera vuelta.
 
 ## Lo siguiente
 
-1. Fondo opaco: iniciar la banda con el color del primer rectángulo que la cubre, sin `bzero` ni pintado (≈ 10 %).
-2. Lienzo de 8 bits para páginas con solo rellenos opacos, sin conversión final.
-3. Caché de cobertura de la forma compartida entre páginas (la «cenefa»): clave por objeto, matriz y región. No se hizo: la acumulación ya deja la cenefa en una fracción del coste y la caché añadiría memoria compartida y orden entre hilos.
-4. Rellenos de glifos por `fill_shape`, con cuidado con la fidelidad del texto.
+1. Resolver por celda las celdas sucias (arriba).
+2. Fondo opaco: iniciar la banda con el color del primer rectángulo que la cubre, sin `bzero` ni pintado.
+3. Lienzo de 8 bits para páginas con solo rellenos opacos.
