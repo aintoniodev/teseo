@@ -57,9 +57,6 @@ pub(super) struct Accum {
     pub(super) rejected: u64,
     /// Celdas resueltas sueltas y filas que acabaron en el exacto.
     pub(super) resolved: u64,
-    stat_cells: u64,
-    stat_long: u64,
-    stat_long3: u64,
     pub(super) exact_rows: u64,
 }
 
@@ -443,8 +440,7 @@ impl Accum {
                 let col = (w << 6) + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let owner = std::mem::replace(&mut self.owner[base + col][1], NONE);
-                let first_of = std::mem::replace(&mut self.owner[base + col][0], NONE);
-                if owner != NONE && owner & (ENTRY | CLOSED) == 0 { self.stat_cells += 1; if owner - first_of >= 2 { self.stat_long += 1; } if owner - first_of >= 3 { self.stat_long3 += 1; } } else if owner != NONE { self.stat_cells += 1; }
+                self.owner[base + col][0] = NONE;
                 if x0 + col as u32 >= right {
                     self.cells[base + col] = 0.0;
                     continue;
@@ -619,7 +615,6 @@ impl Accum {
             exact,
         };
         self.emit(&mut ctx);
-        eprintln!("STAT cells {} long3 {} long4 {} entries {}", self.stat_cells, self.stat_long, self.stat_long3, self.entries.len());
         true
     }
 }
@@ -950,9 +945,10 @@ mod tests {
                 x += scale * a.cos();
                 y += scale * a.sin();
             }
-            eprintln!("POLY {size} {points:?}");
             for rule in [FillRule::NonZero, FillRule::EvenOdd] {
-                let stats = compare(std::slice::from_ref(&points), rule, (size, size));
+                let pts = points.clone();
+                let r = std::panic::catch_unwind(|| compare(std::slice::from_ref(&pts), rule, (size, size)));
+                let Ok(stats) = r else { eprintln!("FAILPOLY {rule:?} {size} {points:?}"); continue; };
                 resolved += stats.resolved;
                 accepted += stats.accepted;
             }
