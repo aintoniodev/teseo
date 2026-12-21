@@ -213,7 +213,8 @@ impl Grid<'_> {
     fn color_rows(&self, first_row: usize, out: &mut [u8], table: &[[u8; 3]], paper: Paper<'_>) {
         let start = first_row * self.width;
         match paper.uniform_bytes() {
-            // Papel liso: sin consultar el píxel (es el caso de la página pura).
+            // Papel blanco (la página pura): el color es una constante.
+            Some([255, 255, 255]) => self.color_with(start, out, table, |_| [255, 255, 255]),
             Some(flat) => self.color_with(start, out, table, |_| flat),
             None => self.color_with(start, out, table, |at| paper.bytes(at)),
         }
