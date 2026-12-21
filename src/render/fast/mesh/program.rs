@@ -194,7 +194,11 @@ impl SampleScratch {
 /// Comprueba que todos los sombreados planos son sencillos: sin recortes, sin
 /// caja propia y como mucho una máscara de un solo sombreado sin recortes.
 pub(super) fn simple_flat(program: &CompiledProgram) -> Option<&[CShade]> {
-    let flat = program.flat.as_deref()?;
+    // Un fondo bajo la página lo lee el camino general.
+    let flat = program
+        .flat
+        .as_deref()
+        .filter(|_| program.backdrop.is_none())?;
     let simple = flat.iter().all(|shade| {
         shade.clips.is_empty()
             && shade.shading_bbox.is_none()

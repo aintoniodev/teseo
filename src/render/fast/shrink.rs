@@ -67,7 +67,7 @@ fn recognize_in<'a>(
     }
     Some(Shrink {
         scene,
-        program: program::build(scene, ops, view)?,
+        program: program::build(scene, ops, view, scene.clips.len() >= MIN_CLIPS)?,
         width: view.width as usize,
         height: view.height as usize,
     })

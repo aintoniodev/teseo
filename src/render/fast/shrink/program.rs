@@ -239,7 +239,9 @@ fn covers_page(shape: &Shape, view: &View) -> bool {
         if x0 <= 0.0 && y0 <= 0.0 && x1 >= view.width as f32 && y1 >= view.height as f32)
 }
 
-pub(super) fn build(scene: &Scene, ops: &[Op], view: &View) -> Option<Program> {
+/// Con `strict`, un relleno parcial sin recorte la rechaza (páginas con muchos
+/// recortes, donde seguir el recorte fila a fila en cada banda sale caro).
+pub(super) fn build(scene: &Scene, ops: &[Op], view: &View, strict: bool) -> Option<Program> {
     let root = scene.nodes.get(scene.root.index())?;
     if root.bbox.is_some() || root.group.is_some() {
         return None;
@@ -248,10 +250,11 @@ pub(super) fn build(scene: &Scene, ops: &[Op], view: &View) -> Option<Program> {
     let clips_of_ops: Vec<_> = fills.iter().map(|f| f.2).collect();
     let chain = follow_clips(scene, &clips_of_ops)?;
     let shapes = shapes_of(scene, ops, &chain.pushed, view);
-    if clips_of_ops
-        .iter()
-        .zip(&shapes)
-        .any(|(clip, shape)| clip.is_none() && !covers_page(shape, view))
+    if strict
+        && clips_of_ops
+            .iter()
+            .zip(&shapes)
+            .any(|(clip, shape)| clip.is_none() && !covers_page(shape, view))
     {
         return None;
     }
