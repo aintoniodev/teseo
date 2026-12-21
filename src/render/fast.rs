@@ -171,7 +171,8 @@ pub fn render_timed(
         ));
     }
     let start = Instant::now();
-    let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
+    let mut plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
+    tune_small_page(scene, &mut plan);
     let prepare = start.elapsed();
     let start = Instant::now();
     let image = if subpixel::eligible(scene, &plan) {
@@ -186,6 +187,19 @@ pub fn render_timed(
             draw: start.elapsed(),
         },
     ))
+}
+
+/// Filas por banda de una página pequeña (medido: 64–256 rinden igual).
+const SMALL_PAGE_BAND_HEIGHT: usize = 128;
+
+/// Alto de banda de una página pequeña que se dibuja en un solo hilo: con
+/// bandas altas cada trazado se aplana pocas veces, y el lienzo de la banda
+/// sigue cabiendo en la caché.
+fn tune_small_page(scene: &Scene, plan: &mut plan::Plan) {
+    if band::is_small_page(scene, plan) {
+        plan.serial = true;
+        plan::relayout(plan, SMALL_PAGE_BAND_HEIGHT);
+    }
 }
 
 /// Dibuja la escena por el camino general rápido.
@@ -240,10 +254,11 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     if let Some(simple) = subpixel::try_prepare(scene, view)? {
         return subpixel::render_simple(scene, &simple, view);
     }
-    let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
+    let mut plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
     if subpixel::eligible(scene, &plan) {
         return subpixel::render(scene, &plan, view);
     }
+    tune_small_page(scene, &mut plan);
     band::render_bands(scene, &plan, view, None)
 }
 

@@ -76,6 +76,8 @@ pub(super) struct Plan {
     pub boxes: Vec<Region>,
     pub bands: Vec<Vec<u32>>,
     pub band_height: usize,
+    /// Página pequeña de rellenos lisos: se dibuja entera en el hilo que llama.
+    pub serial: bool,
     pub width: u32,
     pub height: u32,
     pub glyph_bbox: GlyphBBoxes,
@@ -653,6 +655,12 @@ fn check_tilings(
     Ok(())
 }
 
+/// Cambia el alto de banda de un plan ya preparado y reparte los pasos de nuevo.
+pub(super) fn relayout(plan: &mut Plan, band_height: usize) {
+    plan.band_height = band_height;
+    layout_bands(plan);
+}
+
 fn layout_bands(plan: &mut Plan) {
     let width = plan.width;
     let height = plan.height;
@@ -849,6 +857,7 @@ pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<
         boxes: Vec::new(),
         bands: Vec::new(),
         band_height,
+        serial: false,
         width: view.width,
         height: view.height,
         glyph_bbox,

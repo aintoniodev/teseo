@@ -181,6 +181,27 @@ pub(crate) fn emit_clipped(p0: Point, p1: Point, region: &Region, out: &mut Vec<
     let top = region.y0 as f64;
     let right = region.x1 as f64;
     let bottom = region.y1 as f64;
+    // Tramo entero dentro de la región: no hay nada que recortar.
+    if p0.x > left
+        && p0.x < right
+        && p1.x > left
+        && p1.x < right
+        && p0.y >= top
+        && p0.y <= bottom
+        && p1.y >= top
+        && p1.y <= bottom
+    {
+        let line = Line {
+            x0: (p0.x - left) as f32,
+            y0: (p0.y - top) as f32,
+            x1: (p1.x - left) as f32,
+            y1: (p1.y - top) as f32,
+        };
+        if line.x0 != line.x1 || line.y0 != line.y1 {
+            out.push(line);
+        }
+        return;
+    }
     if !(p0.x.is_finite() && p0.y.is_finite() && p1.x.is_finite() && p1.y.is_finite()) {
         return;
     }

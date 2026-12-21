@@ -32,16 +32,21 @@ pub(super) struct Accum {
 }
 
 impl Accum {
+    /// Marca como tocadas las celdas `lo..=hi` de una fila.
     #[inline]
-    fn add(&mut self, row: usize, col: usize, value: f32) {
-        self.cells[row * self.stride + col] += value;
-        self.touched[row * self.words + (col >> 6)] |= 1u64 << (col & 63);
-    }
-
-    #[inline]
-    fn mark_range(&mut self, row: usize, lo: usize, hi: usize) {
-        for col in lo..hi {
-            self.touched[row * self.words + (col >> 6)] |= 1u64 << (col & 63);
+    fn mark(&mut self, row: usize, lo: usize, hi: usize) {
+        let words = &mut self.touched[row * self.words..(row + 1) * self.words];
+        let (w0, w1) = (lo >> 6, hi >> 6);
+        let first = !0u64 << (lo & 63);
+        let last = !0u64 >> (63 - (hi & 63));
+        if w0 == w1 {
+            words[w0] |= first & last;
+        } else {
+            words[w0] |= first;
+            for word in &mut words[w0 + 1..w1] {
+                *word = !0;
+            }
+            words[w1] |= last;
         }
     }
 
@@ -69,13 +74,9 @@ impl Accum {
         let last = (p1.1.ceil() as usize).min(self.height);
         for row in first..last {
             let top = row as f32;
-            let y_top = p0.1.max(top);
-            let dyr = (top + 1.0).min(p1.1) - y_top;
+            let dyr = (top + 1.0).min(p1.1) - p0.1.max(top);
             if dyr <= 0.0 {
                 continue;
-            }
-            if row == first && p0.1 < 0.0 {
-                x = p0.0 - p0.1 * dxdy;
             }
             let xn = x + dxdy * dyr;
             self.row_span(row, x, xn, dyr * dir);
@@ -84,6 +85,7 @@ impl Accum {
     }
 
     /// Reparte el área de un trozo de tramo dentro de una fila.
+    #[inline]
     fn row_span(&mut self, row: usize, x: f32, xn: f32, d: f32) {
         let max_col = (self.stride - 2) as f32;
         let (a, b) = if x < xn { (x, xn) } else { (xn, x) };
@@ -92,10 +94,12 @@ impl Accum {
         let a_floor = a.floor();
         let ai = a_floor as usize;
         let bi = b.ceil() as usize;
+        let cells = &mut self.cells[row * self.stride..(row + 1) * self.stride];
         if bi <= ai + 1 {
             let mid = 0.5 * (a + b) - a_floor;
-            self.add(row, ai, d - d * mid);
-            self.add(row, ai + 1, d * mid);
+            cells[ai] += d - d * mid;
+            cells[ai + 1] += d * mid;
+            self.mark(row, ai, ai + 1);
             return;
         }
         let s = 1.0 / (b - a);
@@ -103,21 +107,21 @@ impl Accum {
         let a0 = 0.5 * s * (1.0 - af) * (1.0 - af);
         let bf = b - bi as f32 + 1.0;
         let am = 0.5 * s * bf * bf;
-        self.add(row, ai, d * a0);
+        cells[ai] += d * a0;
         if bi == ai + 2 {
-            self.add(row, ai + 1, d * (1.0 - a0 - am));
+            cells[ai + 1] += d * (1.0 - a0 - am);
         } else {
             let a1 = s * (1.5 - af);
-            self.add(row, ai + 1, d * (a1 - a0));
-            let base = row * self.stride;
-            for col in ai + 2..bi - 1 {
-                self.cells[base + col] += d * s;
+            cells[ai + 1] += d * (a1 - a0);
+            let step = d * s;
+            for cell in &mut cells[ai + 2..bi - 1] {
+                *cell += step;
             }
-            self.mark_range(row, ai + 2, bi - 1);
             let a2 = a1 + (bi - ai - 3) as f32 * s;
-            self.add(row, bi - 1, d * (1.0 - a2 - am));
+            cells[bi - 1] += d * (1.0 - a2 - am);
         }
-        self.add(row, bi, d * am);
+        cells[bi] += d * am;
+        self.mark(row, ai, bi);
     }
 
     /// Recorre las filas, emite la cobertura y deja la rejilla a cero.

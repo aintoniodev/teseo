@@ -903,3 +903,131 @@ fn stroke_draws_inside_line_and_rejects_tiny_dashes_quickly() {
     let err = fast(&scene, 8, 4).unwrap_err();
     assert!(matches!(err, Error::Unsupported(ref m) if m.contains("guiones")));
 }
+
+/// Polígono estrellado de `n` puntas (recorre cada `step`-ésimo vértice), con
+/// vértices fuera de la malla de píxeles para que haya cobertura parcial.
+fn star_path(scene: &mut Scene, center: (f64, f64), radius: f64, n: usize, step: usize) -> PathId {
+    let mut b = PathBuilder::new();
+    for i in 0..n {
+        let angle = (i * step) as f64 * std::f64::consts::TAU / n as f64;
+        let p = crate::geom::Point {
+            x: center.0 + radius * angle.cos(),
+            y: center.1 + radius * angle.sin(),
+        };
+        if i == 0 {
+            b.move_to(p);
+        } else {
+            b.line_to(p);
+        }
+    }
+    b.close();
+    scene.add_path(b.finish())
+}
+
+fn push_star(scene: &mut Scene, path: PathId, rule: FillRule, color: [f32; 3], alpha: f32) {
+    let mut op = add_fill(
+        scene,
+        path,
+        Paint::Rgb(color),
+        State {
+            fill_alpha: alpha,
+            ..State::default()
+        },
+        Matrix::identity(),
+    );
+    if let Op::Fill { rule: r, .. } = &mut op {
+        *r = rule;
+    }
+    let root = scene.root;
+    scene.nodes[root.index()].ops.push(op);
+}
+
+/// Diferencia media y máxima por canal entre dos imágenes.
+fn difference(a: &Image, b: &Image) -> (f64, u8) {
+    assert_eq!(a.rgb.len(), b.rgb.len());
+    let mut sum = 0u64;
+    let mut max = 0u8;
+    for (x, y) in a.rgb.iter().zip(&b.rgb) {
+        let d = x.abs_diff(*y);
+        sum += u64::from(d);
+        max = max.max(d);
+    }
+    (sum as f64 / a.rgb.len() as f64, max)
+}
+
+fn exact(scene: &Scene, width: u32, height: u32) -> Image {
+    let mode = Mode::Exact {
+        samples: 64,
+        seed: 1,
+    };
+    render::render(scene, &view(width, height), &Options { mode }).unwrap()
+}
+
+#[test]
+fn overlapping_opaque_fills_match_exact_for_both_rules() {
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let mut scene = Scene::new();
+        // Pentagrama (autointersecado) y un polígono de muchos lados encima.
+        let star = star_path(&mut scene, (40.3, 40.7), 33.4, 15, 7);
+        let disc = star_path(&mut scene, (55.1, 47.9), 24.6, 40, 1);
+        push_star(&mut scene, star, rule, [0.9, 0.1, 0.1], 1.0);
+        push_star(&mut scene, disc, rule, [0.1, 0.2, 0.9], 1.0);
+        scene.validate().unwrap();
+        let (mean, max) = difference(&fast(&scene, 96, 96).unwrap(), &exact(&scene, 96, 96));
+        assert!(mean <= 1.0, "{rule:?}: media {mean}");
+        assert!(max <= 64, "{rule:?}: máximo {max}");
+        // El interior del disco superior es opaco y azul.
+        assert_eq!(pixel(&fast(&scene, 96, 96).unwrap(), 55, 48), [26, 51, 230]);
+    }
+}
+
+#[test]
+fn transparent_fill_over_opaque_is_not_occluded() {
+    let mut scene = Scene::new();
+    let below = star_path(&mut scene, (30.0, 30.0), 25.3, 32, 1);
+    let above = star_path(&mut scene, (30.0, 30.0), 12.4, 32, 1);
+    push_star(&mut scene, below, FillRule::NonZero, [1.0, 0.0, 0.0], 1.0);
+    push_star(&mut scene, above, FillRule::NonZero, [0.0, 0.0, 1.0], 0.5);
+    let image = fast(&scene, 64, 64).unwrap();
+    // Azul al 50 % sobre rojo: (0.5, 0, 0.5).
+    assert_eq!(pixel(&image, 30, 30), [128, 0, 128]);
+    let (mean, _) = difference(&image, &exact(&scene, 64, 64));
+    assert!(mean <= 1.0, "media {mean}");
+}
+
+#[test]
+fn shape_cut_by_page_edges_matches_exact() {
+    let mut scene = Scene::new();
+    let big = star_path(&mut scene, (5.5, 60.2), 50.7, 24, 1);
+    push_star(&mut scene, big, FillRule::NonZero, [0.2, 0.7, 0.3], 1.0);
+    let (mean, max) = difference(&fast(&scene, 64, 64).unwrap(), &exact(&scene, 64, 64));
+    assert!(mean <= 1.0, "media {mean}");
+    assert!(max <= 64, "máximo {max}");
+}
+
+#[test]
+fn band_height_changes_the_image_by_at_most_one_level() {
+    let mut scene = Scene::new();
+    let a = star_path(&mut scene, (40.3, 40.7), 33.4, 15, 7);
+    let b = star_path(&mut scene, (55.1, 47.9), 24.6, 40, 1);
+    push_star(&mut scene, a, FillRule::EvenOdd, [0.9, 0.1, 0.1], 1.0);
+    push_star(&mut scene, b, FillRule::NonZero, [0.1, 0.2, 0.9], 0.6);
+    let small = fast_with(&scene, 96, 96, 16).unwrap();
+    let tall = fast_with(&scene, 96, 96, 128).unwrap();
+    let (mean, max) = difference(&small, &tall);
+    // La acumulación en coma flotante parte de la esquina de cada banda: se
+    // admite un nivel de diferencia en algún borde.
+    assert!(mean < 0.01 && max <= 1, "media {mean}, máximo {max}");
+}
+
+#[test]
+fn small_page_is_drawn_serially_in_tall_bands() {
+    let mut scene = Scene::new();
+    let star = star_path(&mut scene, (40.0, 40.0), 30.0, 15, 7);
+    push_star(&mut scene, star, FillRule::NonZero, [0.9, 0.1, 0.1], 1.0);
+    let view = view(96, 96);
+    let mut plan = super::plan::prepare(&scene, &view, super::plan::BAND_HEIGHT).unwrap();
+    super::tune_small_page(&scene, &mut plan);
+    assert!(plan.serial);
+    assert_eq!(plan.band_height, super::SMALL_PAGE_BAND_HEIGHT);
+}

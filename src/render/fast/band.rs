@@ -599,16 +599,54 @@ fn run_band(
             worker.flush_batch();
         }
         let root = st.stack.pop().expect("capa raíz");
-        let mut out = Vec::with_capacity((view.width as usize) * band_h * 3);
-        super::canvas::band_to_rgb(&root, band_top, view.width as usize, band_h, &mut out);
+        super::canvas::band_to_rgb(&root, band_top, view.width as usize, out_rgb);
         st.free.push(root);
-        out_rgb.copy_from_slice(&out);
         Ok(())
     })();
     while let Some(layer) = st.stack.pop() {
         st.free.push(layer);
     }
     result
+}
+
+/// Coste estimado, en ns de un hilo, por debajo del cual una página de
+/// rellenos lisos se dibuja entera en el hilo que llama: despertar a otros
+/// hilos cuesta más de lo que ahorra.
+const SMALL_PAGE_NS: u64 = 3_500_000;
+const COST_PER_POINT_NS: u64 = 150;
+const COST_PER_GLYPH_NS: u64 = 700;
+/// Milésimas de ns por píxel de la caja de un relleno.
+const COST_PER_PIXEL_MILLI_NS: u64 = 1_500;
+
+/// Una página hecha solo de rellenos de color liso y texto, cuyo coste
+/// estimado cabe en un hilo. Todo lo demás se reparte como siempre.
+pub(super) fn is_small_page(scene: &Scene, plan: &Plan) -> bool {
+    let mut cost_milli = 0u64;
+    for (index, step) in plan.steps.iter().enumerate() {
+        let Step::Draw { op, .. } = step else {
+            return false;
+        };
+        match *op {
+            Op::Fill { path, paint, .. } => {
+                if !matches!(scene.paints[paint.index()], crate::scene::Paint::Rgb(_)) {
+                    return false;
+                }
+                let points = scene.paths.get(path).map_or(0, |p| p.point_count()) as u64;
+                let b = plan.boxes[index];
+                let area = (b.width() as u64) * (b.height() as u64);
+                cost_milli += points * COST_PER_POINT_NS * 1000 + area * COST_PER_PIXEL_MILLI_NS;
+            }
+            Op::Glyphs { run, .. } => {
+                let glyphs = scene.runs[run.index()].glyphs.len() as u64;
+                cost_milli += glyphs * COST_PER_GLYPH_NS * 1000;
+            }
+            _ => return false,
+        }
+        if cost_milli > SMALL_PAGE_NS * 1000 {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn render_bands(
@@ -621,7 +659,11 @@ pub(super) fn render_bands(
     if band_count == 0 {
         return Image::new(view.width, view.height, Vec::new());
     }
-    let workers = pool::thread_count().min(band_count).max(1);
+    let workers = if plan.serial {
+        1
+    } else {
+        pool::thread_count().min(band_count).max(1)
+    };
     let slots: Vec<Mutex<BandState>> = (0..workers)
         .map(|_| Mutex::new(BandState::default()))
         .collect();
@@ -630,11 +672,12 @@ pub(super) fn render_bands(
     let band_slices: Vec<Mutex<&mut [u8]>> = rgb.chunks_mut(stride).map(Mutex::new).collect();
     let errors: Vec<Mutex<Option<Error>>> = (0..band_count).map(|_| Mutex::new(None)).collect();
     // Sin pasos en ninguna franja no merece la pena arrancar hilos.
-    let chunk = if base.is_none() && plan.bands.iter().all(|steps| steps.is_empty()) {
-        band_count
-    } else {
-        1
-    };
+    let chunk =
+        if workers == 1 || (base.is_none() && plan.bands.iter().all(|steps| steps.is_empty())) {
+            band_count
+        } else {
+            1
+        };
     pool::parallel_chunks(band_count, chunk, |worker, range| {
         for band in range {
             let mut st = slots[worker].lock().unwrap();
