@@ -191,9 +191,13 @@ impl Pass<'_> {
     /// fila queda vacía fuera del tramo devuelto; `rows` da las de trabajo.
     fn compose(&self, y: f64, line: &mut [Texel], rows: &mut RowBuffers) -> Range<usize> {
         let span = self.span(y, line.len());
-        // Entera: quien la lee no se limita al tramo, y sin esto quedarían
-        // restos de la fila anterior.
-        line.fill(EMPTY);
+        line[span.clone()].fill(EMPTY);
+        // También lo de fuera: quien lee la fila no se limita al tramo, y sin
+        // esto quedarían restos de la anterior.
+        if span.len() < line.len() {
+            line[..span.start].fill(EMPTY);
+            line[span.end..].fill(EMPTY);
+        }
         for placement in self.placements {
             self.compose_texture(placement, y, span.clone(), line, &mut rows.mask);
         }
