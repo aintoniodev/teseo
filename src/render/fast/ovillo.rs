@@ -337,6 +337,9 @@ fn distance(a: Point, b: Point) -> f64 {
     (b.x - a.x).hypot(b.y - a.y)
 }
 
+/// Imagen, píxeles dudosos y marcas de intercambio de `combine`.
+type Combined = (Image, Vec<u32>, Vec<u8>);
+
 impl Ovillo {
     /// Dibuja la escena reconocida.
     pub fn render(&self) -> Image {
@@ -404,12 +407,7 @@ impl Ovillo {
         })
     }
 
-    fn combine(
-        &self,
-        buffers: &[Vec<f32>],
-        total: usize,
-        paper: Paper<'_>,
-    ) -> (Image, Vec<u32>, Vec<u8>) {
+    fn combine(&self, buffers: &[Vec<f32>], total: usize, paper: Paper<'_>) -> Combined {
         const COMBINE_CHUNK: usize = 8192;
         let width = self.width as usize;
         let height = self.height as usize;

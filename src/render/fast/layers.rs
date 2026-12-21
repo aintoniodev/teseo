@@ -17,7 +17,9 @@ use super::{band, density, hatch, mandelbrot, mesh, ovillo, plan, shrink, stream
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::image::Image;
-use crate::scene::{ClipId, Node, Op, Paint, PaintId, PathId, Scene, Segment, State, StateId};
+use crate::scene::{
+    Blend, ClipId, Node, Op, Paint, PaintId, PathId, Scene, Segment, State, StateId,
+};
 use crate::view::View;
 use std::collections::HashMap;
 
@@ -183,13 +185,8 @@ fn try_core(
             }
         }
     };
-    let below = if under.is_empty() {
-        None
-    } else {
-        let Some(piece) = piece_scene(scene, under, view.page_to_pixel) else {
-            return Ok(None);
-        };
-        Some(draw_over(&piece, view, None)?)
+    let Some(below) = draw_below(scene, view, under)? else {
+        return Ok(None);
     };
     let Some(mut image) = found.render(scene, view, below.as_ref())? else {
         return Ok(None);
@@ -200,10 +197,130 @@ fn try_core(
     if over.is_empty() {
         return Ok(Some(image));
     }
-    let Some(piece) = piece_scene(scene, over, view.page_to_pixel) else {
+    compose(scene, view, over, Some(image))
+}
+
+/// Dibuja las operaciones sobre `onto` (papel blanco si no hay): los
+/// rectángulos lisos, directamente; lo demás, por el camino general. `None`
+/// si alguna no se sabe copiar.
+fn compose(
+    scene: &Scene,
+    view: &View,
+    ops: &[Op],
+    onto: Option<Image>,
+) -> Result<Option<Image>, Error> {
+    let rects: Option<Vec<_>> = ops.iter().map(|op| solid_rect(scene, op, view)).collect();
+    if let Some(rects) = rects {
+        let mut image = onto.unwrap_or_else(|| white(view));
+        for (rect, rgb) in rects {
+            paint_rect(&mut image, rect, rgb);
+        }
+        return Ok(Some(image));
+    }
+    let Some(piece) = piece_scene(scene, ops, view.page_to_pixel) else {
         return Ok(None);
     };
-    draw_over(&piece, view, Some(image)).map(Some)
+    draw_over(&piece, view, onto).map(Some)
+}
+
+fn white(view: &View) -> Image {
+    Image {
+        width: view.width,
+        height: view.height,
+        rgb: vec![255; view.width as usize * view.height as usize * 3],
+    }
+}
+
+/// Pinta un rectángulo opaco con la cobertura de área de cada píxel.
+fn paint_rect(image: &mut Image, (x0, y0, x1, y1): DeviceRect, rgb: [f32; 3]) {
+    let (width, height) = (image.width as usize, image.height as usize);
+    let cover =
+        |lo: f64, hi: f64, at: usize| (hi.min(at as f64 + 1.0) - lo.max(at as f64)).clamp(0.0, 1.0);
+    let first_x = x0.floor().max(0.0) as usize;
+    let last_x = (x1.ceil().max(0.0) as usize).min(width);
+    let first_y = y0.floor().max(0.0) as usize;
+    let last_y = (y1.ceil().max(0.0) as usize).min(height);
+    for y in first_y..last_y {
+        let weight_y = cover(y0, y1, y);
+        for x in first_x..last_x {
+            let weight = (weight_y * cover(x0, x1, x)) as f32;
+            let at = (y * width + x) * 3;
+            for (ch, &c) in rgb.iter().enumerate() {
+                let behind = f32::from(image.rgb[at + ch]);
+                let mixed = behind + (c * 255.0 - behind) * weight;
+                image.rgb[at + ch] = mixed.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Dibuja las piezas de debajo. Un primer relleno liso que cubre la página
+/// entera no se dibuja: da el color del papel. `None` si no se pueden copiar;
+/// `Some(None)` si no hay piezas.
+fn draw_below(scene: &Scene, view: &View, under: &[Op]) -> Result<Option<Option<Image>>, Error> {
+    let Some(first) = under.first() else {
+        return Ok(Some(None));
+    };
+    let (mut image, rest) = match page_color(scene, first, view) {
+        Some(color) => {
+            let pixels = view.width as usize * view.height as usize;
+            let image = Image {
+                width: view.width,
+                height: view.height,
+                rgb: color.iter().copied().cycle().take(pixels * 3).collect(),
+            };
+            (Some(image), &under[1..])
+        }
+        None => (None, under),
+    };
+    if !rest.is_empty() {
+        let Some(drawn) = compose(scene, view, rest, image)? else {
+            return Ok(None);
+        };
+        image = Some(drawn);
+    }
+    Ok(Some(image))
+}
+
+/// Un relleno de color liso, opaco y sin recorte, de un rectángulo alineado
+/// con los ejes: su caja en píxeles y su color.
+fn solid_rect(scene: &Scene, op: &Op, view: &View) -> Option<(DeviceRect, [f32; 3])> {
+    let Op::Fill {
+        path,
+        to_node,
+        paint,
+        state,
+        ..
+    } = *op
+    else {
+        return None;
+    };
+    let state = scene.states.get(state.index())?;
+    let Paint::Rgb(rgb) = scene.paints.get(paint.index())? else {
+        return None;
+    };
+    if state.clip.is_some()
+        || state.blend != Blend::Normal
+        || state.soft_mask.is_some()
+        || state.fill_alpha < 1.0
+    {
+        return None;
+    }
+    let to_pixel = scene
+        .matrices
+        .get(to_node.index())?
+        .then(view.page_to_pixel);
+    Some((
+        path_rect(scene, path, to_pixel)?,
+        rgb.map(|c| c.clamp(0.0, 1.0)),
+    ))
+}
+
+/// El color de un relleno que cubre toda la página.
+fn page_color(scene: &Scene, op: &Op, view: &View) -> Option<[u8; 3]> {
+    let ((x0, y0, x1, y1), rgb) = solid_rect(scene, op, view)?;
+    (x0 <= 0.0 && y0 <= 0.0 && x1 >= f64::from(view.width) && y1 >= f64::from(view.height))
+        .then(|| rgb.map(|c| (c * 255.0).round() as u8))
 }
 
 /// Prueba cada reconocedor sobre el tramo, del más barato al más caro. Con
@@ -273,9 +390,13 @@ fn common_rect_clip(scene: &Scene, ops: &[Op], view: &View) -> Option<(ClipId, D
 /// Caja de un recorte que es un rectángulo alineado con los ejes, tras `to`.
 fn clip_rect(scene: &Scene, id: ClipId, to: Matrix) -> Option<DeviceRect> {
     let clip = scene.clips.get(id.index())?;
-    let to_pixel = clip.to_node.then(to);
+    path_rect(scene, clip.path, clip.to_node.then(to))
+}
+
+/// Caja de un trazado que es un rectángulo alineado con los ejes, tras `to_pixel`.
+fn path_rect(scene: &Scene, path: PathId, to_pixel: Matrix) -> Option<DeviceRect> {
     let mut corners = Vec::with_capacity(4);
-    for segment in scene.paths.get(clip.path)?.segments() {
+    for segment in scene.paths.get(path)?.segments() {
         match segment {
             Segment::Move(p) | Segment::Line(p) if corners.len() < 4 => {
                 corners.push(to_pixel.apply(p))
@@ -654,3 +775,6 @@ impl Cloner<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
