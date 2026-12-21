@@ -959,9 +959,12 @@ fn draw_stroke_op(
         .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
     let m = target.scene.matrices[target.to_node.index()].then(target.node_to_device);
     super::stroke::stroke(target.data, style, &m, &region, &mut worker.lines)?;
-    worker
-        .rasterizer
-        .fill(&worker.lines, FillRule::NonZero, &region, &mut worker.coverage);
+    worker.rasterizer.fill(
+        &worker.lines,
+        FillRule::NonZero,
+        &region,
+        &mut worker.coverage,
+    );
     let coverage = std::mem::take(&mut worker.coverage);
     draw_coverage(worker, &coverage, &region, color);
     worker.coverage = coverage;

@@ -653,7 +653,13 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
                     p
                 }
                 b'c' => {
-                    push_cubic(&mut path.builder, path.current, point(0), point(2), point(4));
+                    push_cubic(
+                        &mut path.builder,
+                        path.current,
+                        point(0),
+                        point(2),
+                        point(4),
+                    );
                     point(4)
                 }
                 b'v' => {
@@ -662,7 +668,13 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
                     point(2)
                 }
                 _ => {
-                    push_cubic(&mut path.builder, path.current, point(0), point(2), point(2));
+                    push_cubic(
+                        &mut path.builder,
+                        path.current,
+                        point(0),
+                        point(2),
+                        point(2),
+                    );
                     point(2)
                 }
             };
