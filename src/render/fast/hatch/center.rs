@@ -89,64 +89,102 @@ impl Center {
     }
 
     /// Dibuja la fila `row` en `out` (tres bytes por píxel).
+    ///
+    /// El tono de una familia solo cambia al cruzar el borde de una franja:
+    /// cada tramo hasta el siguiente cruce de cualquier familia se pinta de un
+    /// solo color.
     pub(super) fn render_row(&self, row: usize, out: &mut [u8]) {
-        let width = self.width;
+        let pixels = out.as_chunks_mut::<3>().0;
+        let width = self.width.min(pixels.len());
         let y = row as f64 + 0.5;
         let mut cursors = [Cursor::default(); super::MAX_FAMILIES];
-        for (lane, cursor) in self.lanes.iter().zip(&mut cursors) {
-            *cursor = Cursor::start(lane, 0.5 * lane.nx + y * lane.ny);
+        let cursors = &mut cursors[..self.lanes.len()];
+        for (lane, cursor) in self.lanes.iter().zip(cursors.iter_mut()) {
+            cursor.w0 = 0.5 * lane.nx + y * lane.ny;
+            lane.settle(cursor, 0, width);
         }
-        for pixel in out.as_chunks_mut::<3>().0.iter_mut().take(width) {
+        let mut from = 0;
+        while from < width {
+            let to = cursors
+                .iter()
+                .map(|c| c.next)
+                .min()
+                .map_or(width, |n| n.min(width));
             let mut color = [1.0f32; 3];
-            for (lane, cursor) in self.lanes.iter().zip(&mut cursors) {
-                if let Some(band) = cursor.active(lane) {
+            for (lane, cursor) in self.lanes.iter().zip(cursors.iter()) {
+                if let Some(band) = lane.bands.get(cursor.index).filter(|_| cursor.active) {
                     for (channel, base) in color.iter_mut().enumerate() {
                         *base = *base * (1.0 - band.ink) + band.ink * band.color[channel];
                     }
                 }
-                cursor.step(lane);
             }
-            for (byte, value) in pixel.iter_mut().zip(color) {
-                *byte = (value * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            pixels[from..to].fill(color.map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8));
+            for (lane, cursor) in self.lanes.iter().zip(cursors.iter_mut()) {
+                if cursor.next <= to {
+                    lane.settle(cursor, to, width);
+                }
             }
+            from = to;
         }
     }
 }
 
-/// Posición del centro del píxel sobre la normal y primera franja que acaba
-/// después de ella.
+/// Franja de una familia en el píxel actual y primer píxel donde cambia.
 #[derive(Clone, Copy, Default)]
 struct Cursor {
-    w: f64,
+    w0: f64,
     index: usize,
+    active: bool,
+    next: usize,
 }
 
-impl Cursor {
-    fn start(lane: &Lane, w: f64) -> Self {
-        Cursor {
-            w,
-            index: lane.bands.partition_point(|band| band.hi <= w),
-        }
+impl Lane {
+    /// Posición del centro del píxel `x` sobre la normal.
+    fn at(&self, cursor: &Cursor, x: usize) -> f64 {
+        cursor.w0 + x as f64 * self.nx
     }
 
-    fn active(&self, lane: &Lane) -> Option<Band> {
-        lane.bands
-            .get(self.index)
-            .filter(|band| band.lo <= self.w)
-            .copied()
-    }
-
-    /// Pasa al píxel siguiente de la fila.
-    fn step(&mut self, lane: &Lane) {
-        self.w += lane.nx;
-        if lane.nx > 0.0 {
-            while self.index < lane.bands.len() && lane.bands[self.index].hi <= self.w {
-                self.index += 1;
+    /// Coloca el cursor en el píxel `x` y busca el siguiente cruce de borde.
+    fn settle(&self, cursor: &mut Cursor, x: usize, width: usize) {
+        let w = self.at(cursor, x);
+        let bands = &self.bands;
+        let mut index = cursor.index.min(bands.len());
+        while index > 0 && bands[index - 1].hi > w {
+            index -= 1;
+        }
+        while index < bands.len() && bands[index].hi <= w {
+            index += 1;
+        }
+        cursor.index = index;
+        cursor.active = index < bands.len() && bands[index].lo <= w;
+        cursor.next = width;
+        if self.nx == 0.0 {
+            return;
+        }
+        // Borde que se cruza primero y si el cruce se da con `>=` o con `<`.
+        let edge = match (self.nx > 0.0, cursor.active) {
+            (true, true) => bands.get(index).map(|b| b.hi),
+            (true, false) => bands.get(index).map(|b| b.lo),
+            (false, true) => bands.get(index).map(|b| b.lo),
+            (false, false) => index.checked_sub(1).map(|i| bands[i].hi),
+        };
+        let Some(edge) = edge else {
+            return;
+        };
+        let crossed = |x: usize| {
+            let w = self.at(cursor, x);
+            if self.nx > 0.0 { w >= edge } else { w < edge }
+        };
+        let guess = ((edge - cursor.w0) / self.nx).ceil().max(0.0);
+        let mut next = (guess as usize).max(x + 1);
+        if next < width {
+            while next > x + 1 && crossed(next - 1) {
+                next -= 1;
             }
-        } else if lane.nx < 0.0 {
-            while self.index > 0 && lane.bands[self.index - 1].hi > self.w {
-                self.index -= 1;
+            while next < width && !crossed(next) {
+                next += 1;
             }
         }
+        cursor.next = next.min(width);
     }
 }

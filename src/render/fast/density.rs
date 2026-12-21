@@ -452,24 +452,28 @@ impl Line {
         // La celda cubre `v ± dv/2`: si cruza un borde de fila, el área se
         // reparte entre las dos filas en proporción al tramo de cada una.
         let half = dv.abs() >> 1;
-        let at = |v: i64| ((v >> 32).max(0) as usize).min(top);
+        // `2^48 / (2 · half)`, para repartir sin dividir en cada celda.
+        let recip = (1u64 << 48) / (2 * half as u64).max(1);
+        let last = top as i64;
         for column in columns {
-            let (low, high) = (at(v - half), at(v + half));
+            let (low, high) = ((v - half) >> 32, (v + half) >> 32);
             let amount = weight.max(0) >> 16;
-            let upper = if low == high {
-                amount
+            let row = high.clamp(0, last) as usize;
+            if low == high || low < 0 && high <= 0 {
+                if let Some(cell) = cells.get_mut(row * major + column) {
+                    *cell = cell.saturating_add(amount as u32);
+                }
             } else {
                 let edge = (v + half) & !0xffff_ffff;
-                let share = ((v + half - edge) << 16) / (2 * half);
-                (amount * share) >> 16
-            };
-            if let Some(cell) = cells.get_mut(high * major + column) {
-                *cell = cell.saturating_add(upper as u32);
-            }
-            if low != high
-                && let Some(cell) = cells.get_mut(low * major + column)
-            {
-                *cell = cell.saturating_add((amount - upper) as u32);
+                let share = ((v + half - edge) as u64 * recip) >> 32;
+                let upper = (amount * share as i64) >> 16;
+                if let Some(cell) = cells.get_mut(row * major + column) {
+                    *cell = cell.saturating_add(upper as u32);
+                }
+                let below = low.clamp(0, last) as usize;
+                if let Some(cell) = cells.get_mut(below * major + column) {
+                    *cell = cell.saturating_add((amount - upper) as u32);
+                }
             }
             v += dv;
             weight -= fall;
