@@ -23,8 +23,28 @@ pub(crate) use sys::threads::{Latecomers, scoped};
 pub fn warm_up() {
     let threads = thread_count();
     if threads > 1 {
+        // Antes de crear hilos: lo que cueste despertar decide si el pool
+        // gira. Con un solo hilo nadie espera a nadie y no se mide.
+        sys::threads::calibrate_wake();
         sys::threads::reserve(threads);
     }
+}
+
+/// Pide a los hilos dormidos del pool que giren de nuevo, para que la región
+/// que viene no espere a que despierte nadie. Sin efecto con un solo hilo.
+pub fn rouse() {
+    if thread_count() > 1 {
+        sys::threads::rouse();
+    }
+}
+
+/// Cuánto se espera como mucho a que los hilos despierten.
+const ROUSE_LIMIT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// `rouse` y espera a que los hilos del pool estén girando (20 ms como
+/// mucho). Devuelve si lo están. Con un solo hilo no hay a quién esperar.
+pub fn rouse_and_wait() -> bool {
+    thread_count() <= 1 || sys::threads::rouse_and_wait(ROUSE_LIMIT)
 }
 
 fn chunks_of(len: usize, chunk: usize) -> usize {
@@ -132,8 +152,125 @@ pub fn parallel_map<T: Send>(len: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T
 
 #[cfg(test)]
 mod tests {
-    use super::{parallel_chunks, parallel_map};
+    use super::{Latecomers, parallel_chunks, parallel_map, rouse, rouse_and_wait, scoped};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// Reparte `count` tareas que se cuentan a sí mismas y comprueba que cada
+    /// una corrió una sola vez.
+    fn run_counting(count: usize, latecomers: Latecomers) {
+        let hits: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+        scoped(
+            count,
+            latecomers,
+            &|i| {
+                hits[i].fetch_add(1, Ordering::Relaxed);
+            },
+            || {
+                if latecomers == Latecomers::Run {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            },
+        );
+        for hit in &hits {
+            assert!(hit.load(Ordering::Relaxed) <= 1);
+            if latecomers == Latecomers::Run {
+                assert_eq!(hit.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn delivers_to_spinning_and_sleeping_threads() {
+        // Los hilos acaban de terminar una tarea: giran.
+        run_counting(4, Latecomers::Run);
+        run_counting(4, Latecomers::Run);
+        // Pasado el presupuesto de giro duermen; el aviso debe despertarlos.
+        std::thread::sleep(Duration::from_millis(60));
+        run_counting(4, Latecomers::Run);
+        // `rouse` los pone a girar de nuevo sin tarea, y luego reciben una.
+        rouse();
+        std::thread::sleep(Duration::from_millis(2));
+        run_counting(4, Latecomers::Run);
+    }
+
+    #[test]
+    fn revoke_with_spinning_threads() {
+        for _ in 0..200 {
+            run_counting(6, Latecomers::Revoke);
+            // Si la región no retiró bien una tarea, la siguiente lo notaría.
+            run_counting(3, Latecomers::Run);
+        }
+    }
+
+    #[test]
+    fn panic_in_task_propagates_and_pool_survives() {
+        for _ in 0..20 {
+            let res = std::panic::catch_unwind(|| {
+                scoped(
+                    3,
+                    Latecomers::Run,
+                    &|i| {
+                        if i == 1 {
+                            panic!("fallo en la tarea 1");
+                        }
+                    },
+                    || {},
+                );
+            });
+            assert!(res.is_err());
+            run_counting(3, Latecomers::Run);
+        }
+    }
+
+    #[test]
+    fn nested_regions_do_not_block() {
+        let total = AtomicUsize::new(0);
+        parallel_chunks(64, 1, |_, _| {
+            parallel_chunks(16, 1, |_, _| {
+                total.fetch_add(1, Ordering::Relaxed);
+            });
+        });
+        assert_eq!(total.load(Ordering::Relaxed), 64 * 16);
+    }
+
+    #[test]
+    fn rouse_and_wait_returns_soon_and_regions_still_run() {
+        run_counting(4, Latecomers::Run);
+        // Da tiempo a que los hilos se duerman.
+        std::thread::sleep(Duration::from_millis(15));
+        let start = std::time::Instant::now();
+        rouse_and_wait();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        run_counting(4, Latecomers::Run);
+    }
+
+    #[test]
+    fn stress_many_short_regions_from_many_threads() {
+        let total = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    for round in 0..1500 {
+                        let hits = AtomicUsize::new(0);
+                        parallel_chunks(8, 1, |_, _| {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                        });
+                        assert_eq!(hits.load(Ordering::Relaxed), 8);
+                        total.fetch_add(1, Ordering::Relaxed);
+                        if round % 500 == 0 {
+                            rouse();
+                        }
+                        if round % 500 == 250 {
+                            rouse_and_wait();
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(total.load(Ordering::Relaxed), 6 * 1500);
+    }
 
     #[test]
     fn chunks_cover_everything_once() {

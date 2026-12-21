@@ -206,6 +206,7 @@ fn draw_page(
 ) -> Result<PageOk, teseo::Error> {
     let probe = Probe::start();
     let start = Instant::now();
+    teseo::rouse();
     let page = tree.page(doc, page_number)?;
     let view = View::new(&page, side);
     let image = if options.mode == Mode::Fast {
@@ -265,6 +266,9 @@ fn run() -> i32 {
             return 1;
         }
     };
+    // Tras abrir un archivo grande los hilos duermen; que ya giren cuando
+    // llegue la primera región.
+    teseo::rouse();
     let tree = match PageTree::open(&doc) {
         Ok(t) => t,
         Err(e) => {
@@ -272,6 +276,9 @@ fn run() -> i32 {
             return 1;
         }
     };
+    // La primera página llega ya: se espera aquí, dentro de «abrir», a que
+    // los hilos que se durmieron mientras se abría vuelvan a girar.
+    teseo::rouse_and_wait();
     emit_open_ok(start.elapsed().as_secs_f64(), tree.len(), &probe.finish());
 
     let mut failures = 0u32;
