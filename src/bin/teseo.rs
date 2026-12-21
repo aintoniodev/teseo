@@ -266,6 +266,9 @@ fn run() -> i32 {
             return 1;
         }
     };
+    // Tras abrir un archivo grande los hilos duermen; que ya giren cuando
+    // llegue la primera región.
+    teseo::rouse();
     let tree = match PageTree::open(&doc) {
         Ok(t) => t,
         Err(e) => {
