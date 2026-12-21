@@ -326,11 +326,7 @@ pub fn inflate_ordered<T>(
     input: &[u8],
     consume: impl FnOnce(&mut OrderedReader<'_, '_>) -> T,
 ) -> T {
-    inflate_ordered_with_ahead(
-        input,
-        crate::trace::knob("AHEAD", AHEAD >> 20) << 20,
-        consume,
-    )
+    inflate_ordered_with_ahead(input, crate::trace::knob_mib("AHEAD", AHEAD), consume)
 }
 
 /// Igual que `inflate_ordered`, con un tope propio de bytes por delante.

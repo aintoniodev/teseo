@@ -98,6 +98,14 @@ mod imp {
             .and_then(|v| v.parse().ok())
             .unwrap_or(default)
     }
+
+    /// Como `knob`, con la variable en MiB y el valor en bytes.
+    pub fn knob_mib(name: &str, default: usize) -> usize {
+        match std::env::var(format!("TESEO_X_{name}")) {
+            Ok(v) => v.parse::<usize>().map_or(default, |mib| mib << 20),
+            Err(_) => default,
+        }
+    }
 }
 
 #[cfg(not(feature = "trace"))]
@@ -122,6 +130,10 @@ mod imp {
     }
     #[inline(always)]
     pub fn knob(_: &str, default: usize) -> usize {
+        default
+    }
+    #[inline(always)]
+    pub fn knob_mib(_: &str, default: usize) -> usize {
         default
     }
 }

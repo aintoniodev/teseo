@@ -106,7 +106,7 @@ const SPARE_BLOCKS: usize = 8;
 
 impl<R> Pipeline<R> {
     pub(super) fn new(mut limits: PipelineLimits) -> Self {
-        limits.max_queue_bytes = crate::trace::knob("QMB", limits.max_queue_bytes >> 20) << 20;
+        limits.max_queue_bytes = crate::trace::knob_mib("QMB", limits.max_queue_bytes);
         limits.max_ahead = crate::trace::knob("AHEADBLK", limits.max_ahead);
         Self {
             state: Mutex::new(QueueState::default()),
