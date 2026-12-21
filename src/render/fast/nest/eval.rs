@@ -257,7 +257,7 @@ impl Block<'_> {
             let row = (y - self.y_base) as usize * self.stride;
             let from = (row + (x0 - self.x_base) as usize) * 3;
             let to = (row + (x1 - self.x_base) as usize) * 3;
-            for chunk in self.out[from..to].chunks_exact_mut(3) {
+            for chunk in self.out[from..to].as_chunks_mut::<3>().0.iter_mut() {
                 chunk.copy_from_slice(&color);
             }
         }

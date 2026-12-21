@@ -145,7 +145,7 @@ impl Layer {
             return false;
         }
         let first = self.index_of(x0, y);
-        for (i, rgb) in bytes.chunks_exact(3).enumerate() {
+        for (i, rgb) in bytes.as_chunks::<3>().0.iter().enumerate() {
             let base = (first + i) * 4;
             self.rgba[base..base + 4].copy_from_slice(&[
                 lut[usize::from(rgb[0])],
