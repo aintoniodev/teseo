@@ -225,13 +225,7 @@ impl Rounds {
                 let Some((a, b)) = take(queue, false, |_| CPU_CELLS) else {
                     return;
                 };
-                sys::modular_rounds(
-                    &self.table,
-                    &self.inverses,
-                    self.exact_each_round,
-                    a,
-                    b,
-                );
+                sys::modular_rounds(&self.table, &self.inverses, self.exact_each_round, a, b);
                 continue;
             };
             // La mitad de lo que queda: la CPU sigue con el resto y los dos

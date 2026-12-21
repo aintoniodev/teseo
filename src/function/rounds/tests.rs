@@ -213,3 +213,57 @@ fn precomputed_cells_give_the_same_colors() {
     table.eval_flat(&points, &mut got);
     assert_eq!(got, expected);
 }
+
+/// Rondas cuadráticas y lineales mezcladas, con sus distintas escrituras.
+const MIXED: [&str; 6] = [
+    "dup 1 copy mul K add 3 2 roll add 3001 mod",
+    "dup C mul K add 3 -1 roll add 3001 mod",
+    "dup C exch mul K exch add 3 2 roll exch add 3001 mod",
+    "0 index dup mul K exch add 3 -1 roll exch add 3001 mod",
+    "dup dup add K add 3 -1 roll add 3001 mod",
+    "dup dup mul 3 mul 1 index C mul add K add 3 -1 roll add 3001 mod",
+];
+
+fn mixed(i: usize) -> String {
+    let c = (i * 733 + 2) % 3001;
+    // Las cuadráticas con factor propio no pueden salirse de 2^24.
+    let form = MIXED[(i * 7 + i / 5) % (MIXED.len() - 1)];
+    form.replace('C', &c.to_string())
+        .replace('K', &(key(i) % 3001).to_string())
+}
+
+#[test]
+fn mixed_quadratic_and_linear_rounds_match_the_interpreter() {
+    assert_matches(&program(131, mixed));
+    // `x + y + k` en la primera ronda no dice cuál es cuál hasta la segunda.
+    assert_matches(&program(90, |i| match i {
+        0 => "dup 1 mul 7 add 3 -1 roll add 3001 mod".to_owned(),
+        _ => mixed(i),
+    }));
+    assert_matches(&program(90, |i| match i {
+        0 => "exch dup 1 mul 7 add 3 -1 roll add 3001 mod".to_owned(),
+        _ => mixed(i),
+    }));
+}
+
+#[test]
+fn a_quadratic_coefficient_is_kept_when_it_fits() {
+    let small = program(80, |i| {
+        MIXED[5]
+            .replace('C', "11")
+            .replace('K', &(i % 97).to_string())
+            .replace("3001", "1009")
+    });
+    assert_matches(&small);
+    assert!(
+        rejected(&small.replace("1009", "3001")),
+        "3·3000² pasa de 2^24"
+    );
+}
+
+#[test]
+fn a_negative_coefficient_is_not_recognized() {
+    assert!(rejected(&program(80, |_| {
+        "dup -5 mul 9 add 3 -1 roll add 3001 mod".to_owned()
+    })));
+}

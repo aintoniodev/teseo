@@ -21,11 +21,18 @@ struct Poly {
 
 impl Poly {
     fn constant(k: i64) -> Self {
-        Self { terms: [None; 2], k }
+        Self {
+            terms: [None; 2],
+            k,
+        }
     }
 
     fn atom(atom: u32) -> Self {
-        let term = Term { atom, lin: 1, sq: 0 };
+        let term = Term {
+            atom,
+            lin: 1,
+            sq: 0,
+        };
         Self {
             terms: [Some(term), None],
             k: 0,
@@ -227,7 +234,11 @@ impl Machine {
         if b.as_atom() != Some(atom) {
             return None;
         }
-        let term = Term { atom, lin: 0, sq: 1 };
+        let term = Term {
+            atom,
+            lin: 0,
+            sq: 1,
+        };
         self.push_poly(Poly {
             terms: [Some(term), None],
             k: 0,
