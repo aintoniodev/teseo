@@ -449,10 +449,27 @@ impl Line {
         let mut weight = (((self.weight - start * self.fall).max(0.0) + 0.5) * 65536.0) as i64;
         let fall = (self.fall * 65536.0) as i64;
         let top = minor - 1;
+        // La celda cubre `v ± dv/2`: si cruza un borde de fila, el área se
+        // reparte entre las dos filas en proporción al tramo de cada una.
+        let half = dv.abs() >> 1;
+        let at = |v: i64| ((v >> 32).max(0) as usize).min(top);
         for column in columns {
-            let row = ((v >> 32).max(0) as usize).min(top);
-            if let Some(cell) = cells.get_mut(row * major + column) {
-                *cell = cell.saturating_add((weight.max(0) >> 16) as u32);
+            let (low, high) = (at(v - half), at(v + half));
+            let amount = weight.max(0) >> 16;
+            let upper = if low == high {
+                amount
+            } else {
+                let edge = (v + half) & !0xffff_ffff;
+                let share = ((v + half - edge) << 16) / (2 * half);
+                (amount * share) >> 16
+            };
+            if let Some(cell) = cells.get_mut(high * major + column) {
+                *cell = cell.saturating_add(upper as u32);
+            }
+            if low != high {
+                if let Some(cell) = cells.get_mut(low * major + column) {
+                    *cell = cell.saturating_add((amount - upper) as u32);
+                }
             }
             v += dv;
             weight -= fall;
