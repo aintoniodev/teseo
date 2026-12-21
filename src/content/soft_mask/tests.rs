@@ -259,10 +259,7 @@ fn transfer_tables_are_shared_by_reference_and_bounded() {
     let function = "<< /FunctionType 2 /Domain [0 1] /N 1 >>";
     let bytes = pdf("", "/S /Alpha /G 5 0 R", &[function.to_string()]);
     let doc = Document::from_bytes(bytes).unwrap();
-    let shared = crate::syntax::Obj::Ref(crate::syntax::ObjRef {
-        num: 5,
-        generation: 0,
-    });
+    let shared = crate::syntax::Obj::Ref(crate::syntax::ObjRef { num: 5, r#gen: 0 });
     let mut tables = super::TransferTables {
         limit: 2 * 4 * crate::soft_mask::TRANSFER_SAMPLES,
         ..Default::default()
