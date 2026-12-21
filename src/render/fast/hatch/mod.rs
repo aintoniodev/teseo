@@ -117,6 +117,9 @@ struct RawFamily {
     g: Option<Point>,
     strips: Vec<Strip>,
     closed: bool,
+    /// Sus líneas no comparten la frecuencia de guiones: solo vale el muestreo
+    /// por centro (`center`), que usa la proporción de guion de cada línea.
+    mixed: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -171,16 +174,25 @@ pub(super) fn recognize_ops(
         let line = parse_line(scene, view, op, clip)?;
         add_line(&mut raw, line, &mut last)?;
     }
+    let mixed = raw.iter().any(|family| family.mixed);
     let mut families = Vec::with_capacity(raw.len());
     for family in raw {
         families.push(finish_family(family)?);
     }
-    let relation = detect_relation(&families).ok()?;
+    let center = center::eligible(&families);
+    if mixed && !center {
+        return None;
+    }
+    // Sin frecuencia común no hay relación entre las fases que buscar.
+    let relation = if mixed {
+        None
+    } else {
+        detect_relation(&families).ok()?
+    };
     if let Some(relation) = &relation {
         apply_relation_shifts(&mut families, &relation.coeff);
     }
     let fast = fast_eligible(&families, relation.as_ref(), view);
-    let center = center::eligible(&families);
     Some(Hatch {
         width: view.width,
         height: view.height,
@@ -1121,6 +1133,7 @@ fn family_index(
                 g: None,
                 strips: Vec::new(),
                 closed: false,
+                mixed: false,
             });
             families.len() - 1
         }
@@ -1153,9 +1166,8 @@ fn strip_start(family: &mut RawFamily, line: &LineInfo) -> Option<(f64, StripInt
                 Point::new(-original.x, -original.y)
             };
             let diff = Point::new(signed.x - existing.x, signed.y - existing.y);
-            if diff.x.hypot(diff.y) > FREQUENCY_TOLERANCE * existing.x.hypot(existing.y) {
-                return None;
-            }
+            family.mixed |=
+                diff.x.hypot(diff.y) > FREQUENCY_TOLERANCE * existing.x.hypot(existing.y);
             existing
         }
     };

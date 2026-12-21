@@ -1381,3 +1381,76 @@ fn fine_dashes_outside_a_pattern_draw_as_tone() {
     assert!(pixel[0].abs_diff(230) <= 1, "{pixel:?}");
     assert!(pixel[1].abs_diff(153) <= 1, "{pixel:?}");
 }
+
+/// Franjas contiguas de `width` px en dos direcciones, con patrones de cuatro
+/// elementos cuyo periodo cambia un poco de una línea a otra (como al escribir
+/// cada elemento redondeado) y fase propia. Devuelve la escena y, por familia,
+/// su normal y sus líneas (centro sobre la normal y proporción de guion).
+type Lines = Vec<(Point, Vec<(f64, f64)>)>;
+
+fn uneven_periods(width: f64) -> (Scene, Lines) {
+    let mut scene = Scene::new();
+    let state = scene.add_state(State::default());
+    let paint = scene.add_paint(Paint::Rgb([0.2, 0.4, 0.8]));
+    let mut families = Vec::new();
+    for angle in [0.3f64, 1.9] {
+        let (s, c) = angle.sin_cos();
+        let (dir, normal) = (Point::new(c, s), Point::new(-s, c));
+        let mut lines = Vec::new();
+        let count = (240.0 / width) as usize;
+        for i in 0..count {
+            let w = -120.0 + (i as f64 + 0.5) * width;
+            let ink = 0.1 + 0.8 * (i as f64 * 0.37).fract();
+            let period = 0.0005 * (1.0 + 1e-6 * (i % 7) as f64);
+            let (a, b) = (0.3, 0.6);
+            let dash = vec![
+                ink * a * period,
+                (1.0 - ink) * b * period,
+                ink * (1.0 - a) * period,
+                (1.0 - ink) * (1.0 - b) * period,
+            ];
+            let at = |u: f64| Point::new(normal.x * w + dir.x * u, normal.y * w + dir.y * u);
+            let style = dash_style(width, dash, 0.0001 * (i % 5) as f64);
+            push_line(&mut scene, at(-300.0), at(300.0), style, paint, state);
+            lines.push((w, ink));
+        }
+        families.push((normal, lines));
+    }
+    (scene, families)
+}
+
+#[test]
+fn uneven_periods_are_sampled_by_pixel_center() {
+    let (scene, families) = uneven_periods(3.7);
+    let drawn = recognize(&scene, &identity_view(64, 64))
+        .expect("los periodos no iguales no descartan el muestreo por centro")
+        .render();
+    // Porte de `ref_guiones` (`medir/referencia.py`): cada familia compone en
+    // orden la proporción de guion de la franja que contiene el centro.
+    let color = [0.2, 0.4, 0.8];
+    for (i, pixel) in drawn.rgb.as_chunks::<3>().0.iter().enumerate() {
+        let (x, y) = ((i % 64) as f64 + 0.5, (i / 64) as f64 + 0.5);
+        let mut expected = [1.0f64; 3];
+        for (normal, lines) in &families {
+            let w = normal.x * x + normal.y * y;
+            let found = lines.iter().find(|(c, _)| (w - c).abs() < 0.5 * 3.7);
+            if let Some(&(_, ink)) = found {
+                for (value, tint) in expected.iter_mut().zip(color) {
+                    *value = *value * (1.0 - ink) + ink * tint;
+                }
+            }
+        }
+        for (&value, expected) in pixel.iter().zip(expected) {
+            assert!(
+                (f64::from(value) - expected * 255.0).abs() <= 1.0,
+                "{x} {y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn uneven_periods_need_strips_of_a_pixel() {
+    let (scene, _) = uneven_periods(0.6);
+    assert!(recognize(&scene, &identity_view(64, 64)).is_none());
+}
