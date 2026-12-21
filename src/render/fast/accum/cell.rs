@@ -162,16 +162,23 @@ pub(super) fn coverage(
     let mut cuts = [0.0f64; 2 + 2 * MAX_LINES + MAX_LINES * (MAX_LINES - 1) / 2 + MAX_LINES];
     let cuts_n = collect_cuts(&cell, &mut cuts);
     let cuts = &cuts[..cuts_n];
-    cell.steps[..cell.steps_n].sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
+    for i in 1..cell.steps_n {
+        let step = cell.steps[i];
+        let mut at = i;
+        while at > 0 && cell.steps[at - 1].y > step.y {
+            cell.steps[at] = cell.steps[at - 1];
+            at -= 1;
+        }
+        cell.steps[at] = step;
+    }
     let mut area = [0.0f64; 4 * MAX_LINES + 1];
-    sweep(&cell, cuts, &mut area);
+    let (low, high) = sweep(&cell, cuts, &mut area);
     // Promedio de k y entero de partida.
     let offset = 2 * MAX_LINES as i32;
-    let local: f64 = area
-        .iter()
-        .enumerate()
-        .map(|(i, a)| f64::from(i as i32 - offset) * a)
-        .sum();
+    let mut local = 0.0f64;
+    for (i, a) in area[low..=high].iter().enumerate() {
+        local += f64::from((low + i) as i32 - offset) * a;
+    }
     let base = f64::from(average) - local;
     let c = base.round();
     if (base - c).abs() > INTEGER_TOLERANCE {
@@ -179,8 +186,8 @@ pub(super) fn coverage(
     }
     let c = c as i32;
     let mut covered = 0.0f64;
-    for (i, a) in area.iter().enumerate() {
-        let w = c + i as i32 - offset;
+    for (i, a) in area[low..=high].iter().enumerate() {
+        let w = c + (low + i) as i32 - offset;
         let inside = match rule {
             FillRule::NonZero => w != 0,
             FillRule::EvenOdd => w & 1 != 0,
@@ -218,7 +225,15 @@ fn collect_cuts(cell: &Cell, cuts: &mut [f64]) -> usize {
         }
     }
     let cuts = &mut cuts[..n];
-    cuts.sort_unstable_by(f64::total_cmp);
+    for i in 1..n {
+        let v = cuts[i];
+        let mut at = i;
+        while at > 0 && cuts[at - 1] > v {
+            cuts[at] = cuts[at - 1];
+            at -= 1;
+        }
+        cuts[at] = v;
+    }
     let mut unique = 1;
     for i in 1..n {
         if cuts[i] - cuts[unique - 1] > EPS {
@@ -247,8 +262,9 @@ fn crossing(a: &Piece, b: &Piece) -> Option<f64> {
 }
 
 /// Recorre las franjas y acumula en `area[k + offset]` el área con número de
-/// vueltas relativo `k`.
-fn sweep(cell: &Cell, cuts: &[f64], area: &mut [f64]) {
+/// vueltas relativo `k`. Devuelve el rango de índices de `area` usado.
+fn sweep(cell: &Cell, cuts: &[f64], area: &mut [f64]) -> (usize, usize) {
+    let (mut low, mut high) = (usize::MAX, 0usize);
     let offset = 2 * MAX_LINES as i32;
     let mut step = 0;
     let mut left = 0i32;
@@ -277,10 +293,17 @@ fn sweep(cell: &Cell, cuts: &[f64], area: &mut [f64]) {
         let mut w = left;
         let mut x = 0.0;
         for &(xm, dir) in &active[..n] {
-            area[(w + offset) as usize] += height * (xm - x);
+            let at = (w + offset) as usize;
+            area[at] += height * (xm - x);
+            low = low.min(at);
+            high = high.max(at);
             w += dir;
             x = xm;
         }
-        area[(w + offset) as usize] += height * (1.0 - x);
+        let at = (w + offset) as usize;
+        area[at] += height * (1.0 - x);
+        low = low.min(at);
+        high = high.max(at);
     }
+    (low, high)
 }

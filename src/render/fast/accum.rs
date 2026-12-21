@@ -32,8 +32,8 @@ pub(super) struct Accum {
     words: usize,
     height: usize,
     /// Por celda, primer y último tramo que la tocó (`NONE` si ninguno).
-    first: Vec<u32>,
-    last: Vec<u32>,
+    /// Juntos para que se lean en un solo acceso a memoria.
+    owner: Vec<[u32; 2]>,
     /// Por tramo: continúa al anterior (comparten extremo).
     linked: Vec<bool>,
     /// Por tramo: si es el último de una cadena cerrada, índice de su primero.
@@ -199,18 +199,18 @@ impl Accum {
     /// píxel) puede haber tres valores y el promedio ya no lo es.
     #[inline]
     fn own(&mut self, row: usize, lo: usize, hi: usize) {
-        let k = self.current;
+        let (k, linked) = (self.current, self.current_linked);
         let base = row * self.stride;
         for i in base + lo..=base + hi {
-            let l = self.last[i];
+            let owner = &mut self.owner[i];
+            let l = owner[1];
             if l == k {
                 continue;
             }
             if l == NONE {
-                self.first[i] = k;
-                self.last[i] = k;
-            } else if l.wrapping_add(1) == k && self.current_linked {
-                self.last[i] = k;
+                *owner = [k, k];
+            } else if l.wrapping_add(1) == k && linked {
+                owner[1] = k;
             } else {
                 self.conflict(row, i, k);
             }
@@ -220,17 +220,17 @@ impl Accum {
     /// El tramo `k` toca una celda que ya tenía otros que no lo preceden.
     #[inline(never)]
     fn conflict(&mut self, row: usize, i: usize, k: u32) {
-        let l = self.last[i];
+        let l = self.owner[i][1];
         if l & ENTRY != 0 {
             self.push_run(l & !ENTRY, row, k);
         } else if l & CLOSED != 0 {
             if l & !CLOSED != k {
                 self.open_entry(row, i, k);
             }
-        } else if self.current_closes != NONE && self.first[i] == self.current_closes {
+        } else if self.current_closes != NONE && self.owner[i][0] == self.current_closes {
             // Cierre de la cadena: el último tramo enlaza con el primero.
-            self.first[i] = l;
-            self.last[i] = k | CLOSED;
+            self.owner[i][0] = l;
+            self.owner[i][1] = k | CLOSED;
         } else {
             self.open_entry(row, i, k);
         }
@@ -238,16 +238,16 @@ impl Accum {
 
     /// Abre la entrada de una celda con las tiradas que ya tenía y la nueva.
     fn open_entry(&mut self, row: usize, i: usize, k: u32) {
-        let l = self.last[i];
+        let l = self.owner[i][1];
         let mut runs = [(0, 0); MAX_RUNS];
         let mut n = 0;
         if l & CLOSED != 0 {
             let end = l & !CLOSED;
-            runs[0] = (self.closes[end as usize], self.first[i]);
+            runs[0] = (self.closes[end as usize], self.owner[i][0]);
             runs[1] = (end, end);
             n = 2;
         } else {
-            runs[0] = (self.first[i], l);
+            runs[0] = (self.owner[i][0], l);
             n += 1;
         }
         runs[n] = (k, k);
@@ -257,7 +257,7 @@ impl Accum {
             self.too_many = true;
             return;
         }
-        self.last[i] = ENTRY | self.entries.len() as u32;
+        self.owner[i][1] = ENTRY | self.entries.len() as u32;
         self.entries.push(Entry {
             runs,
             runs_n: n as u8,
@@ -364,8 +364,8 @@ impl Accum {
                     bits &= bits - 1;
                     let i = row * self.stride + col;
                     self.cells[i] = 0.0;
-                    self.first[i] = NONE;
-                    self.last[i] = NONE;
+                    self.owner[i][0] = NONE;
+                    self.owner[i][1] = NONE;
                 }
             }
         }
@@ -403,8 +403,8 @@ impl Accum {
                 let col = (w << 6) + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 self.cells[base + col] = 0.0;
-                self.first[base + col] = NONE;
-                self.last[base + col] = NONE;
+                self.owner[base + col][0] = NONE;
+                self.owner[base + col][1] = NONE;
             }
         }
     }
@@ -439,8 +439,8 @@ impl Accum {
             while bits != 0 {
                 let col = (w << 6) + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                let owner = std::mem::replace(&mut self.last[base + col], NONE);
-                self.first[base + col] = NONE;
+                let owner = std::mem::replace(&mut self.owner[base + col][1], NONE);
+                self.owner[base + col][0] = NONE;
                 if x0 + col as u32 >= right {
                     self.cells[base + col] = 0.0;
                     continue;
@@ -499,8 +499,8 @@ impl Accum {
                 let col = (w << 6) + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 self.cells[base + col] = 0.0;
-                self.first[base + col] = NONE;
-                self.last[base + col] = NONE;
+                self.owner[base + col][0] = NONE;
+                self.owner[base + col][1] = NONE;
             }
         }
     }
@@ -582,8 +582,7 @@ impl Accum {
         self.cells.resize(self.cells.len().max(n), 0.0);
         self.touched
             .resize(self.touched.len().max(self.words * self.height), 0);
-        self.first.resize(self.first.len().max(n), NONE);
-        self.last.resize(self.last.len().max(n), NONE);
+        self.owner.resize(self.owner.len().max(n), [NONE; 2]);
         self.analyze(lines);
         self.dirty.clear();
         self.dirty.resize(self.height, false);
