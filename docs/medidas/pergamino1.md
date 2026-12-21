@@ -28,6 +28,37 @@ Instrucciones por página, un hilo: base 294 M, rama 129 M (antes de la correcci
 
 Con `slow-wake`, scroll 12,2 ms (5000 µs) y 8,2 ms (2000 µs), frente a 27,9 y 14,0 de la base.
 
+## Tercera vuelta: celdas con cruces, una a una
+
+Las celdas con más de una tirada de tramos se resuelven solas (`accum/cell.rs`): los tramos recortados a la celda, franjas horizontales y el número de vueltas de partida sacado del promedio (con la comprobación del entero a menos de 0,001; si falla, la fila va al exacto). Con la rama `feat/pergamino-1c` (sobre `d2c6145`) se corrigieron dos huecos de la corrección de la segunda vuelta que los 200 polígonos al azar destaparon (la prueba que dejó el delegado anterior tragaba los fallos con `catch_unwind`; casi todos los polígonos fallaban):
+
+- Una tirada de tres o más tramos consecutivos puede cruzarse consigo misma dentro de la celda. Ahora, al emitir, se mira si dos tramos no consecutivos de la tirada se tocan.
+- Dos tramos consecutivos cuyo vértice común cae **fuera** de la celda no son un solo trozo de contorno sino dos (una punta fina): pueden dar tres valores del número de vueltas y el promedio se cancela. Ahora esa celda se resuelve suelta. En el pergamino son ~1000 de las ~2800 celdas resueltas por página (las puntas de los pétalos).
+
+Con 5000 polígonos al azar (no solo los 200 de la prueba) no queda ningún fallo.
+
+### Cifras (cargas de 15 a 100: fíate de las instrucciones)
+
+Instrucciones por página del pergamino, un hilo (`/usr/bin/time -lp`, 41 páginas menos 1): base 292,6 M, rama 68,2 M (antes de la corrección 46,7 M; con la corrección, sin resolver por celda, 129 M). **No llega a 60 M.**
+
+Desglose de esas 68 M (muestreo de `sample`, un hilo, 600 páginas): acumulación, marcado, emisión y comprobación de tiradas (`fill_shape`) 28,6 %, ≈19 M; resolución de celdas sueltas (`resolve_runs`/`cell::coverage`) 17,7 %, ≈12 M (≈2800 celdas por página, ≈4300 instrucciones cada una; 1800 con dos tiradas y 1015 con vértice fuera); filas al exacto: 1 en las 3 páginas medidas (≈0); pintado de tramos 5,5 %, bandas y composición ~15 %, aplanado 6 %, el resto es entrada/salida del PPM y el intérprete.
+
+`inter_alt.py` (9 rondas alternas, carga 35–40 al medir):
+
+| | base (m111) mín / mediana | rama mín / mediana |
+| --- | --- | --- |
+| scroll | 3,67 / 4,20 ms | 2,57 / 2,64 |
+| salto | 3,49 / 4,45 | 3,12 / 3,63 |
+| zoom 4000 px | 20,5 / 27,2 | 6,0 / 8,7 |
+
+(Con la máquina casi vacía la base da scroll 2,22 / 2,61; la rama mide ≈0,65 veces la base en los mismos turnos, es decir, ≈1,5 ms de mínimo, no 1,4.) Con despertar lento (9 turnos alternos, mediana de scroll): 5000 µs, base 31,6 ms, rama 8,6; 2000 µs, base 15,7, rama 8,0.
+
+A 4000 px la base dibuja mal 30 píxeles seguidos en el borde derecho (fila 2764); la rama coincide con el modo exacto.
+
+### Lo que falta para 1,4 ms
+
+Quedan ≈8 M de instrucciones por encima de 60 M. Lo más rentable: (1) abaratar `cell::coverage` (≈4300 instrucciones por celda; el barrido por franjas recorre todos los tramos en cada franja); (2) no resolver las puntas con vértice fuera cuando las dos ramas cruzan la celda de arriba abajo (solo hay dos valores); (3) fondo opaco sin `bzero` (punto 2 de «Lo siguiente»).
+
 ## Lo que no se alcanzó
 
 - Scroll ≤ 1,4 ms: con la acumulación correcta el pergamino vuelve a rondar la base. La vía para recuperarlo es resolver por celda, no por fila, las celdas con cruces: con dos cadenas que se cruzan hay cuatro caras con índices k, k+a, k+b, k+a+b, y el área de cada una sale de recortar el cuadrado de la celda con los tramos que la tocan (el índice k se recupera del promedio, que la acumulación sí da exacto). Son unas 1500 celdas por página; hace falta que cada una cueste menos de 100 ns.
