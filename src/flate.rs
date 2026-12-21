@@ -92,8 +92,9 @@ const fn short_copy_limit(length: usize) -> u64 {
 // - bits 6..9: bits hasta el inicio de los extras de distancia;
 // - bits 10..22: máscara de los extras de distancia;
 // - bits 23..37: base de distancia, cero en los literales;
-// - bits 38..46: bytes que escribe: la longitud de la copia, o 1 en un literal;
-// - bits 47..62: el literal; en las copias, `short_copy_limit`, para decidir
+// - bits 38..46: bytes que escribe: la longitud de la copia, o 1 o 2 en un
+//   literal o una pareja de literales;
+// - bits 47..62: el literal, o los dos (el primero abajo); en las copias, `short_copy_limit`, para decidir
 //   la vía corta con una sola comparación.
 // Con el bit 63 puesto es reserva; si además lleva `LENGTH_ONLY_ENTRY`, trae
 // la longitud (bits 0..5 los que gasta, 38..46 su valor) y la distancia se
@@ -524,6 +525,35 @@ impl DecodeTables {
             } else if (257..=285).contains(&sym) {
                 self.fill_length_entries(sym, clen, ll_rev[sym], &dists);
             }
+        }
+        self.pair_literals();
+    }
+
+    /// Une en una sola entrada los literales cuyos dos códigos caben juntos en
+    /// el índice. Va de arriba abajo para que el segundo símbolo, que vive en
+    /// un índice menor, siga siendo la entrada de un solo literal. Un fin de
+    /// bloque o una longitud tras el primer literal no forman pareja: el
+    /// primero queda solo y el siguiente símbolo se resuelve en su consulta.
+    fn pair_literals(&mut self) {
+        const LEN_MASK: u64 = 0x1FF;
+        let is_literal = |entry: u64| {
+            entry & FALLBACK_ENTRY == 0 && (entry >> COMBINED_LEN_SHIFT) & LEN_MASK == 1
+        };
+        for idx in (0..COMBINED_SIZE).rev() {
+            let first = self.combined[idx];
+            if !is_literal(first) {
+                continue;
+            }
+            let first_len = (first & 0x3F) as u32;
+            let second = self.combined[idx >> first_len];
+            let second_len = (second & 0x3F) as u32;
+            if !is_literal(second) || first_len + second_len > COMBINED_BITS {
+                continue;
+            }
+            let literals = (first >> COMBINED_LIT_SHIFT) | (second >> COMBINED_LIT_SHIFT) << 8;
+            self.combined[idx] = u64::from(first_len + second_len)
+                | (2 << COMBINED_LEN_SHIFT)
+                | (literals << COMBINED_LIT_SHIFT);
         }
     }
 

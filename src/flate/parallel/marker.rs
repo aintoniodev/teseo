@@ -377,9 +377,10 @@ fn copy_short_or_literal_u16(values: &mut [u16], start: usize, dist: usize, lite
         | u64::from(src[1]) << 16
         | u64::from(src[2]) << 32
         | u64::from(src[3]) << 48;
-    // El literal ocupa el primer valor; los siguientes los pisa el próximo
-    // símbolo.
-    let head = if dist == 0 { literals & 0xFF } else { head };
+    // Un literal ocupa el primer valor y una pareja los dos primeros; los
+    // siguientes los pisa el próximo símbolo.
+    let pair = (literals & 0xFF) | (literals & 0xFF00) << 8;
+    let head = if dist == 0 { pair } else { head };
     let Some(dst) = region[dist..].first_chunk_mut::<U16_SHORT_COPY>() else {
         return;
     };
