@@ -4,7 +4,7 @@
 //! antes: en un `q` o `BT` sin pila gráfica ni trazado abierto. Desde ahí el
 //! contenido queda como «final», que dibuja el intérprete general encima.
 
-use super::exec::{BlockOut, Fail, run_block};
+use super::exec::{BlockOut, Cut, Fail, run_block};
 use super::res::Resources;
 use super::session::Session;
 use super::{DirectEnd, take_scene};
@@ -15,6 +15,8 @@ use std::time::Instant;
 
 /// Bytes de final como mucho: más allá, todo va por el camino general.
 const MAX_TAIL: usize = 1 << 20;
+/// Bytes de un bloque que se retienen como mucho a la espera del siguiente.
+const MAX_CARRY: usize = 1 << 16;
 
 /// Lo que el directo deja para el intérprete general.
 pub(crate) struct Tail {
@@ -32,10 +34,18 @@ pub(super) struct Delivery<'a, 'd, F> {
     /// acabó dentro de un `q`: si el siguiente falla, se puede cortar ahí.
     carry: Vec<u8>,
     tail: Option<Vec<u8>>,
+    /// Bytes ya entregados y mínimo para dejar un final.
+    delivered: usize,
+    tail_after: usize,
 }
 
 impl<'a, 'd, F: FnMut(OutputChunk, OpenPath<'_>) -> bool> Delivery<'a, 'd, F> {
-    pub(super) fn new(res: &'a Resources<'d>, pool: &'a ScenePool, on_chunk: F) -> Self {
+    pub(super) fn new(
+        res: &'a Resources<'d>,
+        pool: &'a ScenePool,
+        tail_after: usize,
+        on_chunk: F,
+    ) -> Self {
         Self {
             res,
             pool,
@@ -43,6 +53,8 @@ impl<'a, 'd, F: FnMut(OutputChunk, OpenPath<'_>) -> bool> Delivery<'a, 'd, F> {
             session: Session::new(),
             carry: Vec::new(),
             tail: None,
+            delivered: 0,
+            tail_after,
         }
     }
 
@@ -67,7 +79,10 @@ impl<'a, 'd, F: FnMut(OutputChunk, OpenPath<'_>) -> bool> Delivery<'a, 'd, F> {
             return self.exact(&joined, Phase::Redo, false);
         }
         match guessed {
-            Some(Ok(out)) if self.session.matches(&out) => self.accept(out, false),
+            Some(Ok(out)) if self.session.matches(&out) => {
+                self.delivered += block.len();
+                self.accept(out, false)
+            }
             Some(other) => {
                 self.discard(Some(other));
                 self.exact(block, Phase::Redo, false)
@@ -100,7 +115,7 @@ impl<'a, 'd, F: FnMut(OutputChunk, OpenPath<'_>) -> bool> Delivery<'a, 'd, F> {
     }
 
     /// Interpreta con el estado real; `safe` recibe el último punto de corte.
-    fn run(&self, block: &[u8], phase: Phase, safe: &mut Option<usize>) -> Result<BlockOut, Fail> {
+    fn run(&self, block: &[u8], phase: Phase, safe: &mut Option<Cut>) -> Result<BlockOut, Fail> {
         let start = Instant::now();
         let exact = self.session.exact_start();
         let result = run_block(self.res, block, take_scene(self.pool), Some(&exact), safe);
@@ -113,20 +128,32 @@ impl<'a, 'd, F: FnMut(OutputChunk, OpenPath<'_>) -> bool> Delivery<'a, 'd, F> {
 
     fn exact(&mut self, block: &[u8], phase: Phase, last: bool) -> DirectEnd {
         let mut safe = None;
-        let result = self.run(block, phase, &mut safe);
-        match result {
-            Ok(out) => match safe {
-                Some(cut) if !last && cut > 0 && !out.saved.is_empty() => {
-                    self.discard(Some(Ok(out)));
-                    self.carry = block[cut..].to_vec();
-                    self.prefix(&block[..cut])
+        match self.run(block, phase, &mut safe) {
+            Ok(mut out) => match safe {
+                Some(cut)
+                    if !last && !out.saved.is_empty() && block.len() - cut.offset <= MAX_CARRY =>
+                {
+                    self.carry = block[cut.offset..].to_vec();
+                    if cut.offset == 0 {
+                        self.discard(Some(Ok(out)));
+                        return DirectEnd::Completed;
+                    }
+                    out.truncate(cut);
+                    self.delivered += cut.offset;
+                    self.accept(out, true)
                 }
-                _ => self.accept(out, true),
+                _ => {
+                    self.delivered += block.len();
+                    self.accept(out, true)
+                }
             },
             Err(_) => match safe {
-                Some(cut) if block.len() - cut <= MAX_TAIL => {
-                    self.tail = Some(block[cut..].to_vec());
-                    self.prefix(&block[..cut])
+                Some(cut)
+                    if block.len() - cut.offset <= MAX_TAIL
+                        && self.delivered + cut.offset >= self.tail_after =>
+                {
+                    self.tail = Some(block[cut.offset..].to_vec());
+                    self.prefix(&block[..cut.offset])
                 }
                 _ => DirectEnd::Unsupported,
             },

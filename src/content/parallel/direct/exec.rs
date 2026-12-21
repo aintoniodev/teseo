@@ -142,6 +142,14 @@ pub(super) struct Exec<'a, 'r, 'd> {
     pub(super) decoded: Vec<u8>,
 }
 
+/// Sitio de un bloque donde se puede cortar el contenido.
+#[derive(Clone, Copy)]
+pub(super) struct Cut {
+    pub(super) offset: usize,
+    /// Operaciones emitidas antes del corte.
+    pub(super) ops: usize,
+}
+
 /// Interpreta un bloque entero. Con `exact`, parte del estado real dado y deja
 /// en `safe` el último sitio donde se puede cortar.
 pub(super) fn run_block(
@@ -149,7 +157,7 @@ pub(super) fn run_block(
     data: &[u8],
     scene: Scene,
     exact: Option<&ExactStart>,
-    safe: &mut Option<usize>,
+    safe: &mut Option<Cut>,
 ) -> Result<BlockOut, Fail> {
     let inherited_path = exact.is_some_and(|start| start.has_path);
     let mut exec = Exec::new(res, scene, exact);
@@ -169,8 +177,13 @@ pub(super) fn run_block(
             Tok::Word(w) => match w {
                 b"true" | b"false" | b"null" => exec.operands.push(Opd::Other),
                 _ => {
-                    if matches!(w, b"q" | b"BT") && exec.can_cut(inherited_path) {
-                        *safe = Some(w.as_ptr() as usize - data.as_ptr() as usize);
+                    if matches!(w, b"q" | b"BT") && exec.exact && exec.saved.is_empty() {
+                        // Un `q` de nivel cero sin corte posible invalida el
+                        // anterior: el estado guardado ya no sería el suyo.
+                        *safe = exec.can_cut(inherited_path).then(|| Cut {
+                            offset: w.as_ptr() as usize - data.as_ptr() as usize,
+                            ops: exec.ops.len(),
+                        });
                     }
                     exec.operator(w)?;
                     exec.operands.clear();
@@ -188,6 +201,21 @@ pub(super) fn run_block(
         return Err(Fail::Unsupported);
     }
     exec.finish()
+}
+
+impl BlockOut {
+    /// Deja el bloque en lo anterior a `cut`, un `q` de nivel cero que quedó
+    /// sin cerrar: su estado es el que ese `q` guardó. Lo que la escena tenga
+    /// de más no lo usa ninguna operación.
+    pub(super) fn truncate(&mut self, cut: Cut) {
+        if let Some(state) = self.saved.drain(..).next() {
+            self.state = state;
+        }
+        self.ops.truncate(cut.ops);
+        self.path.builder.verbs.clear();
+        self.path.builder.points.clear();
+        self.path.has_path = false;
+    }
 }
 
 impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
@@ -250,13 +278,11 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
         }
     }
 
-    /// Sin pila gráfica ni trazado, propio o heredado: lo que siga se puede
+    /// Sin trazado, propio o heredado: lo que siga se puede
     /// interpretar aparte con solo el estado gráfico.
     fn can_cut(&self, inherited_path: bool) -> bool {
         let path = &self.path;
-        self.exact
-            && self.saved.is_empty()
-            && self.operands.is_empty()
+        self.operands.is_empty()
             && path.builder.verbs.is_empty()
             && !path.has_path
             && !path.leading_close

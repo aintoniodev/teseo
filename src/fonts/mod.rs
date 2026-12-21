@@ -18,7 +18,7 @@ pub mod type1_cs;
 pub mod type2;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::content::resources::FormResources;
 use crate::error::Error;

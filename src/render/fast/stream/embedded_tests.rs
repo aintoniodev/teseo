@@ -1,0 +1,148 @@
+//! El intérprete directo con fuentes TrueType incrustadas y con un final que
+//! no sabe dibujar, frente a la escena entera por el camino general.
+
+use super::{StreamTuning, render_streaming_tuned};
+use crate::document::Document;
+use crate::fonts::tests::truetype;
+use crate::image::Image;
+use crate::pages::PageTree;
+use crate::view::View;
+
+const SIDE: u32 = 200;
+
+/// Formato 6 desde `A`: `A`, `B` y `C` a los glifos dados.
+fn cmap_abc(gids: [u16; 3]) -> Vec<u8> {
+    let words = [6, 16, 0, 65, 3, gids[0], gids[1], gids[2]];
+    words.iter().flat_map(|w: &u16| w.to_be_bytes()).collect()
+}
+
+fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
+    let head = format!("<< /Length {} {dict} >>\nstream\n", data.len());
+    [head.as_bytes(), data, b"\nendstream"].concat()
+}
+
+/// zlib con un solo bloque sin comprimir.
+fn zlib(data: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(data.len()).unwrap();
+    let mut out = vec![0x78, 0x01, 0x01];
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// Página de 200 × 200 con dos TrueType simples distintas (`/F1`, `/F2`) y
+/// una Type0 Identity-H (`/T0`).
+fn pdf(content: &str) -> Vec<u8> {
+    let program = |gids| truetype(&[(3, 1, cmap_abc(gids))]);
+    let simple = |file: u32, widths: &str| {
+        format!(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /Prueba /Encoding /WinAnsiEncoding \
+             /FirstChar 65 /LastChar 67 /Widths [{widths}] /FontDescriptor << /Type \
+             /FontDescriptor /FontName /Prueba /Flags 32 /FontFile2 {file} 0 R >> >>"
+        )
+        .into_bytes()
+    };
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources \
+          << /Font << /F1 5 0 R /F2 6 0 R /T0 7 0 R >> >> >>"
+            .to_vec(),
+        stream("/Filter /FlateDecode", &zlib(content.as_bytes())),
+        simple(9, "400 800 900"),
+        simple(10, "700 300 600"),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /Prueba /Encoding /Identity-H \
+          /DescendantFonts [8 0 R] >>"
+            .to_vec(),
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Prueba /CIDToGIDMap /Identity \
+          /DW 600 /FontDescriptor << /Type /FontDescriptor /FontName /Prueba /Flags 4 \
+          /FontFile2 9 0 R >> >>"
+            .to_vec(),
+        stream("", &program([1, 2, 3])),
+        stream("", &program([2, 3, 1])),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    let size = objects.len() + 1;
+    out.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+    for offset in offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    let trailer = format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF");
+    out.extend_from_slice(trailer.as_bytes());
+    out
+}
+
+/// El dibujo en flujo, que debe salir del directo, contra la escena entera.
+fn assert_direct_like_general(content: &str) {
+    let doc = Document::from_bytes(pdf(content)).unwrap();
+    let page = PageTree::open(&doc).unwrap().page(&doc, 1).unwrap();
+    let view = View::new(&page, SIDE);
+    let scene = crate::content::build_scene(&doc, &page).unwrap();
+    let expected = crate::render::fast::render(&scene, &view, &Default::default()).unwrap();
+    assert!(!expected.is_uniform(), "la referencia salió en blanco");
+    let contents = doc.resolve(page.contents[0]).unwrap();
+    let raws = [doc.raw_stream(contents.as_stream().unwrap()).unwrap()];
+    for block in [16, 29, 47, 90, 160, 1 << 20] {
+        for threads in [1, 4] {
+            let tuning = StreamTuning {
+                threads,
+                direct: true,
+                block,
+                min_ops: 0,
+                early_min_ops: 0,
+                tail_after: 0,
+            };
+            let (image, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
+            let label = format!("bloques de {block}, {threads} hilos");
+            assert!(direct, "{label}: no salió del directo");
+            assert_close(&image.unwrap(), &expected, &label);
+        }
+    }
+}
+
+fn assert_close(got: &Image, expected: &Image, label: &str) {
+    let pairs = got.rgb.iter().zip(&expected.rgb);
+    let worst = pairs.map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+    assert!(worst <= 4, "{label}: se aparta {worst} niveles");
+}
+
+#[test]
+fn embedded_truetype_draws_like_the_general_path() {
+    assert_direct_like_general(
+        "0.2 g BT /F1 60 Tf 10 120 Td (ABC) Tj 3 Tc 8 Tw 0 -60 Td [(C A) -120 (B)] TJ ET",
+    );
+}
+
+#[test]
+fn two_embedded_fonts_keep_their_own_glyphs_and_widths() {
+    assert_direct_like_general(
+        "BT /F1 50 Tf 5 140 Td (AB) Tj /F2 50 Tf (AB) Tj ET \
+         q 0.8 0 0 rg BT /F2 40 Tf 5 40 Td (CAB) Tj /F1 40 Tf (CAB) Tj ET Q \
+         0 0 1 rg BT /F2 30 Tf 90 5 Td (BCA) Tj ET",
+    );
+}
+
+#[test]
+fn a_type0_and_clip_tail_is_painted_over_the_direct_part() {
+    assert_direct_like_general(
+        "0 0.5 0 rg 10 10 180 90 re f BT /F1 60 Tf 10 120 Td (ABC) Tj ET \
+         q 1 1 1 rg 40 30 100 100 re f q 50 40 60.5 50.5 re W n 0.6 0 0.2 rg \
+         BT /T0 40 Tf 45 70 Td <000100020003> Tj 0 -30 Td <000200010003> Tj ET Q \
+         0 0 0 rg BT /T0 1 Tf 28 28 -28 28 100 100 Tm <0001> Tj ET Q",
+    );
+}

@@ -66,6 +66,8 @@ pub(crate) struct DirectSource<'a> {
     pub(crate) fonts: &'a Arc<FontStore>,
     /// Tamaño de bloque objetivo.
     pub(crate) block: usize,
+    /// Bytes entregados a partir de los que se puede dejar un final.
+    pub(crate) tail_after: usize,
 }
 
 /// Recorre el contenido con `interpreters` hilos de intérprete y entrega los
@@ -98,7 +100,7 @@ pub(crate) fn stream_direct(
             scope.spawn(move || pipeline.serve(work));
         }
         let _guard = pipeline.abort_on_panic();
-        let mut delivery = Delivery::new(&res, pool, on_chunk);
+        let mut delivery = Delivery::new(&res, pool, source.tail_after, on_chunk);
         let mut expected = 0usize;
         loop {
             match take_next(pipeline, expected) {
@@ -127,7 +129,7 @@ pub(crate) fn stream_direct_serial(
     on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
 ) -> (DirectEnd, Option<Tail>) {
     let res = Resources::new(source.doc, source.page, source.fonts.clone());
-    let mut delivery = Delivery::new(&res, pool, on_chunk);
+    let mut delivery = Delivery::new(&res, pool, source.tail_after, on_chunk);
     let mut end = DirectEnd::Completed;
     let sink = SinkFn::new(|block: Vec<u8>| {
         count_block();

@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod direct_tests;
+#[cfg(test)]
+mod embedded_tests;
 mod tail;
 
 const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
@@ -657,6 +659,9 @@ pub(crate) struct StreamTuning {
     pub(crate) min_ops: usize,
     /// Operaciones mínimas tras los primeros bloques.
     pub(crate) early_min_ops: usize,
+    /// Bytes que el directo debe llevar dibujados para dejar un final al
+    /// intérprete general; con menos, repetirlo todo en flujo cuesta poco.
+    pub(crate) tail_after: usize,
 }
 
 impl Default for StreamTuning {
@@ -667,6 +672,7 @@ impl Default for StreamTuning {
             block: crate::content::parallel::STREAM_BLOCK,
             min_ops: MIN_OPS,
             early_min_ops: EARLY_MIN_OPS,
+            tail_after: 8 << 20,
         }
     }
 }
@@ -784,6 +790,7 @@ fn direct_source<'a>(
         raws,
         fonts: &run.fonts,
         block: run.tuning.block,
+        tail_after: run.tuning.tail_after,
     }
 }
 

@@ -94,6 +94,7 @@ fn streamed(doc: &Document, page: &PageInfo, view: &View, out: &mut Vec<(String,
             block: 64,
             min_ops: 0,
             early_min_ops: 0,
+            ..StreamTuning::default()
         };
         let (image, _) = render_streaming_tuned(doc, page, &raws, view, tuning);
         let image = image.unwrap_or_else(|| panic!("flujo {direct} {threads}"));
