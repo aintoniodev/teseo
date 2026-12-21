@@ -3,7 +3,7 @@
 //! Una fila es la lista de sus elementos de cambio: las columnas donde el color
 //! pasa de blanco a negro (posiciones pares) o de negro a blanco (impares).
 
-mod tables;
+pub(super) mod tables;
 
 use crate::error::Error;
 use crate::syntax::{Dict, Obj};
@@ -21,6 +21,7 @@ pub struct Params {
     pub rows: usize,
     pub black_is_1: bool,
     pub byte_align: bool,
+    pub end_of_line: bool,
     pub end_of_block: bool,
 }
 
@@ -39,6 +40,7 @@ impl Params {
             rows: usize::try_from(super::integer(parms, b"Rows", 0)?).unwrap_or(0),
             black_is_1: flag(b"BlackIs1", false),
             byte_align: flag(b"EncodedByteAlign", false),
+            end_of_line: flag(b"EndOfLine", false),
             end_of_block: flag(b"EndOfBlock", true),
         })
     }
@@ -85,8 +87,10 @@ impl Bits<'_> {
         self.pos = self.pos.div_ceil(8) * 8;
     }
 
-    /// Salta un `EOL` con sus ceros de relleno si es lo que viene.
-    fn eol(&mut self) -> bool {
+    /// Salta un `EOL` con sus ceros de relleno si es lo que viene. Con
+    /// `on_byte` solo vale el que acaba en frontera de byte, que es como lo
+    /// rellena un codificador con filas alineadas.
+    fn eol(&mut self, on_byte: bool) -> bool {
         if self.peek(11) != 0 {
             return false;
         }
@@ -95,10 +99,32 @@ impl Bits<'_> {
             let one = self.data[at / 8] & (0x80 >> (at % 8)) != 0;
             at += 1;
             if one {
+                if on_byte && !at.is_multiple_of(8) {
+                    return false;
+                }
                 self.pos = at;
                 return true;
             }
         }
+        false
+    }
+
+    /// `EOL` de una fila alineada a byte. Sin `EOL`, la fila empieza en la
+    /// frontera siguiente aunque nada lo anuncie; con `EOL`, o empieza en una
+    /// frontera o acaba en ella.
+    fn eol_aligned(&mut self, required: bool) -> bool {
+        let start = self.pos;
+        self.align();
+        if self.eol(false) {
+            return true;
+        }
+        // Sin `/EndOfLine` no se admite un `EOL` que empiece fuera de la
+        // frontera: el relleno y un código largo de ceros lo imitarían.
+        self.pos = start;
+        if required && self.eol(true) {
+            return true;
+        }
+        self.align();
         false
     }
 
@@ -127,6 +153,18 @@ impl Bits<'_> {
     }
 }
 
+/// Anota un elemento de cambio. Dos cambios en la misma columna (una carrera
+/// de longitud cero) se anulan: `b1` y `b2` se definen sobre los píxeles de la
+/// línea, no sobre las carreras, y la paridad de la lista debe seguir siendo el
+/// color.
+fn push_change(out: &mut Vec<usize>, at: usize) {
+    if out.last() == Some(&at) {
+        out.pop();
+    } else {
+        out.push(at);
+    }
+}
+
 /// Fila en una dimensión: longitudes alternas, empezando por las blancas.
 fn row_1d(bits: &mut Bits<'_>, columns: usize, out: &mut Vec<usize>) -> Result<(), Stop> {
     let (mut at, mut black) = (0, false);
@@ -137,7 +175,7 @@ fn row_1d(bits: &mut Bits<'_>, columns: usize, out: &mut Vec<usize>) -> Result<(
             return Err(Stop::Bad);
         }
         if at < columns {
-            out.push(at);
+            push_change(out, at);
         }
     }
     Ok(())
@@ -201,7 +239,7 @@ fn row_2d(
                 }
                 for change in [first, second] {
                     if change < columns {
-                        out.push(change);
+                        push_change(out, change);
                     }
                 }
                 a0 = Some(second);
@@ -213,7 +251,7 @@ fn row_2d(
                     return Err(Stop::Bad);
                 }
                 if a1 < columns {
-                    out.push(a1);
+                    push_change(out, a1);
                 }
                 a0 = Some(a1);
                 black = !black;
@@ -251,11 +289,11 @@ fn row_header(bits: &mut Bits<'_>, params: &Params) -> Option<bool> {
         let eofb = params.end_of_block && bits.peek(24) == 0x00_1001;
         return (!eofb && !bits.done()).then_some(true);
     }
-    let mut had_eol = bits.eol();
-    if !had_eol && params.byte_align {
-        bits.align();
-        had_eol = bits.eol();
-    }
+    let had_eol = if params.byte_align {
+        bits.eol_aligned(params.end_of_line)
+    } else {
+        bits.eol(false)
+    };
     let mut two_dimensions = false;
     if params.k > 0 {
         two_dimensions = bits.peek(1) == 0;

@@ -10,7 +10,7 @@ pub(super) static WHITE: [(u8, u16); LUT] = build(&WHITE_CODES);
 pub(super) static BLACK: [(u8, u16); LUT] = build(&BLACK_CODES);
 
 /// Los códigos en texto, por longitud: 0..=63 y después 64, 128… hasta 1728.
-const WHITE_CODES: [&str; 91] = [
+pub(in crate::filters) const WHITE_CODES: [&str; 91] = [
     "00110101",
     "000111",
     "0111",
@@ -104,7 +104,7 @@ const WHITE_CODES: [&str; 91] = [
     "010011011",
 ];
 
-const BLACK_CODES: [&str; 91] = [
+pub(in crate::filters) const BLACK_CODES: [&str; 91] = [
     "0000110111",
     "010",
     "11",
@@ -199,7 +199,7 @@ const BLACK_CODES: [&str; 91] = [
 ];
 
 /// Relleno extendido, común a los dos colores: 1792, 1856… 2560.
-const EXTENDED_CODES: [&str; 13] = [
+pub(in crate::filters) const EXTENDED_CODES: [&str; 13] = [
     "00000001000",
     "00000001100",
     "00000001101",
