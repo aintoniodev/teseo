@@ -13,7 +13,7 @@ pub const TRANSFER_SAMPLES: usize = 4097;
 pub struct MaskParams {
     alpha: bool,
     backdrop: [u32; 3],
-    transfer: Option<Box<[u32]>>,
+    transfer: Option<Arc<[u32]>>,
 }
 
 impl Hash for MaskParams {
@@ -29,8 +29,9 @@ impl Hash for MaskParams {
 
 impl MaskParams {
     /// `None` si es el caso corriente. `backdrop` es RGB y solo cuenta en las
-    /// máscaras de luminosidad; `transfer` son `TRANSFER_SAMPLES` muestras.
-    pub fn new(alpha: bool, backdrop: [f32; 3], transfer: Option<Vec<f32>>) -> Option<Arc<Self>> {
+    /// máscaras de luminosidad; `transfer` son los bits de `TRANSFER_SAMPLES`
+    /// muestras en `[0, 1]`.
+    pub fn new(alpha: bool, backdrop: [f32; 3], transfer: Option<Arc<[u32]>>) -> Option<Arc<Self>> {
         let backdrop = if alpha { [0.0; 3] } else { backdrop };
         if !alpha && backdrop == [0.0; 3] && transfer.is_none() {
             return None;
@@ -38,7 +39,7 @@ impl MaskParams {
         Some(Arc::new(Self {
             alpha,
             backdrop: backdrop.map(|v| v.clamp(0.0, 1.0).to_bits()),
-            transfer: transfer.map(|t| t.iter().map(|v| v.clamp(0.0, 1.0).to_bits()).collect()),
+            transfer,
         }))
     }
 

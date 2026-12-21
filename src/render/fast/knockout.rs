@@ -13,8 +13,8 @@ use crate::scene::Scene;
 use crate::view::View;
 use std::time::{Duration, Instant};
 
-/// Muestras por píxel.
-const SAMPLES: u32 = 16;
+/// Muestras por píxel: con 16 los bordes a medias quedaban fuera de tolerancia.
+const SAMPLES: u32 = 64;
 
 /// Si algún grupo de la escena es knockout.
 pub(super) fn needed(scene: &Scene) -> bool {

@@ -1,7 +1,7 @@
 //! Lectura de recursos PDF: formularios, patrones, fuentes, estados, imágenes y
 //! espacios de color.
 
-use super::soft_mask::parse_soft_mask;
+use super::soft_mask::{TransferTables, parse_soft_mask};
 use crate::color::Space;
 use crate::content::image_mask;
 use crate::content::pixels;
@@ -349,7 +349,11 @@ fn parse_blend(doc: &Document, obj: &Obj) -> Result<Blend, Error> {
     }
 }
 
-pub fn parse_extgstate(doc: &Document, obj: &Obj) -> Result<ExtGStateDef, Error> {
+pub fn parse_extgstate(
+    doc: &Document,
+    obj: &Obj,
+    tables: &mut TransferTables,
+) -> Result<ExtGStateDef, Error> {
     let resolved = doc.deref(obj)?;
     let dict = resolved
         .as_dict()
@@ -399,7 +403,7 @@ pub fn parse_extgstate(doc: &Document, obj: &Obj) -> Result<ExtGStateDef, Error>
         out.blend = Some(parse_blend(doc, &v)?);
     }
     if let Some(v) = get_optional(doc, dict, b"SMask")? {
-        out.soft_mask = Some(parse_soft_mask(doc, &v)?);
+        out.soft_mask = Some(parse_soft_mask(doc, &v, tables)?);
     }
     if let Some(v) = get_optional(doc, dict, b"Font")? {
         let arr = v

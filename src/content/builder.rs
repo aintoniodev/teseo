@@ -205,6 +205,7 @@ pub struct Builder<'d> {
     last_tiling: Option<(Tiling, TilingId)>,
     last_state: Option<(State, StateId)>,
     clip_cache: HashMap<crate::content::state::ClipKey, ClipId>,
+    transfers: super::soft_mask::TransferTables,
     stroke_cache: StrokeMap<StrokeId>,
     active: Vec<ObjRef>,
     forms: HashMap<ObjRef, Arc<FormDef>>,
@@ -249,6 +250,7 @@ impl<'d> Builder<'d> {
             last_tiling: None,
             last_state: None,
             clip_cache: HashMap::new(),
+            transfers: Default::default(),
             stroke_cache: StrokeMap::default(),
             active: Vec::new(),
             forms: HashMap::new(),
@@ -454,7 +456,7 @@ impl<'d> Builder<'d> {
                 String::from_utf8_lossy(name)
             ))
         })?;
-        let def = Arc::new(parse_extgstate(self.doc, raw)?);
+        let def = Arc::new(parse_extgstate(self.doc, raw, &mut self.transfers)?);
         if let Some(table) = self.resource_tables.get_mut(&scope) {
             table.extgstates.insert(name.to_vec(), def.clone());
         }
@@ -692,7 +694,11 @@ impl<'d> Builder<'d> {
     ) -> Result<PatternDefId, Error> {
         let shading = self.get_shading_from_obj(shading)?;
         let ext_gstate = match ext_gstate {
-            Some(obj) => Some(Arc::new(parse_extgstate(self.doc, &obj)?)),
+            Some(obj) => Some(Arc::new(parse_extgstate(
+                self.doc,
+                &obj,
+                &mut self.transfers,
+            )?)),
             None => None,
         };
         let id = PatternDefId(self.patterns.len() as u32);

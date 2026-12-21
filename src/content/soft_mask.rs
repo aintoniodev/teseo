@@ -6,9 +6,58 @@ use crate::document::Document;
 use crate::error::Error;
 use crate::function::Function;
 use crate::soft_mask::{MaskParams, TRANSFER_SAMPLES};
-use crate::syntax::{Dict, Obj};
+use crate::syntax::{Dict, Obj, ObjRef};
+use std::collections::HashMap;
+use std::sync::Arc;
 
-pub fn parse_soft_mask(doc: &Document, obj: &Obj) -> Result<SoftMaskAction, Error> {
+/// Memoria máxima para las tablas de `/TR` de una página.
+const MAX_TABLE_BYTES: usize = 32 << 20;
+
+/// Tablas de `/TR` de una página. Las de funciones con referencia se calculan
+/// una vez; todas cuentan para el tope de memoria.
+pub struct TransferTables {
+    by_ref: HashMap<ObjRef, Arc<[u32]>>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl Default for TransferTables {
+    fn default() -> Self {
+        Self {
+            by_ref: HashMap::new(),
+            bytes: 0,
+            limit: MAX_TABLE_BYTES,
+        }
+    }
+}
+
+impl TransferTables {
+    fn get(&mut self, doc: &Document, tr: &Obj) -> Result<Option<Arc<[u32]>>, Error> {
+        let key = tr.as_ref();
+        if let Some(table) = key.and_then(|k| self.by_ref.get(&k)) {
+            return Ok(Some(table.clone()));
+        }
+        let Some(table) = transfer_table(doc, tr)? else {
+            return Ok(None);
+        };
+        self.bytes += table.len() * size_of::<u32>();
+        if self.bytes > self.limit {
+            return Err(Error::Unsupported(
+                "demasiadas funciones de transferencia en SMask".into(),
+            ));
+        }
+        if let Some(key) = key {
+            self.by_ref.insert(key, table.clone());
+        }
+        Ok(Some(table))
+    }
+}
+
+pub fn parse_soft_mask(
+    doc: &Document,
+    obj: &Obj,
+    tables: &mut TransferTables,
+) -> Result<SoftMaskAction, Error> {
     match doc.deref(obj)? {
         Obj::Null => Ok(SoftMaskAction::None),
         Obj::Name(n) if n.as_ref() == b"None" => Ok(SoftMaskAction::None),
@@ -16,12 +65,16 @@ pub fn parse_soft_mask(doc: &Document, obj: &Obj) -> Result<SoftMaskAction, Erro
             "SMask /{}",
             String::from_utf8_lossy(&n)
         ))),
-        Obj::Dict(d) => parse_mask_dict(doc, &d),
+        Obj::Dict(d) => parse_mask_dict(doc, &d, tables),
         _ => Err(Error::Invalid("SMask no válido".into())),
     }
 }
 
-fn parse_mask_dict(doc: &Document, d: &Dict) -> Result<SoftMaskAction, Error> {
+fn parse_mask_dict(
+    doc: &Document,
+    d: &Dict,
+    tables: &mut TransferTables,
+) -> Result<SoftMaskAction, Error> {
     let s = required(doc, d, b"S", "SMask /S")?;
     let alpha = match s.as_name() {
         Some(b"Luminosity") => false,
@@ -46,9 +99,10 @@ fn parse_mask_dict(doc: &Document, d: &Dict) -> Result<SoftMaskAction, Error> {
         Some(bc) if !alpha => backdrop_rgb(doc, &group_form.dict, &bc)?,
         _ => [0.0; 3],
     };
-    let transfer = match get_optional(doc, d, b"TR")? {
-        None => None,
-        Some(tr) => transfer_table(doc, &tr)?,
+    // Sin resolver: la referencia es la clave de la tabla.
+    let transfer = match (d.get(b"TR"), get_optional(doc, d, b"TR")?) {
+        (Some(raw), Some(_)) => tables.get(doc, raw)?,
+        _ => None,
     };
     Ok(SoftMaskAction::Mask {
         form,
@@ -88,7 +142,8 @@ fn backdrop_rgb(doc: &Document, form: &Dict, bc: &Obj) -> Result<[f32; 3], Error
 }
 
 /// Muestras de `/TR`; `None` si es `/Identity`.
-fn transfer_table(doc: &Document, tr: &Obj) -> Result<Option<Vec<f32>>, Error> {
+fn transfer_table(doc: &Document, tr: &Obj) -> Result<Option<Arc<[u32]>>, Error> {
+    let tr = &doc.deref(tr)?;
     if let Some(name) = tr.as_name() {
         if name == b"Identity" {
             return Ok(None);
@@ -108,9 +163,9 @@ fn transfer_table(doc: &Document, tr: &Obj) -> Result<Option<Vec<f32>>, Error> {
     let mut out = [0.0f64];
     for i in 0..TRANSFER_SAMPLES {
         function.eval(&[i as f64 / (TRANSFER_SAMPLES - 1) as f64], &mut out)?;
-        table.push(out[0] as f32);
+        table.push((out[0] as f32).clamp(0.0, 1.0).to_bits());
     }
-    Ok(Some(table))
+    Ok(Some(table.into()))
 }
 
 #[cfg(test)]

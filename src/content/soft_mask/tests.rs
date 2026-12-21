@@ -241,3 +241,38 @@ fn transfer_must_have_one_input_and_one_output() {
     let bytes = pdf(PAGE, &format!("/S /Luminosity /G 5 0 R /TR {two}"), &[form]);
     assert!(matches!(draw(&bytes, Mode::Fast), Err(Error::Invalid(_))));
 }
+
+#[test]
+fn two_states_differing_only_in_parameters_stay_apart() {
+    let form = group("0 0 100 100", "/CS /DeviceGray", "", "1 g 0 0 100 100 re f");
+    let mask = "/S /Luminosity /G 5 0 R >> >> /H << /SMask << /S /Luminosity /G 5 0 R \
+                /TR << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>";
+    let content = "1 g 0 0 100 100 re f /G gs 0 g 0 0 50 100 re f /H gs 50 0 50 100 re f";
+    check(
+        &pdf(content, mask, &[form]),
+        &[(25, 50, 1.0), (75, 50, 0.0)],
+    );
+}
+
+#[test]
+fn transfer_tables_are_shared_by_reference_and_bounded() {
+    let function = "<< /FunctionType 2 /Domain [0 1] /N 1 >>";
+    let bytes = pdf("", "/S /Alpha /G 5 0 R", &[function.to_string()]);
+    let doc = Document::from_bytes(bytes).unwrap();
+    let shared = crate::syntax::Obj::Ref(crate::syntax::ObjRef { num: 5, r#gen: 0 });
+    let mut tables = super::TransferTables {
+        limit: 2 * 4 * crate::soft_mask::TRANSFER_SAMPLES,
+        ..Default::default()
+    };
+    let first = tables.get(&doc, &shared).unwrap().unwrap();
+    for _ in 0..10 {
+        let again = tables.get(&doc, &shared).unwrap().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+    }
+    let inline = doc.deref(&shared).unwrap();
+    tables.get(&doc, &inline).unwrap();
+    assert!(matches!(
+        tables.get(&doc, &inline),
+        Err(Error::Unsupported(_))
+    ));
+}

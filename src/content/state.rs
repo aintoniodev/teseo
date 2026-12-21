@@ -366,7 +366,11 @@ pub struct StateKey {
     blend: u8,
     fill_alpha: u32,
     stroke_alpha: u32,
-    soft_mask: Option<(u32, [u64; 6])>,
+    soft_mask: Option<(
+        u32,
+        [u64; 6],
+        Option<std::sync::Arc<crate::soft_mask::MaskParams>>,
+    )>,
 }
 
 pub fn state_key(state: &State) -> StateKey {
@@ -378,7 +382,7 @@ pub fn state_key(state: &State) -> StateKey {
         soft_mask: state
             .soft_mask
             .as_ref()
-            .map(|m| (m.node.0, matrix_bits(m.to_node))),
+            .map(|m| (m.node.0, matrix_bits(m.to_node), m.params.clone())),
     }
 }
 
