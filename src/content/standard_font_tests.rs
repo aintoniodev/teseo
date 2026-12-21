@@ -75,12 +75,12 @@ fn bold_thickens_evenly_and_italic_leans() {
     let (plain_width, plain) = glyph(&named("Arial"), b'l');
     let (bold_width, bold) = glyph(&named("Arial,Bold"), b'l');
     let italic = glyph(&named("Arial,Italic"), b'l').1;
-    // El asta crece a los dos lados y sigue en el centro de su avance, que en
-    // la negrita es mayor.
-    let centre = |b: &Rect, width: f64| 0.5 * (b.x0() + b.x1()) / width;
+    // El asta crece igual a los dos lados: su centro solo se mueve lo que se
+    // estira el glifo hacia el avance de la negrita, como mucho 1,2 veces.
     assert!(bold.x1() - bold.x0() > plain.x1() - plain.x0() + 0.04);
     assert!(bold_width > plain_width);
-    assert!((centre(&bold, bold_width) - centre(&plain, plain_width)).abs() < 0.02);
+    let stretch = (bold_width / plain_width).min(1.2);
+    assert!(((bold.x0() + bold.x1()) - stretch * (plain.x0() + plain.x1())).abs() < 0.005);
     assert!(italic.x1() - italic.x0() > plain.x1() - plain.x0() + 0.1);
     let heavy = substitute(
         "/Subtype /TrueType /BaseFont /Verdana \
