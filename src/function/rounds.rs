@@ -171,20 +171,24 @@ impl Rounds {
                 &mut b[..used],
             );
         }
-        let m = self.modulus();
+        let [first, second] = self.moduli();
         let mut stack = [Value::Int(0); STACK_CAP];
         let mut colors = [None; POINTS];
         for (i, color) in colors.iter_mut().enumerate().take(cells) {
-            *color = self.finish((a[i].rem_euclid(m), b[i].rem_euclid(m)), &mut stack);
+            *color = self.finish(
+                (a[i].rem_euclid(first), b[i].rem_euclid(second)),
+                &mut stack,
+            );
         }
         for (slot, &cell) in out.iter_mut().zip(&cell_of) {
             *slot = colors.get(cell).copied().flatten();
         }
     }
 
-    /// Módulo de la última ronda.
-    fn modulus(&self) -> i32 {
-        self.table[self.table.len() - 1][3]
+    /// Módulos de las dos últimas rondas: el de cada uno de los dos valores
+    /// que quedan.
+    fn moduli(&self) -> [i32; 2] {
+        [2, 1].map(|back| self.table[self.table.len() - back][3])
     }
 
     /// Ejecuta el resto del programa sobre los dos valores finales.
