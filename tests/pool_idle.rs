@@ -30,3 +30,17 @@ fn single_thread_creates_no_pool() {
     std::thread::sleep(Duration::from_millis(20));
     assert!(process_cpu_time() - before < Duration::from_millis(2));
 }
+
+#[test]
+fn cheap_wake_means_rouse_and_wait_returns_at_once() {
+    teseo::pool::warm_up();
+    std::thread::sleep(Duration::from_millis(30));
+    // Si esta máquina, con esta carga, midió el despertar caro, el pool gira
+    // a propósito y la prueba no dice nada.
+    if teseo::sys::measured_wake_us() >= 400 {
+        return;
+    }
+    let start = std::time::Instant::now();
+    assert!(teseo::pool::rouse_and_wait());
+    assert!(start.elapsed() < Duration::from_millis(5));
+}

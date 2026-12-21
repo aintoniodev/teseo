@@ -82,6 +82,12 @@ lectores cuyos hilos giran en vez de dormir no lo notan.
   una tarea en arrancar (`despertar_us`, media y máximo), esperas y tiempo
   dormido. La arena guarda esas líneas tal cual: la próxima medición dirá
   cuánto tarda allí un despertar.
+- `despertar_medido_us` en `diag` (Hilos 3b): lo que costó despertar un hilo
+  dormido al calibrar al arrancar (`warm_up`, 60 ms como mucho, mediana de 7
+  despertares tras dormir 2 ms). Es el único dato del que dependen el pool y las
+  esperas de las tuberías: por debajo de 400 µs no se gira nada; por encima, el
+  doble del coste, con tope de 20 ms. Si la arena mide aquí milisegundos, la
+  hipótesis del retraso de despertar es cierta.
 - `slow-wake`: `cargo build --release --features slow-wake` y
   `TESEO_WAKE_DELAY_US=5000`. Sin la feature no hay código de retraso.
 - Al abrir se pide al sistema que lea el archivo por adelantado

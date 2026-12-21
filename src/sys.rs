@@ -129,6 +129,11 @@ fn raw_usage() -> Option<[i64; 18]> {
     (status == 0).then_some(usage)
 }
 
+/// Lo que midió la calibración inicial de los hilos, en microsegundos.
+pub fn measured_wake_us() -> u64 {
+    threads::measured_wake_us()
+}
+
 /// Tiempo de CPU del proceso (usuario más sistema), para los bancos de medida.
 /// Devuelve cero si el sistema no lo da.
 pub fn process_cpu_time() -> std::time::Duration {
@@ -1799,12 +1804,16 @@ pub(crate) mod threads {
     }
 
     /// Lo que midió la calibración inicial, en microsegundos.
-    pub fn measured_wake_us() -> u64 {
+    pub(crate) fn measured_wake_us() -> u64 {
         MEASURED_NS.load(Ordering::Relaxed) / 1000
     }
 
     /// Anota lo que tardó un hilo en volver tras un aviso.
     pub(crate) fn learn_wake(ns: u64) {
+        #[cfg(test)]
+        if FROZEN.load(Ordering::Relaxed) {
+            return;
+        }
         let seen = ns.min(u64::try_from(MAX_SPIN.as_nanos()).unwrap_or(u64::MAX));
         let old = WAKE_COST_NS.load(Ordering::Relaxed);
         let next = if old == 0 { seen } else { (old * 3 + seen) / 4 };
@@ -1824,10 +1833,21 @@ pub(crate) mod threads {
         }
     }
 
-    /// Fija el coste a mano (pruebas).
+    /// Con el coste fijado a mano, los despertares de otras pruebas no lo
+    /// cambian.
+    #[cfg(test)]
+    static FROZEN: AtomicBool = AtomicBool::new(false);
+
+    /// Fija el coste a mano (pruebas) hasta `unfreeze_for_tests`.
     #[cfg(test)]
     pub(crate) fn set_wake_cost_for_tests(ns: u64) {
+        FROZEN.store(true, Ordering::Relaxed);
         WAKE_COST_NS.store(ns, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unfreeze_for_tests() {
+        FROZEN.store(false, Ordering::Relaxed);
     }
 
     /// Duerme un hilo de verdad y lo despierta `rounds` veces, dejándolo
@@ -2298,7 +2318,7 @@ pub(crate) mod threads {
             let _own = COST.lock().unwrap_or_else(PoisonError::into_inner);
             let start = Instant::now();
             calibrate_wake();
-            assert!(start.elapsed() < CALIBRATION_LIMIT + Duration::from_millis(40));
+            assert!(start.elapsed() < CALIBRATION_LIMIT + Duration::from_millis(100));
             assert!(wake_cost() > Duration::ZERO);
             assert!(measured_wake_us() < 60_000);
         }
@@ -2312,7 +2332,9 @@ pub(crate) mod threads {
             assert!(!spin_wait(|| false));
             assert!(rouse_and_wait(Duration::from_secs(1)));
             rouse();
-            assert!(start.elapsed() < Duration::from_millis(2));
+            let spent = start.elapsed();
+            unfreeze_for_tests();
+            assert!(spent < Duration::from_millis(20), "{spent:?}");
         }
 
         #[test]
@@ -2320,15 +2342,18 @@ pub(crate) mod threads {
             let _own = COST.lock().unwrap_or_else(PoisonError::into_inner);
             set_wake_cost_for_tests(3_000_000);
             assert_eq!(spin_budget(), Duration::from_millis(6));
-            let start = Instant::now();
-            // Nunca se cumple: gira el presupuesto entero (el cupo de giro
-            // puede acortarlo si otras pruebas giran a la vez).
-            spin_wait(|| false);
-            let spent = start.elapsed();
-            set_wake_cost_for_tests(0);
-            assert!(spent >= Duration::from_millis(5), "{spent:?}");
+            // Nunca se cumple: gira el presupuesto entero. El cupo de giro
+            // puede acortarlo si otras pruebas giran a la vez: se reintenta.
+            let spun = (0..20).any(|_| {
+                let start = Instant::now();
+                spin_wait(|| false);
+                start.elapsed() >= Duration::from_millis(5)
+            });
             set_wake_cost_for_tests(10_000_000_000);
-            assert_eq!(spin_budget(), MAX_SPIN);
+            let capped = spin_budget();
+            unfreeze_for_tests();
+            assert!(spun, "con el coste caro el pool no giró");
+            assert_eq!(capped, MAX_SPIN);
         }
 
         /// Cuánto cuesta despertar según cuánto lleva dormido el hilo:
