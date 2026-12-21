@@ -77,6 +77,7 @@ fn render_internal(
     let scene = materialized.as_ref().unwrap_or(scene);
     let prepared = prepare(scene)?;
     let settings = RowSettings {
+        page_to_pixel: view.page_to_pixel,
         page_to_pixel_inv,
         width: view.width,
         samples,
@@ -99,6 +100,7 @@ thread_local! {
 }
 
 struct RowSettings {
+    page_to_pixel: Matrix,
     page_to_pixel_inv: Matrix,
     width: u32,
     samples: u32,
@@ -127,7 +129,12 @@ fn render_row(
             worker: &mut worker,
             occlusion: settings.occlusion,
             tiling_choice: settings.tiling_choice,
+            page_to_pixel: settings.page_to_pixel,
         };
+        if worker.hairline_owner != prepared.id {
+            worker.hairlines.clear();
+            worker.hairline_owner = prepared.id;
+        }
         for sample in 0..samples {
             let y;
             if samples == 1 {
@@ -203,7 +210,12 @@ struct Worker {
     scratch: Scratch,
     frames: Vec<Frame>,
     canvases: Vec<Canvas>,
+    hairlines: HashMap<HairlineKey, StrokeShape>,
+    hairline_owner: u64,
 }
+
+/// Un trazo de ancho cero depende de la parte lineal de la matriz al dispositivo.
+type HairlineKey = (PathId, StrokeId, [u64; 4]);
 
 #[derive(Default)]
 struct Frame {
@@ -219,6 +231,8 @@ struct Frame {
     clip_chain: Vec<ClipId>,
     last_clip: Option<ClipId>,
     clip_valid: bool,
+    /// Del espacio del nodo al del dispositivo, para los trazos de ancho cero.
+    to_pixel: Matrix,
 }
 
 #[derive(Default)]
@@ -302,6 +316,7 @@ struct Renderer<'a> {
     worker: &'a mut Worker,
     occlusion: bool,
     tiling_choice: Option<bool>,
+    page_to_pixel: Matrix,
 }
 
 #[derive(Clone, Copy)]
@@ -458,6 +473,8 @@ impl StateInfo {
 }
 
 struct Prepared {
+    /// Distingue una preparación de otra: los trazos de ancho cero se guardan por hilo.
+    id: u64,
     fill_shapes: Vec<Option<FillShape>>,
     stroke_shapes: HashMap<(PathId, StrokeId), StrokeShape>,
     glyphs: HashMap<GlyphId, PreparedGlyph>,
@@ -476,6 +493,8 @@ struct NodePlan {
     box_ops: Vec<usize>,
     unbounded: Vec<usize>,
 }
+
+static NEXT_PREPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn prepare(scene: &Scene) -> Result<Prepared, Error> {
     let mut needed_fill = vec![false; scene.paths.len()];
@@ -540,6 +559,9 @@ fn prepare(scene: &Scene) -> Result<Prepared, Error> {
                     .strokes
                     .get(style.index())
                     .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
+                if stroke_style.width == 0.0 {
+                    continue;
+                }
                 let shape = StrokeShape::new(data.segments(), stroke_style)?;
                 entry.insert(shape);
             }
@@ -559,6 +581,7 @@ fn prepare(scene: &Scene) -> Result<Prepared, Error> {
         }
     }
     let mut prepared = Prepared {
+        id: NEXT_PREPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         fill_shapes,
         stroke_shapes,
         glyphs,
@@ -636,6 +659,9 @@ fn op_bbox(scene: &Scene, prepared: &Prepared, op: &Op) -> Result<Option<Rect>, 
                 .strokes
                 .get(style.index())
                 .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
+            if stroke.width == 0.0 {
+                return Ok(None);
+            }
             let margin = stroke.width.abs() * (stroke.miter_limit.abs().max(2.0) + 1.0);
             let expanded = Rect::new(
                 rect.x0() - margin,
@@ -706,6 +732,13 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Anota el paso del nodo del nivel `depth` a un hijo con matriz `to_node`.
+    fn enter(&mut self, depth: usize, to_node: &Matrix) {
+        self.ensure_frame(depth + 1);
+        let parent = self.worker.frames[depth].to_pixel;
+        self.worker.frames[depth + 1].to_pixel = to_node.then(parent);
+    }
+
     fn ensure_canvases(&mut self, depth: usize) {
         while self.worker.canvases.len() <= depth {
             self.worker.canvases.push(Canvas::default());
@@ -740,6 +773,7 @@ impl<'a> Renderer<'a> {
         let len = run.t.len();
         self.ensure_frame(0);
         self.ensure_canvases(0);
+        self.worker.frames[0].to_pixel = self.page_to_pixel;
         self.worker.canvases[0].init_isolated(len);
         self.eval_node(0, 0, 0, root, run, false)?;
         let canvas = &self.worker.canvases[0];
@@ -1091,14 +1125,59 @@ impl<'a> Renderer<'a> {
             return Ok(false);
         };
         let run_obj = run.transform(&inv);
-        let shape = self
-            .prepared
-            .stroke_shapes
-            .get(&(path, style))
-            .ok_or_else(|| Error::Invalid("trazo no preparado".into()))?;
-        let frame = &mut self.worker.frames[depth];
-        let scratch = &mut self.worker.scratch;
-        shape.cover(&run_obj, scratch, &mut frame.cover);
+        if let Some(shape) = self.prepared.stroke_shapes.get(&(path, style)) {
+            let frame = &mut self.worker.frames[depth];
+            shape.cover(&run_obj, &mut self.worker.scratch, &mut frame.cover);
+            return Ok(!frame.cover.is_empty());
+        }
+        self.hairline_cover(depth, path, style, to_node, &run_obj)
+    }
+
+    /// Trazo de ancho cero: se construye en el espacio lineal del dispositivo,
+    /// una vez por hilo y por matriz.
+    fn hairline_cover(
+        &mut self,
+        depth: usize,
+        path: PathId,
+        style: StrokeId,
+        to_node: &Matrix,
+        run_obj: &Run<'_>,
+    ) -> Result<bool, Error> {
+        let to_pixel = to_node.then(self.worker.frames[depth].to_pixel);
+        let linear = Matrix::new(to_pixel.a, to_pixel.b, to_pixel.c, to_pixel.d, 0.0, 0.0);
+        let key = (
+            path,
+            style,
+            [
+                linear.a.to_bits(),
+                linear.b.to_bits(),
+                linear.c.to_bits(),
+                linear.d.to_bits(),
+            ],
+        );
+        let Worker {
+            hairlines,
+            frames,
+            scratch,
+            ..
+        } = &mut *self.worker;
+        if !hairlines.contains_key(&key) {
+            let data = self
+                .scene
+                .paths
+                .get(path)
+                .ok_or_else(|| Error::Invalid("trazado inexistente".into()))?;
+            let stroke = self
+                .scene
+                .strokes
+                .get(style.index())
+                .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
+            let shape = StrokeShape::new_hairline(data.segments(), stroke, &linear)?;
+            hairlines.insert(key, shape);
+        }
+        let run_space = run_obj.transform(&linear);
+        let frame = &mut frames[depth];
+        hairlines[&key].cover(&run_space, scratch, &mut frame.cover);
         Ok(!frame.cover.is_empty())
     }
 
@@ -1214,6 +1293,7 @@ impl<'a> Renderer<'a> {
         }
         self.ensure_canvases(canvas_depth + 1);
         self.worker.canvases[canvas_depth + 1].init_isolated(len);
+        self.enter(depth, &mask.to_node);
         self.eval_node(
             depth + 1,
             canvas_depth + 1,
@@ -1613,6 +1693,7 @@ impl<'a> Renderer<'a> {
                             }
                             self.ensure_canvases(ctx.canvas_depth + 1);
                             self.worker.canvases[ctx.canvas_depth + 1].init_isolated(1);
+                            self.enter(ctx.depth, &paint.to_node);
                             self.eval_node(
                                 ctx.depth + 1,
                                 ctx.canvas_depth + 1,
@@ -1694,6 +1775,7 @@ impl<'a> Renderer<'a> {
                     let cell_len = ei - si;
                     self.ensure_canvases(ctx.canvas_depth + 1);
                     self.worker.canvases[ctx.canvas_depth + 1].init_isolated(cell_len);
+                    self.enter(ctx.depth, &paint.to_node);
                     self.eval_node(
                         ctx.depth + 1,
                         ctx.canvas_depth + 1,
@@ -2023,6 +2105,7 @@ impl<'a> Renderer<'a> {
                 let range = self.worker.frames[ctx.depth].clip_temp[k].clone();
                 let sub_parent = ctx.run.slice(range.clone());
                 let sub_child = sub_parent.transform(&inv);
+                self.enter(ctx.depth, &to_node);
                 self.eval_node(
                     ctx.depth + 1,
                     ctx.canvas_depth,
@@ -2071,6 +2154,7 @@ impl<'a> Renderer<'a> {
             self.ensure_canvases(ctx.canvas_depth + 1);
             if group.isolated {
                 self.worker.canvases[ctx.canvas_depth + 1].init_isolated(lr);
+                self.enter(ctx.depth, &to_node);
                 self.eval_node(
                     ctx.depth + 1,
                     ctx.canvas_depth + 1,
@@ -2114,6 +2198,7 @@ impl<'a> Renderer<'a> {
                     let group_canvas = &mut right[0];
                     group_canvas.init_non_isolated(lr, parent, ctx.offset + range.start);
                 }
+                self.enter(ctx.depth, &to_node);
                 self.eval_node(
                     ctx.depth + 1,
                     ctx.canvas_depth + 1,
