@@ -247,7 +247,7 @@ fn plain_child_composes_matrix_and_rejects_nontrivial_state() {
 }
 
 #[test]
-fn groups_isolate_or_blend_with_parent_and_reject_knockout() {
+fn groups_isolate_or_blend_with_parent_and_admit_knockout() {
     // Fondo rojo opaco con un grupo azul al 50 % y alfa de grupo 0.5.
     for isolated in [true, false] {
         let mut scene = Scene::new();
@@ -340,13 +340,13 @@ fn groups_isolate_or_blend_with_parent_and_reject_knockout() {
     // Multiply sobre transparente deja amarillo; luego Normal tapa el rojo.
     assert_eq!(pixel(&image, 0, 0), [255, 255, 0]);
 
-    // Con knockout el grupo no se admite.
+    // Con un solo elemento, knockout no cambia nada.
     scene.nodes[child.index()].group = Some(Group {
         isolated: true,
         knockout: true,
     });
-    let err = fast(&scene, 1, 1).unwrap_err();
-    assert!(matches!(err, Error::Unsupported(ref m) if m == "grupo knockout"));
+    let image = fast(&scene, 1, 1).unwrap();
+    assert_eq!(pixel(&image, 0, 0), [255, 255, 0]);
 }
 
 #[test]
