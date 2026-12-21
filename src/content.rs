@@ -1,6 +1,6 @@
 //! Conversión de operadores de contenido PDF a `Scene`.
 
-mod builder;
+pub(crate) mod builder;
 pub mod compare;
 mod embedded_text;
 pub(crate) mod image_mask;

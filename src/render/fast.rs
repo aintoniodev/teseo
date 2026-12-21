@@ -23,6 +23,7 @@ mod bbox;
 mod canvas;
 mod clip;
 mod draw;
+pub(crate) mod font_glyphs;
 mod glyphs;
 mod image;
 mod image_masked;

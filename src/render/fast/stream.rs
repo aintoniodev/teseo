@@ -8,13 +8,14 @@
 
 use super::bbox;
 use super::flatten::Region;
+use super::font_glyphs::FontStore;
 use super::glyphs::GlyphBBoxes;
 use super::plan;
 use super::rect_stroke::{GridSpill, RectStroke};
 use super::subpixel::{self, MIN_OPS, SIMPLE_BAND_HEIGHT, StreamBands};
 use super::tiny::invertible;
-use crate::content::parallel::OutputChunk;
 use crate::content::parallel::render::{OpenPath, Phase, ScenePool, add_phase, reset_phases};
+use crate::content::parallel::{DirectEnd, DirectSource, OutputChunk, Tail};
 use crate::document::Document;
 use crate::error::Error;
 use crate::handoff::Signal;
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod direct_tests;
+mod tail;
 
 const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
 /// Bloques preparados que puede tener en cola cada hilo de bandas.
@@ -419,10 +421,12 @@ fn run_band_worker(
     view: &View,
     band_height: usize,
     glyph_bbox: &GlyphBBoxes,
+    fonts: Arc<FontStore>,
 ) -> Option<BandResults> {
     let _guard = AbortOnPanic(inboxes);
     let stride = inboxes.len();
     let mut bands = StreamBands::new(view, first, end, stride, band_height);
+    bands.use_fonts(fonts);
     let inbox = &inboxes[worker_id];
     loop {
         let chunk = {
@@ -695,11 +699,22 @@ pub(crate) fn render_streaming_tuned(
         if reader == Reader::Direct && !tuning.direct {
             continue;
         }
+        // El directo suma a las tablas los glifos de las fuentes del PDF.
+        let fonts = Arc::new(FontStore::default());
+        let with_fonts;
+        let glyph_bbox = match reader {
+            Reader::Direct => {
+                with_fonts = GlyphBBoxes::with_fonts(glyph_bbox, fonts.clone());
+                &with_fonts
+            }
+            Reader::General => glyph_bbox,
+        };
         let run = Run {
             reader,
             tuning,
             layout,
             glyph_bbox,
+            fonts,
         };
         let attempt = if tuning.threads < 2 {
             render_serial(doc, page, raws, view, &run)
@@ -721,6 +736,7 @@ struct Run<'g> {
     tuning: StreamTuning,
     layout: BandLayout,
     glyph_bbox: &'g GlyphBBoxes,
+    fonts: Arc<FontStore>,
 }
 
 /// Intérprete con el que se lee el contenido en flujo.
@@ -733,7 +749,7 @@ enum Reader {
 }
 
 /// Recorre el contenido con el intérprete de `run`. `None` si el directo no
-/// sabe leerlo; si no, si llegó al final.
+/// sabe leerlo; si no, si llegó al final y el final que dejó sin dibujar.
 fn read_parallel(
     run: &Run<'_>,
     doc: &Document,
@@ -742,37 +758,42 @@ fn read_parallel(
     interpreters: usize,
     pool: &ScenePool,
     on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
-) -> Option<bool> {
+) -> Option<Read> {
     use crate::content::parallel::{stream_accepted, stream_direct};
     match run.reader {
-        Reader::General => Some(stream_accepted(
-            doc,
-            page,
-            raws,
-            interpreters,
-            pool,
-            on_chunk,
+        Reader::General => Some((
+            stream_accepted(doc, page, raws, interpreters, pool, on_chunk),
+            None,
         )),
         Reader::Direct => {
-            let end = stream_direct(
-                doc,
-                page,
-                raws,
-                interpreters,
-                run.tuning.block,
-                pool,
-                on_chunk,
-            );
-            direct_read(end)
+            let source = direct_source(run, doc, page, raws);
+            direct_read(stream_direct(source, interpreters, pool, on_chunk))
         }
     }
 }
 
-fn direct_read(end: crate::content::parallel::DirectEnd) -> Option<bool> {
-    use crate::content::parallel::DirectEnd;
+fn direct_source<'a>(
+    run: &'a Run<'_>,
+    doc: &'a Document,
+    page: &'a PageInfo,
+    raws: &'a [&'a [u8]],
+) -> DirectSource<'a> {
+    DirectSource {
+        doc,
+        page,
+        raws,
+        fonts: &run.fonts,
+        block: run.tuning.block,
+    }
+}
+
+/// Si la lectura llegó al final y lo que quedó para el intérprete general.
+type Read = (bool, Option<Tail>);
+
+fn direct_read((end, tail): (DirectEnd, Option<Tail>)) -> Option<Read> {
     match end {
-        DirectEnd::Completed => Some(true),
-        DirectEnd::Stopped => Some(false),
+        DirectEnd::Completed => Some((true, tail)),
+        DirectEnd::Stopped => Some((false, None)),
         DirectEnd::Unsupported => None,
     }
 }
@@ -785,19 +806,18 @@ fn read_serial(
     raws: &[&[u8]],
     pool: &ScenePool,
     on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
-) -> Option<bool> {
+) -> Option<Read> {
     use crate::content::parallel::render::stream_accepted_serial;
     use crate::content::parallel::stream_direct_serial;
     match run.reader {
-        Reader::General => Some(stream_accepted_serial(doc, page, raws, pool, on_chunk)),
-        Reader::Direct => direct_read(stream_direct_serial(
-            doc,
-            page,
-            raws,
-            run.tuning.block,
-            pool,
-            on_chunk,
+        Reader::General => Some((
+            stream_accepted_serial(doc, page, raws, pool, on_chunk),
+            None,
         )),
+        Reader::Direct => {
+            let source = direct_source(run, doc, page, raws);
+            direct_read(stream_direct_serial(source, pool, on_chunk))
+        }
     }
 }
 
@@ -862,9 +882,10 @@ fn render_serial(
     let (layout, glyph_bbox) = (run.layout, run.glyph_bbox);
     let pool = crate::content::parallel::render::new_scene_pool();
     let mut bands = StreamBands::new(view, 0, layout.count, 1, layout.height);
+    bands.use_fonts(run.fonts.clone());
     let mut progress = Progress::new(run.tuning);
     let mut spill = PathSpill::default();
-    let completed = read_serial(run, doc, page, raws, &pool, |chunk, open| {
+    let (completed, tail) = read_serial(run, doc, page, raws, &pool, |chunk, open| {
         let Some(prefix) = spill.ended(&chunk, &open) else {
             return false;
         };
@@ -885,7 +906,22 @@ fn render_serial(
     let start = Instant::now();
     let results = vec![bands.finish()];
     add_phase(Phase::Finish, start);
-    Some(assemble_bands(view, layout.count, layout.height, results))
+    let image = assemble_bands(view, layout.count, layout.height, results);
+    Some(with_tail(doc, page, view, image, tail))
+}
+
+/// La imagen de las bandas con el final encima, si lo hay.
+fn with_tail(
+    doc: &Document,
+    page: &PageInfo,
+    view: &View,
+    image: Option<Image>,
+    tail: Option<Tail>,
+) -> Option<Image> {
+    match tail {
+        Some(tail) => tail::paint_tail(doc, page, view, &image?, tail),
+        None => image,
+    }
 }
 
 /// Tubería con hilos de intérprete y de bandas. `None` si el intérprete
@@ -909,6 +945,7 @@ fn render_parallel(
         let mut handles = Vec::with_capacity(workers);
         for (worker, &(first, end)) in ranges.iter().enumerate() {
             let inboxes = inboxes.clone();
+            let fonts = run.fonts.clone();
             let handle = thread::Builder::new()
                 .stack_size(WORKER_STACK_SIZE)
                 .spawn_scoped(scope, move || {
@@ -920,6 +957,7 @@ fn render_parallel(
                         view,
                         layout.height,
                         glyph_bbox,
+                        fonts,
                     )
                 })
                 .expect("no se pudo crear un hilo de bandas");
@@ -947,15 +985,16 @@ fn render_parallel(
                 ok && push_all(&inboxes, &Arc::new(prepared))
             },
         );
-        let completed = read == Some(true);
+        let completed = matches!(read, Some((true, _)));
         if completed {
             close_all(&inboxes);
         } else {
             abort_all(&inboxes);
         }
         let results = join_band_workers(handles, completed && progress.ops >= run.tuning.min_ops);
-        read?;
-        Some(results.and_then(|r| assemble_bands(view, layout.count, layout.height, r)))
+        let (_, tail) = read?;
+        let image = results.and_then(|r| assemble_bands(view, layout.count, layout.height, r));
+        Some(with_tail(doc, page, view, image, tail))
     })
 }
 

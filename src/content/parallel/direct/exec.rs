@@ -49,6 +49,8 @@ impl From<Unreadable> for Fail {
 pub(super) struct ExactStart {
     pub(super) state: GraphicsState,
     pub(super) saved: Vec<GraphicsState>,
+    /// Queda un trazado abierto de bloques anteriores.
+    pub(super) has_path: bool,
 }
 
 /// Operando de la pila.
@@ -140,13 +142,16 @@ pub(super) struct Exec<'a, 'r, 'd> {
     pub(super) decoded: Vec<u8>,
 }
 
-/// Interpreta un bloque entero. Con `exact`, parte del estado real dado.
+/// Interpreta un bloque entero. Con `exact`, parte del estado real dado y deja
+/// en `safe` el último sitio donde se puede cortar.
 pub(super) fn run_block(
     res: &Resources<'_>,
     data: &[u8],
     scene: Scene,
     exact: Option<&ExactStart>,
+    safe: &mut Option<usize>,
 ) -> Result<BlockOut, Fail> {
+    let inherited_path = exact.is_some_and(|start| start.has_path);
     let mut exec = Exec::new(res, scene, exact);
     let mut scanner = Scanner::new(data);
     loop {
@@ -164,6 +169,9 @@ pub(super) fn run_block(
             Tok::Word(w) => match w {
                 b"true" | b"false" | b"null" => exec.operands.push(Opd::Other),
                 _ => {
+                    if matches!(w, b"q" | b"BT") && exec.can_cut(inherited_path) {
+                        *safe = Some(w.as_ptr() as usize - data.as_ptr() as usize);
+                    }
                     exec.operator(w)?;
                     exec.operands.clear();
                     exec.arena.clear();
@@ -240,6 +248,19 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
             run_glyphs: Vec::new(),
             decoded: Vec::new(),
         }
+    }
+
+    /// Sin pila gráfica ni trazado, propio o heredado: lo que siga se puede
+    /// interpretar aparte con solo el estado gráfico.
+    fn can_cut(&self, inherited_path: bool) -> bool {
+        let path = &self.path;
+        self.exact
+            && self.saved.is_empty()
+            && self.operands.is_empty()
+            && path.builder.verbs.is_empty()
+            && !path.has_path
+            && !path.leading_close
+            && !(path.prefix && inherited_path)
     }
 
     fn finish(mut self) -> Result<BlockOut, Fail> {
