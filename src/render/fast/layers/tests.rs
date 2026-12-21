@@ -55,7 +55,7 @@ fn core(scene: &mut Scene, first: Option<ClipId>, matrix: MatrixId, seed: usize)
     for i in 0..CLIPS {
         // Bordes de píxel enteros: la ruta de recortes y el camino general
         // dan lo mismo, y lo que difiera será de las capas.
-        let inset = ((i * 30 / CLIPS) as f64 + seed as f64).min(31.0);
+        let inset = (6.0 + (i * 20 / CLIPS) as f64 + seed as f64).min(31.0);
         let path = rect(scene, inset, inset, 64.0 - inset, 64.0 - inset);
         parent = Some(scene.add_clip(Clip {
             parent,
@@ -68,9 +68,18 @@ fn core(scene: &mut Scene, first: Option<ClipId>, matrix: MatrixId, seed: usize)
     }
 }
 
-fn piece(scene: &mut Scene, (x0, y0, x1, y1): (f64, f64, f64, f64), color: [f32; 3]) {
+fn piece(scene: &mut Scene, area: (f64, f64, f64, f64), color: [f32; 3]) {
+    piece_with(scene, area, color, State::default());
+}
+
+fn piece_with(
+    scene: &mut Scene,
+    (x0, y0, x1, y1): (f64, f64, f64, f64),
+    color: [f32; 3],
+    state: State,
+) {
     let path = rect(scene, x0, y0, x1, y1);
-    fill(scene, path, MatrixId(0), plain(None), color);
+    fill(scene, path, MatrixId(0), state, color);
 }
 
 /// Lo mismo que dibuja la escena sin ruta reconocida.
@@ -100,6 +109,20 @@ fn layered(scene: &Scene) {
         .expect("por capas");
     close(&image, &general(scene));
 }
+
+/// Si las capas dibujan, coincide con el camino general; si no, se sigue por él.
+fn never_wrong(scene: &Scene) -> bool {
+    match render(scene, &view()).expect("sin error") {
+        Some(image) => {
+            close(&image, &general(scene));
+            true
+        }
+        None => false,
+    }
+}
+
+mod pieces;
+mod recognizers;
 
 #[test]
 fn piece_on_top() {
