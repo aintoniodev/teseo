@@ -1776,10 +1776,14 @@ pub(crate) mod threads {
         finished: AtomicBool,
     }
 
-    /// Cuánto gira un hilo antes de dormir. Cubre el hueco entre `warm_up` y
-    /// la primera región de una sesión pequeña, y los que hay entre regiones.
-    const SPIN_BUDGET: Duration = Duration::from_micros(SPIN_US);
     const SPIN_US: u64 = 3000;
+
+    /// Cuánto gira un hilo antes de dormir. Medido: con 1 ms la primera región
+    /// de `babel` ya encuentra a los hilos dormidos; con 3 ms no, y 9 hilos
+    /// giran como mucho 27 ms de CPU.
+    fn spin_budget() -> Duration {
+        Duration::from_micros(SPIN_US)
+    }
 
     /// Última orden de `rouse`, en nanosegundos desde `base`. Los hilos que
     /// giran alargan con ella su presupuesto sin ninguna llamada al sistema.
@@ -1815,7 +1819,7 @@ pub(crate) mod threads {
                 return false;
             }
             rounds += 1;
-            if rounds % 64 == 0 {
+            if rounds.is_multiple_of(64) {
                 std::thread::yield_now();
             }
         }
@@ -1825,7 +1829,7 @@ pub(crate) mod threads {
     /// Para esperas cortas de un hilo a otro: evita dormir si el aviso llega
     /// enseguida. Devuelve si `ready` se cumplió.
     pub(crate) fn spin_wait(ready: impl Fn() -> bool) -> bool {
-        spin_until(SPIN_BUDGET, false, ready)
+        spin_until(spin_budget(), false, ready)
     }
 
     impl Region {
@@ -1849,7 +1853,7 @@ pub(crate) mod threads {
     impl Drop for Wait<'_> {
         fn drop(&mut self) {
             // Los rezagados suelen acabar enseguida: se les espera girando.
-            spin_until(SPIN_BUDGET, false, || {
+            spin_until(spin_budget(), false, || {
                 self.0.finished.load(Ordering::Acquire)
             });
             let mut state = lock(&self.0.state);
@@ -1868,7 +1872,7 @@ pub(crate) mod threads {
         loop {
             slot.asleep_hint.store(false, Ordering::Relaxed);
             // Acquire: empareja con el Release de quien reparte.
-            spin_until(SPIN_BUDGET, true, || slot.pending.load(Ordering::Acquire));
+            spin_until(spin_budget(), true, || slot.pending.load(Ordering::Acquire));
             let mut state = lock(&slot.state);
             loop {
                 if let Some(task) = state.task.take() {
