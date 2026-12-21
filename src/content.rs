@@ -17,8 +17,10 @@ pub use parallel::{StreamPhases, last_stream_phases};
 pub(crate) mod resources;
 mod state;
 mod stencil;
-mod text;
+pub(crate) mod text;
 
+#[cfg(test)]
+mod standard_font_tests;
 #[cfg(test)]
 mod tests;
 

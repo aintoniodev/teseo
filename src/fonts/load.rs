@@ -122,7 +122,7 @@ impl Encoding {
     }
 }
 
-fn load_encoding(doc: &Document, dict: &Dict) -> Result<Encoding, Error> {
+pub(super) fn load_encoding(doc: &Document, dict: &Dict) -> Result<Encoding, Error> {
     let mut encoding = Encoding::default();
     let Some(value) = get_optional(doc, dict, b"Encoding")? else {
         return Ok(encoding);
@@ -171,7 +171,7 @@ fn differences(doc: &Document, list: &Obj) -> Result<Vec<Difference>, Error> {
 }
 
 /// `FirstChar` y `Widths`, si la fuente las trae.
-fn load_widths(doc: &Document, dict: &Dict) -> Result<Option<(i64, Vec<f64>)>, Error> {
+pub(super) fn load_widths(doc: &Document, dict: &Dict) -> Result<Option<(i64, Vec<f64>)>, Error> {
     let Some(list) = get_optional(doc, dict, b"Widths")? else {
         return Ok(None);
     };
@@ -183,7 +183,7 @@ fn load_widths(doc: &Document, dict: &Dict) -> Result<Option<(i64, Vec<f64>)>, E
     Ok(Some((first, widths)))
 }
 
-fn width_of(widths: &(i64, Vec<f64>), code: u8) -> Option<f64> {
+pub(super) fn width_of(widths: &(i64, Vec<f64>), code: u8) -> Option<f64> {
     let index = usize::try_from(i64::from(code).checked_sub(widths.0)?).ok()?;
     widths.1.get(index).copied()
 }
@@ -211,6 +211,8 @@ impl Selector {
                 let by_cmap = || self.truetype_gid(cmaps, None, code);
                 by_name.or_else(by_cmap)
             }
+            // Las sustituidas traen ya su propia tabla.
+            Program::Substitute(_) => None,
             Program::TrueType(font) => {
                 let found = self.truetype_gid(&font.cmaps, Some(font), code);
                 // Sin ninguna `cmap`, el código es el glifo.

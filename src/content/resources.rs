@@ -492,8 +492,10 @@ pub struct WidthsTable {
 #[derive(Debug, Clone)]
 pub struct FontDef {
     pub widths: Option<WidthsTable>,
-    /// Fuente del propio PDF (embebida, Type 0 o Type 3).
+    /// Fuente con contornos propios: embebida, Type 0, Type 3 o sustituida.
     pub embedded: Option<Arc<PdfFont>>,
+    /// La Helvetica incluida va con StandardEncoding en vez de WinAnsi.
+    pub standard_encoding: bool,
 }
 
 pub fn parse_font(doc: &Document, raw: &Obj) -> Result<FontDef, Error> {
@@ -505,13 +507,15 @@ pub fn parse_font(doc: &Document, raw: &Obj) -> Result<FontDef, Error> {
     let subtype_name = subtype
         .as_name()
         .ok_or_else(|| Error::Invalid("Font /Subtype no es nombre".into()))?;
+    let own = |font| FontDef {
+        widths: None,
+        embedded: Some(font),
+        standard_encoding: false,
+    };
     if let Some(font) = crate::fonts::load::load(doc, dict, subtype_name)? {
-        return Ok(FontDef {
-            widths: None,
-            embedded: Some(font),
-        });
+        return Ok(own(font));
     }
-    if subtype_name != b"Type1" {
+    if !matches!(subtype_name, b"Type1" | b"MMType1" | b"TrueType") {
         return Err(Error::Unsupported(format!(
             "Font /Subtype /{}",
             String::from_utf8_lossy(subtype_name)
@@ -521,49 +525,45 @@ pub fn parse_font(doc: &Document, raw: &Obj) -> Result<FontDef, Error> {
     let base_name = base
         .as_name()
         .ok_or_else(|| Error::Invalid("Font /BaseFont no es nombre".into()))?;
-    if base_name != b"Helvetica" {
-        return Err(Error::Unsupported(format!(
-            "Font /{}",
-            String::from_utf8_lossy(base_name)
-        )));
-    }
-    if let Some(enc) = get_optional(doc, dict, b"Encoding")? {
-        match enc.as_name() {
-            Some(n) if n == b"WinAnsiEncoding" => {}
-            Some(n) => {
-                return Err(Error::Unsupported(format!(
-                    "Encoding /{}",
-                    String::from_utf8_lossy(n)
-                )));
-            }
-            None => return Err(Error::Unsupported("Encoding no estándar".into())),
-        }
-    }
-    let widths = match get_optional(doc, dict, b"Widths")? {
-        None => None,
-        Some(w) => {
-            let arr = w
-                .as_array()
-                .ok_or_else(|| Error::Invalid("Widths no es array".into()))?;
-            let mut values = Vec::with_capacity(arr.len());
-            for item in arr.iter() {
-                let v = doc.deref(item)?;
-                values.push(as_number(&v, "Widths")?);
-            }
-            let first_char = match get_optional(doc, dict, b"FirstChar")? {
-                None => 0,
-                Some(v) => as_integer(&v, "FirstChar")?,
-            };
-            Some(WidthsTable {
-                first_char,
-                widths: values,
+    // Helvetica con WinAnsi o StandardEncoding va como serie de glifos.
+    let encoding = get_optional(doc, dict, b"Encoding")?;
+    let standard_encoding = match &encoding {
+        None => Some(true),
+        Some(e) => match e.as_name() {
+            Some(b"WinAnsiEncoding") => Some(false),
+            Some(b"StandardEncoding") => Some(true),
+            _ => None,
+        },
+    };
+    match standard_encoding {
+        Some(standard_encoding) if subtype_name == b"Type1" && base_name == b"Helvetica" => {
+            Ok(FontDef {
+                widths: parse_widths(doc, dict)?,
+                embedded: None,
+                standard_encoding,
             })
         }
+        _ => Ok(own(crate::fonts::standard::load(doc, dict)?)),
+    }
+}
+
+fn parse_widths(doc: &Document, dict: &Dict) -> Result<Option<WidthsTable>, Error> {
+    let Some(w) = get_optional(doc, dict, b"Widths")? else {
+        return Ok(None);
     };
-    Ok(FontDef {
-        widths,
-        embedded: None,
-    })
+    let arr = w
+        .as_array()
+        .ok_or_else(|| Error::Invalid("Widths no es array".into()))?;
+    let mut widths = Vec::with_capacity(arr.len());
+    for item in arr.iter() {
+        let v = doc.deref(item)?;
+        widths.push(as_number(&v, "Widths")?);
+    }
+    let first_char = match get_optional(doc, dict, b"FirstChar")? {
+        None => 0,
+        Some(v) => as_integer(&v, "FirstChar")?,
+    };
+    Ok(Some(WidthsTable { first_char, widths }))
 }
 
 pub fn parse_color_space_obj(doc: &Document, raw: &Obj) -> Result<ColorSpace, Error> {

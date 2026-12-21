@@ -12,7 +12,6 @@ use crate::content::state::{
 };
 use crate::content::text;
 use crate::error::Error;
-use crate::font;
 use crate::geom::{Matrix, Point};
 use crate::scene::{
     Blend, Clip, ClipId, FillRule, GlyphId, GlyphRun, MatrixId, Op, Paint, PaintId, PathBuilder,
@@ -1628,10 +1627,11 @@ impl<'d> Builder<'d> {
         let char_spacing = exec.state.char_spacing;
         let word_spacing = exec.state.word_spacing;
         let render_text = exec.state.render_mode == 0 && Self::shows_fill(exec);
-        let outline = text::outline_table();
-        let glyph_codes = font::code_to_glyph_table();
-        let advances = text::advance_table();
-        let widths = self.font_def(font_id).widths.as_ref();
+        let def = self.font_def(font_id);
+        let tables = text::code_tables(def.standard_encoding);
+        let (outline, glyph_codes) = (&tables.outline, &tables.glyphs);
+        let advances = &tables.advances;
+        let widths = def.widths.as_ref();
         let scale_x = font_size * hscale;
         let mut m = exec.state.text_matrix;
         let mut local_x = run.local_x;

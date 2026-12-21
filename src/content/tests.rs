@@ -445,14 +445,15 @@ fn unsupported_text_and_fonts() {
     let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
     assert!(scene("BT /F1 10 Tf 8 Tr (A) Tj ET", resources, &[font]).is_err());
     assert!(scene("BT /F1 10 Tf -1 Tr (A) Tj ET", resources, &[font]).is_err());
-    let courier = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>";
-    assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[courier]).is_err());
+    let composite = "<< /Type /Font /Subtype /Type0 /BaseFont /Helvetica >>";
+    assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[composite]).is_err());
     let embedded = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 6 0 R >>";
     let desc = "<< /Type /FontDescriptor /FontName /Helvetica /FontFile3 7 0 R >>";
     let file = "<< /Length 1 >>\nstream\nx\nendstream";
     assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[embedded, desc, file]).is_err());
-    let mac = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>";
-    assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[mac]).is_err());
+    let expert =
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacExpertEncoding >>";
+    assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[expert]).is_err());
 }
 
 #[test]

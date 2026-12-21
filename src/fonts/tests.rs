@@ -571,7 +571,7 @@ fn probe(data: Vec<u8>) {
     let count = match &program {
         Program::TrueType(f) => f.num_glyphs,
         Program::Cff(f, _) => f.glyph_count(),
-        Program::Type1(_) => 1,
+        Program::Type1(_) | Program::Substitute(_) => 1,
     };
     for gid in 0..count.min(8) {
         program.outline(gid).ok();
