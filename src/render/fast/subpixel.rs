@@ -6,6 +6,7 @@
 //! por igual; al final se promedia la rejilla para obtener el píxel.
 
 use super::flatten::{Line, Region};
+use super::font_glyphs::FontStore;
 use super::glyphs::{GlyphBBoxes, GlyphCache, GlyphKey, TINY_GLYPH_MAX};
 use super::plan::Plan;
 use super::rect_stroke::{Corner, RectF, RectStroke, ring_axis, ring_cells, ring_coverage};
@@ -1369,6 +1370,11 @@ impl StreamBands {
             height: view.height as usize,
             band_height,
         }
+    }
+
+    /// Fuentes del PDF cuyos glifos pueden salir en los bloques.
+    pub(super) fn use_fonts(&mut self, fonts: Arc<FontStore>) {
+        self.scratch.glyph_cache.fonts = Some(fonts);
     }
 
     /// Banda blanca nueva para el índice global `band`.

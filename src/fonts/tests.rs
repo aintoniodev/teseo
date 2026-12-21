@@ -92,7 +92,7 @@ fn sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
 }
 
 /// Glifos: 0 vacío, 1 caja, 2 caja ancha, 3 compuesto por puntos.
-fn truetype(cmaps: &[(i32, i32, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn truetype(cmaps: &[(i32, i32, Vec<u8>)]) -> Vec<u8> {
     let glyphs = [
         Vec::new(),
         tt_box(100, 0, 200, 300),

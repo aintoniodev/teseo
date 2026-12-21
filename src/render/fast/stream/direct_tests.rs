@@ -637,6 +637,7 @@ fn fonts_with_their_own_outlines_are_not_left_to_the_direct_reader() {
             block: 1 << 20,
             min_ops: 0,
             early_min_ops: 0,
+            ..StreamTuning::default()
         };
         let raws = raw_contents(&doc, &page);
         let (_, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
@@ -671,6 +672,7 @@ fn check_case(
         block: 1 << 20,
         min_ops: 0,
         early_min_ops: 0,
+        ..StreamTuning::default()
     };
     let (general, _) = render_streaming_tuned(&doc, &page, &raws, &view, base);
     check_streamed(
@@ -864,6 +866,7 @@ fn check_blocks(label: &str, content: &str, needs_direct: bool) {
                 block,
                 min_ops: 0,
                 early_min_ops: 0,
+                ..StreamTuning::default()
             };
             let (got, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
             assert!(
@@ -946,6 +949,7 @@ fn check_boundary(head: &str, tail: &str) {
                 block: 1 << 20,
                 min_ops: 0,
                 early_min_ops: 0,
+                ..StreamTuning::default()
             };
             let (got, _) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
             let label = format!("semilla {seed}, directo {direct}, {threads} hilos");
@@ -1013,6 +1017,7 @@ fn straight_curves_and_split_sides_draw_like_lines() {
             block,
             min_ops: 0,
             early_min_ops: 0,
+            ..StreamTuning::default()
         };
         let (image, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
         assert!(direct, "bloques de {block}, {threads} hilos");
@@ -1043,6 +1048,7 @@ fn stream_pixels(content: &str, block: usize, threads: usize) -> Image {
         block,
         min_ops: 0,
         early_min_ops: 0,
+        ..StreamTuning::default()
     };
     let (image, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
     assert!(direct, "bloques de {block}, {threads} hilos");

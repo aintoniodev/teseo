@@ -7,9 +7,11 @@
 //! el estado real y, si falla, repite el bloque con ese estado. El resultado
 //! es el mismo que interpretando en serie, con cualquier número de hilos.
 //!
-//! Si el contenido usa algo que este intérprete no sabe, devuelve
+//! Si el contenido usa algo que este intérprete no sabe, deja el final para
+//! el intérprete general (`Tail`) o, si no hay dónde cortar, devuelve
 //! `DirectEnd::Unsupported` y el llamador vuelve al intérprete general.
 
+mod deliver;
 mod exec;
 mod lex;
 mod res;
@@ -17,17 +19,18 @@ mod session;
 mod text;
 
 use super::OutputChunk;
-use super::render::{
-    OpenPath, Phase, STREAM_LIMITS, ScenePool, add_phase, count_block, count_redo,
-};
+use super::render::{OpenPath, Phase, STREAM_LIMITS, ScenePool, add_phase, count_block};
 use super::stream::{
     Pipeline, PipelineLimits, SinkFn, Wait, inflate_blocks, produce_blocks, take_next,
 };
 use crate::document::Document;
 use crate::pages::PageInfo;
+use crate::render::fast::font_glyphs::FontStore;
+use deliver::Delivery;
+pub(crate) use deliver::Tail;
 use exec::{BlockOut, Fail, run_block};
 use res::Resources;
-use session::Session;
+use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
@@ -47,129 +50,72 @@ pub(crate) enum DirectEnd {
 struct Tried {
     result: Result<BlockOut, Fail>,
     block: Vec<u8>,
-    /// Interpretado ya con el estado real.
-    exact: bool,
 }
 
 fn take_scene(pool: &ScenePool) -> crate::scene::Scene {
     pool.lock().unwrap().pop().unwrap_or_default()
 }
 
-/// Interpreta un bloque con el estado real de la sesión.
-fn run_exact(
-    res: &Resources<'_>,
-    session: &Session,
-    block: &[u8],
-    pool: &ScenePool,
-    phase: Phase,
-) -> Result<BlockOut, Fail> {
-    let start = Instant::now();
-    let exact = session.exact_start();
-    let result = run_block(res, block, take_scene(pool), Some(&exact));
-    add_phase(phase, start);
-    if let Phase::Redo = phase {
-        count_redo();
-    }
-    result.map_err(|_| Fail::Unsupported)
-}
-
-/// Acepta un bloque en orden: comprueba lo supuesto, lo repite si hace falta
-/// y se lo pasa a `on_chunk` con el trazado abierto.
-fn deliver(
-    res: &Resources<'_>,
-    session: &mut Session,
-    tried: &Tried,
-    result: Result<BlockOut, Fail>,
-    pool: &ScenePool,
-    on_chunk: &mut impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
-) -> DirectEnd {
-    let (out, exact) = match result {
-        Ok(out) if tried.exact => (out, true),
-        Ok(out) if session.matches(&out) => (out, false),
-        Ok(out) => {
-            super::render::return_scene(pool, out.scene);
-            match run_exact(res, session, &tried.block, pool, Phase::Redo) {
-                Ok(out) => (out, true),
-                Err(_) => return DirectEnd::Unsupported,
-            }
-        }
-        Err(Fail::NotReady) => match run_exact(res, session, &tried.block, pool, Phase::Redo) {
-            Ok(out) => (out, true),
-            Err(_) => return DirectEnd::Unsupported,
-        },
-        Err(Fail::Unsupported) => return DirectEnd::Unsupported,
-    };
-    let Ok((chunk, reset)) = session.accept(out, exact) else {
-        return DirectEnd::Unsupported;
-    };
-    let open = OpenPath {
-        builder: &mut session.path,
-        ctm: session.path_ctm,
-        open: session.has_path,
-        reset,
-    };
-    if on_chunk(chunk, open) {
-        DirectEnd::Completed
-    } else {
-        DirectEnd::Stopped
-    }
+/// Lo que necesita el intérprete directo además del contenido.
+#[derive(Clone, Copy)]
+pub(crate) struct DirectSource<'a> {
+    pub(crate) doc: &'a Document,
+    pub(crate) page: &'a PageInfo,
+    pub(crate) raws: &'a [&'a [u8]],
+    /// Donde se registran las fuentes incrustadas que se dibujen.
+    pub(crate) fonts: &'a Arc<FontStore>,
+    /// Tamaño de bloque objetivo.
+    pub(crate) block: usize,
+    /// Bytes entregados a partir de los que se puede dejar un final.
+    pub(crate) tail_after: usize,
 }
 
 /// Recorre el contenido con `interpreters` hilos de intérprete y entrega los
 /// bloques en orden a `on_chunk`.
 pub(crate) fn stream_direct(
-    doc: &Document,
-    page: &PageInfo,
-    raws: &[&[u8]],
+    source: DirectSource<'_>,
     interpreters: usize,
-    block: usize,
     pool: &ScenePool,
-    mut on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
-) -> DirectEnd {
-    let res = Resources::new(doc, page);
+    on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
+) -> (DirectEnd, Option<Tail>) {
+    let res = Resources::new(source.doc, source.page, source.fonts.clone());
     let pipeline: Pipeline<Tried> = Pipeline::new(PipelineLimits {
-        target_block: block,
+        target_block: source.block,
         checked_cuts: false,
         ..STREAM_LIMITS
     });
     let work = |index: usize, block: Vec<u8>| {
         let start = Instant::now();
-        let result = run_block(&res, &block, take_scene(pool), None);
+        let result = run_block(&res, &block, take_scene(pool), None, &mut None);
         add_phase(Phase::Interpret, start);
         count_block();
-        let tried = Tried {
-            result,
-            block,
-            exact: false,
-        };
-        pipeline.put_result(index, tried);
+        pipeline.put_result(index, Tried { result, block });
     };
     let work = &work;
     thread::scope(|scope| {
         let pipeline = &pipeline;
-        let res = &res;
-        scope.spawn(move || produce_blocks(doc.source(), raws, pipeline, work));
+        let doc = source.doc;
+        scope.spawn(move || produce_blocks(doc.source(), source.raws, pipeline, work));
         for _ in 0..interpreters.max(1) {
             scope.spawn(move || pipeline.serve(work));
         }
         let _guard = pipeline.abort_on_panic();
-        let mut session = Session::new();
+        let mut delivery = Delivery::new(&res, pool, source.tail_after, on_chunk);
         let mut expected = 0usize;
         loop {
             match take_next(pipeline, expected) {
-                Wait::Result(mut tried) => {
-                    let result = std::mem::replace(&mut tried.result, Err(Fail::NotReady));
-                    let end = deliver(res, &mut session, &tried, result, pool, &mut on_chunk);
+                Wait::Result(tried) => {
+                    let end = delivery.block(&tried.block, Some(tried.result));
                     pipeline.recycle(tried.block);
                     if end != DirectEnd::Completed {
                         pipeline.fail();
-                        return end;
+                        return (end, None);
                     }
                     expected += 1;
                     pipeline.mark_consumed(expected);
                 }
-                Wait::Done => return DirectEnd::Completed,
-                Wait::Abort => return DirectEnd::Stopped,
+                Wait::Done => return delivery.finish(),
+                Wait::Abort => return (DirectEnd::Stopped, None),
             }
         }
     })
@@ -178,30 +124,22 @@ pub(crate) fn stream_direct(
 /// Igual que `stream_direct`, todo en el hilo que llama y con el estado real
 /// desde el principio. Los bloques son los mismos que en la tubería.
 pub(crate) fn stream_direct_serial(
-    doc: &Document,
-    page: &PageInfo,
-    raws: &[&[u8]],
-    block: usize,
+    source: DirectSource<'_>,
     pool: &ScenePool,
-    mut on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
-) -> DirectEnd {
-    let res = Resources::new(doc, page);
-    let mut session = Session::new();
+    on_chunk: impl FnMut(OutputChunk, OpenPath<'_>) -> bool,
+) -> (DirectEnd, Option<Tail>) {
+    let res = Resources::new(source.doc, source.page, source.fonts.clone());
+    let mut delivery = Delivery::new(&res, pool, source.tail_after, on_chunk);
     let mut end = DirectEnd::Completed;
     let sink = SinkFn::new(|block: Vec<u8>| {
         count_block();
-        let result = run_exact(&res, &session, &block, pool, Phase::Interpret);
-        let tried = Tried {
-            result: Err(Fail::NotReady),
-            block,
-            exact: true,
-        };
-        end = deliver(&res, &mut session, &tried, result, pool, &mut on_chunk);
-        (end == DirectEnd::Completed).then_some(tried.block)
+        end = delivery.block(&block, None);
+        (end == DirectEnd::Completed).then_some(block)
     });
-    let completed = inflate_blocks(doc.source(), raws, block, false, sink);
+    let completed = inflate_blocks(source.doc.source(), source.raws, source.block, false, sink);
     match end {
-        DirectEnd::Completed if !completed => DirectEnd::Stopped,
-        other => other,
+        DirectEnd::Completed if !completed => (DirectEnd::Stopped, None),
+        DirectEnd::Completed => delivery.finish(),
+        other => (other, None),
     }
 }

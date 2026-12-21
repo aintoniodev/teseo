@@ -7,6 +7,7 @@ use crate::content::resources::{ResourceScopeId, WidthsTable};
 use crate::content::state::{ColorSpace, FontDefId};
 use crate::document::Document;
 use crate::pages::PageInfo;
+use crate::render::fast::font_glyphs::{CodeTable, FontStore};
 use std::sync::{Arc, Mutex};
 
 /// Fuente ya leída: su identificador en esta tabla y sus anchuras.
@@ -14,6 +15,8 @@ pub(super) struct FontEntry {
     pub(super) id: FontDefId,
     pub(super) widths: Option<WidthsTable>,
     pub(super) standard_encoding: bool,
+    /// Glifo y avance de cada código, si la fuente va incrustada.
+    pub(super) codes: Option<CodeTable>,
 }
 
 struct Tables<'d> {
@@ -23,10 +26,11 @@ struct Tables<'d> {
 
 pub(super) struct Resources<'d> {
     tables: Mutex<Tables<'d>>,
+    glyphs: Arc<FontStore>,
 }
 
 impl<'d> Resources<'d> {
-    pub(super) fn new(doc: &'d Document, page: &PageInfo) -> Self {
+    pub(super) fn new(doc: &'d Document, page: &PageInfo, glyphs: Arc<FontStore>) -> Self {
         let mut builder = Builder::new(doc);
         builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
         Self {
@@ -34,6 +38,7 @@ impl<'d> Resources<'d> {
                 builder,
                 fonts: Vec::new(),
             }),
+            glyphs,
         }
     }
 
@@ -48,15 +53,20 @@ impl<'d> Resources<'d> {
             .get_font(ResourceScopeId::Page, name)
             .map_err(|_| Fail::Unsupported)?;
         let def = tables.builder.font_def(builder_id);
-        // Los contornos propios solo los sabe poner el intérprete general.
-        if def.embedded.is_some() {
-            return Err(Fail::Unsupported);
-        }
         let (widths, standard_encoding) = (def.widths.clone(), def.standard_encoding);
+        // De los contornos propios, solo los de TrueType simple incrustada.
+        let codes = match &def.embedded {
+            Some(font) => {
+                let registered = self.glyphs.register(tables.fonts.len(), font);
+                Some(registered.ok().flatten().ok_or(Fail::Unsupported)?)
+            }
+            None => None,
+        };
         let entry = Arc::new(FontEntry {
             id: FontDefId(tables.fonts.len() as u32),
             widths,
             standard_encoding,
+            codes,
         });
         tables.fonts.push((name.to_vec(), entry.clone()));
         Ok(entry)
