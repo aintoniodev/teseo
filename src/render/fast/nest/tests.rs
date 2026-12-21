@@ -1,5 +1,5 @@
 //! Pruebas del mosaico anidado contra un puerto lento y directo del modelo de
-//! la referencia de la arena (32×32 muestras por píxel, bajada hasta 6 celdas
+//! la referencia de la arena (32×32 muestras o más por píxel, bajada hasta 6 celdas
 //! y color medio de la celda al parar), escrito aquí sin compartir código con
 //! `eval.rs`, `leaf.rs`, `line.rs` ni `model.rs`. El modo rápido integra la
 //! cobertura en vez de muestrear así, de ahí la tolerancia.
@@ -552,7 +552,7 @@ fn form_case() -> Case {
 
 /// Imagen esperada: `None` en los píxeles donde algún borde pone en duda la
 /// cobertura (no son cosa del modelo de color).
-fn expected(case: &Case) -> Vec<Option<[u8; 3]>> {
+fn expected(case: &Case, samples: usize) -> Vec<Option<[u8; 3]>> {
     let size = case.view.width as usize;
     let to_page = case.view.page_to_pixel.invert().expect("vista invertible");
     let mut slow = Slow::new(&case.scene);
@@ -574,7 +574,7 @@ fn expected(case: &Case) -> Vec<Option<[u8; 3]>> {
                 }
                 color = match hits {
                     0 => color,
-                    49 => Some(item_color(&mut slow, item, &to_page, x, y)),
+                    49 => Some(item_color(&mut slow, item, &to_page, (x, y), samples)),
                     _ => None,
                 };
                 if color.is_none() {
@@ -587,7 +587,13 @@ fn expected(case: &Case) -> Vec<Option<[u8; 3]>> {
     out
 }
 
-fn item_color(slow: &mut Slow<'_>, item: &Item, to_page: &Matrix, x: usize, y: usize) -> [u8; 3] {
+fn item_color(
+    slow: &mut Slow<'_>,
+    item: &Item,
+    to_page: &Matrix,
+    (x, y): (usize, usize),
+    samples: usize,
+) -> [u8; 3] {
     let tiling = match item.paint {
         Paints::Solid(color) => return color.map(|v| (f64::from(v) * 255.0).round() as u8),
         Paints::Nest(tiling) => tiling,
@@ -595,12 +601,10 @@ fn item_color(slow: &mut Slow<'_>, item: &Item, to_page: &Matrix, x: usize, y: u
     let to_node = item.to_page.invert().expect("invertible");
     let area = to_page.determinant().abs() * to_node.determinant().abs();
     let mut sum = [0.0; 3];
-    for j in 0..32 {
-        for i in 0..32 {
-            let d = Point::new(
-                x as f64 + (i as f64 + 0.5) / 32.0,
-                y as f64 + (j as f64 + 0.5) / 32.0,
-            );
+    let at = |i: usize| (i as f64 + 0.5) / samples as f64;
+    for j in 0..samples {
+        for i in 0..samples {
+            let d = Point::new(x as f64 + at(i), y as f64 + at(j));
             let node = to_node.apply(to_page.apply(d));
             let color = slow.sample(tiling, node, area);
             for (total, value) in sum.iter_mut().zip(color) {
@@ -608,11 +612,18 @@ fn item_color(slow: &mut Slow<'_>, item: &Item, to_page: &Matrix, x: usize, y: u
             }
         }
     }
-    sum.map(|total| (total / 1024.0 * 255.0).round() as u8)
+    let count = (samples * samples) as f64;
+    sum.map(|total| (total / count * 255.0).round() as u8)
 }
 
 fn check_against_slow_port(case: &Case) {
-    let want = expected(case);
+    check_with_samples(case, 32);
+}
+
+/// El puerto lento muestrea en rejilla: con píxeles de varias celdas hace
+/// falta una más fina para que su propio ruido no tape la diferencia.
+fn check_with_samples(case: &Case, samples: usize) {
+    let want = expected(case, samples);
     let got = render(&case.scene, &case.view, &Options { mode: Mode::Fast }).expect("dibujo");
     let (mut total, mut count) = (0.0f64, 0usize);
     for (index, color) in want.iter().enumerate() {
@@ -628,7 +639,7 @@ fn check_against_slow_port(case: &Case) {
     );
     let mean = total / count as f64;
     assert!(
-        mean <= 0.6,
+        mean <= 0.5,
         "diferencia media {mean:.4} con el puerto lento"
     );
 }
@@ -790,7 +801,10 @@ fn cell_with_a_curve_falls_back_to_the_general_path() {
 fn stop_threshold_is_pinned_on_both_sides() {
     for ratio in [35.0, 37.0] {
         let scale = 1.0 / (ratio * 0.25 * 0.25 * CELL * CELL).sqrt();
-        check_against_slow_port(&rect_case(Matrix::new(scale, 0.0, 0.0, scale, 2.0, 3.0)));
+        check_with_samples(
+            &rect_case(Matrix::new(scale, 0.0, 0.0, scale, 2.0, 3.0)),
+            64,
+        );
     }
 }
 
