@@ -681,11 +681,6 @@ pub(super) fn eval_root_op(
                 return;
             }
             for glyph in shapes {
-                if let Some(placed) = glyph.placed
-                    && !rect_contains(&placed, p)
-                {
-                    continue;
-                }
                 let glyph_run = transform_run(page, &glyph.inv);
                 let q = glyph_run.point();
                 if let Some(bbox) = glyph.bbox

@@ -4,11 +4,10 @@
 //! proyectado en la página, con supermuestreo. La textura de un nivel se compone
 //! remuestreando (bilineal) la del nivel inferior con cada colocación de la
 //! plantilla: el coste es una pasada de texeles por nivel y no depende del
-//! número de hojas. La página compone las colocaciones de la textura más alta;
-//! si esa textura pasaría de `RESOLVED_MAX_SIDE`, se ahorra: cada muestra de la
-//! página compone las colocaciones del nivel superior sobre las del inferior.
-//! El nodo base (las hojas, que no son grupos) se integra por área evaluándolo
-//! punto a punto.
+//! número de hojas. El nivel más alto, que se ve a tamaño de página, no tiene
+//! textura: la página compone en cada píxel sus colocaciones de la textura del
+//! nivel inferior, que cuesta menos que dibujarla y remuestrearla. El nodo base
+//! (las hojas, que no son grupos) se integra por área evaluándolo punto a punto.
 //!
 //! Los niveles se componen de abajo arriba sobre las texturas ya promediadas
 //! (`texel.rs`).
@@ -34,13 +33,12 @@ use std::sync::Mutex;
 use std::time::Instant;
 use texel::{EMPTY, Texel, over, premultiplied, scaled};
 
-/// Texeles por píxel proyectado en cada lado de la textura más alta, la que se
-/// remuestrea en la página.
+/// Texeles por píxel proyectado en cada lado de una textura.
 const SUPERSAMPLE: f64 = 2.0;
-/// Lo mismo en los niveles de debajo cuando el nodo base no se distingue: con
-/// copias menores que un píxel, cada remuestreo emborrona y el error se
-/// acumula nivel a nivel; más fino cuesta poco, porque son niveles pequeños.
-const LOWER_SUPERSAMPLE: f64 = 3.0;
+/// Lo mismo, si las texturas siguen siendo moderadas, cuando el nodo base no se
+/// distingue: con copias menores que un píxel cada remuestreo emborrona, el
+/// error se acumula nivel a nivel, y los niveles guardados son pequeños.
+const FINE_SUPERSAMPLE: f64 = 3.0;
 /// Lo mismo, y muestras de página por lado del píxel, cuando el nodo base se
 /// distingue en la página (mide `RESOLVED_BASE_PX` o más): ahí los bordes de
 /// las copias pesan en el píxel y una sola muestra por píxel los deforma. Con
@@ -50,10 +48,10 @@ const RESOLVED_PAGE_SAMPLES: usize = 2;
 const RESOLVED_BASE_PX: f64 = 4.0;
 /// Lado máximo de una textura con `RESOLVED_SUPERSAMPLE`, por la memoria.
 const RESOLVED_MAX_SIDE: f64 = 2048.0;
-/// Muestras por lado del píxel en las páginas cuyo total de
-/// muestras no pasa de este tope: una página pequeña las puede pagar.
+/// Muestras por lado del píxel en las páginas tan pequeñas que el total no pasa
+/// de `SMALL_PAGE_BUDGET`.
 const SMALL_PAGE_SAMPLES: usize = 4;
-const SMALL_PAGE_BUDGET: usize = 1 << 22;
+const SMALL_PAGE_BUDGET: usize = 1 << 18;
 /// Lado mínimo de una textura. Los niveles hondos se ven diminutos, pero cada
 /// texel se reutiliza en miles de copias: su error de muestreo se vuelve sesgo
 /// del color medio si la textura es demasiado basta.
@@ -62,7 +60,7 @@ const MIN_SIDE: usize = 32;
 const MAX_SIDE: f64 = 4096.0;
 /// Muestras por lado con que se integra el nodo base entero, repartidas entre
 /// sus texeles (entre 2 y 16 por texel y lado).
-const BASE_SAMPLES_PER_SIDE: f64 = 256.0;
+const BASE_SAMPLES_PER_SIDE: f64 = 128.0;
 /// Filas de la página que dibuja cada tarea, con las mismas filas de trabajo.
 const PAGE_BLOCK_ROWS: usize = 8;
 /// Filas de textura que dibuja cada tarea.
@@ -442,8 +440,6 @@ fn texture_size(bbox: &Rect, scale: f64, density: f64) -> Option<(usize, usize)>
 struct Sampling {
     /// Texeles por píxel proyectado en cada lado de las texturas.
     density: f64,
-    /// Lo mismo para la del nivel superior, si tiene una.
-    top_density: f64,
     /// Muestras de la cadena por lado de cada píxel de la página.
     page: usize,
 }
@@ -453,7 +449,6 @@ struct Sampling {
 fn sampling(plan: &Plan) -> Sampling {
     let mut coarse = Sampling {
         density: SUPERSAMPLE,
-        top_density: SUPERSAMPLE,
         page: 1,
     };
     let Some(scales) = projected_scales(plan) else {
@@ -466,13 +461,12 @@ fn sampling(plan: &Plan) -> Sampling {
     let largest = (1..=cached_levels(plan).max(1))
         .map(|level| side * level_scale(plan, scales, level))
         .fold(0.0f64, f64::max);
-    if largest * LOWER_SUPERSAMPLE <= RESOLVED_MAX_SIDE {
-        coarse.density = LOWER_SUPERSAMPLE;
+    if largest * FINE_SUPERSAMPLE <= RESOLVED_MAX_SIDE {
+        coarse.density = FINE_SUPERSAMPLE;
     }
     if base >= RESOLVED_BASE_PX && largest * RESOLVED_SUPERSAMPLE <= RESOLVED_MAX_SIDE {
         Sampling {
             density: RESOLVED_SUPERSAMPLE,
-            top_density: RESOLVED_SUPERSAMPLE,
             page: RESOLVED_PAGE_SAMPLES,
         }
     } else {
@@ -763,16 +757,16 @@ fn compose_pixels(
     for j in 0..samples {
         pass.compose_row((row * samples + j) as f64 + 0.5, sub, buffers);
         for (sum, group) in line.iter_mut().zip(sub.chunks_exact(samples)) {
-            let mut acc = F4::load(sum, 0);
             for texel in group {
-                acc = acc + F4::load(texel, 0);
+                for ch in 0..4 {
+                    sum[ch] += texel[ch];
+                }
             }
-            acc.store(sum, 0);
         }
     }
     let inv = 1.0 / (samples * samples) as f32;
     for sum in line {
-        *sum = scaled(*sum, inv);
+        *sum = sum.map(|c| c * inv);
     }
 }
 
@@ -974,17 +968,20 @@ pub(crate) fn cacheable(plan: &Plan) -> bool {
     unclipped && plan.template_count > 0 && levels_fit(plan)
 }
 
-/// Indica si el nivel superior puede tener textura propia.
-fn top_fits(plan: &Plan) -> bool {
-    let side = plan.base_bbox.width().max(plan.base_bbox.height());
-    let density = sampling(plan).top_density;
-    projected_scales(plan).is_some_and(|scales| {
-        side * level_scale(plan, scales, plan.template_count) * density <= RESOLVED_MAX_SIDE
-    })
+/// Muestras por lado de cada píxel de una página de `width × height`: las de la
+/// cadena, o más si la página es tan pequeña que salen baratas.
+fn page_samples(chain: usize, (width, height): (u32, u32)) -> usize {
+    let total = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(SMALL_PAGE_SAMPLES * SMALL_PAGE_SAMPLES);
+    if total <= SMALL_PAGE_BUDGET {
+        SMALL_PAGE_SAMPLES
+    } else {
+        chain
+    }
 }
 
-/// Niveles que siempre se guardan en textura: el más alto puede no caber y
-/// componerse en la página.
+/// Niveles que se guardan en textura: el más alto se compone en la página.
 fn cached_levels(plan: &Plan) -> usize {
     plan.template_count - usize::from(plan.template_count >= 2)
 }
@@ -1011,11 +1008,7 @@ fn build_levels(
     scene: &Scene,
     plan: &Plan,
     levels: usize,
-    Sampling {
-        density,
-        top_density,
-        ..
-    }: Sampling,
+    density: f64,
     timings: &mut Timings,
 ) -> Option<Texture> {
     let scales = projected_scales(plan)?;
@@ -1023,11 +1016,6 @@ fn build_levels(
     let mut texture = base_texture(scene, plan, level_scale(plan, scales, 1), density)?;
     let base_done = Instant::now();
     for level in 2..=levels {
-        let density = if level == plan.template_count {
-            top_density
-        } else {
-            density
-        };
         texture = group_texture(plan, level_scale(plan, scales, level), density, &texture)?;
     }
     timings.leaf_ms = ms(base_done - start);
@@ -1074,25 +1062,16 @@ fn render_on(
     }
     let start = Instant::now();
     let mut timings = Timings::default();
-    // Sin sitio para la textura del nivel más alto, la página compone sus
-    // copias sobre las del inferior.
-    let fused = plan.template_count >= 2 && !top_fits(plan);
+    // El nivel más alto se ve a tamaño de página: se compone en cada píxel en
+    // vez de dibujar su textura.
+    let fused = plan.template_count >= 2;
     let fine = sampling(plan);
-    let levels = if fused {
-        cached_levels(plan)
-    } else {
-        plan.template_count
-    };
-    let top = build_levels(scene, plan, levels, fine, &mut timings)?;
+    let levels = cached_levels(plan);
+    let top = build_levels(scene, plan, levels, fine.density, &mut timings)?;
+    let samples = page_samples(fine.page, (view.width, view.height));
     let page_start = Instant::now();
     let before = RootOps::new(view, plan, &plan.root_before);
     let after = RootOps::new(view, plan, &plan.root_after);
-    let pixels = view.width as usize * view.height as usize;
-    let samples = if pixels * SMALL_PAGE_SAMPLES.pow(2) <= SMALL_PAGE_BUDGET {
-        SMALL_PAGE_SAMPLES
-    } else {
-        fine.page
-    };
     let ctx = EvalCtx {
         scene,
         plan,
@@ -1188,6 +1167,25 @@ mod sampling_tests {
             let size = texture_size(&plan.base_bbox, scale, density);
             assert!(size.is_some(), "nivel {level} con densidad {density}");
         }
+    }
+
+    #[test]
+    fn faint_copies_get_finer_textures_only_while_they_stay_moderate() {
+        let mut plan = enlarging_plan();
+        plan.template[0].inv = Matrix::new(1000.0, 0.0, 0.0, 1000.0, 0.0, 0.0);
+        plan.base_bbox = Rect::new(0.0, 0.0, 1.0, 1.0);
+        assert_eq!(sampling(&plan).density, FINE_SUPERSAMPLE);
+        // Con la textura del nivel más alto guardada en 1500 px, 3 por píxel
+        // ya no caben en el tope.
+        plan.top_inv = Matrix::new(1.0 / 1.5e9, 0.0, 0.0, 1.0 / 1.5e9, 0.0, 0.0);
+        assert_eq!(sampling(&plan).density, SUPERSAMPLE);
+    }
+
+    #[test]
+    fn only_tiny_pages_get_more_samples() {
+        assert_eq!(page_samples(1, (90, 120)), SMALL_PAGE_SAMPLES);
+        assert_eq!(page_samples(2, (600, 800)), 2);
+        assert_eq!(page_samples(1, (u32::MAX, u32::MAX)), 1);
     }
 
     #[test]
