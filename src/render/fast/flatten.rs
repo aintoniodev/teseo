@@ -7,8 +7,10 @@
 use crate::geom::{Matrix, Point};
 use crate::scene::{PathRef, Segment};
 
-/// Error máximo de aplanado de una cúbica, en píxeles.
-pub const FLATTEN_TOLERANCE: f64 = 0.02;
+/// Error máximo de aplanado de una cúbica, en píxeles. Con 0,08 en vez de 0,02
+/// el pergamino hace un 19 % menos de instrucciones; frente al modo exacto queda
+/// en media 0,05 y p99 2 (`docs/medidas/aplanado1.md`).
+pub const FLATTEN_TOLERANCE: f64 = 0.08;
 
 /// Tramo en píxeles, relativo al origen de la región.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
