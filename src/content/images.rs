@@ -2,10 +2,11 @@
 
 use crate::color::Space;
 use crate::content::builder::Builder;
+use crate::content::deferred;
 use crate::content::inline::{self, Inline};
 use crate::content::interp::{Exec, PaintMode, PathState};
 use crate::content::lexer::Lexer;
-use crate::content::resources::{ImageInput, ResourceScopeId, parse_image_source};
+use crate::content::resources::ResourceScopeId;
 use crate::content::stencil;
 use crate::error::Error;
 use crate::scene::{FillRule, ImageData, ImageId, Op};
@@ -54,9 +55,8 @@ impl Builder<'_> {
             let decoded = stencil::inline_samples(self.doc, &dict, data)?;
             return self.paint_stencil(exec, &dict, &decoded);
         }
-        let held = self.image_budget.held();
-        let image = parse_image_source(self.doc, &dict, ImageInput::Inline(data), held)?;
-        self.image_budget.charge(&image);
+        let image =
+            deferred::inline_placeholder(self.doc, dict, data, self.annotation_bytes.is_some())?;
         let image = self.scene.add_image(image);
         self.paint_image(exec, image);
         Ok(())
@@ -66,8 +66,8 @@ impl Builder<'_> {
     /// la máscara del estado (ISO 32000-1, tabla 89).
     pub(crate) fn paint_image(&mut self, exec: &mut Exec<'_>, image: ImageId) {
         let mut state = exec.graphics().scene_state();
-        if let ImageData::Masked { alpha, .. } = &self.scene.images[image.index()].data
-            && alpha.replaces_soft_mask
+        if let ImageData::Pending(pending) = &self.scene.images[image.index()].data
+            && pending.soft
         {
             state.soft_mask = None;
         }
@@ -120,7 +120,10 @@ impl Builder<'_> {
         dict: &Dict,
         samples: &[u8],
     ) -> Result<(), Error> {
-        let (builder, rects) = stencil::path(self.doc, dict, samples, self.stencil_rects)?;
+        let placed = self.scale.map(|scale| exec.graphics().ctm.then(scale));
+        let drawn = placed.map(|m| (m.a.hypot(m.b), m.c.hypot(m.d)));
+        let used = drawn.map(|drawn| (self.stencil_rects, drawn));
+        let (builder, rects) = stencil::path(self.doc, dict, samples, used)?;
         self.stencil_rects += rects;
         if builder.verbs.is_empty() {
             return Ok(());

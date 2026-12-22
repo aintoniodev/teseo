@@ -1,89 +1,65 @@
-//! Presupuesto de imágenes de una página y reducción por área mientras se leen.
+//! Cuánto puede guardar una página en imágenes, y la reducción por áreas
+//! mientras se leen las que no caben (ISO 32000-1, 8.9).
 //!
-//! Los topes por imagen no bastan: muchas imágenes, cada una válida, se suman.
-//! Mientras las muestras ya decodificadas caben en [`BUDGET`] no cambia nada;
-//! la imagen que no cabe se promedia por áreas, fila a fila, hasta un tamaño
-//! que sigue sobrando para la página y que nunca pasa de [`MOST_PIXELS`].
-//!
-//! La cuenta solo crece: nada se devuelve, así que no hay forma de devolver
-//! dos veces y quedarse sin tope.
+//! La regla: una imagen nunca baja del doble de los píxeles a los que se
+//! dibuja, por eje. Solo pasan por debajo las que, juntas y al doble, piden
+//! más de `CEILING`: eso ya no lo enseña ninguna página.
 
-use std::collections::HashSet;
+use crate::content::image_mask::Weights;
 
-use crate::scene::{ImageData, ImageSource};
-
-/// Bytes de muestras decodificadas que una página guarda sin reducir nada.
+/// Bytes decodificados a partir de los que la página reduce.
 pub(crate) const BUDGET: usize = 128 << 20;
-/// Píxeles de una imagen reducida como mucho: 8192 de lado.
-const MOST_PIXELS: usize = 1 << 26;
-/// Píxeles que una imagen reducida conserva aunque no quede presupuesto.
-const FEWEST_PIXELS: usize = 1 << 20;
-/// Lo mismo cuando la página ya ha gastado dos presupuestos.
-const LAST_PIXELS: usize = 1 << 14;
+/// Bytes que puede llegar a pedir el doble de lo dibujado.
+const CEILING: usize = 512 << 20;
 /// Píxeles de una imagen que se lee para reducirla, y su mayor lado.
 pub(crate) const MOST_SOURCE_PIXELS: u64 = 1 << 30;
 const MOST_SOURCE_SIDE: u32 = 1 << 24;
 
-/// Lo que la página lleva gastado en imágenes.
-#[derive(Debug, Default)]
-pub(crate) struct ImageBudget {
-    held: usize,
-    /// Máscaras ya contadas: varias imágenes pueden compartir una.
-    masks: HashSet<usize>,
-}
-
-impl ImageBudget {
-    /// Cuenta lo que `image` deja en memoria. Una imagen Flate sin decodificar
-    /// no guarda nada todavía.
-    pub(crate) fn charge(&mut self, image: &ImageSource) {
-        let (rgb, alpha) = match &image.data {
-            ImageData::Rgb(rgb) => (rgb.len(), None),
-            ImageData::Masked { rgb, alpha } => (rgb.len(), Some(alpha)),
-            ImageData::Flate { .. } => return,
-        };
-        self.held = self.held.saturating_add(rgb);
-        if let Some(alpha) = alpha
-            && self.masks.insert(alpha.data.as_ptr() as usize)
-        {
-            self.held = self.held.saturating_add(alpha.data.len());
-        }
-    }
-
-    pub(crate) fn held(&self) -> usize {
-        self.held
-    }
-}
-
-/// A qué tamaño se lee una imagen de `width` x `height`, de `channels` bytes
-/// por píxel, con `held` bytes ya gastados. `None` si se guarda entera.
-pub(crate) fn target(held: usize, (width, height): (u32, u32), channels: usize) -> Option<Size> {
-    let pixels = u64::from(width) * u64::from(height);
-    if pixels > MOST_SOURCE_PIXELS || width.max(height) > MOST_SOURCE_SIDE {
-        return None;
-    }
-    let full = (pixels as usize).saturating_mul(channels);
-    if held.saturating_add(full) <= BUDGET {
-        return None;
-    }
-    let floor = if held < 2 * BUDGET {
-        FEWEST_PIXELS
-    } else {
-        LAST_PIXELS
-    };
-    // Con medio presupuesto de más, dos tercios de lo que queda: la primera
-    // imagen grande apenas se nota y la siguiente aún tiene sitio.
-    let left = (BUDGET + BUDGET / 2).saturating_sub(held);
-    let allowed = (left / 3 * 2 / channels).clamp(floor, MOST_PIXELS);
-    if pixels as usize <= allowed {
-        return None;
-    }
-    let scale = (allowed as f64 / pixels as f64).sqrt();
-    let side = |v: u32| ((f64::from(v) * scale + 1e-6) as u32).clamp(1, v);
-    Some((side(width), side(height)))
-}
-
 /// Ancho y alto en píxeles.
 pub(crate) type Size = (u32, u32);
+
+/// A qué se reduce una imagen que se dibuja a `drawn` píxeles.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Shrink {
+    pub drawn: (f64, f64),
+    /// Cuánto más que el doble de lo dibujado, o menos si no hay otra.
+    pub factor: f64,
+}
+
+impl Shrink {
+    /// El tamaño al que se lee una imagen de `size`; `None` si se guarda
+    /// entera, también cuando reducirla apenas ahorraría.
+    pub(crate) fn target(&self, (width, height): Size) -> Option<Size> {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > MOST_SOURCE_PIXELS || width.max(height) > MOST_SOURCE_SIDE {
+            return None;
+        }
+        let (w, h) = self.least((width, height));
+        (u64::from(w) * u64::from(h) * 4 <= pixels * 3).then_some((w, h))
+    }
+
+    /// Los lados que pide `factor`, sin pasar de los de la imagen.
+    pub(crate) fn least(&self, (width, height): Size) -> Size {
+        let side = |full: u32, drawn: f64| {
+            let wanted = (2.0 * drawn * self.factor - 1e-6).ceil();
+            (wanted as u32).clamp(1, full.max(1))
+        };
+        (side(width, self.drawn.0), side(height, self.drawn.1))
+    }
+}
+
+/// El `factor` de una página cuyas imágenes, al doble de lo dibujado, suman
+/// `least` bytes: si sobra, se reduce menos, hasta llenar presupuesto y medio
+/// (con uno justo, rayas finas de 100 Mpx se apartan de la base más de la
+/// cuenta).
+pub(crate) fn factor(least: usize) -> f64 {
+    let room = |most: usize| (most as f64 / least.max(1) as f64).sqrt();
+    if least <= BUDGET {
+        room(BUDGET + BUDGET / 2)
+    } else {
+        room(CEILING).min(1.0)
+    }
+}
 
 /// Promedio exacto por áreas de filas que llegan en orden. En unidades de
 /// `1/origen` de un píxel de salida, el píxel `i` del origen ocupa
@@ -101,6 +77,9 @@ pub(crate) struct AreaReducer {
     sums: Vec<u64>,
     row: usize,
     out: Vec<u8>,
+    /// Con ellos el color se promedia por el alfa: lo escondido no tiñe. Cada
+    /// píxel lleva entonces `[c·w…, w, c…]`, con `c` por si nada pesa.
+    weights: Option<Weights>,
 }
 
 impl AreaReducer {
@@ -126,7 +105,19 @@ impl AreaReducer {
             sums: vec![0; target.0 * channels],
             row: 0,
             out: Vec::with_capacity(target.0 * target.1 * channels),
+            weights: None,
         }
+    }
+
+    /// El mismo, pesando cada píxel por `weights`.
+    pub(crate) fn weighted(mut self, weights: Option<Weights>) -> Self {
+        if weights.is_some() {
+            let cells = self.target.0 * (2 * self.channels + 1);
+            self.line = vec![0; cells];
+            self.sums = vec![0; cells];
+            self.weights = weights;
+        }
+        self
     }
 
     /// La fila siguiente del origen: `ancho * canales` bytes.
@@ -136,15 +127,10 @@ impl AreaReducer {
             return;
         }
         self.line.fill(0);
-        let channels = self.channels;
-        for (pixel, &(j, first, second)) in samples.chunks_exact(channels).zip(&self.columns) {
-            let at = j as usize * channels;
-            for (c, &v) in pixel.iter().enumerate() {
-                self.line[at + c] += u64::from(first) * u64::from(v);
-                if second != 0 {
-                    self.line[at + channels + c] += u64::from(second) * u64::from(v);
-                }
-            }
+        if self.weights.is_some() {
+            self.spread_weighted(samples);
+        } else {
+            self.spread(samples);
         }
         let (from, to) = (self.row * out_h, (self.row + 1) * out_h);
         let edge = (from / height + 1) * height;
@@ -158,6 +144,47 @@ impl AreaReducer {
         self.row += 1;
     }
 
+    /// Reparte la fila entre las columnas de salida.
+    fn spread(&mut self, samples: &[u8]) {
+        let channels = self.channels;
+        for (pixel, &(j, first, second)) in samples.chunks_exact(channels).zip(&self.columns) {
+            let at = j as usize * channels;
+            for (c, &v) in pixel.iter().enumerate() {
+                self.line[at + c] += u64::from(first) * u64::from(v);
+                if second != 0 {
+                    self.line[at + channels + c] += u64::from(second) * u64::from(v);
+                }
+            }
+        }
+    }
+
+    fn spread_weighted(&mut self, samples: &[u8]) {
+        let Some(weights) = &self.weights else {
+            return;
+        };
+        let (channels, stride) = (self.channels, 2 * self.channels + 1);
+        let row = weights.row(self.row, self.source);
+        for (x, (pixel, &(j, first, second))) in samples
+            .chunks_exact(channels)
+            .zip(&self.columns)
+            .enumerate()
+        {
+            let weight = u64::from(row.at(x));
+            let at = j as usize * stride;
+            for (part, at) in [(first, at), (second, at + stride)] {
+                if part == 0 {
+                    continue;
+                }
+                let part = u64::from(part);
+                self.line[at + channels] += part * weight;
+                for (c, &v) in pixel.iter().enumerate() {
+                    self.line[at + c] += part * weight * u64::from(v);
+                    self.line[at + channels + 1 + c] += part * u64::from(v);
+                }
+            }
+        }
+    }
+
     fn add(&mut self, weight: u64) {
         for (sum, &v) in self.sums.iter_mut().zip(&self.line) {
             *sum += weight * v;
@@ -166,8 +193,19 @@ impl AreaReducer {
 
     fn flush(&mut self) {
         let area = self.source.0 as u64 * self.source.1 as u64;
-        self.out
-            .extend(self.sums.iter().map(|&v| ((v + area / 2) / area) as u8));
+        let mean = |sum: u64, of: u64| ((sum + of / 2) / of) as u8;
+        if self.weights.is_none() {
+            self.out.extend(self.sums.iter().map(|&v| mean(v, area)));
+        } else {
+            let channels = self.channels;
+            for pixel in self.sums.chunks_exact(2 * channels + 1) {
+                let weight = pixel[channels];
+                self.out.extend((0..channels).map(|c| match weight {
+                    0 => mean(pixel[channels + 1 + c], area),
+                    _ => mean(pixel[c], weight),
+                }));
+            }
+        }
         self.sums.fill(0);
     }
 

@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use teseo::content::build_scene;
+use teseo::content::{build_scene, build_scene_for};
 use teseo::diag::Probe;
 use teseo::document::Document;
 use teseo::image::{self, Image};
@@ -213,7 +213,7 @@ fn draw_page(
         match teseo::content::render_page_streaming(doc, &page, &view)? {
             Some(image) => image,
             None => {
-                let scene = build_scene(doc, &page)?;
+                let scene = build_scene_for(doc, &page, &view)?;
                 render::render(&scene, &view, options)?
             }
         }

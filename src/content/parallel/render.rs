@@ -205,6 +205,8 @@ fn new_session() -> Session {
         counts: TableCounts::initial(),
         outputs: Vec::new(),
         stats: ParallelStats::default(),
+        scale: None,
+        stencil_rects: 0,
     }
 }
 

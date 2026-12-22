@@ -1,11 +1,10 @@
 use super::*;
-use crate::content::images::tests::{file, page, stream};
+use crate::content::images::tests::{file, stream};
 use crate::content::resources::{ImageInput, parse_image_source};
 use crate::document::Document;
 use crate::filters::{self, Cap, Filter};
-use crate::scene::ImageAlpha;
+use crate::scene::{ImageData, ImageSource};
 use crate::syntax::{Dict, Obj, ObjRef};
-use std::sync::Arc;
 
 /// Flate con bloques sin comprimir: basta para probar lo que lee.
 fn zlib(data: &[u8]) -> Vec<u8> {
@@ -82,49 +81,24 @@ fn reducer_matches_the_direct_average() {
 }
 
 #[test]
-fn nothing_changes_while_the_page_fits() {
-    assert_eq!(target(0, (6000, 6000), 3), None);
-    assert_eq!(target(BUDGET - 300, (10, 10), 3), None);
-    // Una sola más grande que el presupuesto sigue a seis veces la página.
-    let (side, _) = target(0, (22000, 22000), 3).unwrap();
-    assert!((6000..7000).contains(&side), "{side}");
-}
-
-/// Miles de imágenes de 100 Mpx no pasan de unos cientos de MB.
-#[test]
-fn many_images_stay_bounded() {
-    for count in [16, 200, 2000] {
-        let mut held = 0;
-        for _ in 0..count {
-            let (w, h) = target(held, (10_000, 10_000), 3).unwrap_or((10_000, 10_000));
-            held += w as usize * h as usize * 3;
-        }
-        assert!(held < 3 * BUDGET, "{count}: {held}");
-    }
+fn a_shrunk_image_keeps_twice_what_is_drawn() {
+    let shrink = |drawn, factor| Shrink {
+        drawn: (drawn, drawn),
+        factor,
+    };
+    assert_eq!(shrink(100.0, 1.0).target((1000, 1000)), Some((200, 200)));
+    assert_eq!(shrink(100.0, 3.0).target((1000, 1000)), Some((600, 600)));
+    // Ahorrando menos de un cuarto, entera.
+    assert_eq!(shrink(450.0, 1.0).target((1000, 1000)), None);
+    assert_eq!(shrink(5000.0, 1.0).target((1000, 1000)), None);
+    assert_eq!(shrink(0.0, 1.0).target((1000, 1000)), Some((1, 1)));
 }
 
 #[test]
-fn a_shared_mask_counts_once() {
-    let alpha = ImageAlpha {
-        width: 10,
-        height: 10,
-        interpolate: false,
-        replaces_soft_mask: true,
-        data: Arc::from(vec![0; 100]),
-    };
-    let image = ImageSource {
-        width: 1,
-        height: 1,
-        interpolate: false,
-        data: ImageData::Masked {
-            rgb: Arc::from(vec![0; 3]),
-            alpha,
-        },
-    };
-    let mut budget = ImageBudget::default();
-    budget.charge(&image);
-    budget.charge(&image);
-    assert_eq!(budget.held(), 106);
+fn spare_budget_reduces_less_and_only_bombs_go_below() {
+    assert!(factor(BUDGET / 4) > 1.99);
+    assert_eq!(factor(2 * BUDGET), 1.0);
+    assert!(factor(16 * CEILING) < 0.26);
 }
 
 fn predicted(kind: i64, rows: &[u8], row: usize) -> (Vec<u8>, Filter) {
@@ -178,12 +152,16 @@ fn document(objects: &[Vec<u8>]) -> Document {
     Document::from_bytes(file("", b"", "<< >>", objects)).unwrap()
 }
 
-/// La imagen del objeto 5, con `held` bytes ya gastados en la página.
-fn parsed(objects: &[Vec<u8>], held: usize) -> ImageSource {
+/// La imagen del objeto 5, dibujada a `drawn` píxeles de lado.
+fn parsed(objects: &[Vec<u8>], drawn: Option<f64>) -> ImageSource {
     let doc = document(objects);
     let object = doc.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap();
     let stream = object.as_stream().unwrap();
-    parse_image_source(&doc, &stream.dict, ImageInput::Stream(stream), held).unwrap()
+    let shrink = drawn.map(|drawn| Shrink {
+        drawn: (drawn, drawn),
+        factor: 1.0,
+    });
+    parse_image_source(&doc, &stream.dict, ImageInput::Stream(stream), shrink).unwrap()
 }
 
 fn gray_image(side: usize, extra: &str, data: &[u8]) -> Vec<u8> {
@@ -204,9 +182,9 @@ fn an_image_over_budget_is_averaged_while_read() {
         gray_image(SIDE, "/SMask 6 0 R", &samples),
         gray_image(SIDE, "", &samples),
     ];
-    let whole = parsed(&objects, 0);
+    let whole = parsed(&objects, None);
     assert_eq!((whole.width, whole.height), (1500, 1500));
-    let small = parsed(&objects, BUDGET + BUDGET / 2);
+    let small = parsed(&objects, Some(512.0));
     assert_eq!((small.width, small.height), (1024, 1024));
     let ImageData::Masked { rgb, alpha } = small.data else {
         panic!("sin máscara");
@@ -234,36 +212,9 @@ fn stencils_over_budget_lose_resolution() {
     let samples: Vec<u8> = (0..512)
         .flat_map(|y| [if y % 2 == 0 { 0x55u8 } else { 0xaa }; 64])
         .collect();
-    let (_, rects) = crate::content::stencil::path(&doc, &dict, &samples, 0).unwrap();
-    assert!(rects > 100_000, "{rects}");
-    let (_, fewer) = crate::content::stencil::path(&doc, &dict, &samples, 1 << 21).unwrap();
-    assert!(fewer <= 1 << 12, "{fewer}");
-}
-
-/// La cuenta no baja al salir de un formulario: la imagen que se pinta después
-/// de los anidados ve lo que ellos gastaron.
-#[test]
-fn nested_forms_share_one_count_that_only_grows() {
-    const SIDE: usize = 4000;
-    let samples = vec![0x80u8; SIDE * SIDE];
-    let form = |body: &[u8], xobjects: &str| {
-        let dict = format!(
-            "/Type /XObject /Subtype /Form /BBox [0 0 1 1] \
-             /Resources << /XObject << {xobjects} >> >>"
-        );
-        stream(&dict, body)
-    };
-    // Objetos 5 y 6, los formularios; del 7 al 10, las imágenes.
-    let mut objects = vec![
-        form(b"/A Do /F Do", "/A 7 0 R /F 6 0 R"),
-        form(b"/B Do /C Do", "/B 8 0 R /C 9 0 R"),
-    ];
-    for _ in 0..4 {
-        objects.push(gray_image(SIDE, "", &samples));
-    }
-    let resources = "<< /XObject << /F 5 0 R /D 10 0 R >> >>";
-    let scene = page(b"/F Do /D Do", resources, &objects).unwrap();
-    let widths: Vec<u32> = scene.images.iter().map(|i| i.width).collect();
-    assert_eq!(widths[..3], [4000; 3]);
-    assert!(widths[3] < 4000, "{widths:?}");
+    let path = |used| crate::content::stencil::path(&doc, &dict, &samples, used).unwrap();
+    assert!(path(None).1 > 100_000);
+    assert!(path(Some((1 << 21, (30.0, 30.0)))).1 <= 1 << 12);
+    // Dibujada a su tamaño no se reduce aunque el presupuesto esté gastado.
+    assert!(path(Some((1 << 21, (512.0, 512.0)))).1 > 100_000);
 }

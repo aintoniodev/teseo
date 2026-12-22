@@ -296,17 +296,22 @@ fn blend_mode(doc: &Document, dict: &Dict) -> Result<Blend, Error> {
 /// Si al dibujar la página hay que poner alguna anotación: las rutas que no
 /// construyen la escena renuncian entonces.
 pub(crate) fn adds_ink(doc: &Document, page: &PageInfo) -> Result<bool, Error> {
-    let scene = append(doc, page, Scene::new())?;
+    let scene = append(doc, page, Scene::new(), None)?;
     Ok(!scene.nodes[scene.root.index()].ops.is_empty())
 }
 
 /// Pinta las anotaciones de la página encima de la escena de su contenido.
-pub(crate) fn append(doc: &Document, page: &PageInfo, scene: Scene) -> Result<Scene, Error> {
+pub(crate) fn append(
+    doc: &Document,
+    page: &PageInfo,
+    scene: Scene,
+    scale: Option<Matrix>,
+) -> Result<Scene, Error> {
     let found = drawable(doc, page)?;
     if found.is_empty() {
         return Ok(scene);
     }
-    let (mut scene, ops) = paint(doc, page, scene, &found)?;
+    let (mut scene, ops) = paint(builder_for(doc, page, scene, scale), page, &found)?;
     if !ops.is_empty() {
         isolate_page_group(&mut scene);
         scene.nodes[scene.root.index()].ops.extend(ops);
@@ -314,21 +319,26 @@ pub(crate) fn append(doc: &Document, page: &PageInfo, scene: Scene) -> Result<Sc
     Ok(scene)
 }
 
-fn builder_for<'d>(doc: &'d Document, page: &PageInfo, scene: Scene) -> Builder<'d> {
+fn builder_for<'d>(
+    doc: &'d Document,
+    page: &PageInfo,
+    scene: Scene,
+    scale: Option<Matrix>,
+) -> Builder<'d> {
     let mut builder = Builder::new_seeded(doc, Vec::new(), Vec::new(), scene);
     builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
+    builder.scale = scale;
+    builder.annotation_bytes = Some(0);
     builder
 }
 
 /// Cada apariencia es un Form con el estado gráfico por defecto. La que falla
 /// o no pinta nada se deshace: se recorta la escena y se olvidan las cachés.
-fn paint(
-    doc: &Document,
+fn paint<'d>(
+    mut builder: Builder<'d>,
     page: &PageInfo,
-    scene: Scene,
     found: &[Appearance],
 ) -> Result<(Scene, Vec<Op>), Error> {
-    let mut builder = builder_for(doc, page, scene);
     let mut ops = Vec::with_capacity(found.len());
     // El nodo de cada Form no depende de dónde se ponga.
     let mut nodes = HashMap::new();
@@ -339,9 +349,10 @@ fn paint(
                 let mark = Mark::of(&builder.scene);
                 let node = lenient(form_node(&mut builder, appearance))?.flatten();
                 if node.is_none() {
+                    let (builder_doc, builder_scale) = (builder.doc, builder.scale);
                     let (mut scene, _, _) = builder.into_parts();
                     mark.rewind(&mut scene);
-                    builder = builder_for(doc, page, scene);
+                    builder = builder_for(builder_doc, page, scene, builder_scale);
                 }
                 nodes.insert(appearance.form, node);
                 node

@@ -19,6 +19,7 @@ pub(super) fn paint_tail(
     tail: Tail,
 ) -> Option<Image> {
     let mut builder = Builder::new(doc);
+    builder.scale = Some(view.page_to_pixel);
     builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
     let mut state = Box::new(tail.state);
     if let Some(name) = &tail.font {
@@ -30,5 +31,6 @@ pub(super) fn paint_tail(
         .ok()?;
     let (mut scene, _, _) = builder.into_parts();
     scene.nodes[0].ops = ops;
+    crate::content::deferred::resolve(doc, &mut scene, Some(view)).ok()?;
     crate::render::fast::render_over(&scene, view, base)
 }

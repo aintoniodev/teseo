@@ -3,7 +3,7 @@
 
 use super::soft_mask::{TransferTables, parse_soft_mask};
 use crate::color::Space;
-use crate::content::image_budget;
+use crate::content::image_budget::Shrink;
 use crate::content::image_mask;
 use crate::content::pixels;
 use crate::content::state::{
@@ -723,15 +723,14 @@ fn masked_data(
     doc: &Document,
     dict: &Dict,
     input: &ImageInput<'_>,
-    size: (u32, u32),
-    bits: i64,
-    (alpha, target): (ImageAlpha, Option<(u32, u32)>),
+    (size, bits, target): ((u32, u32), i64, Option<(u32, u32)>),
+    (alpha, weights): (ImageAlpha, Option<image_mask::Weights>),
 ) -> Result<ImageData, Error> {
     let data = match plain_components(doc, dict, bits)? {
         Some(components) if target.is_none() => {
             load_image(doc, dict, input, size, components, bits)?
         }
-        _ => pixels::decode_image(doc, dict, input, size, bits, target)?,
+        _ => pixels::decode_image(doc, dict, input, (size, bits, target), weights)?,
     };
     match data {
         ImageData::Rgb(rgb) => Ok(ImageData::Masked { rgb, alpha }),
@@ -739,54 +738,68 @@ fn masked_data(
     }
 }
 
-pub fn parse_image(
-    doc: &Document,
-    _reference: ObjRef,
-    stream: Arc<Stream>,
-    held: usize,
-) -> Result<ImageSource, Error> {
-    parse_image_source(doc, &stream.dict, ImageInput::Stream(&stream), held)
-}
-
+/// Lee una imagen; con `shrink`, reducida a lo que pide lo que se dibuja.
 pub(crate) fn parse_image_source(
     doc: &Document,
     dict: &Dict,
     input: ImageInput<'_>,
-    held: usize,
+    shrink: Option<Shrink>,
 ) -> Result<ImageSource, Error> {
-    if crate::content::stencil::is_mask(doc, dict)? {
-        return Err(Error::Unsupported("Image /ImageMask".into()));
-    }
-    let (width, height) = image_size(doc, dict)?;
-    let bits = match get_optional(doc, dict, b"BitsPerComponent")? {
-        None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
-        Some(v) => as_integer(&v, "BitsPerComponent")?,
-    };
+    let (size, bits) = image_header(doc, dict)?;
+    let (width, height) = size;
     let interpolate = parse_interpolate(doc, dict)?;
-    let size = (width, height);
-    let alpha = image_mask::parse(doc, dict, &input, (size, bits), held)?;
-    let held = held.saturating_add(alpha.as_ref().map_or(0, |a| a.data.len()));
+    let alpha = image_mask::parse(doc, dict, &input, (size, bits), shrink)?;
     // Un flujo que se descomprime al dibujar no guarda nada ahora.
-    let target = match plain_components(doc, dict, bits)? {
-        Some(3) if alpha.is_none() && is_lazy(doc, dict, &input)? => None,
-        _ => image_budget::target(held, size, 3),
-    };
+    let lazy = alpha.is_none() && lazy_rgb(doc, dict, &input, bits)?;
+    let target = shrink
+        .filter(|_| !lazy)
+        .and_then(|shrink| shrink.target(size));
     let data = match alpha {
-        Some(alpha) => masked_data(doc, dict, &input, size, bits, (alpha, target))?,
+        Some(alpha) => {
+            let weights = match target {
+                Some(_) => image_mask::weights(doc, dict, &input, (size, bits))?,
+                None => None,
+            };
+            let shape = (size, bits, target);
+            masked_data(doc, dict, &input, shape, (alpha, weights))?
+        }
         None => match plain_components(doc, dict, bits)? {
             Some(components) if target.is_none() => {
                 plain_data(doc, dict, &input, size, components, bits)?
             }
-            _ => pixels::decode_image(doc, dict, &input, size, bits, target)?,
+            _ => pixels::decode_image(doc, dict, &input, (size, bits, target), None)?,
         },
     };
-    let (width, height) = target.unwrap_or(size);
+    let (width, height) = target.unwrap_or((width, height));
     Ok(ImageSource {
         width,
         height,
         interpolate,
         data,
     })
+}
+
+/// Tamaño y bits de una imagen que no es una plantilla.
+pub(crate) fn image_header(doc: &Document, dict: &Dict) -> Result<((u32, u32), i64), Error> {
+    if crate::content::stencil::is_mask(doc, dict)? {
+        return Err(Error::Unsupported("Image /ImageMask".into()));
+    }
+    let size = image_size(doc, dict)?;
+    let bits = match get_optional(doc, dict, b"BitsPerComponent")? {
+        None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
+        Some(v) => as_integer(&v, "BitsPerComponent")?,
+    };
+    Ok((size, bits))
+}
+
+/// Si la imagen, sin máscara, se queda comprimida hasta que se dibuje.
+pub(crate) fn lazy_rgb(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    bits: i64,
+) -> Result<bool, Error> {
+    Ok(plain_components(doc, dict, bits)? == Some(3) && is_lazy(doc, dict, input)?)
 }
 
 /// Un flujo de fichero que solo lleva Flate, sin predictor.

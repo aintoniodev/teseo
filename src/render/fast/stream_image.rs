@@ -1396,18 +1396,20 @@ fn materialize_within(scene: &Scene, view: &View, limit: u64) -> Result<Option<S
     }
     let used = used_images(scene);
     let mut cloned: Option<Scene> = None;
-    let crowded = over_budget::crowded(scene, FAST_TOTAL_LIMIT)?;
-    if crowded {
+    let crowded = over_budget::crowded(scene, view, FAST_TOTAL_LIMIT)?;
+    if crowded.is_some() {
         // Lo que el inflado de antes dejó guardado se sumaría a lo que viene.
         crate::flate::clear_pools();
     }
-    let mut held = 0u64;
     for index in used {
         let image = &scene.images[index];
         let lazy = matches!(&image.data, ImageData::Flate { .. });
         let expected = expected_bytes(image.width, image.height)?;
-        let replacement = if lazy && crowded && expected <= limit {
-            Some(over_budget::load(image, held)?)
+        let replacement = if let Some(plan) = &crowded
+            && lazy
+            && expected <= limit
+        {
+            Some(over_budget::load(image, plan.shrink(index))?)
         } else {
             if lazy && expected > limit {
                 let target = cloned.get_or_insert_with(|| scene.clone());
@@ -1420,7 +1422,6 @@ fn materialize_within(scene: &Scene, view: &View, limit: u64) -> Result<Option<S
         let Some(replacement) = replacement else {
             continue;
         };
-        held = held.saturating_add(expected_bytes(replacement.width, replacement.height)?);
         let target = cloned.get_or_insert_with(|| scene.clone());
         let image = &mut target.images[index];
         image.width = replacement.width;

@@ -1,12 +1,12 @@
 //! Construcción de la `Scene`, deduplicación de nodos y estado, y caché de
 //! recursos.
 
-use crate::content::image_budget::ImageBudget;
+use crate::content::deferred;
 use crate::content::optional::{self, OptionalContent};
 use crate::content::resources::{
     ExtGStateDef, FontDef, FormDef, FormResources, PaintType, ParsedPattern, ResourceScopeId,
     SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_extgstate, parse_font,
-    parse_form_def, parse_image, parse_pattern_header,
+    parse_form_def, parse_pattern_header,
 };
 use crate::content::state::{
     ColorSpace, ColorValue, ColorValueKey, FontDefId, GraphicsState, PatternColor, PatternColorKey,
@@ -19,8 +19,8 @@ use crate::filters::{Cap, STREAM_LIMIT};
 use crate::geom::{Matrix, Rect};
 use crate::pages::PageInfo;
 use crate::scene::{
-    Blend, Clip, ClipId, ImageId, ImageSource, MatrixId, Node, NodeId, Op, Paint, PaintId, PathId,
-    Scene, ShadingId, SoftMask, State, StateId, StrokeId, StrokeStyle, Tiling, TilingId,
+    Blend, Clip, ClipId, ImageId, MatrixId, Node, NodeId, Op, Paint, PaintId, PathId, Scene,
+    ShadingId, SoftMask, State, StateId, StrokeId, StrokeStyle, Tiling, TilingId,
 };
 use crate::soft_mask::MaskParams;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
@@ -215,10 +215,13 @@ pub struct Builder<'d> {
     patterns: Vec<PatternInfo>,
     shading_refs: HashMap<ObjRef, ShadingId>,
     image_refs: HashMap<ObjRef, ImageId>,
-    /// Lo que las imágenes de la página llevan gastado.
-    pub(crate) image_budget: ImageBudget,
+    /// De las coordenadas del nodo en construcción a píxeles; `None` sin vista
+    /// de salida, y entonces nada se reduce.
+    pub(crate) scale: Option<Matrix>,
     /// Rectángulos que las plantillas llevan sumados.
     pub(crate) stencil_rects: usize,
+    /// Si lo de ahora son anotaciones, los bytes de imagen que han leído.
+    pub(crate) annotation_bytes: Option<usize>,
     prefetched_streams: HashMap<ObjRef, Vec<u8>>,
     prefetched_headers: HashMap<ObjRef, crate::content::resources::PatternHeader>,
     /// Bytes de contenido descomprimido que se están ejecutando.
@@ -243,13 +246,12 @@ impl<'d> Builder<'d> {
         patterns: Vec<PatternInfo>,
         scene: Scene,
     ) -> Self {
-        let mut image_budget = ImageBudget::default();
-        scene.images.iter().for_each(|i| image_budget.charge(i));
         Self {
             doc,
             scene,
-            image_budget,
+            scale: None,
             stencil_rects: 0,
+            annotation_bytes: None,
             optional_content: None,
             resource_tables: HashMap::new(),
             node_cache: HashMap::new(),
@@ -621,9 +623,8 @@ impl<'d> Builder<'d> {
             .cloned()
             .map(Arc::new)
             .ok_or_else(|| Error::Invalid("XObject Image no es un flujo".into()))?;
-        let held = self.image_budget.held();
-        let image: ImageSource = parse_image(self.doc, reference, stream, held)?;
-        self.image_budget.charge(&image);
+        let image =
+            deferred::placeholder(self.doc, reference, stream, self.annotation_bytes.as_mut())?;
         let id = self.scene.add_image(image);
         self.image_refs.insert(reference, id);
         Ok(id)
@@ -760,7 +761,10 @@ impl<'d> Builder<'d> {
             ops: Vec::new(),
         });
         self.active.push(def.object);
+        let outer = self.scale;
+        self.scale = outer.map(|outer| placement.then(outer));
         let result = self.execute_stream(&def.stream, None, effective_scope, initial, depth);
+        self.scale = outer;
         self.active.pop();
         let ops = result?;
         self.scene.nodes[node_id.index()].ops = ops;
@@ -887,7 +891,7 @@ impl<'d> Builder<'d> {
     ) -> Result<Scene, Error> {
         self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
         let chunks = self.load_content_chunks(page)?;
-        crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options)
+        crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options, self.scale)
     }
 
     pub fn build_page_scene_with_options_stats(
@@ -897,7 +901,9 @@ impl<'d> Builder<'d> {
     ) -> Result<(Scene, crate::content::ParallelStats), Error> {
         self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
         let chunks = self.load_content_chunks(page)?;
-        crate::content::parallel::build_scene_parallel_stats(self.doc, page, chunks, options)
+        crate::content::parallel::build_scene_parallel_stats(
+            self.doc, page, chunks, options, self.scale,
+        )
     }
 
     /// Devuelve los flujos en bruto si todo el contenido son FlateDecode sin
@@ -996,7 +1002,9 @@ impl<'d> Builder<'d> {
             let _ = source.advise(crate::sys::Advice::DontNeed, 0..source.len());
         }
         if let Some(options) = crate::content::parallel::options_for_total(total) {
-            return crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options);
+            return crate::content::parallel::build_scene_parallel(
+                self.doc, page, chunks, options, self.scale,
+            );
         }
         if total < 1 << 20 {
             self.prefetch_patterns(page);

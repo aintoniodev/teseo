@@ -332,6 +332,9 @@ struct Session {
     counts: TableCounts,
     outputs: Vec<OutputChunk>,
     stats: ParallelStats,
+    /// Lo que `Builder` necesita de un trozo rehecho al siguiente.
+    scale: Option<Matrix>,
+    stencil_rects: usize,
 }
 
 fn eq_bits(a: f64, b: f64) -> bool {
@@ -1043,6 +1046,8 @@ fn redo_chunk(
     }
     let mut builder = Builder::new_seeded(doc, session.fonts.clone(), patterns, Scene::new());
     builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
+    builder.scale = session.scale;
+    builder.stencil_rects = session.stencil_rects;
     let mut init = ExecStart {
         state: std::mem::take(&mut session.state),
         saved: std::mem::take(&mut session.saved),
@@ -1061,6 +1066,7 @@ fn redo_chunk(
             "el corte de contenido no es válido al rehacer un trozo".into(),
         ));
     }
+    let stencil_rects = builder.stencil_rects;
     let (mut scene, fonts, mut patterns) = builder.into_parts();
     for (i, pattern) in patterns.iter_mut().enumerate() {
         if let PatternInfo::Shading { shading, .. } = pattern {
@@ -1085,6 +1091,7 @@ fn redo_chunk(
     session.state = state;
     session.saved = saved;
     session.path = outcome.path;
+    session.stencil_rects = stencil_rects;
     session.bx_depth = outcome.bx_depth;
     session.counts = TableCounts {
         node: bases.node + scene.nodes.len() - 1,
@@ -1117,9 +1124,11 @@ fn phase_two(
     ranges: &[ExecRange],
     mut tries: Vec<SpecTry>,
     total: u64,
-    predicted: Predicted,
+    (predicted, scale): (Predicted, Option<Matrix>),
 ) -> Result<Session, Error> {
     let mut session = Session {
+        scale,
+        stencil_rects: 0,
         fonts: Vec::new(),
         patterns: Vec::new(),
         shadings: Vec::new(),
@@ -1205,8 +1214,9 @@ pub(crate) fn build_scene_parallel(
     page: &PageInfo,
     chunks: Vec<Vec<u8>>,
     options: ParallelOptions,
+    scale: Option<Matrix>,
 ) -> Result<Scene, Error> {
-    build_scene_parallel_stats(doc, page, chunks, options).map(|(scene, _)| scene)
+    build_scene_parallel_stats(doc, page, chunks, options, scale).map(|(scene, _)| scene)
 }
 
 pub(crate) fn build_scene_parallel_stats(
@@ -1214,6 +1224,7 @@ pub(crate) fn build_scene_parallel_stats(
     page: &PageInfo,
     chunks: Vec<Vec<u8>>,
     options: ParallelOptions,
+    scale: Option<Matrix>,
 ) -> Result<(Scene, ParallelStats), Error> {
     let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
     if total == 0 {
@@ -1255,7 +1266,15 @@ pub(crate) fn build_scene_parallel_stats(
     let tries = run_tasks(options.threads, ranges.len(), |i| {
         run_spec_chunk(doc, page, &chunks, &ranges[i], &predicted)
     });
-    let session = phase_two(doc, page, &chunks, &ranges, tries, total, predicted)?;
+    let session = phase_two(
+        doc,
+        page,
+        &chunks,
+        &ranges,
+        tries,
+        total,
+        (predicted, scale),
+    )?;
     let counts = session.counts;
     let outputs = session.outputs;
     let stats = session.stats;

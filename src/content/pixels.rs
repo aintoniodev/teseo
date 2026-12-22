@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::color::{MAX_COMPONENTS, Space};
 use crate::content::image_budget::{AreaReducer, MOST_SOURCE_PIXELS, Size};
+use crate::content::image_mask::Weights;
 use crate::content::resources::{ImageInput, get_optional, required};
 use crate::document::Document;
 use crate::error::Error;
@@ -34,16 +35,16 @@ pub fn is_dct(doc: &Document, dict: &Dict) -> Result<bool, Error> {
 }
 
 /// Lee una imagen de `width` x `height` a RGB; con `target`, reducida a ese
-/// tamaño mientras se lee.
+/// tamaño mientras se lee, pesando el color por `weights` si tiene máscara.
 pub(crate) fn decode_image(
     doc: &Document,
     dict: &Dict,
     input: &ImageInput<'_>,
-    size: Size,
-    bits: i64,
-    target: Option<Size>,
+    (size, bits, target): (Size, i64, Option<Size>),
+    weights: Option<Weights>,
 ) -> Result<ImageData, Error> {
-    let rgb = decode_plane(doc, dict, input, (size, bits, target), 3)?;
+    let reducer = target.map(|target| AreaReducer::new(size, target, 3).weighted(weights));
+    let rgb = read_plane(doc, dict, input, (size, bits), (3, reducer))?;
     Ok(ImageData::Rgb(Arc::from(rgb)))
 }
 
@@ -56,9 +57,52 @@ pub(crate) fn decode_plane(
     (size, bits, target): (Size, i64, Option<Size>),
     channels: usize,
 ) -> Result<Vec<u8>, Error> {
+    let reducer = target.map(|target| AreaReducer::new(size, target, channels));
+    read_plane(doc, dict, input, (size, bits), (channels, reducer))
+}
+
+fn read_plane(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (size, bits): (Size, i64),
+    (channels, mut reducer): (usize, Option<AreaReducer>),
+) -> Result<Vec<u8>, Error> {
+    let pixels = u64::from(size.0) * u64::from(size.1);
+    let shape = (size, bits, reducer.is_some());
+    let mut plane = Vec::new();
+    plane_rows(doc, dict, input, shape, channels, &mut |line| {
+        match &mut reducer {
+            Some(reducer) => reducer.push(line),
+            None => {
+                // Se reserva con la primera fila: las muestras ya se han comprobado.
+                if plane.is_empty() {
+                    plane.reserve_exact(pixels as usize * channels);
+                }
+                plane.extend_from_slice(line);
+            }
+        }
+    })?;
+    Ok(reducer.map_or(plane, AreaReducer::finish))
+}
+
+/// Las filas de la imagen ya convertidas; con `streamed`, sin guardar entero lo
+/// que se pueda leer por filas.
+pub(crate) fn plane_rows(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (size, bits, streamed): (Size, i64, bool),
+    channels: usize,
+    sink: &mut dyn FnMut(&[u8]),
+) -> Result<(), Error> {
     let (width, height) = size;
     let pixels = u64::from(width) * u64::from(height);
-    let most = target.map_or(jpeg::MAX_PIXELS, |_| MOST_SOURCE_PIXELS);
+    let most = if streamed {
+        MOST_SOURCE_PIXELS
+    } else {
+        jpeg::MAX_PIXELS
+    };
     if pixels > most {
         return Err(Error::Invalid("imagen demasiado grande".into()));
     }
@@ -70,8 +114,6 @@ pub(crate) fn decode_plane(
         checked_bits(bits)?
     };
     let mut converter = Converter::new(doc, dict, &space, bits as u32)?;
-    let mut plane = Vec::new();
-    let mut reducer = target.map(|target| AreaReducer::new(size, target, channels));
     let (mut line, components) = (Vec::new(), space.components());
     let shape = (components, (width as usize, height as usize), bits);
     let row = &mut |samples: &[u16]| {
@@ -83,24 +125,14 @@ pub(crate) fn decode_plane(
             }
             line.truncate(line.len() / 3 * channels);
         }
-        match &mut reducer {
-            Some(reducer) => reducer.push(&line),
-            None => {
-                // Se reserva con la primera fila: las muestras ya se han comprobado.
-                if plane.is_empty() {
-                    plane.reserve_exact(pixels as usize * channels);
-                }
-                plane.extend_from_slice(&line);
-            }
-        }
+        sink(&line);
         Ok(())
     };
-    if target.is_some() {
-        reduced_rows(doc, dict, input, shape, row)?;
+    if streamed {
+        reduced_rows(doc, dict, input, shape, row)
     } else {
-        sample_rows(doc, dict, input, shape, row)?;
+        sample_rows(doc, dict, input, shape, row)
     }
-    Ok(reducer.map_or(plane, AreaReducer::finish))
 }
 
 /// Como `sample_rows`, sin guardar entero lo que se pueda leer por filas: un

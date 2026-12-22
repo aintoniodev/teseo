@@ -1,16 +1,35 @@
 //! Páginas con varias imágenes Flate que juntas no caben: se leen en serie,
-//! porque el inflado repartido guarda cientos de MB en vuelo, y las que pasan
-//! del presupuesto se promedian por áreas mientras se descomprimen.
+//! porque el inflado repartido guarda cientos de MB en vuelo, y se promedian
+//! por áreas mientras se descomprimen, sin bajar del doble de lo dibujado.
 
 use super::expected_bytes;
-use crate::content::image_budget::{self, AreaReducer};
+use crate::content::deferred::drawn_sizes;
+use crate::content::image_budget::{self, AreaReducer, Shrink};
 use crate::error::Error;
 use crate::filters::{self, Filter};
 use crate::scene::{ImageData, ImageSource, Scene};
+use crate::view::View;
 use std::sync::Arc;
 
-/// Si hay más de una imagen Flate y decodificadas pasan de `limit` bytes.
-pub(super) fn crowded(scene: &Scene, limit: u64) -> Result<bool, Error> {
+/// A qué se dibuja cada imagen y cuánto reducir.
+pub(super) struct Plan {
+    drawn: Vec<(f64, f64)>,
+    factor: f64,
+}
+
+impl Plan {
+    pub(super) fn shrink(&self, index: usize) -> Shrink {
+        Shrink {
+            drawn: self.drawn.get(index).copied().unwrap_or_default(),
+            factor: self.factor,
+        }
+    }
+}
+
+/// El plan si hay más de una imagen Flate y decodificadas pasan de `limit`
+/// bytes.
+pub(super) fn crowded(scene: &Scene, view: &View, limit: u64) -> Result<Option<Plan>, Error> {
+    let lazy = |index: usize| matches!(scene.images[index].data, ImageData::Flate { .. });
     let mut total = 0u64;
     let mut count = 0usize;
     for image in &scene.images {
@@ -19,21 +38,30 @@ pub(super) fn crowded(scene: &Scene, limit: u64) -> Result<bool, Error> {
             count += 1;
         }
     }
-    Ok(count > 1 && total > limit)
+    if count < 2 || total <= limit {
+        return Ok(None);
+    }
+    let drawn = drawn_sizes(scene, view, &lazy);
+    let mut plan = Plan { drawn, factor: 1.0 };
+    let mut least = 0usize;
+    for (index, image) in scene.images.iter().enumerate() {
+        if lazy(index) {
+            let (w, h) = plan.shrink(index).least((image.width, image.height));
+            let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(3);
+            least = least.saturating_add(bytes);
+        }
+    }
+    plan.factor = image_budget::factor(least);
+    Ok(Some(plan))
 }
 
-/// La imagen Flate `image` decodificada, entera o reducida según los `held`
-/// bytes que ya llevan las anteriores.
-pub(super) fn load(image: &ImageSource, held: u64) -> Result<ImageSource, Error> {
+/// La imagen Flate `image` decodificada, entera o reducida según `shrink`.
+pub(super) fn load(image: &ImageSource, shrink: Shrink) -> Result<ImageSource, Error> {
     let ImageData::Flate { source, range } = &image.data else {
         return Ok(image.clone());
     };
     let size = (image.width, image.height);
-    // Un presupuesto entero queda para el inflado y las capas de quien dibuja.
-    let held = usize::try_from(held)
-        .unwrap_or(usize::MAX)
-        .saturating_add(image_budget::BUDGET);
-    let target = image_budget::target(held, size, 3);
+    let target = shrink.target(size);
     let raw = source
         .get(range.clone())
         .ok_or_else(|| Error::Invalid("rango de imagen no válido".into()))?;
