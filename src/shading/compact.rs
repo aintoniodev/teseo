@@ -887,7 +887,8 @@ mod tests {
 
     #[test]
     fn roundtrip_with_tail_and_overflow_and_unordered_chunks() {
-        let (cols, rows) = (21, 70);
+        // Dos losas llenas: el relleno de una losa a medias no mide la compresión.
+        let (cols, rows) = (21, 128);
         let bytes = make_smooth_bytes(cols, rows, Some((3, 5)));
         let tables_p = VertexTables::new(&default_decode());
         let packed = PackedVertices::new(bytes.clone(), tables_p);

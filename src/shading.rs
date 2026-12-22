@@ -30,6 +30,8 @@ mod compact;
 mod freeform;
 mod tessellate;
 mod vertices;
+#[cfg(test)]
+pub(crate) use compact::CompactBuilder;
 pub use compact::{CompactVertices, GROUP_CELLS, SPAN};
 pub use vertices::{
     CoordTable, MeshVertices, PACKED_VERTEX_BYTES, PackedVertices, VertexSource, VertexTables,

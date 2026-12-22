@@ -1150,3 +1150,7 @@ fn test_tile_samples16(
 ) -> u32 {
     crate::sys::edge_hits16(&c, key, sample_x, sample_y, vis)
 }
+
+#[cfg(test)]
+#[path = "block_tests.rs"]
+mod block_tests;
