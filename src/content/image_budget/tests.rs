@@ -218,3 +218,33 @@ fn stencils_over_budget_lose_resolution() {
     // Dibujada a su tamaño no se reduce aunque el presupuesto esté gastado.
     assert!(path(Some((1 << 21, (512.0, 512.0)))).1 > 100_000);
 }
+
+/// Una máscara leída reducida no pasa a quien la pide entera: con la primera
+/// todavía viva, la caché del documento distingue los tamaños.
+#[test]
+fn a_reduced_mask_is_not_reused_at_full_size() {
+    const SIDE: usize = 1500;
+    let samples = vec![0x80u8; SIDE * SIDE];
+    let doc = document(&[
+        gray_image(SIDE, "/SMask 6 0 R", &samples),
+        gray_image(SIDE, "", &samples),
+    ]);
+    let object = doc.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap();
+    let stream = object.as_stream().unwrap();
+    let mask_width = |shrink| {
+        let input = ImageInput::Stream(stream);
+        let image = parse_image_source(&doc, &stream.dict, input, shrink).unwrap();
+        let ImageData::Masked { ref alpha, .. } = image.data else {
+            panic!("sin máscara");
+        };
+        (alpha.width, image)
+    };
+    let small = Shrink {
+        drawn: (100.0, 100.0),
+        factor: 1.0,
+    };
+    let (width, held) = mask_width(Some(small));
+    assert_eq!(width, 200);
+    assert_eq!(mask_width(None).0, 1500);
+    drop(held);
+}
