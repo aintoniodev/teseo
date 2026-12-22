@@ -775,7 +775,7 @@ impl GeometrySource for SceneGeoms<'_> {
         geom: usize,
         tri_key: u32,
         p_dev: Point,
-        _scratch: &mut SampleScratch,
+        scratch: &mut SampleScratch,
     ) -> Option<[f32; 3]> {
         let spec = &self.geoms[geom];
         let cols = spec.cols;
@@ -786,13 +786,22 @@ impl GeometrySource for SceneGeoms<'_> {
         let cy = cell / cells_x;
         let cx = cell % cells_x;
         let v = spec.vertices;
-        let (a, b, c) = if second {
-            let (v01, v11) = v.get_pair_rc(cols, cy + 1, cx);
-            (v01, v.get_rc(cols, cy, cx + 1), v11)
+        // Fila del par de la arista compartida y vértice suelto.
+        let (pair_row, single) = if second {
+            (cy + 1, (cy, cx + 1))
         } else {
-            let (v00, v10) = v.get_pair_rc(cols, cy, cx);
-            (v00, v.get_rc(cols, cy + 1, cx), v10)
+            (cy, (cy + 1, cx))
         };
+        let cache = &mut scratch.vertices;
+        let (left, right) = cache.pair(geom, (pair_row, cx, pair_row * cols + cx), || {
+            v.get_pair_rc(cols, pair_row, cx)
+        });
+        let other = cache.one(
+            geom,
+            (single.0, single.1, single.0 * cols + single.1),
+            || v.get_rc(cols, single.0, single.1),
+        );
+        let (a, b, c) = (left, other, right);
         let p = spec.inv_device.apply(p_dev);
         let (px, py) = (p.x as f32, p.y as f32);
         let (ax, ay) = (a.x, a.y);
