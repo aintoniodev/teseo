@@ -651,6 +651,17 @@ pub(super) fn is_small_page(scene: &Scene, plan: &Plan) -> bool {
     true
 }
 
+/// Bytes que suman como mucho las capas de todos los hilos.
+const LAYER_BYTES: usize = 256 << 20;
+
+/// Hilos cuyas capas caben a la vez: cada uno guarda una por nivel de grupo.
+fn layer_workers(plan: &Plan, view: &View) -> usize {
+    let depth = plan.groups.iter().map(|g| g.depth as usize + 1).max();
+    // Color en `f32` y opacidad propia.
+    let layer = view.width as usize * plan.band_height * 20;
+    LAYER_BYTES / (depth.unwrap_or(1) * layer).max(1)
+}
+
 pub(super) fn render_bands(
     scene: &Scene,
     plan: &Plan,
@@ -678,10 +689,11 @@ fn render_bands_with(
     if band_count == 0 {
         return Image::new(view.width, view.height, Vec::new());
     }
+    let threads = pool::thread_count().min(band_count).max(1);
     let workers = if serial {
         1
     } else {
-        pool::thread_count().min(band_count).max(1)
+        layer_workers(plan, view).clamp(1, threads)
     };
     let slots: Vec<Mutex<BandState>> = (0..workers)
         .map(|_| Mutex::new(BandState::default()))
@@ -694,6 +706,9 @@ fn render_bands_with(
     let chunk =
         if workers == 1 || (base.is_none() && plan.bands.iter().all(|steps| steps.is_empty())) {
             band_count
+        } else if workers < threads {
+            // El pool numera tantos hilos como trozos: no más que huecos.
+            band_count.div_ceil(workers)
         } else {
             1
         };
