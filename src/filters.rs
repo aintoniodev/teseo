@@ -184,6 +184,8 @@ pub fn decode(filters: &[Filter], raw: &[u8], cap: Cap) -> Result<Vec<u8>, Error
 fn decode_one(filter: &Filter, input: &[u8], cap: Cap) -> Result<Vec<u8>, Error> {
     let parms = &filter.parms;
     let data = match filter.name.as_slice() {
+        // El cifrado ya lo quita quien entrega los bytes del flujo (7.4.10).
+        b"Crypt" => input.to_vec(),
         b"FlateDecode" => return flate(input, parms, cap),
         b"LZWDecode" => return lzw_predicted(input, parms, cap),
         b"ASCIIHexDecode" => ascii::hex(input, cap.bytes)?,

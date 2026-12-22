@@ -218,6 +218,7 @@ impl Builder<'_> {
         SoftMask {
             node,
             to_node: Matrix::identity(),
+            params: None,
         }
     }
 

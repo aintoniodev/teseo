@@ -1,5 +1,6 @@
 //! Pruebas del camino memorizado.
 
+use super::compile;
 use super::recognize;
 use crate::function::{Function, FunctionKind};
 use crate::geom::{Matrix, Point, Rect};
@@ -63,14 +64,16 @@ const BLENDS: [Blend; 16] = [
     Blend::Luminosity,
 ];
 
-fn page_view(side: u32) -> View {
+pub(super) fn page_view(side: u32) -> View {
     let page = PageInfo {
         media_box: Rect::new(0.0, 0.0, 1000.0, 1000.0),
+        crop_box: Rect::new(0.0, 0.0, 1000.0, 1000.0),
         rotate: Rotate::Deg0,
         user_unit: 1.0,
         resources: Arc::new(Dict::new()),
         contents: Vec::new(),
         group: None,
+        annots: None,
     };
     View::new(&page, side)
 }
@@ -181,6 +184,7 @@ fn random_state(
     let alpha = rng.pick(&[0.35, 0.5, 0.7, 0.85, 1.0]);
     let soft_mask = if rng.b(0.3) {
         mask.map(|node| SoftMask {
+            params: None,
             node,
             to_node: Matrix::identity(),
         })
@@ -378,7 +382,7 @@ fn make_scene(seed: u64, with_own_group: bool, depth: usize) -> Scene {
     scene
 }
 
-fn image_diff(a: &Image, b: &Image) -> (f64, u8) {
+pub(super) fn image_diff(a: &Image, b: &Image) -> (f64, u8) {
     let mut d: Vec<u8> = a
         .rgb
         .iter()
@@ -597,7 +601,7 @@ fn unsupported_conditions_return_none() {
     assert!(recognize(&bad_matrix, &view).is_none());
 }
 
-fn fixed_placement(cx: f64, cy: f64, scale: f64, degrees: f64) -> Matrix {
+pub(super) fn fixed_placement(cx: f64, cy: f64, scale: f64, degrees: f64) -> Matrix {
     let angle = degrees.to_radians();
     let (sn, cs) = angle.sin_cos();
     let a = scale * cs;
@@ -609,7 +613,7 @@ fn fixed_placement(cx: f64, cy: f64, scale: f64, degrees: f64) -> Matrix {
     Matrix::new(a, b, c, d, e, f)
 }
 
-fn radial_mask_node(scene: &mut Scene) -> NodeId {
+pub(super) fn radial_mask_node(scene: &mut Scene) -> NodeId {
     let inner = Function {
         kind: FunctionKind::Type2 {
             domain: [0.0, 1.0],
@@ -654,7 +658,7 @@ fn radial_mask_node(scene: &mut Scene) -> NodeId {
 /// el nodo base coloca dos veces una hoja con un disco degradado. Las formas se
 /// ven pequeñas en la página, que es donde la caché debe coincidir con el
 /// dibujo exacto.
-fn pyramid_scene(blend: Blend, with_mask: bool, depth: usize) -> Scene {
+pub(super) fn pyramid_scene(blend: Blend, with_mask: bool, depth: usize) -> Scene {
     let mut scene = Scene::new();
     let mask_node = with_mask.then(|| radial_mask_node(&mut scene));
     let normal = scene.add_state(State::default());
@@ -701,6 +705,7 @@ fn pyramid_scene(blend: Blend, with_mask: bool, depth: usize) -> Scene {
         ops: base_ops,
     });
     let soft_mask = mask_node.map(|node| SoftMask {
+        params: None,
         node,
         to_node: Matrix::identity(),
     });
@@ -761,16 +766,18 @@ fn channel_bias(a: &Image, b: &Image) -> [f64; 3] {
 #[test]
 fn lod_cache_blend_modes_and_soft_mask_match_exact() {
     let mut cases: Vec<(Blend, bool, usize)> = Vec::new();
-    for depth in [1, 2, 4] {
+    for depth in [1, 2, 4, 7] {
         cases.extend(BLENDS.iter().map(|&b| (b, false, depth)));
         cases.extend(BLENDS.iter().map(|&b| (b, true, depth)));
     }
     for (blend, with_mask, depth) in cases {
         let scene = pyramid_scene(blend, with_mask, depth);
         let view = page_view(128);
-        assert!(
+        // Con menos de 256 hojas solo va por la pirámide lo que no mezcla.
+        assert_eq!(
             recognize(&scene, &view).is_some(),
-            "no se reconoció la pirámide {blend:?} máscara {with_mask} niveles {depth}"
+            depth >= 7 || (blend == Blend::Normal && !with_mask),
+            "ruta inesperada {blend:?} máscara {with_mask} niveles {depth}"
         );
         let exact = render::render(
             &scene,
@@ -792,4 +799,19 @@ fn lod_cache_blend_modes_and_soft_mask_match_exact() {
             "{blend:?} máscara {with_mask} niveles {depth}: media {mean:.3}, p99 {p99}, sesgo {bias:?}"
         );
     }
+}
+
+/// Con pocas hojas, una plantilla que mezcla o enmascara no se compone sobre
+/// medias: va por el camino general.
+#[test]
+fn a_small_chain_that_blends_is_not_averaged() {
+    let view = page_view(128);
+    let pyramid = |blend, mask, depth| {
+        let scene = pyramid_scene(blend, mask, depth);
+        compile::compile(&scene, &view).is_some_and(|plan| plan.pyramid.is_some())
+    };
+    assert!(!pyramid(Blend::Multiply, false, 3));
+    assert!(!pyramid(Blend::Normal, true, 3));
+    assert!(pyramid(Blend::Normal, false, 3));
+    assert!(pyramid(Blend::Multiply, false, 7));
 }

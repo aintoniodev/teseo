@@ -1,6 +1,8 @@
 //! Modo exacto: evalúa la página punto a punto sin aceleraciones.
 
 pub mod geometry;
+mod hairline;
+mod knockout;
 
 use crate::error::Error;
 use crate::font;
@@ -10,15 +12,18 @@ use crate::pool;
 use crate::render::Options;
 use crate::render::blend;
 use crate::scene::{
-    Blend, ClipId, FillRule, GlyphId, ImageData, ImageId, Node, NodeId, Op, Paint, PaintId, PathId,
-    RunId, Scene, ShadingId, StateId, StrokeId,
+    Blend, ClipId, FillRule, GlyphId, ImageId, Node, NodeId, Op, Paint, PaintId, PathId, RunId,
+    Scene, ShadingId, StateId, StrokeId,
 };
 use crate::shading::ShadingKind;
 use crate::view::View;
 use geometry::{BoxIndex, FillShape, MeshShape, Run, Scratch, StrokeShape};
+use hairline::{HairlineCache, HairlineKey};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::Range;
+use std::sync::Arc;
 
 const MAX_DEPTH: usize = 300;
 const DEVICE_BYTE_SCALE: f64 = 255.0;
@@ -77,6 +82,7 @@ fn render_internal(
     let scene = materialized.as_ref().unwrap_or(scene);
     let prepared = prepare(scene)?;
     let settings = RowSettings {
+        page_to_pixel: view.page_to_pixel,
         page_to_pixel_inv,
         width: view.width,
         samples,
@@ -99,6 +105,7 @@ thread_local! {
 }
 
 struct RowSettings {
+    page_to_pixel: Matrix,
     page_to_pixel_inv: Matrix,
     width: u32,
     samples: u32,
@@ -121,12 +128,17 @@ fn render_row(
     let mut t_values = vec![0.0f64; width_usize];
     WORKER.with(|cell| {
         let mut worker = cell.borrow_mut();
+        if worker.hairline_owner != prepared.id {
+            worker.hairlines.clear();
+            worker.hairline_owner = prepared.id;
+        }
         let mut renderer = Renderer {
             scene,
             prepared,
             worker: &mut worker,
             occlusion: settings.occlusion,
             tiling_choice: settings.tiling_choice,
+            page_to_pixel: settings.page_to_pixel,
         };
         for sample in 0..samples {
             let y;
@@ -203,6 +215,10 @@ struct Worker {
     scratch: Scratch,
     frames: Vec<Frame>,
     canvases: Vec<Canvas>,
+    /// Copias de los `Arc` de `Prepared`, para no pasar por el cerrojo en
+    /// cada tramo.
+    hairlines: HashMap<HairlineKey, Arc<StrokeShape>>,
+    hairline_owner: u64,
 }
 
 #[derive(Default)]
@@ -219,6 +235,8 @@ struct Frame {
     clip_chain: Vec<ClipId>,
     last_clip: Option<ClipId>,
     clip_valid: bool,
+    /// Del espacio del nodo al del dispositivo, para los trazos de ancho cero.
+    to_pixel: Matrix,
 }
 
 #[derive(Default)]
@@ -226,6 +244,12 @@ struct Canvas {
     rgba: Vec<f32>,
     own_alpha: Vec<f32>,
     track_own: bool,
+    /// Fondo inicial de un grupo knockout.
+    initial: Vec<f32>,
+    knockout: bool,
+    /// Muestras tocadas, si el grupo o quien lo contiene es knockout.
+    shape: Vec<bool>,
+    track_shape: bool,
 }
 
 impl Canvas {
@@ -234,6 +258,7 @@ impl Canvas {
         self.rgba.resize(len * 4, 0.0);
         self.own_alpha.clear();
         self.track_own = false;
+        (self.knockout, self.track_shape) = (false, false);
     }
 
     fn init_non_isolated(&mut self, len: usize, parent: &Canvas, parent_offset: usize) {
@@ -247,10 +272,14 @@ impl Canvas {
         self.own_alpha.clear();
         self.own_alpha.resize(len, 0.0);
         self.track_own = true;
+        (self.knockout, self.track_shape) = (false, false);
     }
 
     fn composite(&mut self, index: usize, source: [f32; 3], alpha: f32, mode: Blend) {
         let alpha = alpha.clamp(0.0, 1.0);
+        if self.track_shape {
+            self.touch(index);
+        }
         if alpha <= 0.0 {
             return;
         }
@@ -302,12 +331,14 @@ struct Renderer<'a> {
     worker: &'a mut Worker,
     occlusion: bool,
     tiling_choice: Option<bool>,
+    page_to_pixel: Matrix,
 }
 
 #[derive(Clone, Copy)]
 struct MaskSpec {
     node: NodeId,
     to_node: Matrix,
+    state: StateId,
 }
 
 #[derive(Clone, Copy)]
@@ -458,6 +489,9 @@ impl StateInfo {
 }
 
 struct Prepared {
+    /// Distingue una preparación de otra, para vaciar las copias de cada hilo.
+    id: u64,
+    hairlines: HairlineCache,
     fill_shapes: Vec<Option<FillShape>>,
     stroke_shapes: HashMap<(PathId, StrokeId), StrokeShape>,
     glyphs: HashMap<GlyphId, PreparedGlyph>,
@@ -476,6 +510,8 @@ struct NodePlan {
     box_ops: Vec<usize>,
     unbounded: Vec<usize>,
 }
+
+static NEXT_PREPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn prepare(scene: &Scene) -> Result<Prepared, Error> {
     let mut needed_fill = vec![false; scene.paths.len()];
@@ -540,6 +576,9 @@ fn prepare(scene: &Scene) -> Result<Prepared, Error> {
                     .strokes
                     .get(style.index())
                     .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
+                if stroke_style.width == 0.0 {
+                    continue;
+                }
                 let shape = StrokeShape::new(data.segments(), stroke_style)?;
                 entry.insert(shape);
             }
@@ -559,6 +598,8 @@ fn prepare(scene: &Scene) -> Result<Prepared, Error> {
         }
     }
     let mut prepared = Prepared {
+        id: NEXT_PREPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        hairlines: HairlineCache::default(),
         fill_shapes,
         stroke_shapes,
         glyphs,
@@ -636,6 +677,9 @@ fn op_bbox(scene: &Scene, prepared: &Prepared, op: &Op) -> Result<Option<Rect>, 
                 .strokes
                 .get(style.index())
                 .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
+            if stroke.width == 0.0 {
+                return Ok(None);
+            }
             let margin = stroke.width.abs() * (stroke.miter_limit.abs().max(2.0) + 1.0);
             let expanded = Rect::new(
                 rect.x0() - margin,
@@ -706,6 +750,13 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    /// Anota el paso del nodo del nivel `depth` a un hijo con matriz `to_node`.
+    fn enter(&mut self, depth: usize, to_node: &Matrix) {
+        self.ensure_frame(depth + 1);
+        let parent = self.worker.frames[depth].to_pixel;
+        self.worker.frames[depth + 1].to_pixel = to_node.then(parent);
+    }
+
     fn ensure_canvases(&mut self, depth: usize) {
         while self.worker.canvases.len() <= depth {
             self.worker.canvases.push(Canvas::default());
@@ -726,21 +777,22 @@ impl<'a> Renderer<'a> {
             mask: state.soft_mask.as_ref().map(|m| MaskSpec {
                 node: m.node,
                 to_node: m.to_node,
+                state: id,
             }),
         })
     }
 
     fn render_root(&mut self, run: &Run<'_>, sums: &mut [f64]) -> Result<(), Error> {
         let root = self.scene.root;
-        if let Some(group) = self.scene.nodes[root.index()].group
-            && group.knockout
-        {
-            return Err(Error::Unsupported("grupo knockout".into()));
-        }
+        let group = self.scene.nodes[root.index()].group;
         let len = run.t.len();
         self.ensure_frame(0);
         self.ensure_canvases(0);
+        self.worker.frames[0].to_pixel = self.page_to_pixel;
         self.worker.canvases[0].init_isolated(len);
+        if group.is_some_and(|g| g.knockout) {
+            self.worker.canvases[0].start_knockout();
+        }
         self.eval_node(0, 0, 0, root, run, false)?;
         let canvas = &self.worker.canvases[0];
         for i in 0..len {
@@ -1091,14 +1143,63 @@ impl<'a> Renderer<'a> {
             return Ok(false);
         };
         let run_obj = run.transform(&inv);
-        let shape = self
-            .prepared
-            .stroke_shapes
-            .get(&(path, style))
-            .ok_or_else(|| Error::Invalid("trazo no preparado".into()))?;
-        let frame = &mut self.worker.frames[depth];
-        let scratch = &mut self.worker.scratch;
-        shape.cover(&run_obj, scratch, &mut frame.cover);
+        if let Some(shape) = self.prepared.stroke_shapes.get(&(path, style)) {
+            let frame = &mut self.worker.frames[depth];
+            shape.cover(&run_obj, &mut self.worker.scratch, &mut frame.cover);
+            return Ok(!frame.cover.is_empty());
+        }
+        self.hairline_cover(depth, path, style, to_node, &run_obj)
+    }
+
+    /// Trazo de ancho cero: se construye en el espacio lineal del dispositivo,
+    /// una vez por página y por matriz.
+    fn hairline_cover(
+        &mut self,
+        depth: usize,
+        path: PathId,
+        style: StrokeId,
+        to_node: &Matrix,
+        run_obj: &Run<'_>,
+    ) -> Result<bool, Error> {
+        let to_pixel = to_node.then(self.worker.frames[depth].to_pixel);
+        let linear = Matrix::new(to_pixel.a, to_pixel.b, to_pixel.c, to_pixel.d, 0.0, 0.0);
+        let key = (
+            path,
+            style,
+            [
+                linear.a.to_bits(),
+                linear.b.to_bits(),
+                linear.c.to_bits(),
+                linear.d.to_bits(),
+            ],
+        );
+        let Worker {
+            hairlines,
+            frames,
+            scratch,
+            ..
+        } = &mut *self.worker;
+        let shape = match hairlines.entry(key) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(free) => {
+                let data = self
+                    .scene
+                    .paths
+                    .get(path)
+                    .ok_or_else(|| Error::Invalid("trazado inexistente".into()))?;
+                let stroke = self
+                    .scene
+                    .strokes
+                    .get(style.index())
+                    .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
+                free.insert(self.prepared.hairlines.get(key, |limit| {
+                    StrokeShape::new_hairline(data.segments(), stroke, &linear, limit)
+                })?)
+            }
+        };
+        let run_space = run_obj.transform(&linear);
+        let frame = &mut frames[depth];
+        shape.cover(&run_space, scratch, &mut frame.cover);
         Ok(!frame.cover.is_empty())
     }
 
@@ -1200,20 +1301,35 @@ impl<'a> Renderer<'a> {
         in_cell: bool,
     ) -> Result<(), Error> {
         let len = run.t.len();
+        let scene = self.scene;
+        let params = scene.states[mask.state.index()]
+            .soft_mask
+            .as_ref()
+            .and_then(|m| m.params.as_deref());
         let Some(inv) = mask.to_node.invert() else {
             let frame = &mut self.worker.frames[depth];
             frame.mask_values.clear();
-            frame.mask_values.resize(len, 0.0);
+            frame
+                .mask_values
+                .resize(len, params.map_or(0.0, |p| p.outside()));
             return Ok(());
         };
         let run_mask = run.transform(&inv);
-        if let Some(group) = self.scene.nodes[mask.node.index()].group
-            && group.knockout
-        {
-            return Err(Error::Unsupported("grupo knockout".into()));
-        }
+        let group = self.scene.nodes[mask.node.index()].group;
         self.ensure_canvases(canvas_depth + 1);
-        self.worker.canvases[canvas_depth + 1].init_isolated(len);
+        let canvas = &mut self.worker.canvases[canvas_depth + 1];
+        canvas.init_isolated(len);
+        let isolated = group.is_some_and(|g| g.isolated);
+        if let Some([r, g, b]) = params.and_then(|p| p.seed(isolated)) {
+            for pixel in canvas.rgba.as_chunks_mut::<4>().0 {
+                *pixel = [r, g, b, 1.0];
+            }
+        }
+        // Después del fondo: es el inicial que ven los elementos.
+        if group.is_some_and(|g| g.knockout) {
+            canvas.start_knockout();
+        }
+        self.enter(depth, &mask.to_node);
         self.eval_node(
             depth + 1,
             canvas_depth + 1,
@@ -1237,8 +1353,10 @@ impl<'a> Renderer<'a> {
                 let g = canvas.rgba[base + 1];
                 let b = canvas.rgba[base + 2];
                 let a = canvas.rgba[base + 3];
-                let lum = 0.30 * r * a + 0.59 * g * a + 0.11 * b * a;
-                *slot = lum.clamp(0.0, 1.0);
+                *slot = match params {
+                    Some(p) => p.value([r * a, g * a, b * a], a),
+                    None => (0.30 * r * a + 0.59 * g * a + 0.11 * b * a).clamp(0.0, 1.0),
+                };
             }
         }
         Ok(())
@@ -1336,7 +1454,7 @@ impl<'a> Renderer<'a> {
             if self.worker.frames[ctx.depth].clip.is_empty() {
                 continue;
             }
-            if base_alpha <= 0.0 {
+            if base_alpha <= 0.0 && !self.shaped(ctx.canvas_depth) {
                 return Ok(());
             }
             if has_mask
@@ -1407,7 +1525,7 @@ impl<'a> Renderer<'a> {
         if self.worker.frames[ctx.depth].clip.is_empty() {
             return Ok(());
         }
-        if base_alpha <= 0.0 {
+        if base_alpha <= 0.0 && !self.shaped(ctx.canvas_depth) {
             return Ok(());
         }
         if let Some((_, paint_to_node, _, _, _)) = paint.tiling
@@ -1486,7 +1604,7 @@ impl<'a> Renderer<'a> {
                             1.0
                         };
                         let alpha = paint.alpha * mask;
-                        if alpha > 0.0 {
+                        if canvas.takes(alpha) {
                             canvas.composite(offset + idx, paint.color, alpha, paint.blend);
                         }
                     }
@@ -1508,6 +1626,7 @@ impl<'a> Renderer<'a> {
             return Err(Error::Invalid("el paso del patrón es cero".into()));
         }
         let run_pat = ctx.run.transform(&inv);
+        self.reject_shaped_tiling(ctx.canvas_depth)?;
         {
             let frame = &mut self.worker.frames[ctx.depth];
             let Frame {
@@ -1613,6 +1732,7 @@ impl<'a> Renderer<'a> {
                             }
                             self.ensure_canvases(ctx.canvas_depth + 1);
                             self.worker.canvases[ctx.canvas_depth + 1].init_isolated(1);
+                            self.enter(ctx.depth, &paint.to_node);
                             self.eval_node(
                                 ctx.depth + 1,
                                 ctx.canvas_depth + 1,
@@ -1694,6 +1814,7 @@ impl<'a> Renderer<'a> {
                     let cell_len = ei - si;
                     self.ensure_canvases(ctx.canvas_depth + 1);
                     self.worker.canvases[ctx.canvas_depth + 1].init_isolated(cell_len);
+                    self.enter(ctx.depth, &paint.to_node);
                     self.eval_node(
                         ctx.depth + 1,
                         ctx.canvas_depth + 1,
@@ -1755,7 +1876,7 @@ impl<'a> Renderer<'a> {
         if self.worker.frames[ctx.depth].clip.is_empty() {
             return Ok(());
         }
-        if state.fill_alpha <= 0.0 {
+        if state.fill_alpha <= 0.0 && !self.shaped(ctx.canvas_depth) {
             return Ok(());
         }
         let run_sh = ctx.run.transform(&inv);
@@ -1763,6 +1884,7 @@ impl<'a> Renderer<'a> {
         if let Some(mask) = state.mask {
             self.compute_mask_values(ctx.depth, ctx.canvas_depth, mask, ctx.run, ctx.in_cell)?;
         }
+        let cut = self.shaped_shade(ctx.canvas_depth, shading_id, &state)?;
         let len = ctx.run.t.len();
         let is_mesh = matches!(
             self.scene.shadings[shading_id.index()].kind,
@@ -1824,7 +1946,7 @@ impl<'a> Renderer<'a> {
                     };
                     let m = mask_slice.map_or(1.0, |values| values[idx]);
                     let alpha = state.fill_alpha * m;
-                    if alpha > 0.0 {
+                    if canvas.takes(alpha) && !(cut && m <= 0.0) {
                         canvas.composite(ctx.offset + idx, color, alpha, state.blend);
                     }
                 }
@@ -1868,7 +1990,7 @@ impl<'a> Renderer<'a> {
                     if let Some(color) = shading.color_at(run_shade.point(idx)) {
                         let m = mask_slice.map_or(1.0, |values| values[idx]);
                         let alpha = state.fill_alpha * m;
-                        if alpha > 0.0 {
+                        if canvas.takes(alpha) && !(cut && m <= 0.0) {
                             canvas.composite(ctx.offset + idx, color, alpha, state.blend);
                         }
                     }
@@ -1898,7 +2020,7 @@ impl<'a> Renderer<'a> {
         if self.worker.frames[ctx.depth].clip.is_empty() {
             return Ok(());
         }
-        if state.fill_alpha <= 0.0 {
+        if state.fill_alpha <= 0.0 && !self.shaped(ctx.canvas_depth) {
             return Ok(());
         }
         let run_img = ctx.run.transform(&inv);
@@ -1906,28 +2028,9 @@ impl<'a> Renderer<'a> {
         if image.width == 0 || image.height == 0 {
             return Ok(());
         }
-        if image.interpolate {
-            let scale = (run_img.dir.x * run_img.dir.x + run_img.dir.y * run_img.dir.y).sqrt();
-            let max_dim = f64::from(image.width.max(image.height));
-            if scale * max_dim < 1.0 {
-                return Err(Error::Unsupported("imagen interpolada ampliada".into()));
-            }
-        }
         let width = image.width as usize;
         let height = image.height as usize;
-        let bytes: &[u8] = match &image.data {
-            ImageData::Rgb(data) => data,
-            ImageData::Flate { .. } => {
-                return Err(Error::Unsupported("imagen con datos Flate".into()));
-            }
-        };
-        let needed = width
-            .checked_mul(height)
-            .and_then(|n| n.checked_mul(3))
-            .ok_or_else(|| Error::Invalid("dimensiones de imagen desbordadas".into()))?;
-        if bytes.len() < needed {
-            return Err(Error::Invalid("datos de imagen incompletos".into()));
-        }
+        let (bytes, own) = image.decoded()?;
         let has_mask = state.mask.is_some();
         if let Some(mask) = state.mask {
             self.compute_mask_values(ctx.depth, ctx.canvas_depth, mask, ctx.run, ctx.in_cell)?;
@@ -1966,8 +2069,11 @@ impl<'a> Renderer<'a> {
                     f32::from(bytes[offset_bytes + 2]) / 255.0,
                 ];
                 let m = mask_slice.map_or(1.0, |values| values[idx]);
-                let alpha = state.fill_alpha * m;
-                if alpha > 0.0 {
+                let own_alpha = own.map_or(1.0, |a| a.at(p.x, p.y));
+                // `/Mask` recorta la forma de la imagen; `/SMask`, su opacidad.
+                let shaped = own_alpha > 0.0 || own.is_some_and(|a| a.replaces_soft_mask);
+                let alpha = state.fill_alpha * m * own_alpha;
+                if shaped && canvas.takes(alpha) {
                     canvas.composite(ctx.offset + idx, color, alpha, state.blend);
                 }
             }
@@ -2023,6 +2129,7 @@ impl<'a> Renderer<'a> {
                 let range = self.worker.frames[ctx.depth].clip_temp[k].clone();
                 let sub_parent = ctx.run.slice(range.clone());
                 let sub_child = sub_parent.transform(&inv);
+                self.enter(ctx.depth, &to_node);
                 self.eval_node(
                     ctx.depth + 1,
                     ctx.canvas_depth,
@@ -2034,8 +2141,8 @@ impl<'a> Renderer<'a> {
             }
             return Ok(());
         };
-        if group.knockout {
-            return Err(Error::Unsupported("grupo knockout".into()));
+        if group.knockout || self.shaped(ctx.canvas_depth) {
+            return self.eval_shaped_group(ctx, node, &to_node, group, &state);
         }
         let base_alpha = state.fill_alpha;
         if base_alpha <= 0.0 {
@@ -2071,6 +2178,7 @@ impl<'a> Renderer<'a> {
             self.ensure_canvases(ctx.canvas_depth + 1);
             if group.isolated {
                 self.worker.canvases[ctx.canvas_depth + 1].init_isolated(lr);
+                self.enter(ctx.depth, &to_node);
                 self.eval_node(
                     ctx.depth + 1,
                     ctx.canvas_depth + 1,
@@ -2114,6 +2222,7 @@ impl<'a> Renderer<'a> {
                     let group_canvas = &mut right[0];
                     group_canvas.init_non_isolated(lr, parent, ctx.offset + range.start);
                 }
+                self.enter(ctx.depth, &to_node);
                 self.eval_node(
                     ctx.depth + 1,
                     ctx.canvas_depth + 1,
@@ -2347,6 +2456,7 @@ mod tests {
     use crate::geom::{Matrix, Point, Rect};
     use crate::image::Image;
     use crate::render::Mode;
+    use crate::scene::ImageData;
     use crate::scene::{
         Clip, FillRule, GlyphRun, Group, MatrixId, Node, Op, Paint, PathBuilder, PathId, RunGlyph,
         SoftMask, State, StrokeStyle, Tiling,
@@ -2839,6 +2949,7 @@ mod tests {
             });
             let masked_state = scene.add_state(State {
                 soft_mask: Some(SoftMask {
+                    params: None,
                     node: mask_node,
                     to_node: Matrix::identity(),
                 }),
@@ -3891,11 +4002,13 @@ mod tests {
         });
         let page = PageInfo {
             media_box: Rect::new(0.0, 0.0, 1.0, 1.0),
+            crop_box: Rect::new(0.0, 0.0, 1.0, 1.0),
             rotate: Rotate::Deg0,
             user_unit: 1.0,
             resources: Arc::new(Dict::new()),
             contents: Vec::new(),
             group: None,
+            annots: None,
         };
         let view = View::new(&page, 2);
         assert_eq!((view.width, view.height), (2, 2));
@@ -4021,26 +4134,29 @@ mod tests {
         assert!(white > 1000, "píxeles blancos: {white}");
     }
 
+    /// `/Interpolate` es una sugerencia (ISO 32000-1, 8.9.5.3): no cambia nada.
     #[test]
-    fn enlarged_interpolated_image_is_unsupported() {
-        let mut scene = Scene::new();
-        let pixels = vec![255u8; 2 * 2 * 3];
-        let image_id = scene.add_image(crate::scene::ImageSource {
-            width: 2,
-            height: 2,
-            interpolate: true,
-            data: ImageData::Rgb(pixels.into()),
-        });
-        let state = scene.add_state(State::default());
-        let root = scene.root;
-        let to_node = scene.add_matrix(Matrix::scale(4.0, 4.0));
-        scene.nodes[root.index()].ops.push(Op::Image {
-            image: image_id,
-            to_node,
-            state,
-        });
-        let err = render(&scene, &identity_view(4, 4), &exact_options(1, 0)).unwrap_err();
-        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+    fn enlarged_interpolated_image_paints_like_a_plain_one() {
+        let paint = |interpolate: bool| {
+            let mut scene = Scene::new();
+            let pixels = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 99, 199];
+            let image = scene.add_image(crate::scene::ImageSource {
+                width: 2,
+                height: 2,
+                interpolate,
+                data: ImageData::Rgb(pixels.into()),
+            });
+            let state = scene.add_state(State::default());
+            let root = scene.root;
+            let to_node = scene.add_matrix(Matrix::scale(4.0, 4.0));
+            scene.nodes[root.index()].ops.push(Op::Image {
+                image,
+                to_node,
+                state,
+            });
+            render(&scene, &identity_view(4, 4), &exact_options(1, 0)).unwrap()
+        };
+        assert_eq!(paint(true).rgb, paint(false).rgb);
     }
 
     #[test]

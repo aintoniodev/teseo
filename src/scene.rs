@@ -3,6 +3,7 @@
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::shading::Shading;
+use crate::soft_mask::MaskParams;
 use crate::source::Source;
 use std::ops::Range;
 use std::sync::Arc;
@@ -574,13 +575,56 @@ pub struct Clip {
 pub struct SoftMask {
     pub node: NodeId,
     pub to_node: Matrix,
+    /// `None`: luminosidad sobre negro y sin función de transferencia.
+    pub params: Option<Arc<MaskParams>>,
+}
+
+impl SoftMask {
+    /// La máscara vale 0 en todas partes: su matriz aplasta el grupo y fuera
+    /// de él no queda nada.
+    pub fn is_blank(&self) -> bool {
+        self.params.is_none() && self.to_node.invert().is_none()
+    }
 }
 
 /// Datos de una imagen: RGB ya decodificado o un rango Flate del archivo.
 #[derive(Clone)]
 pub enum ImageData {
     Rgb(Arc<[u8]>),
-    Flate { source: Source, range: Range<usize> },
+    Flate {
+        source: Source,
+        range: Range<usize>,
+    },
+    /// RGB ya decodificado con la máscara propia de la imagen.
+    Masked {
+        rgb: Arc<[u8]>,
+        alpha: ImageAlpha,
+    },
+}
+
+/// Alfa propio de una imagen (`/SMask` o `/Mask`): un plano de 8 bits que
+/// cubre el mismo cuadrado unidad, con su propio tamaño.
+#[derive(Clone)]
+pub struct ImageAlpha {
+    pub width: u32,
+    pub height: u32,
+    pub interpolate: bool,
+    /// Viene de `/SMask`, que sustituye a la máscara del estado.
+    pub replaces_soft_mask: bool,
+    /// `width * height` bytes, de arriba abajo.
+    pub data: Arc<[u8]>,
+}
+
+impl ImageAlpha {
+    /// Muestra más cercana al punto `(x, y)` del cuadrado unidad.
+    pub(crate) fn at(&self, x: f64, y: f64) -> f32 {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let col = ((x * width as f64) as usize).min(width.saturating_sub(1));
+        let row = (((1.0 - y) * height as f64) as usize).min(height.saturating_sub(1));
+        self.data
+            .get(row * width + col)
+            .map_or(0.0, |&v| f32::from(v) / 255.0)
+    }
 }
 
 /// Imagen de la escena, siempre RGB de 8 bits por canal.
@@ -590,6 +634,27 @@ pub struct ImageSource {
     pub height: u32,
     pub interpolate: bool,
     pub data: ImageData,
+}
+
+impl ImageSource {
+    /// Las muestras RGB en memoria y el alfa propio, si lo hay.
+    pub(crate) fn decoded(&self) -> Result<(&[u8], Option<&ImageAlpha>), Error> {
+        let (rgb, alpha) = match &self.data {
+            ImageData::Rgb(rgb) => (rgb, None),
+            ImageData::Masked { rgb, alpha } => (rgb, Some(alpha)),
+            ImageData::Flate { .. } => {
+                return Err(Error::Unsupported("imagen con datos Flate".into()));
+            }
+        };
+        let needed = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| Error::Invalid("dimensiones de imagen desbordadas".into()))?;
+        if rgb.len() < needed {
+            return Err(Error::Invalid("datos de imagen incompletos".into()));
+        }
+        Ok((rgb, alpha))
+    }
 }
 
 /// Grafo sin ciclos que describe una página.
@@ -1240,6 +1305,7 @@ mod tests {
             soft_mask: Some(SoftMask {
                 node: NodeId(99),
                 to_node: Matrix::identity(),
+                params: None,
             }),
             ..State::default()
         });
@@ -1253,6 +1319,7 @@ mod tests {
         scene.states[1].soft_mask = Some(SoftMask {
             node: mask_node,
             to_node: Matrix::identity(),
+            params: None,
         });
         scene.nodes[mask_node.index()].ops.push(Op::Shade {
             shading: ShadingId(0),

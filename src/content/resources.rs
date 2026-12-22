@@ -1,7 +1,9 @@
 //! Lectura de recursos PDF: formularios, patrones, fuentes, estados, imágenes y
 //! espacios de color.
 
+use super::soft_mask::{TransferTables, parse_soft_mask};
 use crate::color::Space;
+use crate::content::image_mask;
 use crate::content::pixels;
 use crate::content::state::{
     ColorSpace, DeviceSpace, SharedSpace, clamp_unit, parse_blend_name, parse_line_cap,
@@ -13,7 +15,9 @@ use crate::filters::{self, Cap};
 use crate::fonts::PdfFont;
 use crate::geom::{Matrix, Rect};
 use crate::pages::parse_group_value;
-use crate::scene::{Blend, Group, ImageData, ImageSource, LineCap, LineJoin};
+use crate::scene::{Blend, Group, ImageAlpha, ImageData, ImageSource, LineCap, LineJoin};
+use crate::soft_mask::MaskParams;
+use crate::source::Source;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 use std::sync::Arc;
 
@@ -286,7 +290,10 @@ pub fn parse_tiling_pattern_header(
 #[derive(Debug, Clone)]
 pub enum SoftMaskAction {
     None,
-    Mask { form: ObjRef },
+    Mask {
+        form: ObjRef,
+        params: Option<Arc<MaskParams>>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -342,71 +349,11 @@ fn parse_blend(doc: &Document, obj: &Obj) -> Result<Blend, Error> {
     }
 }
 
-fn parse_soft_mask(doc: &Document, obj: &Obj) -> Result<SoftMaskAction, Error> {
-    let resolved = doc.deref(obj)?;
-    match resolved {
-        Obj::Null => Ok(SoftMaskAction::None),
-        Obj::Name(n) => {
-            if n.as_ref() == b"None" {
-                Ok(SoftMaskAction::None)
-            } else {
-                Err(Error::Unsupported(format!(
-                    "SMask /{}",
-                    String::from_utf8_lossy(&n)
-                )))
-            }
-        }
-        Obj::Dict(d) => {
-            let s = required(doc, &d, b"S", "SMask /S")?;
-            let sname = s
-                .as_name()
-                .ok_or_else(|| Error::Invalid("SMask /S no es nombre".into()))?;
-            if sname != b"Luminosity" {
-                return Err(Error::Unsupported(format!(
-                    "SMask /S /{}",
-                    String::from_utf8_lossy(sname)
-                )));
-            }
-            if let Some(bc) = get_optional(doc, &d, b"BC")? {
-                let arr = bc
-                    .as_array()
-                    .ok_or_else(|| Error::Invalid("SMask /BC no es array".into()))?;
-                let mut components = Vec::with_capacity(arr.len());
-                for item in arr.iter() {
-                    let v = doc.deref(item)?;
-                    components.push(as_number(&v, "SMask /BC")?);
-                }
-                let black = components.iter().all(|&v| v == 0.0)
-                    || (components.len() == 4
-                        && components[0] == 0.0
-                        && components[1] == 0.0
-                        && components[2] == 0.0
-                        && components[3] == 1.0);
-                if !black {
-                    return Err(Error::Unsupported("SMask /BC no negro".into()));
-                }
-            }
-            if let Some(tr) = get_optional(doc, &d, b"TR")? {
-                match &tr {
-                    Obj::Name(n) if n.as_ref() == b"Identity" => {}
-                    _ => return Err(Error::Unsupported("SMask /TR distinto de /Identity".into())),
-                }
-            }
-            let raw_g = d.get(b"G").ok_or(Error::Missing("SMask /G"))?;
-            let form = raw_g
-                .as_ref()
-                .ok_or_else(|| Error::Invalid("SMask /G no es referencia".into()))?;
-            let g = doc.deref(raw_g)?;
-            if !matches!(g, Obj::Stream(_)) {
-                return Err(Error::Invalid("SMask /G no es un flujo".into()));
-            }
-            Ok(SoftMaskAction::Mask { form })
-        }
-        _ => Err(Error::Invalid("SMask no válido".into())),
-    }
-}
-
-pub fn parse_extgstate(doc: &Document, obj: &Obj) -> Result<ExtGStateDef, Error> {
+pub fn parse_extgstate(
+    doc: &Document,
+    obj: &Obj,
+    tables: &mut TransferTables,
+) -> Result<ExtGStateDef, Error> {
     let resolved = doc.deref(obj)?;
     let dict = resolved
         .as_dict()
@@ -456,7 +403,7 @@ pub fn parse_extgstate(doc: &Document, obj: &Obj) -> Result<ExtGStateDef, Error>
         out.blend = Some(parse_blend(doc, &v)?);
     }
     if let Some(v) = get_optional(doc, dict, b"SMask")? {
-        out.soft_mask = Some(parse_soft_mask(doc, &v)?);
+        out.soft_mask = Some(parse_soft_mask(doc, &v, tables)?);
     }
     if let Some(v) = get_optional(doc, dict, b"Font")? {
         let arr = v
@@ -492,8 +439,10 @@ pub struct WidthsTable {
 #[derive(Debug, Clone)]
 pub struct FontDef {
     pub widths: Option<WidthsTable>,
-    /// Fuente del propio PDF (embebida, Type 0 o Type 3).
+    /// Fuente con contornos propios: embebida, Type 0, Type 3 o sustituida.
     pub embedded: Option<Arc<PdfFont>>,
+    /// La Helvetica incluida va con StandardEncoding en vez de WinAnsi.
+    pub standard_encoding: bool,
 }
 
 pub fn parse_font(doc: &Document, raw: &Obj) -> Result<FontDef, Error> {
@@ -505,13 +454,15 @@ pub fn parse_font(doc: &Document, raw: &Obj) -> Result<FontDef, Error> {
     let subtype_name = subtype
         .as_name()
         .ok_or_else(|| Error::Invalid("Font /Subtype no es nombre".into()))?;
+    let own = |font| FontDef {
+        widths: None,
+        embedded: Some(font),
+        standard_encoding: false,
+    };
     if let Some(font) = crate::fonts::load::load(doc, dict, subtype_name)? {
-        return Ok(FontDef {
-            widths: None,
-            embedded: Some(font),
-        });
+        return Ok(own(font));
     }
-    if subtype_name != b"Type1" {
+    if !matches!(subtype_name, b"Type1" | b"MMType1" | b"TrueType") {
         return Err(Error::Unsupported(format!(
             "Font /Subtype /{}",
             String::from_utf8_lossy(subtype_name)
@@ -521,49 +472,45 @@ pub fn parse_font(doc: &Document, raw: &Obj) -> Result<FontDef, Error> {
     let base_name = base
         .as_name()
         .ok_or_else(|| Error::Invalid("Font /BaseFont no es nombre".into()))?;
-    if base_name != b"Helvetica" {
-        return Err(Error::Unsupported(format!(
-            "Font /{}",
-            String::from_utf8_lossy(base_name)
-        )));
-    }
-    if let Some(enc) = get_optional(doc, dict, b"Encoding")? {
-        match enc.as_name() {
-            Some(n) if n == b"WinAnsiEncoding" => {}
-            Some(n) => {
-                return Err(Error::Unsupported(format!(
-                    "Encoding /{}",
-                    String::from_utf8_lossy(n)
-                )));
-            }
-            None => return Err(Error::Unsupported("Encoding no estándar".into())),
-        }
-    }
-    let widths = match get_optional(doc, dict, b"Widths")? {
-        None => None,
-        Some(w) => {
-            let arr = w
-                .as_array()
-                .ok_or_else(|| Error::Invalid("Widths no es array".into()))?;
-            let mut values = Vec::with_capacity(arr.len());
-            for item in arr.iter() {
-                let v = doc.deref(item)?;
-                values.push(as_number(&v, "Widths")?);
-            }
-            let first_char = match get_optional(doc, dict, b"FirstChar")? {
-                None => 0,
-                Some(v) => as_integer(&v, "FirstChar")?,
-            };
-            Some(WidthsTable {
-                first_char,
-                widths: values,
+    // Helvetica con WinAnsi o StandardEncoding va como serie de glifos.
+    let encoding = get_optional(doc, dict, b"Encoding")?;
+    let standard_encoding = match &encoding {
+        None => Some(true),
+        Some(e) => match e.as_name() {
+            Some(b"WinAnsiEncoding") => Some(false),
+            Some(b"StandardEncoding") => Some(true),
+            _ => None,
+        },
+    };
+    match standard_encoding {
+        Some(standard_encoding) if subtype_name == b"Type1" && base_name == b"Helvetica" => {
+            Ok(FontDef {
+                widths: parse_widths(doc, dict)?,
+                embedded: None,
+                standard_encoding,
             })
         }
+        _ => Ok(own(crate::fonts::standard::load(doc, dict)?)),
+    }
+}
+
+fn parse_widths(doc: &Document, dict: &Dict) -> Result<Option<WidthsTable>, Error> {
+    let Some(w) = get_optional(doc, dict, b"Widths")? else {
+        return Ok(None);
     };
-    Ok(FontDef {
-        widths,
-        embedded: None,
-    })
+    let arr = w
+        .as_array()
+        .ok_or_else(|| Error::Invalid("Widths no es array".into()))?;
+    let mut widths = Vec::with_capacity(arr.len());
+    for item in arr.iter() {
+        let v = doc.deref(item)?;
+        widths.push(as_number(&v, "Widths")?);
+    }
+    let first_char = match get_optional(doc, dict, b"FirstChar")? {
+        None => 0,
+        Some(v) => as_integer(&v, "FirstChar")?,
+    };
+    Ok(Some(WidthsTable { first_char, widths }))
 }
 
 pub fn parse_color_space_obj(doc: &Document, raw: &Obj) -> Result<ColorSpace, Error> {
@@ -636,7 +583,7 @@ fn predictor_is_identity(doc: &Document, parms: &Dict) -> Result<bool, Error> {
     }
 }
 
-fn parse_interpolate(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+pub(crate) fn parse_interpolate(doc: &Document, dict: &Dict) -> Result<bool, Error> {
     match get_optional(doc, dict, b"Interpolate")? {
         None => Ok(false),
         Some(v) => v
@@ -758,6 +705,37 @@ impl ImageInput<'_> {
 /// Bytes de una imagen RGB que se monta entera en memoria como mucho.
 const MAX_IMAGE_BYTES: u64 = 3 << 29;
 
+/// `/Width` y `/Height` de una imagen.
+pub(crate) fn image_size(doc: &Document, dict: &Dict) -> Result<(u32, u32), Error> {
+    let width_obj = required(doc, dict, b"Width", "Image /Width")?;
+    let height_obj = required(doc, dict, b"Height", "Image /Height")?;
+    let width_i = as_integer(&width_obj, "Width")?;
+    let height_i = as_integer(&height_obj, "Height")?;
+    if width_i <= 0 || height_i <= 0 || width_i > u32::MAX as i64 || height_i > u32::MAX as i64 {
+        return Err(Error::Invalid("dimensiones de imagen no válidas".into()));
+    }
+    Ok((width_i as u32, height_i as u32))
+}
+
+/// Imagen con máscara propia: las muestras se decodifican ya, nunca al dibujar.
+fn masked_data(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    size: (u32, u32),
+    bits: i64,
+    alpha: ImageAlpha,
+) -> Result<ImageData, Error> {
+    let data = match plain_components(doc, dict, bits)? {
+        Some(components) => load_image(doc, dict, input, size, components, bits)?,
+        None => pixels::decode_image(doc, dict, input, size, bits)?,
+    };
+    match data {
+        ImageData::Rgb(rgb) => Ok(ImageData::Masked { rgb, alpha }),
+        _ => Err(Error::Unsupported("Image con máscara sin muestras".into())),
+    }
+}
+
 pub fn parse_image(
     doc: &Document,
     _reference: ObjRef,
@@ -774,30 +752,19 @@ pub(crate) fn parse_image_source(
     if crate::content::stencil::is_mask(doc, dict)? {
         return Err(Error::Unsupported("Image /ImageMask".into()));
     }
-    if get_optional(doc, dict, b"Mask")?.is_some() {
-        return Err(Error::Unsupported("Image /Mask".into()));
-    }
-    if get_optional(doc, dict, b"SMask")?.is_some() {
-        return Err(Error::Unsupported("Image /SMask".into()));
-    }
-    let width_obj = required(doc, dict, b"Width", "Image /Width")?;
-    let height_obj = required(doc, dict, b"Height", "Image /Height")?;
-    let width_i = as_integer(&width_obj, "Width")?;
-    let height_i = as_integer(&height_obj, "Height")?;
-    if width_i <= 0 || height_i <= 0 || width_i > u32::MAX as i64 || height_i > u32::MAX as i64 {
-        return Err(Error::Invalid("dimensiones de imagen no válidas".into()));
-    }
-    let width = width_i as u32;
-    let height = height_i as u32;
+    let (width, height) = image_size(doc, dict)?;
     let bits = match get_optional(doc, dict, b"BitsPerComponent")? {
         None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
         Some(v) => as_integer(&v, "BitsPerComponent")?,
     };
     let interpolate = parse_interpolate(doc, dict)?;
     let size = (width, height);
-    let data = match plain_components(doc, dict, bits)? {
-        Some(components) => plain_data(doc, dict, &input, size, components, bits)?,
-        None => pixels::decode_image(doc, dict, &input, size, bits)?,
+    let data = match image_mask::parse(doc, dict, &input, size, bits)? {
+        Some(alpha) => masked_data(doc, dict, &input, size, bits, alpha)?,
+        None => match plain_components(doc, dict, bits)? {
+            Some(components) => plain_data(doc, dict, &input, size, components, bits)?,
+            None => pixels::decode_image(doc, dict, &input, size, bits)?,
+        },
     };
     Ok(ImageSource {
         width,
@@ -831,6 +798,14 @@ fn plain_data(
 
 /// El flujo se queda en el archivo y lo descomprime quien dibuja.
 fn flate_range(doc: &Document, stream: &Stream) -> Result<ImageData, Error> {
+    // Cifrado, los bytes del archivo no sirven: se quedan los descifrados.
+    if doc.is_encrypted() {
+        let plain = doc.raw_stream(stream)?.to_vec();
+        return Ok(ImageData::Flate {
+            range: 0..plain.len(),
+            source: Source::from(plain),
+        });
+    }
     let bad = |_| Error::Invalid("rango de imagen no válido".into());
     let start = usize::try_from(stream.range.start).map_err(bad)?;
     let end = usize::try_from(stream.range.end).map_err(bad)?;

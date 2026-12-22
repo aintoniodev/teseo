@@ -445,14 +445,15 @@ fn unsupported_text_and_fonts() {
     let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
     assert!(scene("BT /F1 10 Tf 8 Tr (A) Tj ET", resources, &[font]).is_err());
     assert!(scene("BT /F1 10 Tf -1 Tr (A) Tj ET", resources, &[font]).is_err());
-    let courier = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>";
-    assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[courier]).is_err());
+    let composite = "<< /Type /Font /Subtype /Type0 /BaseFont /Helvetica >>";
+    assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[composite]).is_err());
     let embedded = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 6 0 R >>";
     let desc = "<< /Type /FontDescriptor /FontName /Helvetica /FontFile3 7 0 R >>";
     let file = "<< /Length 1 >>\nstream\nx\nendstream";
     assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[embedded, desc, file]).is_err());
-    let mac = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>";
-    assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[mac]).is_err());
+    let expert =
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacExpertEncoding >>";
+    assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[expert]).is_err());
 }
 
 #[test]
@@ -1030,10 +1031,9 @@ fn unsupported_operators_and_operands() {
         scene("BI ID", "<< >>", &[]),
         Err(Error::Invalid(s)) if s.contains("EI")
     ));
-    assert!(matches!(
-        scene("/Name foobar", "<< >>", &[]),
-        Err(Error::Unsupported(s)) if s.contains("foobar")
-    ));
+    // Fuera de BX/EX un operador desconocido se salta con sus operandos.
+    let s = scene("/Name foobar 0 0 1 1 re f", "<< >>", &[]).unwrap();
+    assert_eq!(s.nodes[0].ops.len(), 1);
     // BX/EX ignora operadores desconocidos.
     let s = scene("BX /X 1 2 cannot 3 /Y Do2 EX 0 0 1 1 re f", "<< >>", &[]).unwrap();
     assert_eq!(s.nodes[0].ops.len(), 1);
@@ -1044,10 +1044,11 @@ fn unsupported_operators_and_operands() {
         scene("0 0 1 re f", "<< >>", &[]),
         Err(Error::Invalid(_))
     ));
-    assert!(matches!(
-        scene("1 2 3 foobar", "<< >>", &[]),
-        Err(Error::Unsupported(_))
-    ));
+    assert!(
+        scene("1 2 3 foobar", "<< >>", &[]).unwrap().nodes[0]
+            .ops
+            .is_empty()
+    );
     // Marcadores y compatibilidad no pintan.
     let s = scene(
         "/Tag BMC /Tag << /A 1 >> BDC /P << >> DP /P MP EMC EMC 0 0 1 1 re f",

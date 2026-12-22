@@ -1,7 +1,6 @@
 //! Una ruta rápida es una capa dentro de la escena, no la escena entera.
 //!
-//! Los reconocedores (`density`, `ovillo`, `shrink`, `hatch`, el oráculo y la
-//! malla) aceptan hoy solo páginas que son exactamente su objeto. Aquí se
+//! Los reconocedores (`density`, `shrink`, `hatch`, el oráculo y la malla) aceptan hoy solo páginas que son exactamente su objeto. Aquí se
 //! parte la lista de operaciones de la raíz en tres tramos: lo de debajo (P),
 //! el núcleo (M) y lo de encima (S). Algún reconocedor acepta M como escena;
 //! P y S son operaciones corrientes (rellenos y trazos lisos, texto) que se
@@ -13,7 +12,9 @@
 //! si P no deja nada visible. Nada se copia: P y S son escenas pequeñas que
 //! solo llevan lo que usan sus operaciones.
 
-use super::{band, density, hatch, mandelbrot, mesh, ovillo, plan, shrink, stream_image};
+mod form;
+
+use super::{band, density, hatch, mandelbrot, mesh, plan, shrink, stream_image};
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::image::Image;
@@ -54,17 +55,6 @@ impl<'a> Paper<'a> {
         }
     }
 
-    /// Color del píxel `index` en [0, 1].
-    pub(crate) fn pixel(self, index: usize) -> [f64; 3] {
-        match self {
-            Paper::Color(color) => color.map(f64::from),
-            Paper::Image(rgb) => {
-                let at = index * 3;
-                [0, 1, 2].map(|ch| f64::from(rgb[at + ch]) / 255.0)
-            }
-        }
-    }
-
     /// El color en bytes, si el papel es liso.
     pub(crate) fn uniform_bytes(self) -> Option<[u8; 3]> {
         self.uniform()
@@ -92,7 +82,6 @@ pub(super) fn uniform_color(rgb: &[u8]) -> Option<[u8; 3]> {
 /// El objeto que una ruta rápida sabe dibujar.
 enum Core<'a> {
     Density(density::Density),
-    Ovillo(ovillo::Ovillo),
     Shrink(shrink::Shrink<'a>),
     Hatch(hatch::Hatch),
     Oracle(mandelbrot::RenderParams),
@@ -114,7 +103,6 @@ impl Core<'_> {
         let paper = under.map_or(Paper::WHITE, Paper::of);
         Ok(match self {
             Core::Density(density) => Some(density.render_over(paper)),
-            Core::Ovillo(ovillo) => Some(ovillo.render_over(paper)),
             Core::Oracle(params) => Some(mandelbrot::render(&params, paper)?),
             Core::Shrink(shrink) => match under {
                 None => shrink.render(),
@@ -140,6 +128,9 @@ impl Core<'_> {
 /// Dibuja la escena como capas si algún corte de sus operaciones deja un
 /// núcleo que una ruta rápida reconoce. `None` si no hay tal corte.
 pub(super) fn render(scene: &Scene, view: &View) -> Result<Option<Image>, Error> {
+    if let Some((ops, inner)) = form::page_hatch(scene, view) {
+        return form::render(scene, &inner, ops);
+    }
     let Some(root) = scene.nodes.get(scene.root.index()) else {
         return Ok(None);
     };
@@ -151,7 +142,11 @@ pub(super) fn render(scene: &Scene, view: &View) -> Result<Option<Image>, Error>
     {
         return Ok(None);
     }
-    let ops = &root.ops;
+    peel(scene, view, &root.ops)
+}
+
+/// Aparta piezas de los extremos de `ops` hasta reconocer el núcleo.
+fn peel(scene: &Scene, view: &View, ops: &[Op]) -> Result<Option<Image>, Error> {
     let below = ops
         .iter()
         .take(MAX_PIECES)
@@ -362,9 +357,8 @@ fn page_color(scene: &Scene, op: &Op, view: &View) -> Option<[u8; 3]> {
 
 /// Como `page_color`, con el color sin redondear.
 fn page_fill(scene: &Scene, op: &Op, view: &View) -> Option<[f32; 3]> {
-    let ((x0, y0, x1, y1), rgb) = solid_rect(scene, op, view)?;
-    (x0 <= 0.0 && y0 <= 0.0 && x1 >= f64::from(view.width) && y1 >= f64::from(view.height))
-        .then_some(rgb)
+    let (rect, rgb) = solid_rect(scene, op, view)?;
+    view.is_filled_by(rect).then_some(rgb)
 }
 
 /// Prueba cada reconocedor sobre el tramo, del más barato al más caro. Con
@@ -378,9 +372,6 @@ fn recognize<'a>(
     if ops.len() == 1 {
         if let Some(density) = density::recognize_ops(scene, ops, clip, view) {
             return Ok(Some(Core::Density(density)));
-        }
-        if let Some(ovillo) = ovillo::recognize_ops(scene, ops, clip, view) {
-            return Ok(Some(Core::Ovillo(ovillo)));
         }
         if let Some(params) = mandelbrot::recognize_ops(scene, ops, clip, view) {
             return Ok(Some(Core::Oracle(params)));
@@ -429,6 +420,23 @@ fn common_rect_clip(scene: &Scene, ops: &[Op], view: &View) -> Option<(ClipId, D
     }
     let rect = clip_rect(scene, id, view.page_to_pixel)?;
     Some((id, rect))
+}
+
+/// Si el recorte y todos sus padres son rectángulos que contienen la imagen
+/// entera: entonces no quitan ningún píxel.
+pub(super) fn clip_covers_view(scene: &Scene, id: ClipId, view: &View) -> bool {
+    let mut next = Some(id);
+    // Una cadena más larga que la lista de recortes sería un ciclo.
+    for _ in 0..=scene.clips.len() {
+        let Some(id) = next else {
+            return true;
+        };
+        if !clip_rect(scene, id, view.page_to_pixel).is_some_and(|rect| view.is_filled_by(rect)) {
+            return false;
+        }
+        next = scene.clips.get(id.index()).and_then(|c| c.parent);
+    }
+    false
 }
 
 /// Caja de un recorte que es un rectángulo alineado con los ejes, tras `to`.

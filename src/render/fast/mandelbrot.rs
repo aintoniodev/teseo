@@ -15,10 +15,13 @@ mod tiles;
 use crate::error::Error;
 use crate::geom::Matrix;
 use crate::image::Image;
-use crate::render::fast::layers::Paper;
+use crate::render::fast::layers::{Paper, clip_covers_view};
 use crate::scene::{Blend, ClipId, Op, Scene};
 use crate::shading::ShadingKind;
 use crate::view::View;
+
+/// Límite de `Form` anidados alrededor del sombreado.
+const MAX_FORMS: usize = 8;
 
 #[derive(Clone, Copy)]
 pub(super) struct RenderParams {
@@ -58,18 +61,25 @@ fn recognize(scene: &Scene, ops: &[Op], clip: Option<ClipId>, view: &View) -> Op
     if root.bbox.is_some() || root.group.is_some() || ops.len() != 1 {
         return None;
     }
+    let (op, to_pixel, inside_form) = unwrap_forms(scene, &ops[0], clip, view)?;
     let Op::Shade {
         shading,
         to_node,
         state,
-    } = ops[0]
+    } = *op
     else {
         return None;
     };
+    // Dentro de un Form no se admite ningún recorte.
+    let clip = if inside_form { None } else { clip };
     let state = scene.states.get(state.index())?;
     if state.fill_alpha != 1.0
         || state.blend != Blend::Normal
-        || state.clip != clip
+        || (state.clip != clip
+            // El `/BBox` de un Form que envuelve la página entera no recorta.
+            && !(clip.is_none()
+                && !inside_form
+                && state.clip.is_some_and(|id| clip_covers_view(scene, id, view))))
         || state.soft_mask.is_some()
     {
         return None;
@@ -87,7 +97,7 @@ fn recognize(scene: &Scene, ops: &[Op], clip: Option<ClipId>, view: &View) -> Op
         return None;
     };
     let to_mat = *scene.matrices.get(to_node.index())?;
-    let op_to_device = to_mat.then(view.page_to_pixel);
+    let op_to_device = to_mat.then(to_pixel);
     let inv_dev = op_to_device.invert()?;
     let inv_matrix = matrix.invert()?;
     let to_domain = inv_dev.then(inv_matrix);
@@ -118,6 +128,55 @@ fn recognize(scene: &Scene, ops: &[Op], clip: Option<ClipId>, view: &View) -> Op
         width: view.width as usize,
         height: view.height as usize,
     })
+}
+
+/// Baja por los `Form` sin grupo que solo envuelven otra operación y no
+/// quitan ningún píxel. Devuelve esa operación, la matriz de su nodo a
+/// píxeles y si estaba dentro de alguno.
+fn unwrap_forms<'a>(
+    scene: &'a Scene,
+    mut op: &'a Op,
+    clip: Option<ClipId>,
+    view: &View,
+) -> Option<(&'a Op, Matrix, bool)> {
+    let mut to_pixel = view.page_to_pixel;
+    for depth in 0..MAX_FORMS {
+        let Op::Child {
+            node,
+            to_node,
+            state,
+        } = *op
+        else {
+            return Some((op, to_pixel, depth > 0));
+        };
+        let state = scene.states.get(state.index())?;
+        let clipped = state.clip != clip
+            && !(depth == 0
+                && clip.is_none()
+                && state
+                    .clip
+                    .is_some_and(|id| clip_covers_view(scene, id, view)));
+        if clipped
+            || state.fill_alpha != 1.0
+            || state.blend != Blend::Normal
+            || state.soft_mask.is_some()
+        {
+            return None;
+        }
+        let child = scene.nodes.get(node.index())?;
+        to_pixel = scene.matrices.get(to_node.index())?.then(to_pixel);
+        if child.group.is_some() || child.ops.len() != 1 {
+            return None;
+        }
+        if child
+            .bbox
+            .is_some_and(|bbox| !view.is_inside(bbox, &to_pixel))
+        {
+            return None;
+        }
+        op = &child.ops[0];
+    }
+    None
 }
 
 pub(super) fn render(params: &RenderParams, paper: Paper<'_>) -> Result<Image, Error> {
@@ -198,6 +257,11 @@ fn color_from_count_into(n: u32, params: &RenderParams, out: &mut [u8; 3]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::function::Function;
+    use crate::geom::Rect;
+    use crate::scene::{Clip, FillRule, Group, Node, PathBuilder, State};
+    use crate::shading::Shading;
+    use std::sync::Arc;
 
     const THRESHOLD: u32 = 10_000;
 
@@ -390,6 +454,100 @@ mod tests {
             let cx = -0.75 + radius * angle.cos();
             let cy = radius * angle.sin();
             assert_fast_matches_reference(cx, cy);
+        }
+    }
+
+    /// Cómo envuelve el Form al sombreado.
+    #[derive(Clone, Copy, Debug)]
+    enum Wrap {
+        None,
+        Form,
+        SmallBbox,
+        Group,
+        InnerClip,
+    }
+
+    /// El oráculo de 200 vueltas sobre 64 × 64, envuelto según `wrap`.
+    fn oracle_scene(wrap: Wrap) -> Scene {
+        const STEP: &str = "2 copy dup mul exch dup mul add 4 lt {2 copy mul 2 mul 3 1 roll \
+            dup mul exch dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 1 roll} if\n";
+        const COLOR: &str = "pop pop 3 1 roll pop pop dup 200 ge {pop 0 0 0} {sqrt 40 mul dup sin \
+            1 add 2 div exch dup 50 add sin 1 add 2 div exch 110 add sin 1 add 2 div} ifelse";
+        let text = format!("{{ 0 0 0\n{}{COLOR} }}", STEP.repeat(200));
+        let domain = [[-2.1, 0.7], [-1.4, 1.4]];
+        let function = Function::from_type4(text.as_bytes(), &domain, &[[0.0, 1.0]; 3]).unwrap();
+        let mut scene = Scene::new();
+        let scale = 64.0 / 2.8;
+        let shading = scene.add_shading(Shading {
+            kind: ShadingKind::FunctionBased {
+                domain: [-2.1, 0.7, -1.4, 1.4],
+                matrix: Matrix::new(scale, 0.0, 0.0, scale, 2.1 * scale, 1.4 * scale),
+                function: Arc::new(function),
+            },
+            background: None,
+            bbox: None,
+        });
+        let identity = scene.add_matrix(Matrix::identity());
+        let mut state = State::default();
+        if let Wrap::InnerClip = wrap {
+            let mut path = PathBuilder::new();
+            path.rect(Rect::new(0.0, 0.0, 64.0, 64.0));
+            let path = scene.add_path(path.finish());
+            state.clip = Some(scene.add_clip(Clip {
+                parent: None,
+                path,
+                to_node: Matrix::identity(),
+                rule: FillRule::NonZero,
+            }));
+        }
+        let shade = Op::Shade {
+            shading,
+            to_node: identity,
+            state: scene.add_state(state),
+        };
+        let root = scene.root.index();
+        if let Wrap::None = wrap {
+            scene.nodes[root].ops.push(shade);
+            return scene;
+        }
+        let side = if let Wrap::SmallBbox = wrap {
+            32.0
+        } else {
+            64.0
+        };
+        let node = scene.add_node(Node {
+            bbox: Some(Rect::new(0.0, 0.0, side, side)),
+            group: matches!(wrap, Wrap::Group).then_some(Group {
+                isolated: true,
+                knockout: false,
+            }),
+            ops: vec![shade],
+        });
+        let state = scene.add_state(State::default());
+        scene.nodes[root].ops.push(Op::Child {
+            node,
+            to_node: identity,
+            state,
+        });
+        scene
+    }
+
+    #[test]
+    fn a_covering_form_renders_like_the_bare_shading() {
+        let view = View {
+            width: 64,
+            height: 64,
+            page_to_pixel: Matrix::identity(),
+        };
+        let image = |wrap| {
+            let scene = oracle_scene(wrap);
+            scene.validate().unwrap();
+            try_render(&scene, &view).map(|r| r.unwrap().rgb)
+        };
+        let bare = image(Wrap::None).expect("se reconoce");
+        assert_eq!(image(Wrap::Form), Some(bare));
+        for wrap in [Wrap::SmallBbox, Wrap::Group, Wrap::InnerClip] {
+            assert!(image(wrap).is_none(), "{wrap:?}");
         }
     }
 }

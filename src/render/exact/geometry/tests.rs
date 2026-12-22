@@ -1055,23 +1055,11 @@ fn stroke_zero_length_dashes_depend_on_cap() {
     assert!(!point_covered(&shape, Point::new(1.0, 0.0)));
 
     for cap in [LineCap::Round, LineCap::Square] {
-        let style = style_with(2.0, cap, LineJoin::Miter, 10.0, vec![0.0, 2.0], 0.0);
-        assert!(matches!(
-            StrokeShape::new(segments().into_iter(), &style),
-            Err(crate::error::Error::Unsupported(_))
-        ));
-        let style = style_with(
-            2.0,
-            cap,
-            LineJoin::Miter,
-            10.0,
-            vec![1.0, 1.0, 0.0, 1.0],
-            0.0,
-        );
-        assert!(matches!(
-            StrokeShape::new(segments().into_iter(), &style),
-            Err(crate::error::Error::Unsupported(_))
-        ));
+        for dash in [vec![0.0, 2.0], vec![1.0, 1.0, 0.0, 1.0]] {
+            let style = style_with(2.0, cap, LineJoin::Miter, 10.0, dash, 0.0);
+            let shape = StrokeShape::new(segments().into_iter(), &style).expect("punto");
+            assert!(point_covered(&shape, Point::new(0.0, 0.5)));
+        }
         let solid = style_with(2.0, cap, LineJoin::Miter, 10.0, vec![1.0, 0.0], 0.0);
         let shape = StrokeShape::new(segments().into_iter(), &solid).expect("hueco cero");
         assert!(point_covered(&shape, Point::new(5.0, 0.0)));

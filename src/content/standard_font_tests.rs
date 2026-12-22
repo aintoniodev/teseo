@@ -1,0 +1,201 @@
+//! Fuentes sin incrustar: nombres, codificaciones, anchuras y estilos.
+
+use crate::content::resources::{FontDef, parse_font};
+use crate::document::Document;
+use crate::error::Error;
+use crate::fonts::PdfFont;
+use crate::geom::Rect;
+use crate::syntax::{Dict, Obj, ObjRef};
+use std::sync::Arc;
+
+const FONT: ObjRef = ObjRef { num: 2, r#gen: 0 };
+
+fn document(font: &str) -> Result<Document, Error> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let objects = ["<< /Type /Catalog >>", font];
+    let mut xref = String::from("xref\n0 3\n0000000000 65535 f \n");
+    for (i, body) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let at = pdf.len();
+    pdf.extend_from_slice(xref.as_bytes());
+    let trailer = format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n");
+    pdf.extend_from_slice(trailer.as_bytes());
+    Document::from_bytes(pdf)
+}
+
+fn dictionary(doc: &Document) -> Arc<Dict> {
+    match doc.deref(&Obj::Ref(FONT)).unwrap() {
+        Obj::Dict(d) => d,
+        other => panic!("no es un diccionario: {other:?}"),
+    }
+}
+
+fn parse(font: &str) -> Result<FontDef, Error> {
+    parse_font(&document(font)?, &Obj::Ref(FONT))
+}
+
+fn substitute(rest: &str) -> Arc<PdfFont> {
+    let def = parse(&format!("<< /Type /Font {rest} >>")).unwrap();
+    def.embedded.expect("se esperaba una fuente sustituida")
+}
+
+/// Avance y caja del glifo de un código.
+fn glyph(font: &PdfFont, code: u8) -> (f64, Rect) {
+    let shown = font.show(&[code]);
+    let path = font.outline(shown.glyph.unwrap()).unwrap().unwrap();
+    (shown.width, path.bbox().unwrap())
+}
+
+fn named(base: &str) -> Arc<PdfFont> {
+    substitute(&format!("/Subtype /TrueType /BaseFont /{base}"))
+}
+
+#[test]
+fn standard_names_and_aliases_are_drawn() {
+    for base in [
+        "Times-Roman",
+        "Courier-Oblique",
+        "Helvetica-BoldOblique",
+        "ArialMT",
+        "Arial,Bold",
+        "TimesNewRomanPS-BoldItalicMT",
+        "CourierNew",
+        "QWERTY+Arial-BoldMT",
+        "Calibri",
+    ] {
+        let (width, bbox) = glyph(&named(base), b'H');
+        assert!(width > 0.0 && bbox.x1() > bbox.x0(), "{base}");
+    }
+}
+
+#[test]
+fn bold_thickens_evenly_and_italic_leans() {
+    let (plain_width, plain) = glyph(&named("Arial"), b'l');
+    let (bold_width, bold) = glyph(&named("Arial,Bold"), b'l');
+    let italic = glyph(&named("Arial,Italic"), b'l').1;
+    // El asta crece igual a los dos lados: su centro solo se mueve lo que se
+    // estira el glifo hacia el avance de la negrita, como mucho 1,2 veces.
+    assert!(bold.x1() - bold.x0() > plain.x1() - plain.x0() + 0.04);
+    assert!(bold_width > plain_width);
+    let stretch = (bold_width / plain_width).min(1.2);
+    assert!(((bold.x0() + bold.x1()) - stretch * (plain.x0() + plain.x1())).abs() < 0.005);
+    assert!(italic.x1() - italic.x0() > plain.x1() - plain.x0() + 0.1);
+    let heavy = substitute(
+        "/Subtype /TrueType /BaseFont /Verdana \
+         /FontDescriptor << /Flags 32 /FontWeight 700 >>",
+    );
+    // Verdana no es de las 14 y no trae anchuras: engorda igual, sin estirarse.
+    let heavy = glyph(&heavy, b'l').1;
+    let widths = stretch * (heavy.x1() - heavy.x0()) - (bold.x1() - bold.x0());
+    assert!(widths.abs() < 1e-9);
+}
+
+#[test]
+fn widths_and_courier_fit_the_glyph() {
+    let courier = named("Courier");
+    let (narrow, wide) = (glyph(&courier, b'i'), glyph(&courier, b'W'));
+    assert_eq!((narrow.0, wide.0), (0.6, 0.6));
+    assert!(wide.1.x0() > -0.01 && wide.1.x1() < 0.61, "{:?}", wide.1);
+    let declared = substitute("/Subtype /Type1 /BaseFont /Times-Roman /FirstChar 87 /Widths [500]");
+    let (width, bbox) = glyph(&declared, b'W');
+    assert_eq!(width, 0.5);
+    assert!(bbox.x1() < 0.51, "{bbox:?}");
+}
+
+#[test]
+fn encodings_and_differences_choose_the_glyph() {
+    let text = |rest: &str| substitute(&format!("/Subtype /Type1 /BaseFont /Times-Roman {rest}"));
+    let standard = text("");
+    let mac = text("/Encoding /MacRomanEncoding");
+    let win = text("/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /eacute] >>");
+    // 0x27 es la comilla curva en Standard y la recta en las otras.
+    assert!(glyph(&standard, 0x27).1 != glyph(&mac, 0x27).1);
+    assert_eq!(glyph(&mac, 0x8e).1, glyph(&win, 0xe9).1);
+    assert_eq!(glyph(&win, b'A').1, glyph(&win, 0xe9).1);
+    assert_eq!(standard.show(&[0x80]).glyph, None);
+    let unknown = text("/Encoding << /Differences [65 /g123] >>");
+    let code = unknown.show(b"A").glyph.unwrap();
+    assert!(matches!(unknown.outline(code), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn symbol_fonts_never_borrow_a_latin_glyph() {
+    let symbol = substitute("/Subtype /Type1 /BaseFont /Symbol");
+    let arial = named("Arial");
+    assert!(glyph(&symbol, b'a').1 != glyph(&arial, b'a').1);
+    let dingbats = substitute("/Subtype /Type1 /BaseFont /ZapfDingbats");
+    // Las marcas de formulario tienen figura propia y el ancho de su AFM.
+    assert!(glyph(&dingbats, b'3').1.width() > 0.6);
+    assert_eq!(dingbats.show(b"4").width, 0.846);
+    // La avioneta no está.
+    let plane = dingbats.show(b"(").glyph.unwrap();
+    assert!(matches!(
+        dingbats.outline(plane),
+        Err(Error::Unsupported(_))
+    ));
+    for font in [
+        "<< /Subtype /TrueType /BaseFont /Wingdings >>",
+        "<< /Subtype /TrueType /BaseFont /Raro /FontDescriptor << /Flags 4 >> >>",
+    ] {
+        assert!(matches!(parse(font), Err(Error::Unsupported(_))), "{font}");
+    }
+}
+
+#[test]
+fn helvetica_without_encoding_uses_the_standard_one() {
+    let helvetica = "<< /Subtype /Type1 /BaseFont /Helvetica >>";
+    let def = parse(helvetica).unwrap();
+    assert!(def.embedded.is_none() && def.standard_encoding);
+    let standard = crate::content::text::code_tables(true);
+    let win_ansi = crate::content::text::code_tables(false);
+    assert_eq!(standard.glyphs[0x27], win_ansi.glyphs[0x92]);
+    assert_eq!(standard.glyphs[usize::from(b'A')], win_ansi.glyphs[65]);
+}
+
+#[test]
+fn standard_metrics_apply_without_widths() {
+    let width = |base: &str, code: u8| named(base).show(&[code]).width;
+    assert_eq!(width("Times-Roman", b'i'), 0.278);
+    assert_eq!(width("Times-Roman", b' '), 0.25);
+    assert_eq!(width("TimesNewRomanPSMT", b'm'), 0.778);
+    assert_eq!(width("Times-Bold", b'm'), 0.833);
+    assert_eq!(width("Times-Italic", b'm'), 0.722);
+    assert_eq!(width("TimesNewRoman,BoldItalic", b'm'), 0.778);
+    assert_eq!(width("Arial,Bold", b'b'), 0.611);
+    assert_eq!(width("Symbol", b'a'), 0.631);
+}
+
+#[test]
+fn unknown_symbolic_fonts_only_draw_their_differences() {
+    let font = substitute(
+        "/Subtype /Type1 /BaseFont /Raro /FontDescriptor << /Flags 4 >> \
+         /Encoding << /Differences [65 /bullet] >>",
+    );
+    assert!(glyph(&font, b'A').0 > 0.0);
+    let other = font.show(b"B").glyph.unwrap();
+    assert!(matches!(font.outline(other), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn substitutes_are_capped_and_read_only_the_widths_they_need() {
+    let mut widths = "500 ".repeat(256);
+    widths.push_str("/NoEsUnNumero");
+    let font = format!("<< /Subtype /Type1 /BaseFont /Times-Roman /Widths [{widths}] >>");
+    let doc = document(&font).unwrap();
+    let load = || crate::fonts::standard::load(&doc, &dictionary(&doc));
+    let cap = crate::fonts::standard::MAX_SUBSTITUTES;
+    let held: Vec<_> = (0..cap).map(|_| load().unwrap()).collect();
+    assert!(matches!(load(), Err(Error::Unsupported(_))));
+    drop(held);
+    assert!(load().is_ok());
+}
+
+#[test]
+fn a_width_beyond_the_stretch_limit_leaves_the_origin_in_place() {
+    let wide = substitute("/Subtype /Type1 /BaseFont /Arial /FirstChar 72 /Widths [5000]");
+    let (width, bbox) = glyph(&wide, b'H');
+    assert_eq!(width, 5.0);
+    assert!(bbox.x0() < 0.2 && bbox.x1() < 1.0, "{bbox:?}");
+}

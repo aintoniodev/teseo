@@ -89,6 +89,9 @@ pub(crate) struct RootOp {
     pub(super) kind: RootKind,
 }
 
+/// Hojas mínimas para que una cadena compense componerse sobre medias.
+pub(crate) const MIN_LEAVES: u64 = 256;
+
 /// Plan completo del estimador puntual.
 pub(crate) struct Plan {
     pub top_inv: Matrix,
@@ -102,6 +105,27 @@ pub(crate) struct Plan {
     pub template_count: usize,
     pub root_before: Vec<RootOp>,
     pub root_after: Vec<RootOp>,
+}
+
+impl Plan {
+    /// Hojas que dibuja la cadena.
+    pub(crate) fn leaf_count(&self) -> u64 {
+        let levels = u32::try_from(self.template_count).unwrap_or(u32::MAX);
+        (self.template.len() as u64)
+            .saturating_pow(levels)
+            .saturating_mul(self.bottom.len() as u64)
+    }
+
+    /// Si la pirámide puede dibujarla. Componer medias es una aproximación que
+    /// con mezclas no lineales yerra mucho: solo se admite en cadenas enormes,
+    /// o cuando toda la plantilla es `Normal` y sin máscara.
+    pub(crate) fn averaging_allowed(&self) -> bool {
+        self.leaf_count() >= MIN_LEAVES
+            || self
+                .template
+                .iter()
+                .all(|op| op.state.blend == Blend::Normal && op.state.mask.is_none())
+    }
 }
 
 fn child_of(op: &Op) -> Option<NodeId> {
@@ -186,7 +210,9 @@ fn same_optional_mask(
 ) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.node == b.node && same_matrix(&a.to_node, &b.to_node),
+        (Some(a), Some(b)) => {
+            a.node == b.node && a.params == b.params && same_matrix(&a.to_node, &b.to_node)
+        }
         _ => false,
     }
 }
@@ -365,6 +391,9 @@ pub(super) fn compile_state(
         return None;
     }
     let mask = if let Some(m) = &st.soft_mask {
+        if m.params.is_some() {
+            return None;
+        }
         let idx = mask_index(scene, m.node, masks, map)?;
         Some(MaskRef {
             mask: idx,
@@ -626,14 +655,25 @@ pub(crate) fn compile(
     view: &View,
     layout: &super::super::analysis::Layout,
 ) -> Option<Plan> {
-    if layout.span.len() != 1 {
+    let [span] = layout.span.as_slice() else {
         return None;
-    }
+    };
+    compile_parts(scene, view, span, &layout.before, &layout.after)
+}
+
+/// Pirámide de la Form `span` con las operaciones de la raíz que la rodean.
+pub(crate) fn compile_parts(
+    scene: &Scene,
+    view: &View,
+    span: &Op,
+    before: &[Op],
+    after: &[Op],
+) -> Option<Plan> {
     let Op::Child {
         node: top,
         to_node,
         state: top_state,
-    } = layout.span[0]
+    } = *span
     else {
         return None;
     };
@@ -660,9 +700,8 @@ pub(crate) fn compile(
         ShapeCache::with_device_scale(leaf_device_scale(scene, &chain, &top_to_device)?);
     let (bottom, leaves) = compile_bottom(scene, base_idx, &mut cache, &mut masks, &mut mask_map)?;
     cache.set_device_scale(norm(&view.page_to_pixel));
-    let root_before =
-        compile_root_ops(scene, &layout.before, &mut cache, &mut masks, &mut mask_map)?;
-    let root_after = compile_root_ops(scene, &layout.after, &mut cache, &mut masks, &mut mask_map)?;
+    let root_before = compile_root_ops(scene, before, &mut cache, &mut masks, &mut mask_map)?;
+    let root_after = compile_root_ops(scene, after, &mut cache, &mut masks, &mut mask_map)?;
     let top_inv = top_to_device.invert()?;
     let root_inv = root_matrix.invert()?;
     let device_to_root = view.page_to_pixel.invert()?;

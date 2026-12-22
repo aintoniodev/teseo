@@ -3,9 +3,12 @@
 //! Reconoce una `Scene` formada por trazos rectos opacos y paralelos en una,
 //! dos o tres familias, con guiones de periodo subpíxel. La imagen se obtiene
 //! barriendo las fronteras de las franjas por subfilas y promediando las fases
-//! rápidas en el toro.
+//! rápidas en el toro. Cuando todas las franjas miden un píxel o más, se dibuja
+//! con el modelo de la referencia de la arena: el tono de la franja que
+//! contiene el centro de cada píxel (`center`).
 
 mod cache;
+mod center;
 mod fast;
 #[cfg(test)]
 mod tests;
@@ -41,6 +44,8 @@ pub struct Hatch {
     families: Vec<Family>,
     relation: Option<Relation>,
     fast: bool,
+    /// Se dibuja por el centro de cada píxel (`center`).
+    center: bool,
 }
 
 struct Family {
@@ -61,6 +66,8 @@ struct Strip {
     color: [f64; 3],
     relation_shift: f64,
     intervals: Option<Vec<(f64, f64)>>,
+    /// La línea lleva guiones (`false`: trazo continuo).
+    dashed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -110,6 +117,9 @@ struct RawFamily {
     g: Option<Point>,
     strips: Vec<Strip>,
     closed: bool,
+    /// Sus líneas no comparten la frecuencia de guiones: solo vale el muestreo
+    /// por centro (`center`), que usa la proporción de guion de cada línea.
+    mixed: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -164,11 +174,21 @@ pub(super) fn recognize_ops(
         let line = parse_line(scene, view, op, clip)?;
         add_line(&mut raw, line, &mut last)?;
     }
+    let mixed = raw.iter().any(|family| family.mixed);
     let mut families = Vec::with_capacity(raw.len());
     for family in raw {
         families.push(finish_family(family)?);
     }
-    let relation = detect_relation(&families).ok()?;
+    let center = center::eligible(&families);
+    if mixed && !center {
+        return None;
+    }
+    // Sin frecuencia común no hay relación entre las fases que buscar.
+    let relation = if mixed {
+        None
+    } else {
+        detect_relation(&families).ok()?
+    };
     if let Some(relation) = &relation {
         apply_relation_shifts(&mut families, &relation.coeff);
     }
@@ -181,6 +201,7 @@ pub(super) fn recognize_ops(
         families,
         relation,
         fast,
+        center,
     })
 }
 
@@ -311,6 +332,9 @@ impl Hatch {
 
     /// Dibuja la trama reconocida sobre la vista guardada.
     pub fn render(&self) -> Image {
+        if self.center {
+            return fast::render_center(self);
+        }
         if self.fast {
             return fast::render_fast(self);
         }
@@ -1109,6 +1133,7 @@ fn family_index(
                 g: None,
                 strips: Vec::new(),
                 closed: false,
+                mixed: false,
             });
             families.len() - 1
         }
@@ -1141,9 +1166,8 @@ fn strip_start(family: &mut RawFamily, line: &LineInfo) -> Option<(f64, StripInt
                 Point::new(-original.x, -original.y)
             };
             let diff = Point::new(signed.x - existing.x, signed.y - existing.y);
-            if diff.x.hypot(diff.y) > FREQUENCY_TOLERANCE * existing.x.hypot(existing.y) {
-                return None;
-            }
+            family.mixed |=
+                diff.x.hypot(diff.y) > FREQUENCY_TOLERANCE * existing.x.hypot(existing.y);
             existing
         }
     };
@@ -1177,6 +1201,11 @@ fn add_line(families: &mut Vec<RawFamily>, line: LineInfo, last: &mut Option<usi
     let index = family_index(families, line.dir, line.normal, last)?;
     let family = &mut families[index];
     let (start, intervals) = strip_start(family, &line)?;
+    // Con frecuencias distintas solo sirve el muestreo por centro, que no
+    // admite franjas de menos de un píxel: se sabe aquí, sin leer el resto.
+    if family.mixed && 2.0 * line.half < center::MIN_STRIP_WIDTH - GAP_TOLERANCE {
+        return None;
+    }
     family.strips.push(Strip {
         lo: line.center - line.half,
         hi: line.center + line.half,
@@ -1185,6 +1214,7 @@ fn add_line(families: &mut Vec<RawFamily>, line: LineInfo, last: &mut Option<usi
         color: line.color,
         relation_shift: 0.0,
         intervals,
+        dashed: line.g.is_some(),
     });
     Some(())
 }
@@ -1466,7 +1496,7 @@ fn segment_covers_view(
     min_u.is_finite() && max_u.is_finite() && min_u > 0.0 && max_u < length_obj
 }
 
-fn clip_chain_covers(scene: &Scene, clip: Option<ClipId>, view: &View) -> bool {
+pub(super) fn clip_chain_covers(scene: &Scene, clip: Option<ClipId>, view: &View) -> bool {
     let mut current = clip;
     let mut steps = scene.clips.len() + 1;
     while let Some(id) = current {

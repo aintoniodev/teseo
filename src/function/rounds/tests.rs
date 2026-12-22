@@ -143,23 +143,31 @@ fn inputs_must_be_integers() {
 fn gpu_rounds_match_cpu_rounds() {
     let lanes = 8 * sys::ROUND_LANES;
     // Número de rondas suelto, para pasar por las que no llenan una vuelta.
-    for (rounds, moduli) in [
-        (101, [4093, 4093]),
-        (5003, [4095, 4095]),
-        (10_001, [64, 64]),
-        (77, [4093, 1009]),
+    // Con `squares`, todas las rondas son `y² + k`, que llevan núcleo propio.
+    for (rounds, moduli, squares) in [
+        (101, [4093, 4093], false),
+        (5003, [4095, 4095], false),
+        (10_001, [64, 64], false),
+        (77, [4093, 1009], false),
+        (101, [4093, 4093], true),
+        (5003, [4095, 4095], true),
+        (78, [4093, 1009], true),
     ] {
         let table: Vec<[i32; 4]> = (0..rounds)
             .map(|i| {
                 let m = moduli[i % 2];
-                let inverse = (((1i64 << 31) + i64::from(m) / 2) / i64::from(m)) as i32;
-                [(key(i) % i64::from(m)) as i32, inverse, m, 0]
+                let k = (key(i) % i64::from(m)) as i32 - m / 2;
+                // Cuadráticas y lineales mezcladas.
+                let linear = !squares && key(i / 2) % 2 == 0;
+                let c = if linear { (i as i32 * 37) % (m / 2) } else { 0 };
+                [k, c, i32::from(!linear), m]
             })
             .collect();
-        let floats: Vec<[f32; 4]> = table
+        let inverses: Vec<i32> = table
             .iter()
-            .map(|&[k, _, m, _]| [k as f32, 1.0 / m as f32, m as f32, 0.0])
+            .map(|&[.., m]| (((1i64 << 31) + i64::from(m) / 2) / i64::from(m)) as i32)
             .collect();
+        let floats: Vec<[f32; 4]> = table.iter().map(|s| s.map(|v| v as f32)).collect();
         let mixed = moduli[0] != moduli[1];
         let Some(mut gpu) = sys::metal::Gpu::open(&floats, mixed, lanes) else {
             return;
@@ -168,18 +176,18 @@ fn gpu_rounds_match_cpu_rounds() {
         let mut b: Vec<i32> = (0..lanes as i32).map(|i| 1000 - i * 7 % 1001).collect();
         let (mut c, mut d) = (a.clone(), b.clone());
         assert!(gpu.run(&mut a, &mut b), "la GPU no terminó");
-        sys::modular_rounds(&table, mixed, &mut c, &mut d);
-        let m = table[rounds - 1][2];
+        sys::modular_rounds(&table, &inverses, mixed, &mut c, &mut d);
+        let m = table[rounds - 1][3];
         let reduced = |v: &[i32]| -> Vec<i32> { v.iter().map(|v| v.rem_euclid(m)).collect() };
         assert_eq!(
             reduced(&a),
             reduced(&c),
-            "{rounds} rondas, módulos {moduli:?}"
+            "{rounds} rondas, módulos {moduli:?}, cuadrados: {squares}"
         );
         assert_eq!(
             reduced(&b),
             reduced(&d),
-            "{rounds} rondas, módulos {moduli:?}"
+            "{rounds} rondas, módulos {moduli:?}, cuadrados: {squares}"
         );
     }
 }
@@ -207,5 +215,113 @@ fn precomputed_cells_give_the_same_colors() {
     let mut got = expected.clone();
     direct.eval_flat(&points, &mut expected);
     table.eval_flat(&points, &mut got);
+    assert_eq!(got, expected);
+}
+
+/// Rondas cuadráticas y lineales mezcladas, con sus distintas escrituras.
+const MIXED: [&str; 6] = [
+    "dup 1 copy mul K add 3 2 roll add 3001 mod",
+    "dup C mul K add 3 -1 roll add 3001 mod",
+    "dup C exch mul K exch add 3 2 roll exch add 3001 mod",
+    "0 index dup mul K exch add 3 -1 roll exch add 3001 mod",
+    "dup dup add K add 3 -1 roll add 3001 mod",
+    "dup dup mul 3 mul 1 index C mul add K add 3 -1 roll add 3001 mod",
+];
+
+fn mixed(i: usize) -> String {
+    let c = (i * 733) % 2999 + 2;
+    // Las cuadráticas con factor propio no pueden salirse de 2^24.
+    let form = MIXED[(i * 7 + i / 5) % (MIXED.len() - 1)];
+    form.replace('C', &c.to_string())
+        .replace('K', &(key(i) % 3001).to_string())
+}
+
+#[test]
+fn mixed_quadratic_and_linear_rounds_match_the_interpreter() {
+    assert_matches(&program(131, mixed));
+    // `x + y + k` en la primera ronda no dice cuál es cuál hasta la segunda.
+    assert_matches(&program(90, |i| match i {
+        0 => "dup 1 mul 7 add 3 -1 roll add 3001 mod".to_owned(),
+        _ => mixed(i),
+    }));
+    assert_matches(&program(90, |i| match i {
+        0 => "exch dup 1 mul 7 add 3 -1 roll add 3001 mod".to_owned(),
+        _ => mixed(i),
+    }));
+}
+
+#[test]
+fn a_quadratic_coefficient_is_kept_when_it_fits() {
+    let small = program(80, |i| {
+        MIXED[5]
+            .replace('C', "11")
+            .replace('K', &(i % 97).to_string())
+            .replace("3001", "1009")
+    });
+    assert_matches(&small);
+    assert!(
+        rejected(&small.replace("1009", "3001")),
+        "3·3000² pasa de 2^24"
+    );
+}
+
+#[test]
+fn a_negative_coefficient_is_not_recognized() {
+    assert!(rejected(&program(80, |_| {
+        "dup -5 mul 9 add 3 -1 roll add 3001 mod".to_owned()
+    })));
+}
+
+/// El penúltimo valor se reduce con el módulo de su ronda, no con el de la
+/// última, tanto punto a punto como en la tabla calculada de antemano.
+#[test]
+fn each_exit_value_keeps_the_modulus_of_its_round() {
+    for [before, last] in [["4093", "251"], ["251", "4093"]] {
+        let source = program(40_000, |i| {
+            let m = match 40_000 - i {
+                2 => before,
+                1 => last,
+                _ => "4093",
+            };
+            standard(i).replace("4093", m)
+        });
+        assert_matches(&source);
+        let f = function(&source, 300.0);
+        let rounds = Rounds::recognize(&f).expect("se reconoce");
+        rounds.precompute(301 * 301, 4);
+        assert!(rounds.states.get().is_some(), "la tabla se calcula");
+        let flat: Vec<f64> = (0..600u32).map(|i| f64::from(i * 37 % 301)).collect();
+        let mut got = vec![None; flat.len() / 2];
+        rounds.eval_flat(&flat, &mut got);
+        for (point, got) in flat.chunks(2).zip(got) {
+            let mut expected = [0.0; 3];
+            f.eval(point, &mut expected).unwrap();
+            assert_eq!(got, Some(expected.map(|v| v as f32)), "{point:?}");
+        }
+    }
+}
+
+/// Las constantes que se mueven al desplazamiento de cada valor no cambian los
+/// colores, tampoco con la tabla calculada de antemano.
+#[test]
+fn mixed_rounds_keep_their_colors_in_the_precomputed_table() {
+    let source = program(40_001, mixed);
+    let f = function(&source, 300.0);
+    let rounds = Rounds::recognize(&f).expect("se reconoce");
+    assert_eq!(rounds.table.len(), 40_001);
+    assert_ne!(rounds.shift, [0, 0]);
+    let flat: Vec<f64> = (0..600u32).map(|i| f64::from(i * 37 % 301)).collect();
+    let mut expected = vec![None; flat.len() / 2];
+    for (point, color) in flat.chunks(2).zip(&mut expected) {
+        let mut out = [0.0; 3];
+        f.eval(point, &mut out).unwrap();
+        *color = Some(out.map(|v| v as f32));
+    }
+    let mut got = vec![None; expected.len()];
+    rounds.eval_flat(&flat, &mut got);
+    assert_eq!(got, expected);
+    rounds.precompute(301 * 301, 4);
+    assert!(rounds.states.get().is_some(), "la tabla se calcula");
+    rounds.eval_flat(&flat, &mut got);
     assert_eq!(got, expected);
 }

@@ -12,12 +12,19 @@ use crate::geom::{Matrix, Point};
 use crate::scene::{LineCap, LineJoin, PathRef, Segment, StrokeStyle};
 
 /// Tolerancia radial de los arcos redondos, en píxeles de dispositivo.
+mod overlap;
+mod rows;
+
 const ARC_TOLERANCE: f64 = 0.004;
 /// Error máximo de aplanado de una cúbica de trazo, en píxeles de dispositivo.
 const STROKE_TOLERANCE: f64 = super::flatten::FLATTEN_TOLERANCE * 0.25;
 /// Giro máximo absoluto entre tramos seguidos de una curva, en radianes.
 const MAX_CURVE_TURN: f64 = 0.02;
 const MAX_DASHES: usize = 4_000_000;
+/// Periodo, en píxeles, por debajo del cual los guiones no se ven y el trazo
+/// se dibuja como un tono: ahí el tono difiere de lo exacto menos que la
+/// tolerancia estricta.
+const FINE_PERIOD: f64 = 1.0 / 16.0;
 const MAX_CURVE_SEGMENTS: usize = 1_000_000;
 
 #[derive(Debug, Clone, Copy)]
@@ -263,10 +270,10 @@ fn stroke_cubic_points(
         let e2 = Point::new(a3.x - a2.x, a3.y - a2.y);
         let flat = point_segment_distance_sq(a1, a0, a3) <= tol_sq
             && point_segment_distance_sq(a2, a0, a3) <= tol_sq;
-        let turn = direction_spread(e0, e1, e2);
-        let small_turn = turn <= max_turn;
+        // La apertura (tres `atan2`) solo decide cuando el tramo ya es plano.
+        let small_turn = flat && direction_spread(e0, e1, e2) <= max_turn;
         let can_split = depth < 48 && leaves.saturating_add(stack.len()) < MAX_CURVE_SEGMENTS;
-        if (flat && small_turn) || !can_split {
+        if small_turn || !can_split {
             leaves += 1;
             if a3 != last {
                 out.push(a3);
@@ -340,6 +347,7 @@ fn build_subpaths(
     to_device: &Matrix,
     region: &Region,
     margin: f64,
+    cull: bool,
 ) -> Vec<Subpath> {
     let mut out = Vec::new();
     let mut active: Option<ActiveSubpath> = None;
@@ -413,11 +421,13 @@ fn build_subpaths(
                 builder.drawn = true;
                 materialize_lines(builder, &mut line_buf);
                 let from = builder.current;
-                stroke_cubic_points(
-                    from,
-                    c1,
-                    c2,
-                    p,
+                rows::cubic_points(
+                    [from, c1, c2, p],
+                    cull.then_some(rows::Rows {
+                        to_device,
+                        region,
+                        margin,
+                    }),
                     half_width,
                     max_scale,
                     &mut cubic_points,
@@ -501,6 +511,9 @@ struct DashPattern {
     period: f64,
     phase: f64,
     on: Vec<(f64, f64)>,
+    /// Posiciones de los guiones de longitud cero dentro del periodo, ya
+    /// desplazadas como `on`. Solo hay alguno con extremo redondo o cuadrado.
+    dots: Vec<f64>,
 }
 
 impl DashPattern {
@@ -581,9 +594,6 @@ enum BuiltPattern {
 
 fn build_pattern(style: &StrokeStyle) -> Result<BuiltPattern, Error> {
     let width = style.width;
-    if width == 0.0 {
-        return Err(Error::Unsupported("trazo de ancho cero".into()));
-    }
     if !width.is_finite() || width < 0.0 {
         return Err(Error::Invalid("ancho de trazo no válido".into()));
     }
@@ -612,11 +622,7 @@ fn build_pattern(style: &StrokeStyle) -> Result<BuiltPattern, Error> {
     if !period.is_finite() || period <= 0.0 {
         return Err(Error::Invalid("periodo de guiones no válido".into()));
     }
-    if style.cap != LineCap::Butt && values.as_chunks::<2>().0.iter().any(|pair| pair[0] == 0.0) {
-        return Err(Error::Unsupported(
-            "guion de longitud cero con extremo redondo o cuadrado".into(),
-        ));
-    }
+    let mut raw_dots: Vec<f64> = Vec::new();
     let mut intervals: Vec<(f64, f64)> = Vec::new();
     let mut cursor = 0.0f64;
     let mut on_start: Option<f64> = None;
@@ -630,6 +636,8 @@ fn build_pattern(style: &StrokeStyle) -> Result<BuiltPattern, Error> {
                 on_start = Some(cursor);
             }
             cursor += on;
+        } else if style.cap != LineCap::Butt {
+            raw_dots.push(cursor);
         }
         if off > 0.0 {
             if let Some(start) = on_start.take() {
@@ -675,10 +683,17 @@ fn build_pattern(style: &StrokeStyle) -> Result<BuiltPattern, Error> {
         }
     }
     let phase = (style.dash_phase - base).rem_euclid(period);
+    let mut dots: Vec<f64> = raw_dots
+        .into_iter()
+        .map(|c| (c - base).rem_euclid(period))
+        .collect();
+    dots.sort_by(f64::total_cmp);
+    dots.dedup();
     Ok(BuiltPattern::Dashed(DashPattern {
         period,
         phase,
         on: merged,
+        dots,
     }))
 }
 
@@ -1206,6 +1221,21 @@ impl<'a> StrokeContext<'a> {
         self.extra = extras;
     }
 
+    /// Cuadrado del ancho del trazo con un lado paralelo a `dir`, con el mismo
+    /// sentido que los contornos de `stroke_open`.
+    fn stroke_square(&mut self, center: Point, dir: Point) {
+        let n = Point::new(-dir.y * self.r, dir.x * self.r);
+        let d = Point::new(dir.x * self.r, dir.y * self.r);
+        self.poly.clear();
+        for (sn, sd) in [(1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            self.poly.push(Point::new(
+                center.x + sn * n.x + sd * d.x,
+                center.y + sn * n.y + sd * d.y,
+            ));
+        }
+        emit_polygon(&self.poly, self.to_device, self.region, self.out);
+    }
+
     fn stroke_dot(&mut self, center: Point) {
         emit_circle(
             center,
@@ -1335,229 +1365,579 @@ fn extract_dash_pieces(
     }
 }
 
+/// Lo que comparten todos los pasos de un trazo ya reducido a subtrazados.
+struct Frame<'a> {
+    style: &'a StrokeStyle,
+    to_device: &'a Matrix,
+    region: &'a Region,
+    r: f64,
+    max_scale: f64,
+    /// Píxeles por unidad de los guiones: difiere de `max_scale` en los trazos
+    /// de ancho cero, que ya están en el dispositivo.
+    dash_scale: f64,
+}
+
+/// Factor de opacidad con el que hay que pintar el contorno que devuelve
+/// `stroke`. Es un tipo propio para que `stroke(…)?;` avise si se descarta.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tone(pub f32);
+
 /// Traza un camino con el estilo dado y añade a `out` los tramos del contorno
-/// del trazo, ya transformados y recortados a la región.
+/// del trazo, ya transformados y recortados a la región. Devuelve el factor de
+/// opacidad con el que hay que pintarlo: 1, salvo en los guiones de periodo de
+/// 1/16 de píxel o menos, que se dibujan como un trazo continuo con la
+/// proporción de guion como tono (el modelo de `ref_guiones` en
+/// `medir/referencia.py` de pdf-arena).
 pub fn stroke(
     path: PathRef<'_>,
     style: &StrokeStyle,
     to_device: &Matrix,
     region: &Region,
     out: &mut Vec<Line>,
-) -> Result<(), Error> {
+) -> Result<Tone, Error> {
     out.clear();
     let built = build_pattern(style)?;
     if region.is_empty() {
-        return Ok(());
+        return Ok(Tone(1.0));
+    }
+    let max_scale = matrix_max_scale(to_device);
+    if style.width == 0.0 {
+        return stroke_hairline(path, style, &built, to_device, region, out);
     }
     let r = style.width * 0.5;
-    let max_scale = matrix_max_scale(to_device);
-    let arc = ArcConfig {
-        r,
-        tol: ARC_TOLERANCE / max_scale,
-    };
     let local_margin = r * style.miter_limit.abs().max(2.0)
         + STROKE_TOLERANCE / max_scale.max(f64::MIN_POSITIVE)
         + 1e-9;
-    let subpaths = build_subpaths(path, r, max_scale, to_device, region, local_margin);
-    let mut ctx = StrokeContext {
+    // Con guiones cuenta el largo exacto de cada curva: no se abrevia ninguna.
+    let cull = matches!(built, BuiltPattern::Solid);
+    let subpaths = build_subpaths(path, r, max_scale, to_device, region, local_margin, cull);
+    let frame = Frame {
         style,
         to_device,
         region,
         r,
-        arc,
+        max_scale,
+        dash_scale: max_scale,
+    };
+    draw_subpaths(&frame, &subpaths, &built, out)
+}
+
+/// Dirección unitaria de un vector, o `None` si es nulo o no finito.
+fn unit_vector(v: Point) -> Option<Point> {
+    unit_from(Point::new(0.0, 0.0), v)
+}
+
+/// Lleva un tramo al dispositivo conservando su longitud de espacio de usuario,
+/// que es la que mide los guiones.
+fn piece_to_device(piece: &Piece, m: &Matrix) -> Option<Piece> {
+    let a = m.apply(piece.a);
+    let b = m.apply(piece.b);
+    if a == b {
+        return None;
+    }
+    Some(Piece {
+        a,
+        b,
+        dir: unit_vector(m.apply_vector(piece.dir))?,
+        start_dir: unit_vector(m.apply_vector(piece.start_dir))?,
+        end_dir: unit_vector(m.apply_vector(piece.end_dir))?,
+        len: piece.len,
+        curve_next: piece.curve_next,
+    })
+}
+
+/// Trazo de ancho cero: un píxel de dispositivo en cualquier dirección
+/// (ISO 32000-1, 8.4.3.2). El contorno se construye ya en el dispositivo, con
+/// radio medio píxel, y los guiones siguen medidos en el espacio de usuario.
+fn stroke_hairline(
+    path: PathRef<'_>,
+    style: &StrokeStyle,
+    built: &BuiltPattern,
+    to_device: &Matrix,
+    region: &Region,
+    out: &mut Vec<Line>,
+) -> Result<Tone, Error> {
+    let max_scale = matrix_max_scale(to_device);
+    if !max_scale.is_finite() || max_scale <= 0.0 {
+        return Ok(Tone(1.0));
+    }
+    let miter = if style.miter_limit.is_finite() {
+        style.miter_limit.abs().clamp(2.0, 1e4)
+    } else {
+        1e4
+    };
+    let pad = (0.5 * miter).ceil() as i32 + 2;
+    let wide = Region {
+        x0: region.x0.saturating_sub(pad),
+        y0: region.y0.saturating_sub(pad),
+        x1: region.x1.saturating_add(pad),
+        y1: region.y1.saturating_add(pad),
+    };
+    let margin = STROKE_TOLERANCE / max_scale + 1e-9;
+    let half = 0.5 / max_scale;
+    let user = build_subpaths(path, half, max_scale, to_device, &wide, margin, false);
+    let device: Vec<Subpath> = user
+        .iter()
+        .map(|sub| Subpath {
+            start: to_device.apply(sub.start),
+            pieces: sub
+                .pieces
+                .iter()
+                .filter_map(|piece| piece_to_device(piece, to_device))
+                .collect(),
+            closed: sub.closed,
+            drawn: sub.drawn,
+        })
+        .collect();
+    let identity = Matrix::identity();
+    let frame = Frame {
+        style,
+        to_device: &identity,
+        region,
+        r: 0.5,
+        max_scale: 1.0,
+        dash_scale: max_scale,
+    };
+    draw_subpaths(&frame, &device, built, out)
+}
+
+fn draw_subpaths(
+    frame: &Frame<'_>,
+    subpaths: &[Subpath],
+    built: &BuiltPattern,
+    out: &mut Vec<Line>,
+) -> Result<Tone, Error> {
+    let mut ctx = StrokeContext {
+        style: frame.style,
+        to_device: frame.to_device,
+        region: frame.region,
+        r: frame.r,
+        arc: ArcConfig {
+            r: frame.r,
+            tol: ARC_TOLERANCE / frame.max_scale,
+        },
         out,
         poly: Vec::new(),
         side_a: Vec::new(),
         side_b: Vec::new(),
         extra: Vec::new(),
     };
-
     match built {
         BuiltPattern::Solid => {
-            for subpath in &subpaths {
-                if subpath.pieces.is_empty() {
-                    if subpath.drawn && style.cap == LineCap::Round {
-                        ctx.stroke_dot(subpath.start);
-                    }
-                    continue;
+            stroke_solid(&mut ctx, subpaths, frame.style);
+        }
+        // Se decide por el periodo, antes de contar: todas las bandas de un
+        // mismo trazo hacen lo mismo. Con subtrazados solapados el tono se
+        // queda corto y se cortan los guiones de verdad. Límite conocido: un
+        // solo subtrazado que vuelve sobre sí mismo sí lleva tono.
+        BuiltPattern::Dashed(pattern)
+            if pattern.period * frame.dash_scale <= FINE_PERIOD
+                && !subpaths_overlap(frame, subpaths) =>
+        {
+            stroke_solid(&mut ctx, subpaths, frame.style);
+            let r = frame.r * frame.max_scale / frame.dash_scale;
+            let tone = dash_tone(pattern, frame.style.cap, r);
+            return Ok(Tone(tone.clamp(0.0, 1.0) as f32));
+        }
+        BuiltPattern::Dashed(pattern) => {
+            let mut dasher = Dasher {
+                bounds: DashBounds::new(frame),
+                ctx: &mut ctx,
+                frame,
+                pattern,
+                scratch: DashScratch::default(),
+            };
+            for subpath in subpaths {
+                dasher.subpath(subpath)?;
+            }
+        }
+    }
+    Ok(Tone(1.0))
+}
+
+/// ¿Hay subtrazados cuyas cajas de tinta se pisan?
+fn subpaths_overlap(frame: &Frame<'_>, subpaths: &[Subpath]) -> bool {
+    let pad = frame.r * frame.max_scale;
+    let mut boxes: Vec<overlap::Bounds> = subpaths
+        .iter()
+        .filter(|sub| !sub.pieces.is_empty())
+        .map(|sub| {
+            let mut b = [f64::INFINITY, f64::INFINITY, -f64::INFINITY, -f64::INFINITY];
+            for piece in &sub.pieces {
+                for p in [piece.a, piece.b] {
+                    let p = frame.to_device.apply(p);
+                    b = [b[0].min(p.x), b[1].min(p.y), b[2].max(p.x), b[3].max(p.y)];
                 }
-                if subpath.closed {
-                    ctx.stroke_closed(&subpath.pieces);
-                } else {
-                    ctx.stroke_open(&subpath.pieces);
+            }
+            [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
+        })
+        .collect();
+    overlap::any_overlap(&mut boxes)
+}
+
+/// Caja de dispositivo que decide qué guiones merece la pena construir.
+struct DashBounds {
+    margin: f64,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl DashBounds {
+    fn new(frame: &Frame<'_>) -> Self {
+        let miter_margin = if frame.style.miter_limit.is_finite() {
+            frame.style.miter_limit.max(1.0)
+        } else {
+            f64::INFINITY
+        };
+        let margin = if miter_margin.is_finite() {
+            frame.r * frame.max_scale * miter_margin + super::flatten::FLATTEN_TOLERANCE + 2.0
+        } else {
+            f64::INFINITY
+        };
+        Self {
+            margin,
+            left: f64::from(frame.region.x0) - margin,
+            top: f64::from(frame.region.y0) - margin,
+            right: f64::from(frame.region.x1) + margin,
+            bottom: f64::from(frame.region.y1) + margin,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DashScratch {
+    pieces: Vec<Piece>,
+    cumulative: Vec<f64>,
+    candidates: Vec<(f64, f64)>,
+    merged: Vec<(f64, f64)>,
+    ranges: Vec<(f64, f64)>,
+    dots: Vec<f64>,
+    total_dashes: usize,
+}
+
+struct Dasher<'a, 'b> {
+    ctx: &'b mut StrokeContext<'a>,
+    frame: &'b Frame<'a>,
+    pattern: &'b DashPattern,
+    bounds: DashBounds,
+    scratch: DashScratch,
+}
+
+impl Dasher<'_, '_> {
+    fn subpath(&mut self, subpath: &Subpath) -> Result<(), Error> {
+        let style = self.frame.style;
+        if subpath.pieces.is_empty() {
+            if subpath.drawn && style.cap == LineCap::Round && self.pattern.is_on(0.0) {
+                self.ctx.stroke_dot(subpath.start);
+            }
+            return Ok(());
+        }
+        let cumulative = &mut self.scratch.cumulative;
+        cumulative.clear();
+        cumulative.push(0.0);
+        let mut total = 0.0;
+        for piece in &subpath.pieces {
+            total += piece.len;
+            cumulative.push(total);
+        }
+        if total <= 0.0 {
+            return Ok(());
+        }
+        // Un solo guion que cubre todo el perímetro se traza como cerrado.
+        if subpath.closed && self.pattern.is_on(0.0) && self.pattern.on_remaining(0.0) >= total {
+            self.ctx.stroke_closed(&subpath.pieces);
+            return Ok(());
+        }
+        if !self.find_visible(subpath, total) {
+            return Ok(());
+        }
+        self.collect_ranges(total)?;
+        self.collect_dots(total, subpath.closed)?;
+        self.emit_dashes(subpath, total);
+        for k in 0..self.scratch.dots.len() {
+            self.emit_dot(subpath, self.scratch.dots[k]);
+        }
+        Ok(())
+    }
+
+    /// Rellena `merged` con los tramos de arco que tocan la región; falso si no hay.
+    fn find_visible(&mut self, subpath: &Subpath, total: f64) -> bool {
+        let to_device = self.frame.to_device;
+        let bounds = &self.bounds;
+        let scratch = &mut self.scratch;
+        scratch.candidates.clear();
+        if !bounds.margin.is_finite() {
+            scratch.candidates.push((0.0, total));
+        } else {
+            for (i, piece) in subpath.pieces.iter().enumerate() {
+                let a = to_device.apply(piece.a);
+                let b = to_device.apply(piece.b);
+                if let Some((t0, t1)) = clip_segment_params(
+                    a.x,
+                    a.y,
+                    b.x,
+                    b.y,
+                    bounds.left,
+                    bounds.top,
+                    bounds.right,
+                    bounds.bottom,
+                ) {
+                    let base = scratch.cumulative[i];
+                    let lo = (base + t0 * piece.len).max(0.0);
+                    let hi = (base + t1 * piece.len).min(total);
+                    if hi >= lo {
+                        scratch.candidates.push((lo, hi));
+                    }
                 }
             }
         }
-        BuiltPattern::Dashed(pattern) => {
-            let mut dash_pieces: Vec<Piece> = Vec::new();
-            let mut cumulative: Vec<f64> = Vec::new();
-            let mut candidates: Vec<(f64, f64)> = Vec::new();
-            let mut dash_ranges: Vec<(f64, f64)> = Vec::new();
-            let mut total_dashes = 0usize;
-            let miter_margin = if style.miter_limit.is_finite() {
-                style.miter_limit.max(1.0)
+        if scratch.candidates.is_empty() {
+            return false;
+        }
+        scratch.candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        scratch.merged.clear();
+        for &(a, b) in &scratch.candidates {
+            if let Some(last) = scratch.merged.last_mut()
+                && a <= last.1 + 1e-12
+            {
+                if b > last.1 {
+                    last.1 = b;
+                }
             } else {
-                f64::INFINITY
-            };
-            let margin = if miter_margin.is_finite() {
-                r * max_scale * miter_margin + super::flatten::FLATTEN_TOLERANCE + 2.0
-            } else {
-                f64::INFINITY
-            };
-            let region_left = f64::from(region.x0) - margin;
-            let region_top = f64::from(region.y0) - margin;
-            let region_right = f64::from(region.x1) + margin;
-            let region_bottom = f64::from(region.y1) + margin;
+                scratch.merged.push((a, b));
+            }
+        }
+        true
+    }
 
-            for subpath in &subpaths {
-                if subpath.pieces.is_empty() {
-                    if subpath.drawn && style.cap == LineCap::Round && pattern.is_on(0.0) {
-                        ctx.stroke_dot(subpath.start);
-                    }
-                    continue;
-                }
-                cumulative.clear();
-                cumulative.push(0.0);
-                let mut total = 0.0;
-                for piece in &subpath.pieces {
-                    total += piece.len;
-                    cumulative.push(total);
-                }
-                if total <= 0.0 {
-                    continue;
-                }
-                // Un solo guion que cubre todo el perímetro se traza como cerrado.
-                if subpath.closed && pattern.is_on(0.0) && pattern.on_remaining(0.0) >= total {
-                    ctx.stroke_closed(&subpath.pieces);
-                    continue;
-                }
-                candidates.clear();
-                if !margin.is_finite() {
-                    candidates.push((0.0, total));
-                } else {
-                    for (i, piece) in subpath.pieces.iter().enumerate() {
-                        let a = to_device.apply(piece.a);
-                        let b = to_device.apply(piece.b);
-                        if let Some((t0, t1)) = clip_segment_params(
-                            a.x,
-                            a.y,
-                            b.x,
-                            b.y,
-                            region_left,
-                            region_top,
-                            region_right,
-                            region_bottom,
-                        ) {
-                            let base = cumulative[i];
-                            let lo = (base + t0 * piece.len).max(0.0);
-                            let hi = (base + t1 * piece.len).min(total);
-                            if hi >= lo {
-                                candidates.push((lo, hi));
-                            }
-                        }
-                    }
-                }
-                if candidates.is_empty() {
-                    continue;
-                }
-                candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let mut merged_candidates: Vec<(f64, f64)> = Vec::new();
-                for (a, b) in candidates.drain(..) {
-                    if let Some(last) = merged_candidates.last_mut()
-                        && a <= last.1 + 1e-12
-                    {
-                        if b > last.1 {
-                            last.1 = b;
-                        }
-                    } else {
-                        merged_candidates.push((a, b));
-                    }
-                }
-                dash_ranges.clear();
-                let phase = pattern.phase;
-                let period = pattern.period;
-                let mut upper_total: u128 = 0;
-                for &(lo, hi) in &merged_candidates {
-                    let k_min = ((lo + phase - period) / period).floor() as i64 - 1;
-                    let k_max = ((hi + phase) / period).ceil() as i64 + 1;
-                    let periods = (k_max - k_min + 1).max(0) as u128;
-                    upper_total = upper_total
-                        .saturating_add(periods.saturating_mul(pattern.on.len() as u128));
-                    if upper_total > MAX_DASHES as u128 * 2 {
-                        return Err(Error::Unsupported("guiones más finos que el píxel".into()));
-                    }
-                    for k in k_min..=k_max {
-                        let offset = k as f64 * period;
-                        for &(a, b) in &pattern.on {
-                            let s0 = a - phase + offset;
-                            let s1 = b - phase + offset;
-                            if s1 <= lo || s0 >= hi {
-                                continue;
-                            }
-                            let c0 = s0.max(0.0);
-                            let c1 = s1.min(total);
-                            if c1 > c0 {
-                                dash_ranges.push((c0, c1));
-                            }
-                        }
-                    }
-                }
-                dash_ranges.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
-                dash_ranges.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-                total_dashes += dash_ranges.len();
-                if total_dashes > MAX_DASHES {
-                    return Err(Error::Unsupported("guiones más finos que el píxel".into()));
-                }
-                // Si el guion cruza el cierre, las dos partes son un solo guion unido
-                // con la unión normal en el vértice de cierre, sin extremos.
-                let head_end = pattern.on_remaining(0.0);
-                let tail_start = total - pattern.on_elapsed(total);
-                let wrap = subpath.closed
-                    && pattern.is_on(0.0)
-                    && pattern.state_left(total)
-                    && tail_start > 0.0
-                    && tail_start < total
-                    && head_end > 0.0
-                    && head_end < total;
-                for &(s0, s1) in &dash_ranges {
-                    if wrap && (s0 <= 0.0 || s1 >= total) {
+    /// Guiones de longitud positiva, como rangos de arco dentro de `[0, total]`.
+    fn collect_ranges(&mut self, total: f64) -> Result<(), Error> {
+        let pattern = self.pattern;
+        let scratch = &mut self.scratch;
+        scratch.ranges.clear();
+        let phase = pattern.phase;
+        let period = pattern.period;
+        let mut upper_total: u128 = 0;
+        for &(lo, hi) in &scratch.merged {
+            let k_min = ((lo + phase - period) / period).floor() as i64 - 1;
+            let k_max = ((hi + phase) / period).ceil() as i64 + 1;
+            let periods = (k_max - k_min + 1).max(0) as u128;
+            upper_total =
+                upper_total.saturating_add(periods.saturating_mul(pattern.on.len() as u128));
+            if upper_total > MAX_DASHES as u128 * 2 {
+                return Err(too_many_dashes());
+            }
+            for k in k_min..=k_max {
+                let offset = k as f64 * period;
+                for &(a, b) in &pattern.on {
+                    let s0 = a - phase + offset;
+                    let s1 = b - phase + offset;
+                    if s1 <= lo || s0 >= hi {
                         continue;
                     }
-                    dash_pieces.clear();
-                    extract_dash_pieces(&subpath.pieces, &cumulative, s0, s1, &mut dash_pieces);
-                    if !dash_pieces.is_empty() {
-                        ctx.stroke_open(&dash_pieces);
+                    let c0 = s0.max(0.0);
+                    let c1 = s1.min(total);
+                    if c1 > c0 {
+                        scratch.ranges.push((c0, c1));
                     }
                 }
-                if wrap {
-                    let visible = merged_candidates
-                        .iter()
-                        .any(|&(a, b)| (b > tail_start && a < total) || (b > 0.0 && a < head_end));
-                    if visible {
-                        dash_pieces.clear();
-                        extract_dash_pieces(
-                            &subpath.pieces,
-                            &cumulative,
-                            tail_start,
-                            total,
-                            &mut dash_pieces,
-                        );
-                        extract_dash_pieces(
-                            &subpath.pieces,
-                            &cumulative,
-                            0.0,
-                            head_end,
-                            &mut dash_pieces,
-                        );
-                        if !dash_pieces.is_empty() {
-                            ctx.stroke_open(&dash_pieces);
-                        }
+            }
+        }
+        scratch
+            .ranges
+            .sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
+        scratch.ranges.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        scratch.total_dashes += scratch.ranges.len();
+        if scratch.total_dashes > MAX_DASHES {
+            return Err(too_many_dashes());
+        }
+        Ok(())
+    }
+
+    /// Guiones de longitud cero: posiciones de arco visibles. En un subtrazado
+    /// cerrado el final coincide con el principio y no se repite.
+    fn collect_dots(&mut self, total: f64, closed: bool) -> Result<(), Error> {
+        let pattern = self.pattern;
+        let scratch = &mut self.scratch;
+        scratch.dots.clear();
+        if pattern.dots.is_empty() {
+            return Ok(());
+        }
+        let (phase, period) = (pattern.phase, pattern.period);
+        for &(lo, hi) in &scratch.merged {
+            let k_min = ((lo + phase - period) / period).floor() as i64 - 1;
+            let k_max = ((hi + phase) / period).ceil() as i64 + 1;
+            let periods = (k_max - k_min + 1).max(0) as u128;
+            let count = periods.saturating_mul(pattern.dots.len() as u128);
+            if count.saturating_add(scratch.total_dashes as u128) > MAX_DASHES as u128 {
+                return Err(too_many_dashes());
+            }
+            for k in k_min..=k_max {
+                for &p in &pattern.dots {
+                    let s = p - phase + k as f64 * period;
+                    let inside = s >= 0.0 && (s < total || (!closed && s == total));
+                    if inside && s >= lo && s <= hi {
+                        scratch.dots.push(s);
                     }
+                }
+            }
+        }
+        scratch.dots.sort_by(f64::total_cmp);
+        scratch.dots.dedup();
+        scratch.total_dashes += scratch.dots.len();
+        if scratch.total_dashes > MAX_DASHES {
+            return Err(too_many_dashes());
+        }
+        Ok(())
+    }
+
+    fn emit_dashes(&mut self, subpath: &Subpath, total: f64) {
+        let pattern = self.pattern;
+        // Si el guion cruza el cierre, las dos partes son un solo guion unido
+        // con la unión normal en el vértice de cierre, sin extremos.
+        let head_end = pattern.on_remaining(0.0);
+        let tail_start = total - pattern.on_elapsed(total);
+        let wrap = subpath.closed
+            && pattern.is_on(0.0)
+            && pattern.state_left(total)
+            && tail_start > 0.0
+            && tail_start < total
+            && head_end > 0.0
+            && head_end < total;
+        let scratch = &mut self.scratch;
+        for &(s0, s1) in &scratch.ranges {
+            if wrap && (s0 <= 0.0 || s1 >= total) {
+                continue;
+            }
+            scratch.pieces.clear();
+            extract_dash_pieces(
+                &subpath.pieces,
+                &scratch.cumulative,
+                s0,
+                s1,
+                &mut scratch.pieces,
+            );
+            if !scratch.pieces.is_empty() {
+                self.ctx.stroke_open(&scratch.pieces);
+            }
+        }
+        if wrap {
+            let visible = scratch
+                .merged
+                .iter()
+                .any(|&(a, b)| (b > tail_start && a < total) || (b > 0.0 && a < head_end));
+            if visible {
+                scratch.pieces.clear();
+                let cumulative = &scratch.cumulative;
+                let joined = &mut scratch.pieces;
+                extract_dash_pieces(&subpath.pieces, cumulative, tail_start, total, joined);
+                extract_dash_pieces(&subpath.pieces, cumulative, 0.0, head_end, joined);
+                if !joined.is_empty() {
+                    self.ctx.stroke_open(joined);
                 }
             }
         }
     }
-    Ok(())
+
+    /// Un guion de longitud cero en el arco `s`: un círculo o un cuadrado del
+    /// ancho del trazo, este orientado por la tangente (ISO 32000-1, 8.4.3.5).
+    fn emit_dot(&mut self, subpath: &Subpath, s: f64) {
+        let cumulative = &self.scratch.cumulative;
+        let index = cumulative
+            .partition_point(|&c| c <= s)
+            .saturating_sub(1)
+            .min(subpath.pieces.len() - 1);
+        let piece = &subpath.pieces[index];
+        let t = ((s - cumulative[index]) / piece.len).clamp(0.0, 1.0);
+        let center = Point::new(
+            piece.a.x + (piece.b.x - piece.a.x) * t,
+            piece.a.y + (piece.b.y - piece.a.y) * t,
+        );
+        match self.frame.style.cap {
+            LineCap::Round => self.ctx.stroke_dot(center),
+            LineCap::Square => self.ctx.stroke_square(center, blend_dir(piece, t)),
+            LineCap::Butt => {}
+        }
+    }
+}
+
+/// Tangente del tramo en el parámetro `t`, interpolada entre sus dos extremos.
+fn blend_dir(piece: &Piece, t: f64) -> Point {
+    let x = piece.start_dir.x + (piece.end_dir.x - piece.start_dir.x) * t;
+    let y = piece.start_dir.y + (piece.end_dir.y - piece.start_dir.y) * t;
+    unit_vector(Point::new(x, y)).unwrap_or(piece.start_dir)
+}
+
+/// Pasa por el trazo de cada subtrazado como si no tuviera guiones.
+fn stroke_solid(ctx: &mut StrokeContext<'_>, subpaths: &[Subpath], style: &StrokeStyle) {
+    for subpath in subpaths {
+        if subpath.pieces.is_empty() {
+            if subpath.drawn && style.cap == LineCap::Round {
+                ctx.stroke_dot(subpath.start);
+            }
+            continue;
+        }
+        if subpath.closed {
+            ctx.stroke_closed(&subpath.pieces);
+        } else {
+            ctx.stroke_open(&subpath.pieces);
+        }
+    }
+}
+
+fn too_many_dashes() -> Error {
+    Error::Unsupported("demasiados guiones visibles".into())
+}
+
+/// Parte del periodo cubierta por los guiones con los extremos del trazo.
+/// Con extremos redondos el alargamiento depende de la distancia al eje,
+/// `√(r² − t²)`, y se promedia con ocho puntos sobre el ancho. `r` es medio
+/// ancho en las unidades de los guiones.
+fn dash_tone(pattern: &DashPattern, cap: LineCap, r: f64) -> f64 {
+    match cap {
+        LineCap::Butt => union_fraction(pattern, 0.0),
+        LineCap::Square => union_fraction(pattern, r),
+        LineCap::Round => {
+            const POINTS: usize = 8;
+            let sum: f64 = (0..POINTS)
+                .map(|j| {
+                    let t = r * (j as f64 + 0.5) / POINTS as f64;
+                    union_fraction(pattern, (r * r - t * t).max(0.0).sqrt())
+                })
+                .sum();
+            sum / POINTS as f64
+        }
+    }
+}
+
+/// Fracción del periodo que cubre la unión cíclica de los guiones alargados
+/// `extension` por cada extremo.
+fn union_fraction(pattern: &DashPattern, extension: f64) -> f64 {
+    let period = pattern.period;
+    let mut spans: Vec<(f64, f64)> =
+        Vec::with_capacity(3 * (pattern.on.len() + pattern.dots.len()));
+    for shift in [-period, 0.0, period] {
+        for &(a, b) in &pattern.on {
+            spans.push((a - extension + shift, b + extension + shift));
+        }
+        // Los guiones de longitud cero solo aportan sus extremos.
+        for &p in &pattern.dots {
+            spans.push((p - extension + shift, p + extension + shift));
+        }
+    }
+    spans.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let (mut covered, mut end) = (0.0, f64::NEG_INFINITY);
+    for (a, b) in spans {
+        let (a, b) = (a.max(0.0).max(end), b.min(period));
+        if b > a {
+            covered += b - a;
+        }
+        end = end.max(b);
+    }
+    covered / period
 }
 
 #[cfg(test)]
@@ -1612,7 +1992,7 @@ mod tests {
         let id = store.add(builder.clone().finish());
         let path = store.get(id).expect("trazado");
         let mut lines = Vec::new();
-        stroke(path, style, matrix, region, &mut lines)?;
+        assert_eq!(stroke(path, style, matrix, region, &mut lines)?, Tone(1.0));
         let mut rasterizer = Rasterizer::new();
         let mut cov = Coverage::new();
         rasterizer.fill(&lines, FillRule::NonZero, region, &mut cov);
@@ -1725,7 +2105,7 @@ mod tests {
                 &mut out,
             )
         };
-        assert!(matches!(
+        assert!(
             check(&style(
                 0.0,
                 LineCap::Butt,
@@ -1733,9 +2113,9 @@ mod tests {
                 10.0,
                 vec![],
                 0.0
-            )),
-            Err(Error::Unsupported(_))
-        ));
+            ))
+            .is_ok()
+        );
         assert!(matches!(
             check(&style(
                 -1.0,
@@ -1769,7 +2149,7 @@ mod tests {
             )),
             Err(Error::Invalid(_))
         ));
-        assert!(matches!(
+        assert!(
             check(&style(
                 1.0,
                 LineCap::Round,
@@ -1777,9 +2157,9 @@ mod tests {
                 10.0,
                 vec![0.0, 2.0],
                 0.0
-            )),
-            Err(Error::Unsupported(_))
-        ));
+            ))
+            .is_ok()
+        );
         assert!(
             check(&style(
                 2.0,
@@ -2041,7 +2421,7 @@ mod tests {
         let grid = render_stroke(&b, &st, &Matrix::identity(), &region).expect("culling");
         assert!(grid.iter().any(|&v| v > 0));
         // Un patrón más fino que el píxel con millones de guiones dentro de la
-        // región devuelve Unsupported.
+        // región se dibuja como un trazo continuo con el tono del guion.
         let mut dense = PathBuilder::new();
         dense.move_to(Point::new(0.0, 2.0));
         dense.line_to(Point::new(200_000.0, 2.0));
@@ -2063,8 +2443,191 @@ mod tests {
             y1: 4,
         };
         let mut out = Vec::new();
-        let result = stroke(path, &tiny, &Matrix::identity(), &wide, &mut out);
-        assert!(matches!(result, Err(Error::Unsupported(_))));
+        let Tone(tone) = stroke(path, &tiny, &Matrix::identity(), &wide, &mut out).unwrap();
+        assert!((tone - 0.5).abs() < 1e-6, "{tone}");
+        assert!(!out.is_empty());
+        // Con extremos cuadrados cada guion suma su ancho: todo queda cubierto.
+        let square = style(
+            0.5,
+            LineCap::Square,
+            LineJoin::Miter,
+            10.0,
+            vec![0.01, 0.01],
+            0.0,
+        );
+        let Tone(tone) = stroke(path, &square, &Matrix::identity(), &wide, &mut out).unwrap();
+        assert_eq!(tone, 1.0);
+    }
+
+    /// Fracción del periodo cubierta, por muestreo fino, con alargamiento
+    /// `extension(t)` según la distancia `t` al eje.
+    fn brute_tone(pattern: &DashPattern, r: f64, extension: impl Fn(f64) -> f64) -> f64 {
+        const ALONG: usize = 20_000;
+        const ACROSS: usize = 16;
+        let mut covered = 0usize;
+        for j in 0..ACROSS {
+            let e = extension(r * (j as f64 + 0.5) / ACROSS as f64);
+            for i in 0..ALONG {
+                let x = (i as f64 + 0.5) / ALONG as f64 * pattern.period;
+                let hit = pattern.on.iter().any(|&(a, b)| {
+                    [-pattern.period, 0.0, pattern.period]
+                        .iter()
+                        .any(|&k| x >= a - e + k && x < b + e + k)
+                });
+                covered += usize::from(hit);
+            }
+        }
+        covered as f64 / (ALONG * ACROSS) as f64
+    }
+
+    #[test]
+    fn dash_tone_counts_overlapping_caps_once() {
+        let dash = vec![0.1, 0.01, 0.1, 0.79];
+        for (cap, width) in [
+            (LineCap::Butt, 0.1),
+            (LineCap::Square, 0.1),
+            (LineCap::Round, 0.1),
+        ] {
+            let st = style(width, cap, LineJoin::Miter, 10.0, dash.clone(), 0.0);
+            let BuiltPattern::Dashed(pattern) = build_pattern(&st).unwrap() else {
+                panic!("debe tener guiones");
+            };
+            let r = 0.5 * width;
+            let expected = match cap {
+                LineCap::Butt => brute_tone(&pattern, r, |_| 0.0),
+                LineCap::Square => brute_tone(&pattern, r, |_| r),
+                LineCap::Round => brute_tone(&pattern, r, |t| (r * r - t * t).sqrt()),
+            };
+            let tone = dash_tone(&pattern, cap, r);
+            assert!(
+                (tone - expected).abs() < 0.01,
+                "{cap:?}: {tone} contra {expected}"
+            );
+        }
+        // Extremos cuadrados: la unión es 0,31, no los 0,40 de sumar los extremos.
+        let st = style(0.1, LineCap::Square, LineJoin::Miter, 10.0, dash, 0.0);
+        let BuiltPattern::Dashed(pattern) = build_pattern(&st).unwrap() else {
+            panic!("debe tener guiones");
+        };
+        assert!((dash_tone(&pattern, LineCap::Square, 0.05) - 0.31).abs() < 1e-9);
+    }
+
+    /// Guiones de longitud cero con periodo de 1/50 de píxel: solo cuentan sus
+    /// extremos, también en un trazo de ancho cero muy ampliado.
+    #[test]
+    fn fine_zero_length_dashes_give_the_tone_of_their_caps() {
+        let mut b = PathBuilder::new();
+        b.move_to(Point::new(0.0, 8.0));
+        b.line_to(Point::new(100.0, 8.0));
+        let mut store = PathStore::new();
+        let id = store.add(b.finish());
+        let path = store.get(id).unwrap();
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 100,
+            y1: 16,
+        };
+        let mut out = Vec::new();
+        let mut tone = |width: f64, cap: LineCap, period: f64| {
+            let st = style(width, cap, LineJoin::Miter, 10.0, vec![0.0, period], 0.0);
+            let Tone(tone) = stroke(path, &st, &Matrix::identity(), &region, &mut out).unwrap();
+            tone
+        };
+        assert!((tone(0.01, LineCap::Square, 0.02) - 0.5).abs() < 1e-6);
+        // Ancho cero es un píxel: los extremos tapan todo el periodo.
+        assert_eq!(tone(0.0, LineCap::Square, 0.02), 1.0);
+        assert!(tone(0.0, LineCap::Round, 0.02) > 0.9);
+    }
+
+    #[test]
+    fn many_visible_dashes_are_unsupported_not_a_tone() {
+        // 20 000 rayas de 1000 px con guiones de 2 px: cinco millones de guiones
+        // bien visibles. Antes salían como una raya gris.
+        let mut b = PathBuilder::new();
+        for _ in 0..20_000 {
+            b.move_to(Point::new(0.0, 8.0));
+            b.line_to(Point::new(1000.0, 8.0));
+        }
+        let st = style(
+            2.0,
+            LineCap::Butt,
+            LineJoin::Miter,
+            10.0,
+            vec![2.0, 2.0],
+            0.0,
+        );
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 1000,
+            y1: 16,
+        };
+        assert!(render_stroke(&b, &st, &Matrix::identity(), &region).is_err());
+    }
+
+    #[test]
+    fn overlapping_subpaths_give_up_the_tone() {
+        let st = style(
+            1.0,
+            LineCap::Butt,
+            LineJoin::Miter,
+            10.0,
+            vec![1.0 / 40.0, 1.0 / 40.0],
+            0.0,
+        );
+        let region = Region {
+            x0: 0,
+            y0: 0,
+            x1: 64,
+            y1: 64,
+        };
+        let tone = |starts: &[(f64, f64)]| {
+            let mut b = PathBuilder::new();
+            for &(x, y) in starts {
+                b.move_to(Point::new(x, y));
+                b.line_to(Point::new(x + 40.0, y));
+            }
+            let mut store = PathStore::new();
+            let id = store.add(b.finish());
+            let path = store.get(id).unwrap();
+            let mut out = Vec::new();
+            let Tone(tone) = stroke(path, &st, &Matrix::identity(), &region, &mut out).unwrap();
+            tone
+        };
+        assert!((tone(&[(4.0, 8.0), (4.0, 20.0)]) - 0.5).abs() < 1e-6);
+        // Desfasados un cuarto de periodo, uno encima del otro.
+        assert_eq!(tone(&[(4.0, 8.0), (4.0125, 8.0)]), 1.0);
+    }
+
+    #[test]
+    fn fine_period_decides_by_period_in_every_band() {
+        // Periodo de 1/32 de píxel: el mismo tono en toda banda y sin contar.
+        let mut b = PathBuilder::new();
+        b.move_to(Point::new(0.0, 8.0));
+        b.line_to(Point::new(1000.0, 8.0));
+        let st = style(
+            2.0,
+            LineCap::Butt,
+            LineJoin::Miter,
+            10.0,
+            vec![1.0 / 64.0, 1.0 / 64.0],
+            0.0,
+        );
+        let mut store = PathStore::new();
+        let id = store.add(b.finish());
+        let path = store.get(id).unwrap();
+        let mut out = Vec::new();
+        for (x0, x1) in [(0, 100), (400, 500), (900, 1000)] {
+            let region = Region {
+                x0,
+                y0: 0,
+                x1,
+                y1: 16,
+            };
+            let Tone(tone) = stroke(path, &st, &Matrix::identity(), &region, &mut out).unwrap();
+            assert!((tone - 0.5).abs() < 1e-9, "{tone}");
+        }
     }
 
     #[test]

@@ -1,13 +1,17 @@
-//! Decodificador JPEG secuencial con Huffman (ITU-T T.81, SOF0 y SOF1 de 8 bits)
+//! Decodificador JPEG con Huffman (ITU-T T.81, SOF0, SOF1 y SOF2 de 8 bits)
 //! con 1, 3 o 4 componentes, cualquier submuestreo e intervalos de reinicio.
 //!
 //! Se entrega fila a fila. Con un solo barrido entrelazado solo se guarda una
 //! fila de MCU; con varios barridos, los planos enteros. La crominancia
 //! submuestreada se repite (sin interpolar). La IDCT es en coma flotante y
-//! redondea al entero más próximo. Progresivo y aritmético no se admiten.
+//! redondea al entero más próximo. El progresivo está en `progressive`; el
+//! aritmético no se admite.
 
 mod entropy;
 mod idct;
+mod progressive;
+#[cfg(test)]
+mod progressive_tests;
 #[cfg(test)]
 mod tests;
 
@@ -56,6 +60,7 @@ pub struct Decoder<'a> {
     pos: usize,
     tables: Tables,
     frame: Frame,
+    progressive: bool,
 }
 
 /// Componente dentro de un barrido.
@@ -73,6 +78,19 @@ struct Plane {
     rows: usize,
 }
 
+impl Plane {
+    /// Copia el bloque `(x, y)`; las filas dan la vuelta en múltiplos de 8.
+    fn put(&mut self, x: usize, y: usize, pixels: &[u8; 64]) {
+        let top = (y * 8) % self.rows;
+        for (i, line) in pixels.as_chunks::<8>().0.iter().enumerate() {
+            let start = (top + i) * self.stride + x * 8;
+            if let Some(target) = self.samples.get_mut(start..start + 8) {
+                target.copy_from_slice(line);
+            }
+        }
+    }
+}
+
 impl<'a> Decoder<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self, Error> {
         if data.get(..2) != Some(&[0xFF, 0xD8]) {
@@ -81,6 +99,7 @@ impl<'a> Decoder<'a> {
         let mut pos = 2;
         let mut tables = Tables::default();
         let mut frame = None;
+        let mut progressive = false;
         loop {
             let (marker, start) = next_marker(data, pos)?;
             if marker == 0xDA {
@@ -90,12 +109,15 @@ impl<'a> Decoder<'a> {
                     pos: start,
                     tables,
                     frame,
+                    progressive,
                 });
             }
             let (body, end) = segment(data, start)?;
             match marker {
-                0xC0 | 0xC1 if frame.is_none() => frame = Some(parse_frame(body)?),
-                0xC2 => return Err(Error::Unsupported("JPEG progresivo".into())),
+                0xC0..=0xC2 if frame.is_none() => {
+                    progressive = marker == 0xC2;
+                    frame = Some(parse_frame(body)?);
+                }
                 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
                     return Err(Error::Unsupported(format!("JPEG SOF 0x{marker:02X}")));
                 }
@@ -126,6 +148,9 @@ impl<'a> Decoder<'a> {
         sink: &mut dyn FnMut(usize, &[u8]),
     ) -> Result<(), Error> {
         let transform = self.uses_transform(transform);
+        if self.progressive {
+            return self.decode_progressive(transform, sink);
+        }
         // Cada bloque gasta al menos dos bits: así las dimensiones de la
         // cabecera no obligan a reservar más de lo que los datos justifican.
         let blocks: u64 = self.frame.components[..self.frame.count]
@@ -277,15 +302,7 @@ impl<'a> Decoder<'a> {
         };
         let mut block = [0i32; 64];
         reader.coefficients(dc, ac, predictor, quant, &mut block)?;
-        let pixels = idct::transform(&block);
-        // Los planos dan la vuelta en múltiplos de 8 filas.
-        let top = (y * 8) % plane.rows;
-        for (i, line) in pixels.as_chunks::<8>().0.iter().enumerate() {
-            let start = (top + i) * plane.stride + x * 8;
-            if let Some(target) = plane.samples.get_mut(start..start + 8) {
-                target.copy_from_slice(line);
-            }
-        }
+        plane.put(x, y, &idct::transform(&block));
         Ok(())
     }
 
@@ -466,12 +483,33 @@ fn parse_frame(body: &[u8]) -> Result<Frame, Error> {
     })
 }
 
-/// Lee la cabecera SOS; devuelve sus componentes y el inicio de los datos.
+/// Cabecera SOS: componentes, banda espectral (`ss..=se`), aproximación
+/// sucesiva (`ah`, `al`) y dónde empiezan los datos.
+struct ScanHeader {
+    components: Vec<ScanComponent>,
+    ss: u8,
+    se: u8,
+    ah: u8,
+    al: u8,
+    start: usize,
+}
+
+/// Lee la cabecera de un barrido secuencial.
 fn parse_scan(
     frame: &Frame,
     data: &[u8],
     start: usize,
 ) -> Result<(Vec<ScanComponent>, usize), Error> {
+    let header = parse_scan_header(frame, data, start)?;
+    let count = header.components.len();
+    // Con varios barridos solo se admiten los de un componente.
+    if count != 1 && count != frame.count {
+        return Err(Error::Unsupported("JPEG con barridos parciales".into()));
+    }
+    Ok((header.components, header.start))
+}
+
+fn parse_scan_header(frame: &Frame, data: &[u8], start: usize) -> Result<ScanHeader, Error> {
     let (body, end) = segment(data, start)?;
     let (&count, rest) = body.split_first().ok_or_else(|| bad("SOS vacío"))?;
     let count = usize::from(count);
@@ -490,11 +528,14 @@ fn parse_scan(
         }
         out.push(ScanComponent { index, dc, ac });
     }
-    // Con varios barridos solo se admiten los de un componente.
-    if count != 1 && count != frame.count {
-        return Err(Error::Unsupported("JPEG con barridos parciales".into()));
-    }
-    Ok((out, end))
+    Ok(ScanHeader {
+        components: out,
+        ss: rest[count * 2],
+        se: rest[count * 2 + 1],
+        ah: rest[count * 2 + 2] >> 4,
+        al: rest[count * 2 + 2] & 15,
+        start: end,
+    })
 }
 
 fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {

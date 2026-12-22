@@ -1,5 +1,6 @@
 //! Árbol de páginas y herencia de atributos de página.
 
+mod crop;
 mod index;
 mod table;
 
@@ -8,6 +9,7 @@ use crate::error::Error;
 use crate::geom::Rect;
 use crate::scene::Group;
 use crate::syntax::{Dict, Obj, ObjRef};
+use crop::{parse_crop_box, visible_box};
 pub use index::ChainProfile;
 use index::{ChainIndex, Indexed, NodeAttrs, PageIndex, Probe};
 use std::sync::Arc;
@@ -47,11 +49,15 @@ impl Rotate {
 #[derive(Debug, Clone)]
 pub struct PageInfo {
     pub media_box: Rect,
+    /// Región visible: `/CropBox` recortada con la MediaBox, o la MediaBox.
+    pub crop_box: Rect,
     pub rotate: Rotate,
     pub user_unit: f64,
     pub resources: Arc<Dict>,
     pub contents: Vec<ObjRef>,
     pub group: Option<Group>,
+    /// `/Annots` sin resolver: solo se lee al dibujar la página.
+    pub annots: Option<Obj>,
 }
 
 /// Árbol de páginas de un documento.
@@ -344,6 +350,7 @@ impl NodeAttrs {
     /// Sustituye lo heredado por lo que defina `own`.
     fn overlay(&mut self, own: &NodeAttrs) {
         self.media = own.media.or(self.media);
+        self.crop = own.crop.or(self.crop);
         self.rotate = own.rotate.or(self.rotate);
         if let Some(resources) = &own.resources {
             self.resources = Some(Arc::clone(resources));
@@ -358,6 +365,9 @@ impl NodeAttrs {
         {
             own.media = Some(parse_rect(doc, v)?);
         }
+        if let Some(v) = dict.get(b"CropBox") {
+            own.crop = parse_crop_box(doc, v);
+        }
         if let Some(v) = dict.get(b"Rotate")
             && !matches!(doc.deref(v)?, Obj::Null)
         {
@@ -368,7 +378,10 @@ impl NodeAttrs {
         {
             own.resources = Some(parse_resources(doc, v)?);
         }
-        let any = own.media.is_some() || own.rotate.is_some() || own.resources.is_some();
+        let any = own.media.is_some()
+            || own.crop.is_some()
+            || own.rotate.is_some()
+            || own.resources.is_some();
         self.overlay(&own);
         Ok(any)
     }
@@ -420,11 +433,13 @@ fn leaf_page(doc: &Document, dict: &Dict, inherited: NodeAttrs) -> Result<PageIn
     let group = parse_group_value(doc, dict.get(b"Group"))?;
     Ok(PageInfo {
         media_box,
+        crop_box: visible_box(media_box, inherited.crop),
         rotate,
         user_unit,
         resources,
         contents,
         group,
+        annots: dict.get(b"Annots").cloned(),
     })
 }
 
@@ -463,6 +478,8 @@ fn kid_count_normal(doc: &Document, kid_obj: &Obj) -> Result<u32, Error> {
 
 #[cfg(test)]
 mod tests {
+    mod cropbox;
+
     use super::index::{ChainIndex, Indexed, PageIndex};
     use super::table::PageTable;
     use super::{Lookup, PageInfo, PageTree, Rotate};
@@ -683,6 +700,7 @@ mod tests {
         match (left, right) {
             (Ok(a), Ok(b)) => {
                 assert_eq!(a.media_box, b.media_box);
+                assert_eq!(a.crop_box, b.crop_box);
                 assert_eq!(a.rotate, b.rotate);
                 assert_eq!(a.user_unit.to_bits(), b.user_unit.to_bits());
                 assert_eq!(a.resources, b.resources);

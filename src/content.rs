@@ -1,24 +1,29 @@
 //! Conversión de operadores de contenido PDF a `Scene`.
 
-mod builder;
+mod annotations;
+pub(crate) mod builder;
 pub mod compare;
 mod embedded_text;
+pub(crate) mod image_mask;
 mod images;
 mod inline;
 mod interp;
 mod lexer;
 mod operands;
-mod optional;
+pub(crate) mod optional;
 pub(crate) mod parallel;
 mod pixels;
 mod prefetch;
 pub use parallel::{ParallelOptions, ParallelStats};
 pub use parallel::{StreamPhases, last_stream_phases};
 pub(crate) mod resources;
-mod state;
+mod soft_mask;
+pub(crate) mod state;
 mod stencil;
-mod text;
+pub(crate) mod text;
 
+#[cfg(test)]
+mod standard_font_tests;
 #[cfg(test)]
 mod tests;
 
@@ -29,9 +34,11 @@ use crate::scene::Scene;
 use builder::Builder;
 pub use compare::same_scene;
 
-/// Construye la escena de una página a partir de su contenido y recursos.
+/// Construye la escena de una página: su contenido, sus recursos y, encima, sus
+/// anotaciones.
 pub fn build_scene(doc: &Document, page: &PageInfo) -> Result<Scene, Error> {
-    Builder::new(doc).build_page_scene(page)
+    let scene = Builder::new(doc).build_page_scene(page)?;
+    annotations::append(doc, page, scene)
 }
 
 /// Construye la escena forzando el camino paralelo con la configuración dada,
@@ -41,7 +48,8 @@ pub fn build_scene_with_options(
     page: &PageInfo,
     options: ParallelOptions,
 ) -> Result<Scene, Error> {
-    Builder::new(doc).build_page_scene_with_options(page, options)
+    let scene = Builder::new(doc).build_page_scene_with_options(page, options)?;
+    annotations::append(doc, page, scene)
 }
 
 /// Igual que `build_scene_with_options`, devolviendo además el recuento de
@@ -51,7 +59,8 @@ pub fn build_scene_with_options_stats(
     page: &PageInfo,
     options: ParallelOptions,
 ) -> Result<(Scene, ParallelStats), Error> {
-    Builder::new(doc).build_page_scene_with_options_stats(page, options)
+    let (scene, stats) = Builder::new(doc).build_page_scene_with_options_stats(page, options)?;
+    Ok((annotations::append(doc, page, scene)?, stats))
 }
 
 /// Intenta dibujar la página en flujo directamente a píxeles, sin escena.
@@ -66,6 +75,11 @@ pub fn render_page_streaming(
         return Ok(None);
     };
     let total: usize = raws.iter().map(|raw| raw.len()).sum();
+    // Las rutas en flujo leen solo el contenido: con anotaciones que dibujar,
+    // decide la escena.
+    if total >= MIN_SHRINK_STREAM_BYTES && annotations::adds_ink(doc, page)? {
+        return Ok(None);
+    }
     // Con poco contenido la escena entera es barata, y probar el flujo para
     // abandonarlo después cuesta más de lo que ahorra.
     if total >= MIN_STREAMING_BYTES {

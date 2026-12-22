@@ -6,7 +6,7 @@
 //! desbordamiento de entero o tipos que dependen de los datos) se recalculan
 //! con `Function::eval`.
 
-mod compile;
+pub(super) mod compile;
 mod eval;
 mod kernels;
 #[cfg(test)]
@@ -73,6 +73,19 @@ impl BatchFunction {
     /// Número de entradas de la función.
     pub(crate) fn input_count(&self) -> usize {
         self.function.inputs()
+    }
+
+    /// La función cifra las coordenadas enteras (`Rounds`): cada celda del
+    /// dominio tiene su color y no se parece a la de al lado.
+    pub(crate) fn is_cell_cipher(&self) -> bool {
+        self.rounds.is_some()
+    }
+
+    /// Iteración de escape de muchas vueltas: se muestrea una vez por píxel.
+    pub(crate) fn is_escape_iteration(&self) -> bool {
+        self.compiled
+            .as_ref()
+            .is_some_and(Compiled::is_escape_iteration)
     }
 
     /// Cada punto cuesta miles de veces más que en una función corriente:

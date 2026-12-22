@@ -1119,38 +1119,60 @@ pub fn adler32(adler: u32, data: &[u8]) -> u32 {
 }
 
 /// Carriles de 32 bits que `modular_rounds` lleva a la vez.
-pub const ROUND_LANES: usize = 56;
+pub const ROUND_LANES: usize = 48;
 
-/// Aplica a cada par `(a[i], b[i])` las rondas de `table`, cada una
-/// `[k, round(2^31 / m), m, 0]`: `(a, b) → (b, a + b² + k - q m)`, con `q` el
-/// cociente redondeado. Sin `canonical` el resto queda cerca de `[-m/2, m/2]`
-/// y solo es congruente con el exacto; con él queda en `[0, m)`.
+/// Aplica a cada par `(x[i], y[i])` las rondas de `table`, cada una
+/// `[k, c, a, m]` con su `round(2^31 / m)` en `inverses`:
+/// `(x, y) → (y, x + y (a y + c) + k - q m)`, con `q` el cociente redondeado.
+/// Sin `canonical` el resto queda cerca de `[-m/2, m/2]` y solo es congruente
+/// con el exacto; con él queda en `[0, m)`.
 ///
-/// Quien llama garantiza `a + b² + k < 2^24`. Las longitudes de `a` y `b` son
-/// iguales y múltiplos de [`ROUND_LANES`].
-pub fn modular_rounds(table: &[[i32; 4]], canonical: bool, a: &mut [i32], b: &mut [i32]) {
-    assert_eq!(a.len(), b.len(), "un segundo valor por cada primero");
-    assert!(a.len().is_multiple_of(ROUND_LANES), "bloques incompletos");
-    let blocks = a
+/// Quien llama garantiza que las sumas no pasan de 2^24 en valor absoluto. Las
+/// longitudes de `x` e `y` son iguales y múltiplos de [`ROUND_LANES`].
+pub fn modular_rounds(
+    table: &[[i32; 4]],
+    inverses: &[i32],
+    canonical: bool,
+    x: &mut [i32],
+    y: &mut [i32],
+) {
+    assert_eq!(x.len(), y.len(), "un segundo valor por cada primero");
+    assert_eq!(table.len(), inverses.len(), "un inverso por ronda");
+    assert!(x.len().is_multiple_of(ROUND_LANES), "bloques incompletos");
+    let blocks = x
         .as_chunks_mut::<ROUND_LANES>()
         .0
         .iter_mut()
-        .zip(b.as_chunks_mut::<ROUND_LANES>().0);
-    for (a, b) in blocks {
-        if canonical {
-            rounds_block::<true>(table, a, b);
-        } else {
-            rounds_block::<false>(table, a, b);
-        }
+        .zip(y.as_chunks_mut::<ROUND_LANES>().0);
+    // Cada forma de tabla tiene su núcleo, sin las operaciones que le sobran.
+    let factor = !squares_only(table);
+    let constant = table.iter().any(|&[k, ..]| k != 0);
+    let kernel = match (canonical, factor, constant) {
+        (false, false, _) => rounds_block::<false, false, true>,
+        (false, true, false) => rounds_block::<false, true, false>,
+        (false, true, true) => rounds_block::<false, true, true>,
+        (true, false, _) => rounds_block::<true, false, true>,
+        (true, true, _) => rounds_block::<true, true, true>,
+    };
+    for (x, y) in blocks {
+        kernel(table, inverses, x, y);
     }
 }
 
+/// Si todas las rondas son `y² + k`: su núcleo no multiplica por `a` ni suma `c`.
+pub fn squares_only(table: &[[i32; 4]]) -> bool {
+    table.iter().all(|&[_, c, a, _]| (a, c) == (1, 0))
+}
+
 /// Las rondas van de dos en dos y en el sitio: la primera escribe sobre `a` y
-/// la segunda sobre `b`, sin mover registros. Catorce vectores independientes
-/// bastan para tener ocupadas todas las unidades pese a la latencia.
+/// la segunda sobre `b`, sin mover registros. Doce vectores independientes
+/// bastan para tener ocupadas todas las unidades pese a la latencia; con más,
+/// las constantes de la ronda no caben en registros. Sin `FACTOR` es `y² + k`
+/// y sin `CONSTANT`, `k = 0`.
 #[cfg(target_arch = "aarch64")]
-fn rounds_block<const CANONICAL: bool>(
+fn rounds_block<const CANONICAL: bool, const FACTOR: bool, const CONSTANT: bool>(
     table: &[[i32; 4]],
+    inverses: &[i32],
     a: &mut [i32; ROUND_LANES],
     b: &mut [i32; ROUND_LANES],
 ) {
@@ -1158,23 +1180,33 @@ fn rounds_block<const CANONICAL: bool>(
     const VECTORS: usize = ROUND_LANES / 4;
 
     #[inline(always)]
-    fn step<const CANONICAL: bool>(
+    fn step<const CANONICAL: bool, const FACTOR: bool, const CONSTANT: bool>(
         entry: &[i32; 4],
+        inverse: i32,
         target: &mut [int32x4_t; VECTORS],
         source: &[int32x4_t; VECTORS],
     ) {
         // SAFETY: NEON forma parte de la base de aarch64 y la entrada tiene
         // los cuatro valores que lee la carga.
         unsafe {
-            let c = vld1q_s32(entry.as_ptr());
-            let k = vdupq_laneq_s32::<0>(c);
+            let e = vld1q_s32(entry.as_ptr());
+            let k = vdupq_laneq_s32::<0>(e);
+            let c = vdupq_laneq_s32::<1>(e);
+            let inverse = vdupq_n_s32(inverse);
             for (t, s) in target.iter_mut().zip(source) {
-                let sum = vmlaq_s32(vaddq_s32(*t, k), *s, *s);
-                let q = vqrdmulhq_laneq_s32::<1>(sum, c);
-                let mut r = vmlsq_laneq_s32::<2>(sum, q, c);
+                // `a y + c`, el otro factor de `y`.
+                let factor = if FACTOR {
+                    vmlaq_laneq_s32::<2>(c, *s, e)
+                } else {
+                    *s
+                };
+                let base = if CONSTANT { vaddq_s32(*t, k) } else { *t };
+                let sum = vmlaq_s32(base, *s, factor);
+                let q = vqrdmulhq_s32(sum, inverse);
+                let mut r = vmlsq_laneq_s32::<3>(sum, q, e);
                 if CANONICAL {
                     let negative = vshrq_n_s32::<31>(r);
-                    r = vaddq_s32(r, vandq_s32(negative, vdupq_laneq_s32::<2>(c)));
+                    r = vaddq_s32(r, vandq_s32(negative, vdupq_laneq_s32::<3>(e)));
                 }
                 *t = r;
             }
@@ -1188,12 +1220,13 @@ fn rounds_block<const CANONICAL: bool>(
     let mut x = load(a);
     let mut y = load(b);
     let (pairs, odd) = table.as_chunks::<2>();
-    for [first, second] in pairs {
-        step::<CANONICAL>(first, &mut x, &y);
-        step::<CANONICAL>(second, &mut y, &x);
+    let (inverse_pairs, inverse_odd) = inverses.as_chunks::<2>();
+    for ([first, second], &[i, j]) in pairs.iter().zip(inverse_pairs) {
+        step::<CANONICAL, FACTOR, CONSTANT>(first, i, &mut x, &y);
+        step::<CANONICAL, FACTOR, CONSTANT>(second, j, &mut y, &x);
     }
-    if let [last] = odd {
-        step::<CANONICAL>(last, &mut x, &y);
+    if let ([last], &[i]) = (odd, inverse_odd) {
+        step::<CANONICAL, FACTOR, CONSTANT>(last, i, &mut x, &y);
         std::mem::swap(&mut x, &mut y);
     }
     for i in 0..VECTORS {
@@ -1206,14 +1239,17 @@ fn rounds_block<const CANONICAL: bool>(
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn rounds_block<const CANONICAL: bool>(
+fn rounds_block<const CANONICAL: bool, const FACTOR: bool, const CONSTANT: bool>(
     table: &[[i32; 4]],
+    inverses: &[i32],
     a: &mut [i32; ROUND_LANES],
     b: &mut [i32; ROUND_LANES],
 ) {
-    for &[k, inverse, m, _] in table {
+    for (&[k, c, square, m], &inverse) in table.iter().zip(inverses) {
         for (a, b) in a.iter_mut().zip(b.iter_mut()) {
-            let sum = *a + *b * *b + k;
+            let factor = if FACTOR { square * *b + c } else { *b };
+            let k = if CONSTANT { k } else { 0 };
+            let sum = *a + *b * factor + k;
             let q = (i64::from(sum) * i64::from(inverse) + (1 << 30)) >> 31;
             let mut r = sum - q as i32 * m;
             if CANONICAL && r < 0 {
@@ -1249,16 +1285,17 @@ pub(crate) mod metal {
 #include <metal_stdlib>
 using namespace metal;
 
-// `(x, y) -> (x + y² + k, y)`: el nuevo valor queda en el primer operando.
-#define ROUND(x, y, r) { float4 s = x + fma(y, y, float4(table[r][0])); \
-    x = fma(-rint(s * inverse), float4(m), s); }
+// `(x, y) -> (x + y (a y + c) + k, y)`, con `table[r] = (k, c, a, m)`: el nuevo
+// valor queda en el primer operando. Con `square`, `a = 1` y `c = 0` en todas.
+#define ROUND(to, from, r) { float4 e = table[r]; \
+    float4 factor = square ? from : fma(from, float4(e.z), float4(e.y)); \
+    float4 s = fma(from, factor, to + e.x); \
+    to = fma(-rint(s * inverse), float4(m), s); }
 
-kernel void fixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
-    const device float4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
-    uint i [[thread_position_in_grid]]) {
-    device int4 *pa = (device int4 *)a + i, *pb = (device int4 *)b + i;
+template <bool square>
+static void fixed_rounds(device int4 *pa, device int4 *pb, const device float4 *table, uint count) {
     float4 x = float4(*pa), y = float4(*pb);
-    const float inverse = table[0].y, m = table[0].z;
+    const float m = table[0].w, inverse = 1.0 / m;
     uint r = 0;
     // Ocho rondas por vuelta: la GPU pierde menos en el control del bucle.
     for (; r + 7 < count; r += 8) {
@@ -1275,17 +1312,29 @@ kernel void fixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
     *pb = int4(y);
 }
 
+kernel void fixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device float4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    fixed_rounds<false>((device int4 *)a + i, (device int4 *)b + i, table, count);
+}
+
+kernel void square_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device float4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    fixed_rounds<true>((device int4 *)a + i, (device int4 *)b + i, table, count);
+}
+
 kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
     const device float4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
     uint i [[thread_position_in_grid]]) {
     device int4 *pa = (device int4 *)a + i, *pb = (device int4 *)b + i;
     float4 x = float4(*pa), y = float4(*pb);
     for (uint r = 0; r < count; r++) {
-        float4 c = table[r];
-        float4 s = x + fma(y, y, float4(c.x));
-        float4 rest = fma(-rint(s * c.y), float4(c.z), s);
+        float4 e = table[r];
+        float4 s = fma(y, fma(y, float4(e.z), float4(e.y)), x + e.x);
+        float4 rest = fma(-rint(s / e.w), float4(e.w), s);
         x = y;
-        y = select(rest, rest + c.z, rest < 0.0);
+        y = select(rest, rest + e.w, rest < 0.0);
     }
     *pa = int4(x);
     *pb = int4(y);
@@ -1403,15 +1452,21 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
     unsafe impl Send for Gpu {}
 
     impl Gpu {
-        /// `table` lleva por ronda `[k, 1 / m, m, 0]`; `capacity` es el máximo
+        /// `table` lleva por ronda `[k, c, a, m]`; `capacity` es el máximo
         /// de carriles de un `run`. `None` si no hay GPU o no compila.
         pub(crate) fn open(table: &[[f32; 4]], mixed: bool, capacity: usize) -> Option<Self> {
             let api = Api::load()?;
+            let squares = table.iter().all(|&[_, c, a, _]| a == 1.0 && c == 0.0);
+            let kernel = match (mixed, squares) {
+                (true, _) => c"mixed_modulus",
+                (false, true) => c"square_modulus",
+                (false, false) => c"fixed_modulus",
+            };
             // SAFETY: los selectores y sus firmas son los de `Metal.h`; los
             // búferes se crean con el tamaño que luego se copia en ellos.
             unsafe {
                 let pool = (api.pool_push)();
-                let gpu = Self::build(api, table, mixed, capacity);
+                let gpu = Self::build(api, table, kernel, capacity);
                 (api.pool_pop)(pool);
                 gpu
             }
@@ -1422,13 +1477,13 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
         unsafe fn build(
             api: Api,
             table: &[[f32; 4]],
-            mixed: bool,
+            kernel_name: &CStr,
             capacity: usize,
         ) -> Option<Self> {
             // SAFETY: ver `open`.
             unsafe {
                 let device = Self::first_device(&api)?;
-                let pipeline = Self::compile(&api, device, mixed)?;
+                let pipeline = Self::compile(&api, device, kernel_name)?;
                 let buffer = |bytes: usize| {
                     let made = send!(api, device, c"newBufferWithLength:options:",
                         bytes => usize, 0 => usize; Id);
@@ -1475,7 +1530,7 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
 
         /// # Safety
         /// `device` es un `MTLDevice` y hay un `autoreleasepool` abierto.
-        unsafe fn compile(api: &Api, device: Id, mixed: bool) -> Option<Id> {
+        unsafe fn compile(api: &Api, device: Id, kernel_name: &CStr) -> Option<Id> {
             // SAFETY: ver `open`.
             unsafe {
                 let string = |text: &CStr| {
@@ -1489,7 +1544,7 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
                     string(SOURCE) => Id, options => Id, null_mut() => *mut Id; Id);
                 send!(api, options, c"release"; ());
                 let library = NonNull::new(library)?.as_ptr();
-                let pipeline = Self::pipeline(api, device, library, mixed, &string);
+                let pipeline = Self::pipeline(api, device, library, kernel_name, &string);
                 send!(api, library, c"release"; ());
                 pipeline
             }
@@ -1501,17 +1556,13 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
             api: &Api,
             device: Id,
             library: Id,
-            mixed: bool,
+            kernel_name: &CStr,
             string: &dyn Fn(&CStr) -> Id,
         ) -> Option<Id> {
             // SAFETY: ver `open`.
             unsafe {
-                let name = if mixed {
-                    c"mixed_modulus"
-                } else {
-                    c"fixed_modulus"
-                };
-                let kernel = send!(api, library, c"newFunctionWithName:", string(name) => Id; Id);
+                let kernel =
+                    send!(api, library, c"newFunctionWithName:", string(kernel_name) => Id; Id);
                 let kernel = NonNull::new(kernel)?.as_ptr();
                 let pipeline = send!(api, device, c"newComputePipelineStateWithFunction:error:",
                     kernel => Id, null_mut() => *mut Id; Id);

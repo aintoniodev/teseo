@@ -125,6 +125,7 @@ fn coverage_multiplies_clip_alpha_and_luminance_mask() {
         clip: Some(clip),
         fill_alpha: 0.5,
         soft_mask: Some(SoftMask {
+            params: None,
             node: mask_node,
             to_node: Matrix::identity(),
         }),
@@ -246,7 +247,7 @@ fn plain_child_composes_matrix_and_rejects_nontrivial_state() {
 }
 
 #[test]
-fn groups_isolate_or_blend_with_parent_and_reject_knockout() {
+fn groups_isolate_or_blend_with_parent_and_admit_knockout() {
     // Fondo rojo opaco con un grupo azul al 50 % y alfa de grupo 0.5.
     for isolated in [true, false] {
         let mut scene = Scene::new();
@@ -339,13 +340,13 @@ fn groups_isolate_or_blend_with_parent_and_reject_knockout() {
     // Multiply sobre transparente deja amarillo; luego Normal tapa el rojo.
     assert_eq!(pixel(&image, 0, 0), [255, 255, 0]);
 
-    // Con knockout el grupo no se admite.
+    // Con un solo elemento, knockout no cambia nada.
     scene.nodes[child.index()].group = Some(Group {
         isolated: true,
         knockout: true,
     });
-    let err = fast(&scene, 1, 1).unwrap_err();
-    assert!(matches!(err, Error::Unsupported(ref m) if m == "grupo knockout"));
+    let image = fast(&scene, 1, 1).unwrap();
+    assert_eq!(pixel(&image, 0, 0), [255, 255, 0]);
 }
 
 #[test]
@@ -370,6 +371,7 @@ fn luminance_soft_mask_is_cached_for_consecutive_ops() {
     let blue = scene.add_paint(Paint::Rgb([0.0, 0.0, 1.0]));
     let masked = scene.add_state(State {
         soft_mask: Some(SoftMask {
+            params: None,
             node: mask_node,
             to_node: Matrix::identity(),
         }),
@@ -737,7 +739,7 @@ fn image_averages_area_minifies_and_handles_edges() {
 }
 
 #[test]
-fn image_rejects_invalid_flate_and_enlarged_interpolated() {
+fn image_rejects_invalid_flate_and_paints_enlarged_interpolated() {
     let mut scene = Scene::new();
     let image = scene.add_image(ImageSource {
         width: 1,
@@ -758,11 +760,9 @@ fn image_rejects_invalid_flate_and_enlarged_interpolated() {
     scene.validate().unwrap();
     assert!(matches!(fast(&scene, 1, 1), Err(Error::Invalid(_))));
 
-    // Imagen de 1x1 ampliada mucho con interpolación: 0.001 imagen/píxel × 1 < 1.
+    // `/Interpolate` es una sugerencia: ampliada mucho, se pinta igual.
     let scene = image_scene(1, 1, vec![0, 0, 0], true, Matrix::scale(1000.0, 1000.0));
-    assert!(
-        matches!(fast(&scene, 1, 1), Err(Error::Unsupported(ref m)) if m.contains("interpolada ampliada"))
-    );
+    assert_eq!(pixel(&fast(&scene, 1, 1).unwrap(), 0, 0), [0, 0, 0]);
 }
 
 #[test]
@@ -900,6 +900,144 @@ fn stroke_draws_inside_line_and_rejects_tiny_dashes_quickly() {
         state,
     });
     scene.validate().unwrap();
-    let err = fast(&scene, 8, 4).unwrap_err();
-    assert!(matches!(err, Error::Unsupported(ref m) if m.contains("guiones")));
+    // Guiones más finos que el píxel: se dibuja un trazo continuo con la
+    // proporción de guion (la mitad) como tono, no un error.
+    let image = fast(&scene, 8, 4).unwrap();
+    assert_eq!(pixel(&image, 4, 0), [255, 255, 255]);
+    let row1 = pixel(&image, 4, 1);
+    let row2 = pixel(&image, 4, 2);
+    // El trazo de ancho 1 centrado en y = 2 cubre mitad de la fila 1 y mitad
+    // de la fila 2; con tono 0,5, cada una queda a un 25 % de tinta.
+    for tone in [row1, row2] {
+        assert!((190..=193).contains(&tone[0]), "{tone:?}");
+    }
+    assert_eq!(pixel(&image, 4, 3), [255, 255, 255]);
+}
+
+/// Polígono estrellado de `n` puntas (recorre cada `step`-ésimo vértice), con
+/// vértices fuera de la malla de píxeles para que haya cobertura parcial.
+fn star_path(scene: &mut Scene, center: (f64, f64), radius: f64, n: usize, step: usize) -> PathId {
+    let mut b = PathBuilder::new();
+    for i in 0..n {
+        let angle = (i * step) as f64 * std::f64::consts::TAU / n as f64;
+        let p = crate::geom::Point {
+            x: center.0 + radius * angle.cos(),
+            y: center.1 + radius * angle.sin(),
+        };
+        if i == 0 {
+            b.move_to(p);
+        } else {
+            b.line_to(p);
+        }
+    }
+    b.close();
+    scene.add_path(b.finish())
+}
+
+fn push_star(scene: &mut Scene, path: PathId, rule: FillRule, color: [f32; 3], alpha: f32) {
+    let mut op = add_fill(
+        scene,
+        path,
+        Paint::Rgb(color),
+        State {
+            fill_alpha: alpha,
+            ..State::default()
+        },
+        Matrix::identity(),
+    );
+    if let Op::Fill { rule: r, .. } = &mut op {
+        *r = rule;
+    }
+    let root = scene.root;
+    scene.nodes[root.index()].ops.push(op);
+}
+
+/// Diferencia media y máxima por canal entre dos imágenes.
+fn difference(a: &Image, b: &Image) -> (f64, u8) {
+    assert_eq!(a.rgb.len(), b.rgb.len());
+    let mut sum = 0u64;
+    let mut max = 0u8;
+    for (x, y) in a.rgb.iter().zip(&b.rgb) {
+        let d = x.abs_diff(*y);
+        sum += u64::from(d);
+        max = max.max(d);
+    }
+    (sum as f64 / a.rgb.len() as f64, max)
+}
+
+fn exact(scene: &Scene, width: u32, height: u32) -> Image {
+    let mode = Mode::Exact {
+        samples: 64,
+        seed: 1,
+    };
+    render::render(scene, &view(width, height), &Options { mode }).unwrap()
+}
+
+#[test]
+fn overlapping_opaque_fills_match_exact_for_both_rules() {
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let mut scene = Scene::new();
+        // Pentagrama (autointersecado) y un polígono de muchos lados encima.
+        let star = star_path(&mut scene, (40.3, 40.7), 33.4, 15, 7);
+        let disc = star_path(&mut scene, (55.1, 47.9), 24.6, 40, 1);
+        push_star(&mut scene, star, rule, [0.9, 0.1, 0.1], 1.0);
+        push_star(&mut scene, disc, rule, [0.1, 0.2, 0.9], 1.0);
+        scene.validate().unwrap();
+        let (mean, max) = difference(&fast(&scene, 96, 96).unwrap(), &exact(&scene, 96, 96));
+        assert!(mean <= 1.0, "{rule:?}: media {mean}");
+        assert!(max <= 64, "{rule:?}: máximo {max}");
+        // El interior del disco superior es opaco y azul.
+        assert_eq!(pixel(&fast(&scene, 96, 96).unwrap(), 55, 48), [26, 51, 230]);
+    }
+}
+
+#[test]
+fn transparent_fill_over_opaque_is_not_occluded() {
+    let mut scene = Scene::new();
+    let below = star_path(&mut scene, (30.0, 30.0), 25.3, 32, 1);
+    let above = star_path(&mut scene, (30.0, 30.0), 12.4, 32, 1);
+    push_star(&mut scene, below, FillRule::NonZero, [1.0, 0.0, 0.0], 1.0);
+    push_star(&mut scene, above, FillRule::NonZero, [0.0, 0.0, 1.0], 0.5);
+    let image = fast(&scene, 64, 64).unwrap();
+    // Azul al 50 % sobre rojo: (0.5, 0, 0.5).
+    assert_eq!(pixel(&image, 30, 30), [128, 0, 128]);
+    let (mean, _) = difference(&image, &exact(&scene, 64, 64));
+    assert!(mean <= 1.0, "media {mean}");
+}
+
+#[test]
+fn shape_cut_by_page_edges_matches_exact() {
+    let mut scene = Scene::new();
+    let big = star_path(&mut scene, (5.5, 60.2), 50.7, 24, 1);
+    push_star(&mut scene, big, FillRule::NonZero, [0.2, 0.7, 0.3], 1.0);
+    let (mean, max) = difference(&fast(&scene, 64, 64).unwrap(), &exact(&scene, 64, 64));
+    assert!(mean <= 1.0, "media {mean}");
+    assert!(max <= 64, "máximo {max}");
+}
+
+#[test]
+fn band_height_changes_the_image_by_at_most_one_level() {
+    let mut scene = Scene::new();
+    let a = star_path(&mut scene, (40.3, 40.7), 33.4, 15, 7);
+    let b = star_path(&mut scene, (55.1, 47.9), 24.6, 40, 1);
+    push_star(&mut scene, a, FillRule::EvenOdd, [0.9, 0.1, 0.1], 1.0);
+    push_star(&mut scene, b, FillRule::NonZero, [0.1, 0.2, 0.9], 0.6);
+    let small = fast_with(&scene, 96, 96, 16).unwrap();
+    let tall = fast_with(&scene, 96, 96, 128).unwrap();
+    let (mean, max) = difference(&small, &tall);
+    // La acumulación en coma flotante parte de la esquina de cada banda: se
+    // admite un nivel de diferencia en algún borde.
+    assert!(mean < 0.01 && max <= 1, "media {mean}, máximo {max}");
+}
+
+#[test]
+fn small_page_is_drawn_in_tall_bands() {
+    let mut scene = Scene::new();
+    let star = star_path(&mut scene, (40.0, 40.0), 30.0, 15, 7);
+    push_star(&mut scene, star, FillRule::NonZero, [0.9, 0.1, 0.1], 1.0);
+    let view = view(96, 96);
+    let mut plan = super::plan::prepare(&scene, &view, super::plan::BAND_HEIGHT).unwrap();
+    super::tune_small_page(&scene, &mut plan);
+    assert!(plan.small);
+    assert_eq!(plan.band_height, super::SMALL_PAGE_BAND_HEIGHT);
 }

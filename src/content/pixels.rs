@@ -47,38 +47,53 @@ pub(crate) fn decode_image(
     let raw_space = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
     let space = Space::parse(doc, &raw_space)?;
     let size = (width as usize, height as usize);
-    let rgb = if is_dct(doc, dict)? {
-        decode_jpeg(doc, dict, input, &space, size)?
+    let bits = if is_dct(doc, dict)? {
+        8
     } else {
-        decode_packed(doc, dict, input, &space, size, bits)?
+        checked_bits(bits)?
     };
+    let mut converter = Converter::new(doc, dict, &space, bits as u32)?;
+    let mut rgb = Vec::new();
+    let components = space.components();
+    sample_rows(doc, dict, input, (components, size, bits), &mut |samples| {
+        // Se reserva con la primera fila: las muestras ya se han comprobado.
+        if rgb.is_empty() {
+            rgb.reserve_exact(pixels as usize * 3);
+        }
+        converter.row(samples, &mut rgb)
+    })?;
     Ok(ImageData::Rgb(Arc::from(rgb)))
 }
 
-/// Muestras empaquetadas, con cada fila alineada a byte.
-fn decode_packed(
+pub(crate) fn checked_bits(bits: i64) -> Result<usize, Error> {
+    match bits {
+        1 | 2 | 4 | 8 | 16 => Ok(bits as usize),
+        _ => Err(Error::Invalid(format!("BitsPerComponent {bits}"))),
+    }
+}
+
+/// Entrega, fila a fila, las muestras enteras de la imagen, aún sin `/Decode`.
+/// `bits` ya está comprobado; con DCT son siempre 8.
+pub(crate) fn sample_rows(
     doc: &Document,
     dict: &Dict,
     input: &ImageInput<'_>,
-    space: &Space,
-    (width, height): (usize, usize),
-    bits: i64,
-) -> Result<Vec<u8>, Error> {
-    let bits = match bits {
-        1 | 2 | 4 | 8 | 16 => bits as usize,
-        _ => return Err(Error::Invalid(format!("BitsPerComponent {bits}"))),
-    };
-    let mut converter = Converter::new(doc, dict, space, bits as u32)?;
-    let per_row = width * space.components();
+    (components, size, bits): (usize, (usize, usize), usize),
+    row: &mut dyn FnMut(&[u16]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if is_dct(doc, dict)? {
+        return jpeg_rows(doc, dict, input, (components, size), row);
+    }
+    let (width, height) = size;
+    let per_row = width * components;
     let row_bytes = (per_row * bits).div_ceil(8);
     let data = packed_samples(doc, dict, input, (row_bytes, height))?;
     let mut samples = vec![0u16; per_row];
-    let mut out = Vec::with_capacity(width * height * 3);
-    for row in data.chunks_exact(row_bytes).take(height) {
-        unpack(row, bits, &mut samples);
-        converter.row(&samples, &mut out)?;
+    for packed in data.chunks_exact(row_bytes).take(height) {
+        unpack(packed, bits, &mut samples);
+        row(&samples)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Las muestras ya sin filtros, todas las que pide la imagen.
@@ -120,13 +135,13 @@ fn unpack(row: &[u8], bits: usize, samples: &mut [u16]) {
     }
 }
 
-fn decode_jpeg(
+fn jpeg_rows(
     doc: &Document,
     dict: &Dict,
     input: &ImageInput<'_>,
-    space: &Space,
-    (width, height): (usize, usize),
-) -> Result<Vec<u8>, Error> {
+    (components, (width, height)): (usize, (usize, usize)),
+    row: &mut dyn FnMut(&[u16]) -> Result<(), Error>,
+) -> Result<(), Error> {
     let (data, transform) = jpeg_data(doc, dict, input)?;
     let decoder = Decoder::new(&data)?;
     if decoder.width() != width || decoder.height() != height {
@@ -134,25 +149,20 @@ fn decode_jpeg(
             "el JPEG no mide lo que dice la imagen".into(),
         ));
     }
-    if decoder.components() != space.components() {
+    if decoder.components() != components {
         return Err(Error::Invalid(
             "el JPEG no tiene las componentes de su ColorSpace".into(),
         ));
     }
-    let mut converter = Converter::new(doc, dict, space, 8)?;
-    let mut samples = vec![0u16; width * space.components()];
-    let mut out = Vec::new();
+    let mut samples = vec![0u16; width * components];
     let mut failure = None;
-    decoder.decode(transform, &mut |_, row| {
-        unpack(row, 8, &mut samples);
+    decoder.decode(transform, &mut |_, decoded| {
+        unpack(decoded, 8, &mut samples);
         if failure.is_none() {
-            failure = converter.row(&samples, &mut out).err();
+            failure = row(&samples).err();
         }
     })?;
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(out),
-    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// Aplica los filtros anteriores a DCT y devuelve el JPEG y `/ColorTransform`.

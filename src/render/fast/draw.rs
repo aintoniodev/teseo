@@ -5,7 +5,7 @@ use super::canvas::intersect;
 use super::clip::{CLIP_NONE, ClipMask, ResolvedClip};
 use super::coverage::Coverage;
 use super::flatten::Region;
-use super::glyphs::{GlyphKey, TINY_GLYPH_MAX, emit_translated};
+use super::glyphs::{GlyphKey, LabelPiece, TINY_GLYPH_MAX, emit_translated};
 use super::mask::MaskData;
 use super::rect_stroke::{Corner, RectF, RectStroke, ring_coverage, ring_subcov};
 use super::tiny::{composite_normal, invertible, overlap, polygon_coverage};
@@ -421,11 +421,10 @@ impl<'a> BandWorker<'a> {
         let Some(m) = &state.soft_mask else {
             return Ok(MaskMul::None);
         };
-        if m.to_node.invert().is_none() {
+        if m.is_blank() {
             return Ok(MaskMul::Zero);
         }
-        let device = m.to_node.then(dctx.node_to_device);
-        let values = self.mask_values(m.node, &device, dctx.in_cell, dctx.depth, needed)?;
+        let values = self.mask_values(m, &dctx.node_to_device, dctx.in_cell, dctx.depth, needed)?;
         Ok(MaskMul::Values(values))
     }
 
@@ -613,7 +612,7 @@ impl<'a> BandWorker<'a> {
         super::flatten::flatten(data, &m, &region, &mut self.st.lines);
         self.st
             .rasterizer
-            .fill(&self.st.lines, rule, &region, &mut self.st.coverage);
+            .fill_shape(&self.st.lines, rule, &region, &mut self.st.coverage);
         if self.st.coverage.is_empty() {
             return Ok(());
         }
@@ -715,7 +714,8 @@ impl<'a> BandWorker<'a> {
         let Some(style) = scene.strokes.get(style_id.index()) else {
             return Err(Error::Invalid("estilo de trazo inexistente".into()));
         };
-        super::stroke::stroke(data, style, &m, &region, &mut self.st.lines)?;
+        let tone = super::stroke::stroke(data, style, &m, &region, &mut self.st.lines)?;
+        let alpha = state.stroke_alpha * tone.0;
         self.st.rasterizer.fill(
             &self.st.lines,
             FillRule::NonZero,
@@ -732,7 +732,7 @@ impl<'a> BandWorker<'a> {
                     &cov,
                     &region,
                     color,
-                    state.stroke_alpha,
+                    alpha,
                     state.blend,
                     &clip,
                     mask.as_ref(),
@@ -745,7 +745,7 @@ impl<'a> BandWorker<'a> {
                     tid,
                     cov,
                     region,
-                    state.stroke_alpha,
+                    alpha,
                     state.blend,
                     dctx.node_to_device,
                     dctx.depth,
@@ -774,6 +774,14 @@ impl<'a> BandWorker<'a> {
         let width = self.width;
         let band_top = self.band_top;
         let layer = self.st.stack.last_mut().expect("capa");
+        if mode == Blend::Normal
+            && mask.is_none()
+            && !layer.track_own
+            && !matches!(clip, ClipMask::Mask { .. })
+        {
+            composite_normal_spans(layer, cov, region, color, alpha_base, clip);
+            return;
+        }
         for span in cov.spans() {
             let row_abs = region.y0 + span.y as i32;
             let col0 = region.x0 + span.x as i32;
@@ -953,38 +961,20 @@ impl<'a> BandWorker<'a> {
         }
     }
 
-    /// Deposita el área total de un rótulo diminuto sobre su caja.
+    /// Deposita el área de cada trozo de un rótulo diminuto sobre su caja.
     fn draw_label_run(&mut self, items: &[crate::scene::RunGlyph], r: &Matrix, region: Region) {
-        let tables = &scene_glyph_tables(self.plan);
-        let mut area_em = 0.0f64;
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for &item in items {
-            let Some(info) = tables.area(item.glyph) else {
-                continue;
-            };
-            let a = f64::from(info.area_em);
-            if a <= 0.0 {
-                continue;
-            }
-            area_em += a;
-            let x = f64::from(item.x);
-            let b = info.bbox;
-            min_x = min_x.min(x + b.x0());
-            max_x = max_x.max(x + b.x1());
-            min_y = min_y.min(b.y0());
-            max_y = max_y.max(b.y1());
-        }
-        if area_em <= 0.0 || max_x <= min_x || max_y <= min_y {
-            return;
-        }
-        let bx0 = r.a * min_x + r.e;
-        let bx1 = r.a * max_x + r.e;
+        let plan = self.plan;
+        scene_glyph_tables(plan).label_pieces(items, r.a.abs(), |piece| {
+            self.draw_label_piece(piece, r, region);
+        });
+    }
+
+    fn draw_label_piece(&mut self, piece: &LabelPiece, r: &Matrix, region: Region) {
+        let bx0 = r.a * piece.min_x + r.e;
+        let bx1 = r.a * piece.max_x + r.e;
         let (dxl, dxr) = if bx0 <= bx1 { (bx0, bx1) } else { (bx1, bx0) };
-        let by0 = r.d * min_y + r.f;
-        let by1 = r.d * max_y + r.f;
+        let by0 = r.d * piece.min_y + r.f;
+        let by1 = r.d * piece.max_y + r.f;
         let (dyt, dyb) = if by0 <= by1 { (by0, by1) } else { (by1, by0) };
         if dxr <= region.x0 as f64
             || dxl >= region.x1 as f64
@@ -1000,7 +990,7 @@ impl<'a> BandWorker<'a> {
         if px0 > px1 || py0 > py1 {
             return;
         }
-        let density = area_em / ((max_x - min_x) * (max_y - min_y));
+        let density = piece.area_em / ((piece.max_x - piece.min_x) * (piece.max_y - piece.min_y));
         for py in py0..=py1 {
             let oy = overlap(py, dyt, dyb);
             if oy <= 0.0 {
@@ -1202,6 +1192,112 @@ impl<'a> BandWorker<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// Mezcla en modo normal los tramos de una cobertura, sin máscara de recorte
+/// por píxel ni de suavizado. Igual que `Layer::composite` con recorte entero
+/// (un tramo lleno y opaco se escribe de una vez); con recorte `Frac` la
+/// cobertura se multiplica por la del borde en otro orden y puede diferir en
+/// el último bit del `f32`.
+fn composite_normal_spans(
+    layer: &mut super::canvas::Layer,
+    cov: &Coverage,
+    region: &Region,
+    color: [f32; 3],
+    alpha_base: f32,
+    clip: &ClipMask,
+) {
+    let cs = [
+        color[0].clamp(0.0, 1.0),
+        color[1].clamp(0.0, 1.0),
+        color[2].clamp(0.0, 1.0),
+    ];
+    let clip_rect = match clip {
+        ClipMask::Rect(r) => Some(*r),
+        ClipMask::Frac { bounds, .. } => Some(*bounds),
+        _ => None,
+    };
+    for span in cov.spans() {
+        let row_abs = region.y0 + span.y as i32;
+        let mut x0 = region.x0 + span.x as i32;
+        let mut x1 = x0 + span.len as i32;
+        if let Some(r) = clip_rect {
+            if row_abs < r.y0 || row_abs >= r.y1 {
+                continue;
+            }
+            x0 = x0.max(r.x0);
+            x1 = x1.min(r.x1);
+        }
+        if x1 <= x0 {
+            continue;
+        }
+        let origin = region.x0 + span.x as i32;
+        let run = |layer: &mut super::canvas::Layer, a: i32, b: i32, factor: f32| {
+            if b > a {
+                paint_run(
+                    layer,
+                    cov,
+                    span,
+                    (a - origin) as u32,
+                    (a, b, row_abs),
+                    cs,
+                    alpha_base * factor,
+                );
+            }
+        };
+        match clip.frac_row(row_abs) {
+            Some((inner, fy)) => {
+                let (ia, ib) = (inner.x0.clamp(x0, x1), inner.x1.clamp(x0, x1));
+                if ia >= ib {
+                    for x in x0..x1 {
+                        run(layer, x, x + 1, clip.alpha_at(x, row_abs, 0, 0));
+                    }
+                    continue;
+                }
+                for x in x0..ia {
+                    run(layer, x, x + 1, clip.alpha_at(x, row_abs, 0, 0));
+                }
+                run(layer, ia, ib, fy);
+                for x in ib..x1 {
+                    run(layer, x, x + 1, clip.alpha_at(x, row_abs, 0, 0));
+                }
+            }
+            None => run(layer, x0, x1, 1.0),
+        }
+    }
+}
+
+/// Pinta `b - a` píxeles de la fila `row` empezando por el desplazamiento
+/// `skip` del tramo.
+fn paint_run(
+    layer: &mut super::canvas::Layer,
+    cov: &Coverage,
+    span: &super::coverage::Span,
+    skip: u32,
+    (a, b, row): (i32, i32, i32),
+    cs: [f32; 3],
+    alpha: f32,
+) {
+    let first =
+        (row - layer.rect.y0) as usize * layer.width() as usize + (a - layer.rect.x0) as usize;
+    let count = (b - a) as usize;
+    if span.is_full() && alpha >= 1.0 {
+        let solid = [cs[0], cs[1], cs[2], 1.0];
+        for px in layer.rgba[first * 4..(first + count) * 4]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            *px = solid;
+        }
+        return;
+    }
+    for i in 0..count {
+        let cov_a = cov.alpha_of(span, skip + i as u32) as f32 / 65535.0;
+        let value = cov_a * alpha;
+        if value > 0.0 {
+            composite_normal(&mut layer.rgba, first + i, cs, value);
+        }
     }
 }
 

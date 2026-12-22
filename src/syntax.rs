@@ -140,9 +140,12 @@ impl Dict {
     }
 }
 
-/// Flujo de datos: su diccionario y el rango de bytes dentro del archivo.
+/// Flujo de datos: su objeto, su diccionario y el rango de bytes dentro del
+/// archivo.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stream {
+    /// De él sale la clave de descifrado.
+    pub id: ObjRef,
     pub dict: Dict,
     pub range: Range<u64>,
 }

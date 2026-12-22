@@ -240,16 +240,19 @@ impl<'a> BandWorker<'a> {
             self.st.free.push(child);
             return Ok(());
         }
-        if let Some(m) = gp.mask
-            && !m.invertible
-        {
+        let scene = self.scene;
+        let soft = gp.mask.and_then(|m| {
+            let mask = scene.states[m.state.index()].soft_mask.as_ref()?;
+            Some((mask, m.node_to_device))
+        });
+        if soft.is_some_and(|(mask, _)| mask.is_blank()) {
             self.st.free.push(child);
             return Ok(());
         }
-        let mask = match gp.mask {
-            Some(m) => Some(self.mask_values(
-                m.node,
-                &m.to_device,
+        let mask = match soft {
+            Some((mask, node_to_device)) => Some(self.mask_values(
+                mask,
+                &node_to_device,
                 gp.in_cell,
                 gp.depth as usize,
                 child.rect,
@@ -476,10 +479,9 @@ impl<'a> BandWorker<'a> {
                                     rule: FillRule::NonZero,
                                 });
                             }
-                            let mask = state.soft_mask.as_ref().map(|m| MaskPlan {
-                                node: m.node,
-                                to_device: m.to_node.then(node_to_device),
-                                invertible: m.to_node.invert().is_some(),
+                            let mask = state.soft_mask.as_ref().map(|_| MaskPlan {
+                                state: op_state(op),
+                                node_to_device,
                             });
                             let bounds = child_node.bbox.map(|b| b.transform_bbox(&child_m));
                             let gp = GroupPlan {
@@ -599,10 +601,8 @@ fn run_band(
             worker.flush_batch();
         }
         let root = st.stack.pop().expect("capa raíz");
-        let mut out = Vec::with_capacity((view.width as usize) * band_h * 3);
-        super::canvas::band_to_rgb(&root, band_top, view.width as usize, band_h, &mut out);
+        super::canvas::band_to_rgb(&root, band_top, view.width as usize, out_rgb);
         st.free.push(root);
-        out_rgb.copy_from_slice(&out);
         Ok(())
     })();
     while let Some(layer) = st.stack.pop() {
@@ -611,17 +611,78 @@ fn run_band(
     result
 }
 
+/// Coste estimado, en ns de un hilo, por debajo del cual una página de
+/// rellenos lisos se dibuja entera en el hilo que llama: despertar a otros
+/// hilos cuesta más de lo que ahorra.
+const SMALL_PAGE_NS: u64 = 3_500_000;
+const COST_PER_POINT_NS: u64 = 150;
+const COST_PER_GLYPH_NS: u64 = 700;
+/// Milésimas de ns por píxel de la caja de un relleno.
+const COST_PER_PIXEL_MILLI_NS: u64 = 1_500;
+
+/// Una página hecha solo de rellenos de color liso y texto, cuyo coste
+/// estimado cabe en un hilo. Todo lo demás se reparte como siempre.
+pub(super) fn is_small_page(scene: &Scene, plan: &Plan) -> bool {
+    let mut cost_milli = 0u64;
+    for (index, step) in plan.steps.iter().enumerate() {
+        let Step::Draw { op, .. } = step else {
+            return false;
+        };
+        match *op {
+            Op::Fill { path, paint, .. } => {
+                if !matches!(scene.paints[paint.index()], crate::scene::Paint::Rgb(_)) {
+                    return false;
+                }
+                let points = scene.paths.get(path).map_or(0, |p| p.point_count()) as u64;
+                let b = plan.boxes[index];
+                let area = (b.width() as u64) * (b.height() as u64);
+                cost_milli += points * COST_PER_POINT_NS * 1000 + area * COST_PER_PIXEL_MILLI_NS;
+            }
+            Op::Glyphs { run, .. } => {
+                let glyphs = scene.runs[run.index()].glyphs.len() as u64;
+                cost_milli += glyphs * COST_PER_GLYPH_NS * 1000;
+            }
+            _ => return false,
+        }
+        if cost_milli > SMALL_PAGE_NS * 1000 {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn render_bands(
     scene: &Scene,
     plan: &Plan,
     view: &View,
     base: Option<&[f32]>,
 ) -> Result<Image, Error> {
+    if !plan.small {
+        return render_bands_with(scene, plan, view, base, false);
+    }
+    let serial = super::adaptive::choose_serial();
+    let start = std::time::Instant::now();
+    let image = render_bands_with(scene, plan, view, base, serial);
+    super::adaptive::record(serial, start.elapsed());
+    image
+}
+
+fn render_bands_with(
+    scene: &Scene,
+    plan: &Plan,
+    view: &View,
+    base: Option<&[f32]>,
+    serial: bool,
+) -> Result<Image, Error> {
     let band_count = plan.bands.len();
     if band_count == 0 {
         return Image::new(view.width, view.height, Vec::new());
     }
-    let workers = pool::thread_count().min(band_count).max(1);
+    let workers = if serial {
+        1
+    } else {
+        pool::thread_count().min(band_count).max(1)
+    };
     let slots: Vec<Mutex<BandState>> = (0..workers)
         .map(|_| Mutex::new(BandState::default()))
         .collect();
@@ -630,11 +691,12 @@ pub(super) fn render_bands(
     let band_slices: Vec<Mutex<&mut [u8]>> = rgb.chunks_mut(stride).map(Mutex::new).collect();
     let errors: Vec<Mutex<Option<Error>>> = (0..band_count).map(|_| Mutex::new(None)).collect();
     // Sin pasos en ninguna franja no merece la pena arrancar hilos.
-    let chunk = if base.is_none() && plan.bands.iter().all(|steps| steps.is_empty()) {
-        band_count
-    } else {
-        1
-    };
+    let chunk =
+        if workers == 1 || (base.is_none() && plan.bands.iter().all(|steps| steps.is_empty())) {
+            band_count
+        } else {
+            1
+        };
     pool::parallel_chunks(band_count, chunk, |worker, range| {
         for band in range {
             let mut st = slots[worker].lock().unwrap();

@@ -9,7 +9,7 @@ use super::plan::{Plan, Step, intersect_bounds, op_state};
 use super::tiny::invertible;
 use crate::geom::Rect;
 use crate::pool;
-use crate::scene::{Op, Paint, PathData, PathId, PathRef, Scene};
+use crate::scene::{Op, Paint, PathData, PathId, PathRef, Scene, StrokeStyle};
 use crate::shading::ShadingKind;
 use crate::view::View;
 
@@ -45,6 +45,26 @@ fn finalize(rect: Rect, ctx: &Context, clip: Option<Rect>, width: u32, height: u
         Some(r) if r.width() > 0.0 && r.height() > 0.0 => pixel_box(r, width, height),
         _ => empty(),
     }
+}
+
+/// Un trazo de ancho cero dibuja un píxel de dispositivo: la caja de una línea
+/// horizontal o vertical no puede quedar vacía, y las uniones sobresalen.
+fn hairline_pad(rect: Rect, style: &StrokeStyle) -> Rect {
+    if style.width != 0.0 {
+        return rect;
+    }
+    let miter = if style.miter_limit.is_finite() {
+        style.miter_limit.abs().clamp(2.0, 1e4)
+    } else {
+        1e4
+    };
+    let pad = 1.0 + 0.5 * miter;
+    Rect::new(
+        rect.x0() - pad,
+        rect.y0() - pad,
+        rect.x1() + pad,
+        rect.y1() + pad,
+    )
 }
 
 fn lookup_path<'a>(
@@ -113,7 +133,8 @@ fn op_box(
                 rect.y1() + margin,
             );
             let m = to_mat.then(ctx.node_to_device);
-            finalize(expanded.transform_bbox(&m), ctx, clip, width, height)
+            let device = expanded.transform_bbox(&m);
+            finalize(hairline_pad(device, style), ctx, clip, width, height)
         }
         Op::Shade {
             shading, to_node, ..
@@ -262,8 +283,18 @@ pub(super) fn compute_boxes(plan: &Plan, scene: &Scene, view: &View) -> Vec<Regi
     if plan.steps.is_empty() {
         return Vec::new();
     }
+    // Pocos pasos: repartirlos cuesta más que calcularlos, y despertar hilos
+    // puede tardar milisegundos.
+    if plan.steps.len() <= PARALLEL_BOX_STEPS {
+        return (0..plan.steps.len())
+            .map(|i| step_box(plan, scene, view, i))
+            .collect();
+    }
     pool::parallel_map(plan.steps.len(), |i| step_box(plan, scene, view, i))
 }
+
+/// Pasos a partir de los cuales las cajas se calculan en paralelo.
+const PARALLEL_BOX_STEPS: usize = 2_000;
 
 fn pack_region(r: Region) -> [u16; 4] {
     [

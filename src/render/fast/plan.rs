@@ -33,9 +33,9 @@ pub(super) const MOSAIC_MESSAGE: &str = "mosaico con celdas menores que el píxe
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MaskPlan {
-    pub node: NodeId,
-    pub to_device: Matrix,
-    pub invertible: bool,
+    /// Estado que lleva la máscara y matriz del nodo que la usa.
+    pub state: StateId,
+    pub node_to_device: Matrix,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +76,9 @@ pub(super) struct Plan {
     pub boxes: Vec<Region>,
     pub bands: Vec<Vec<u32>>,
     pub band_height: usize,
+    /// Página pequeña de rellenos lisos y texto: bandas altas, y un solo hilo si
+    /// despertar a los demás sale más caro (véase `adaptive`).
+    pub small: bool,
     pub width: u32,
     pub height: u32,
     pub glyph_bbox: GlyphBBoxes,
@@ -84,6 +87,27 @@ pub(super) struct Plan {
     pub stroke_fast: HashMap<u32, Arc<RectStroke>>,
     /// Mosaicos anidados que se pintan con `nest` en vez de celda a celda.
     pub nest: super::nest::Model,
+}
+
+impl Plan {
+    /// Sombreados que se muestrean una vez por píxel, en su centro. La función
+    /// que cifra celdas enteras es una rejilla de colores sueltos: mientras un
+    /// píxel mida como mucho celda y media se toma la de su centro, como en una
+    /// imagen sin interpolar; más pequeña, se promedia. Se decide por la escala
+    /// y no sondeando, que daba una respuesta distinta en cada franja.
+    pub(super) fn samples_once(
+        &self,
+        shading: crate::scene::ShadingId,
+        to_domain: &Matrix,
+    ) -> bool {
+        const MAX_CELLS: f64 = 1.5;
+        let Some(batch) = self.batches.get(shading.index()).and_then(Option::as_ref) else {
+            return false;
+        };
+        let m = to_domain;
+        let cells = (m.a.abs() + m.c.abs()).max(m.b.abs() + m.d.abs());
+        batch.is_escape_iteration() || (batch.is_cell_cipher() && cells <= MAX_CELLS)
+    }
 }
 
 pub(super) fn matrix_bits(m: &Matrix) -> [u64; 6] {
@@ -453,10 +477,9 @@ impl<'a> Expander<'a> {
                         if pop_clip == CLIP_EMPTY {
                             return Ok(());
                         }
-                        let mask = state.soft_mask.as_ref().map(|m| MaskPlan {
-                            node: m.node,
-                            to_device: m.to_node.then(node_to_device),
-                            invertible: m.to_node.invert().is_some(),
+                        let mask = state.soft_mask.as_ref().map(|_| MaskPlan {
+                            state: op_state(&op),
+                            node_to_device,
                         });
                         let bounds = intersect_bounds(
                             outer_bounds,
@@ -655,6 +678,12 @@ fn check_tilings(
         }
     }
     Ok(())
+}
+
+/// Cambia el alto de banda de un plan ya preparado y reparte los pasos de nuevo.
+pub(super) fn relayout(plan: &mut Plan, band_height: usize) {
+    plan.band_height = band_height;
+    layout_bands(plan);
 }
 
 fn layout_bands(plan: &mut Plan) {
@@ -863,6 +892,7 @@ pub(super) fn prepare_with(
         boxes: Vec::new(),
         bands: Vec::new(),
         band_height,
+        small: false,
         width: view.width,
         height: view.height,
         glyph_bbox,

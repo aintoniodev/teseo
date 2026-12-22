@@ -1,0 +1,141 @@
+//! Muestreo de una imagen con máscara propia: el alfa y el color tienen cada
+//! uno su rejilla, y el píxel promedia el color ya ponderado por el alfa.
+
+use super::image::{Footprint, ImagePixel, cells, clipped_area, footprint};
+use crate::geom::{Matrix, Point};
+use crate::scene::ImageAlpha;
+
+/// Recortes de huella contra celda como mucho por píxel; más allá, puntos.
+const MAX_PIECES: usize = 4096;
+/// Puntos por lado cuando un píxel cubre demasiadas celdas.
+const POINTS: u32 = 8;
+
+/// Área cubierta, alfa acumulado y color acumulado con su alfa.
+#[derive(Default)]
+struct Sum {
+    covered: f64,
+    alpha: f64,
+    color: [f64; 3],
+}
+
+impl Sum {
+    fn add(&mut self, rgb: &[u8], alpha: u8, weight: f64) {
+        let alpha = weight * f64::from(alpha) / 255.0;
+        self.covered += weight;
+        self.alpha += alpha;
+        for (sum, &v) in self.color.iter_mut().zip(rgb) {
+            *sum += f64::from(v) * alpha;
+        }
+    }
+
+    /// El color y la cobertura de un píxel que mide `area` en estas unidades.
+    fn pixel(&self, area: f64) -> Option<ImagePixel> {
+        if self.alpha <= 0.0 {
+            return None;
+        }
+        Some(ImagePixel {
+            color: self.color.map(|v| (v / self.alpha / 255.0) as f32),
+            coverage: (self.alpha / area).clamp(0.0, 1.0) as f32,
+        })
+    }
+}
+
+/// Como `sample_pixel`, con el alfa de `mask` dentro de la cobertura.
+pub(super) fn sample_masked(
+    inv: &Matrix,
+    bytes: &[u8],
+    (width, height): (usize, usize),
+    mask: &ImageAlpha,
+    col: i32,
+    row_abs: i32,
+) -> Option<ImagePixel> {
+    let print = footprint(inv, col, row_abs)?;
+    let [min_u, max_u, min_y, max_y] = print.bounds;
+    let (mw, mh) = (mask.width as usize, mask.height as usize);
+    if mw == 0 || mh == 0 {
+        return None;
+    }
+    let span = |(a, b): (usize, usize)| b - a + 1;
+    let columns = span(cells(min_u, max_u, width)) + span(cells(min_u, max_u, mw));
+    let rows = span(cells(min_y, max_y, height)) + span(cells(min_y, max_y, mh));
+    if columns.saturating_mul(rows) > MAX_PIECES {
+        return sample_points(inv, bytes, (width, height), mask, (col, row_abs));
+    }
+    integrate(&print, bytes, (width, height), mask)
+}
+
+/// Suma exacta por áreas: cada pieza es un cruce de una celda de color con una
+/// de la máscara.
+fn integrate(
+    print: &Footprint,
+    bytes: &[u8],
+    (width, height): (usize, usize),
+    mask: &ImageAlpha,
+) -> Option<ImagePixel> {
+    let [min_u, max_u, min_y, max_y] = print.bounds;
+    let (mw, mh) = (mask.width as usize, mask.height as usize);
+    let (c0, c1) = cells(min_u, max_u, width);
+    let (r0, r1) = cells(min_y, max_y, height);
+    let edge = |i: usize, n: usize| i as f64 / n as f64;
+    let mut sum = Sum::default();
+    for r in r0..=r1 {
+        let (top, bottom) = (edge(r, height), edge(r + 1, height));
+        let (m0, m1) = cells(top.max(min_y), bottom.min(max_y), mh);
+        for c in c0..=c1 {
+            let (left, right) = (edge(c, width), edge(c + 1, width));
+            let (n0, n1) = cells(left.max(min_u), right.min(max_u), mw);
+            let Some(rgb) = bytes.get((r * width + c) * 3..).and_then(|b| b.get(..3)) else {
+                continue;
+            };
+            for mr in m0..=m1 {
+                for mc in n0..=n1 {
+                    let piece = [
+                        left.max(edge(mc, mw)),
+                        right.min(edge(mc + 1, mw)),
+                        top.max(edge(mr, mh)),
+                        bottom.min(edge(mr + 1, mh)),
+                    ];
+                    if piece[0] >= piece[1] || piece[2] >= piece[3] {
+                        continue;
+                    }
+                    let area = clipped_area(&print.poly, piece);
+                    if area > 0.0 {
+                        sum.add(rgb, mask.data.get(mr * mw + mc).copied().unwrap_or(0), area);
+                    }
+                }
+            }
+        }
+    }
+    sum.pixel(print.area)
+}
+
+/// Una rejilla de puntos sobre el píxel.
+fn sample_points(
+    inv: &Matrix,
+    bytes: &[u8],
+    (width, height): (usize, usize),
+    mask: &ImageAlpha,
+    (col, row_abs): (i32, i32),
+) -> Option<ImagePixel> {
+    let mut sum = Sum::default();
+    let step = |i: u32| (f64::from(i) + 0.5) / f64::from(POINTS);
+    for sy in 0..POINTS {
+        for sx in 0..POINTS {
+            let p = inv.apply(Point::new(
+                f64::from(col) + step(sx),
+                f64::from(row_abs) + step(sy),
+            ));
+            if !(0.0..1.0).contains(&p.x) || !(0.0..1.0).contains(&p.y) {
+                continue;
+            }
+            let c = ((p.x * width as f64) as usize).min(width - 1);
+            let r = (((1.0 - p.y) * height as f64) as usize).min(height - 1);
+            let Some(rgb) = bytes.get((r * width + c) * 3..).and_then(|b| b.get(..3)) else {
+                continue;
+            };
+            let alpha = (mask.at(p.x, p.y) * 255.0).round() as u8;
+            sum.add(rgb, alpha, 1.0);
+        }
+    }
+    sum.pixel(f64::from(POINTS * POINTS))
+}

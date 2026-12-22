@@ -105,6 +105,7 @@ impl Session {
         ExactStart {
             state: self.state.clone(),
             saved: self.saved.clone(),
+            has_path: self.has_path,
         }
     }
 

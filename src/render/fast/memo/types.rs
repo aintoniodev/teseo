@@ -142,6 +142,7 @@ pub(super) struct MemoPlan {
     pub(super) before: Vec<crate::scene::Op>,
     pub(super) after: Vec<crate::scene::Op>,
     pub(super) pyramid: Option<super::pyramid::Plan>,
+    pub(super) stack: Option<super::layered::Stack>,
 }
 
 /// Compone `source` con alfa `alpha` sobre un píxel `[r,g,b,a]` recto.

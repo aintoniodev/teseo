@@ -4,10 +4,11 @@
 //! suma la traslación en `f64`, recorta a su región y emite los tramos.
 
 use super::flatten::{self, Line, Region};
+use super::font_glyphs::{FONT_GLYPH_BASE, FontStore};
 use crate::error::Error;
 use crate::font;
 use crate::geom::{Matrix, Point, Rect};
-use crate::scene::{GlyphId, PathStore, Scene};
+use crate::scene::{GlyphId, PathData, PathStore, RunGlyph, Scene};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -25,6 +26,76 @@ pub(super) struct GlyphAreaInfo {
 /// Caja y área de cada glifo usado en la escena.
 pub(super) const TINY_GLYPH_MAX: f64 = 1.2;
 
+/// Hueco entre tintas, en píxeles, desde el que un rótulo se parte: repartir
+/// por encima de él pintaría donde no hay nada. Es el lado de una subcelda.
+const LABEL_GAP_PX: f64 = 0.25;
+
+/// Trozo de un rótulo diminuto sin huecos visibles: la caja de su tinta, en em,
+/// y el área que tiene dentro.
+#[derive(Clone, Copy)]
+pub(super) struct LabelPiece {
+    pub(super) min_x: f64,
+    pub(super) max_x: f64,
+    pub(super) min_y: f64,
+    pub(super) max_y: f64,
+    pub(super) area_em: f64,
+}
+
+impl LabelPiece {
+    const EMPTY: Self = Self {
+        min_x: f64::INFINITY,
+        max_x: f64::NEG_INFINITY,
+        min_y: f64::INFINITY,
+        max_y: f64::NEG_INFINITY,
+        area_em: 0.0,
+    };
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.area_em <= 0.0 || self.max_x <= self.min_x || self.max_y <= self.min_y
+    }
+}
+
+impl GlyphBBoxes {
+    /// Parte la serie en trozos, en su orden, y pasa cada uno a `paint`.
+    pub(super) fn label_pieces(
+        &self,
+        items: &[RunGlyph],
+        px_per_em: f64,
+        mut paint: impl FnMut(&LabelPiece),
+    ) {
+        let gap = LABEL_GAP_PX / px_per_em;
+        let mut piece = LabelPiece::EMPTY;
+        for &item in items {
+            let Some(info) = self.area(item.glyph) else {
+                continue;
+            };
+            let area = f64::from(info.area_em);
+            if area <= 0.0 {
+                continue;
+            }
+            let b = info.bbox;
+            let x = f64::from(item.x);
+            let (x0, x1) = (x + b.x0(), x + b.x1());
+            if x0 - piece.max_x > gap || piece.min_x - x1 > gap {
+                if !piece.is_empty() {
+                    paint(&piece);
+                }
+                if piece.area_em > 0.0 {
+                    piece = LabelPiece::EMPTY;
+                }
+            }
+            piece.area_em += area;
+            piece.min_x = piece.min_x.min(x0);
+            piece.max_x = piece.max_x.max(x1);
+            piece.min_y = piece.min_y.min(b.y0());
+            piece.max_y = piece.max_y.max(b.y1());
+        }
+        if !piece.is_empty() {
+            paint(&piece);
+        }
+    }
+}
+
 /// Calcula las tablas de la fuente incluida.
 pub(super) fn warm_up() {
     GlyphBBoxes::winansi();
@@ -36,9 +107,26 @@ pub(super) struct GlyphBBoxes {
     dense_areas: Vec<Option<GlyphAreaInfo>>,
     sparse_areas: HashMap<GlyphId, GlyphAreaInfo>,
     has_areas: bool,
+    /// Tablas de la fuente incluida cuando estas son las de una página en
+    /// flujo con fuentes del PDF.
+    base: Option<&'static GlyphBBoxes>,
+    fonts: Option<Arc<FontStore>>,
 }
 
 impl GlyphBBoxes {
+    /// Las tablas de la fuente incluida más los glifos de `fonts`.
+    pub(super) fn with_fonts(base: &'static Self, fonts: Arc<FontStore>) -> Self {
+        Self {
+            dense: Vec::new(),
+            sparse: None,
+            dense_areas: Vec::new(),
+            sparse_areas: HashMap::new(),
+            has_areas: base.has_areas,
+            base: Some(base),
+            fonts: Some(fonts),
+        }
+    }
+
     pub fn from_scene(scene: &Scene, want_areas: bool) -> Result<Self, Error> {
         if scene.glyphs.len() >= 50_000
             && let Some((bits, max_id)) = scan_used_parallel(&scene.glyphs)
@@ -57,10 +145,11 @@ impl GlyphBBoxes {
     }
 
     pub(super) fn all_winansi(want_areas: bool) -> Result<Self, Error> {
-        let table = font::code_to_glyph_table();
+        let win_ansi = crate::content::text::code_tables(false);
+        let standard = crate::content::text::code_tables(true);
         let mut bits = vec![0u64; 1024];
         let mut max_id = 0u32;
-        for &id in table {
+        for &id in win_ansi.glyphs.iter().chain(&standard.glyphs) {
             if id >= 65_536 {
                 continue;
             }
@@ -108,6 +197,8 @@ impl GlyphBBoxes {
             dense_areas,
             sparse_areas,
             has_areas,
+            base: None,
+            fonts: None,
         })
     }
 
@@ -150,6 +241,8 @@ impl GlyphBBoxes {
                 dense_areas,
                 sparse_areas,
                 has_areas: want_areas,
+                base: None,
+                fonts: None,
             })
         } else {
             let mut sparse: HashMap<GlyphId, Option<Rect>> = HashMap::new();
@@ -170,11 +263,19 @@ impl GlyphBBoxes {
                 dense_areas: Vec::new(),
                 sparse_areas,
                 has_areas: want_areas,
+                base: None,
+                fonts: None,
             })
         }
     }
 
     pub fn get(&self, glyph: GlyphId) -> Option<Rect> {
+        if glyph.0 >= FONT_GLYPH_BASE {
+            return self.fonts.as_ref()?.get(glyph).map(|g| g.bbox);
+        }
+        if let Some(base) = self.base {
+            return base.get(glyph);
+        }
         match &self.sparse {
             Some(map) => map.get(&glyph).copied().flatten(),
             None => self.dense.get(glyph.0 as usize).copied().flatten(),
@@ -184,6 +285,9 @@ impl GlyphBBoxes {
     /// Tabla densa de cajas, si la escena no usa identificadores enormes.
     #[inline]
     pub fn dense(&self) -> Option<&[Option<Rect>]> {
+        if let Some(base) = self.base {
+            return base.dense();
+        }
         if self.sparse.is_none() && !self.dense.is_empty() {
             Some(&self.dense)
         } else {
@@ -202,6 +306,12 @@ impl GlyphBBoxes {
     pub fn area(&self, glyph: GlyphId) -> Option<&GlyphAreaInfo> {
         if !self.has_areas {
             return None;
+        }
+        if glyph.0 >= FONT_GLYPH_BASE {
+            return self.fonts.as_ref()?.get(glyph).map(|g| &g.area);
+        }
+        if let Some(base) = self.base {
+            return base.area(glyph);
         }
         let idx = glyph.0 as usize;
         if let Some(slot) = self.dense_areas.get(idx) {
@@ -256,7 +366,7 @@ fn scan_used_parallel(glyphs: &[crate::scene::RunGlyph]) -> Option<(Vec<u64>, u3
 }
 
 /// Calcula la rejilla de áreas de un glifo a partir de su contorno.
-fn compute_area_info(path: &crate::scene::PathData, bbox: Rect) -> GlyphAreaInfo {
+pub(super) fn compute_area_info(path: &crate::scene::PathData, bbox: Rect) -> GlyphAreaInfo {
     let mut info = GlyphAreaInfo {
         bbox,
         area_em: 0.0,
@@ -364,6 +474,8 @@ pub(super) struct GlyphCache {
     order: VecDeque<GlyphKey>,
     bytes: usize,
     cap: usize,
+    /// Fuentes del PDF de la página en flujo.
+    pub(super) fonts: Option<Arc<FontStore>>,
 }
 
 /// Tope de memoria por hilo para la caché de glifos.
@@ -376,6 +488,7 @@ impl GlyphCache {
             order: VecDeque::new(),
             bytes: 0,
             cap: GLYPH_CACHE_BYTES,
+            fonts: None,
         }
     }
 
@@ -383,7 +496,7 @@ impl GlyphCache {
         if let Some(edges) = self.map.get(&key) {
             return Ok(edges.clone());
         }
-        let built = build_glyph_edges(key)?;
+        let built = build_glyph_edges(key, self.fonts.as_deref())?;
         let bytes = built.edges.len() * std::mem::size_of::<Line>() + 64;
         let rc = Arc::new(built);
         if bytes > self.cap {
@@ -406,8 +519,14 @@ impl GlyphCache {
     }
 }
 
-fn build_glyph_edges(key: GlyphKey) -> Result<GlyphEdges, Error> {
-    let path = font::outline(key.glyph)?;
+fn build_glyph_edges(key: GlyphKey, fonts: Option<&FontStore>) -> Result<GlyphEdges, Error> {
+    let path = if key.glyph.0 >= FONT_GLYPH_BASE {
+        let glyph = fonts.and_then(|f| f.get(key.glyph));
+        let glyph = glyph.ok_or_else(|| Error::Invalid("glifo de fuente sin registrar".into()))?;
+        PathData::clone(&glyph.outline)
+    } else {
+        font::outline(key.glyph)?
+    };
     let Some(bbox) = path.bbox() else {
         return Ok(GlyphEdges {
             edges: Vec::new(),

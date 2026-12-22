@@ -12,7 +12,6 @@ use crate::content::state::{
 };
 use crate::content::text;
 use crate::error::Error;
-use crate::font;
 use crate::geom::{Matrix, Point};
 use crate::scene::{
     Blend, Clip, ClipId, FillRule, GlyphId, GlyphRun, MatrixId, Op, Paint, PaintId, PathBuilder,
@@ -1322,12 +1321,27 @@ impl<'d> Builder<'d> {
             }
             b"n" => self.finish_no_paint::<SPEC>(exec)?,
             b"BMC" | b"MP" | b"BDC" | b"DP" | b"EMC" => self.marked_content(exec, word)?,
-            _ => {
-                return Err(Error::Unsupported(format!(
-                    "operador {}",
-                    String::from_utf8_lossy(word)
-                )));
-            }
+            _ => self.other_operator::<SPEC>(exec, word)?,
+        }
+        Ok(())
+    }
+
+    /// Un operador desconocido es un error del fichero fuera de `BX`/`EX`
+    /// (ISO 32000-1, 7.8.2), pero los lectores lo saltan y siguen. Un trozo
+    /// especulativo puede haber empezado a media cadena: se rehace en serie.
+    fn other_operator<const SPEC: bool>(
+        &mut self,
+        exec: &mut Exec<'_>,
+        word: &[u8],
+    ) -> Result<(), Error> {
+        if is_known_operator(word) {
+            return Err(Error::Unsupported(format!(
+                "operador {}",
+                String::from_utf8_lossy(word)
+            )));
+        }
+        if SPEC {
+            Self::spec(exec).renounced = true;
         }
         Ok(())
     }
@@ -1628,10 +1642,11 @@ impl<'d> Builder<'d> {
         let char_spacing = exec.state.char_spacing;
         let word_spacing = exec.state.word_spacing;
         let render_text = exec.state.render_mode == 0 && Self::shows_fill(exec);
-        let outline = text::outline_table();
-        let glyph_codes = font::code_to_glyph_table();
-        let advances = text::advance_table();
-        let widths = self.font_def(font_id).widths.as_ref();
+        let def = self.font_def(font_id);
+        let tables = text::code_tables(def.standard_encoding);
+        let (outline, glyph_codes) = (&tables.outline, &tables.glyphs);
+        let advances = &tables.advances;
+        let widths = def.widths.as_ref();
         let scale_x = font_size * hscale;
         let mut m = exec.state.text_matrix;
         let mut local_x = run.local_x;
@@ -2040,20 +2055,11 @@ impl<'d> Builder<'d> {
                 let reference = reference
                     .ok_or_else(|| Error::Invalid("Image sin referencia indirecta".into()))?;
                 let image = self.get_image_id(reference)?;
-                let state = self.intern_state(exec.state.scene_state());
-                let to_node = self.intern_matrix(exec.state.ctm);
-                exec.ops.push(Op::Image {
-                    image,
-                    to_node,
-                    state,
-                });
+                self.paint_image(exec, image);
             }
-            other => {
-                return Err(Error::Unsupported(format!(
-                    "XObject /Subtype /{}",
-                    String::from_utf8_lossy(other)
-                )));
-            }
+            // Los XObject PostScript y los de subtipo desconocido no se
+            // pintan (ISO 32000-1, 8.10.1): la página sigue.
+            _ => {}
         }
         Ok(())
     }

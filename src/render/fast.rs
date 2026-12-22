@@ -3,13 +3,15 @@
 //! Dos etapas: el reparto expande los pasos y los apunta en bandas
 //! horizontales, y cada banda los recorre en orden sobre su región.
 
+mod accum;
+mod adaptive;
 pub mod coverage;
 pub mod density;
+mod dots;
 pub mod flatten;
 pub mod hatch;
 pub mod memo;
 pub mod nest;
-pub mod ovillo;
 pub mod shrink;
 pub mod stroke;
 mod subpixel;
@@ -21,8 +23,11 @@ mod bbox;
 mod canvas;
 mod clip;
 mod draw;
+pub(crate) mod font_glyphs;
 mod glyphs;
 mod image;
+mod image_masked;
+mod knockout;
 mod layers;
 mod mandelbrot;
 mod mask;
@@ -31,12 +36,16 @@ pub use mesh::{MeshTimings, render_timed as render_mesh_timed};
 mod plan;
 mod rect_stroke;
 mod shade;
+#[cfg(test)]
+mod shade_tests;
 mod stream;
 mod tiling;
 mod tiny;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod validos_tests;
 
 use crate::error::Error;
 use crate::image::Image;
@@ -64,10 +73,16 @@ pub(crate) fn render_streaming(
     raws: &[&[u8]],
     view: &View,
 ) -> Result<Option<Image>, Error> {
+    // Un grupo de página compone de otro modo: esa sigue por el flujo.
+    if page.group.is_none()
+        && let Some(image) = dots::render(raws, view)
+    {
+        return Ok(Some(image));
+    }
     stream::render_streaming(doc, page, raws, view)
 }
 
-/// Dibuja las páginas que reconoce un camino propio (densidad, ovillo, tramas).
+/// Dibuja las páginas que reconoce un camino propio (densidad, tramas).
 fn render_recognized(scene: &Scene, view: &View) -> Option<(Image, PhaseTimes)> {
     let start = Instant::now();
     if let Some(density) = density::recognize(scene, view) {
@@ -79,19 +94,6 @@ fn render_recognized(scene: &Scene, view: &View) -> Option<(Image, PhaseTimes)> 
             PhaseTimes {
                 prepare,
                 draw: start.elapsed(),
-            },
-        ));
-    }
-    if let Some(ovillo) = ovillo::recognize(scene, view) {
-        let start = Instant::now();
-        let (image, times) = ovillo.render_timed();
-        return Some((
-            image,
-            PhaseTimes {
-                prepare: start
-                    .elapsed()
-                    .saturating_sub(times.accumulate + times.combine + times.fallback),
-                draw: times.accumulate + times.combine + times.fallback,
             },
         ));
     }
@@ -143,6 +145,9 @@ pub fn render_timed(
             PhaseTimes::default(),
         ));
     }
+    if knockout::needed(scene) {
+        return knockout::render_timed(scene, view);
+    }
     if let Some(found) = render_recognized(scene, view) {
         return Ok(found);
     }
@@ -171,12 +176,13 @@ pub fn render_timed(
         ));
     }
     let start = Instant::now();
-    let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
+    let mut plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
     let prepare = start.elapsed();
     let start = Instant::now();
     let image = if subpixel::eligible(scene, &plan) {
         subpixel::render(scene, &plan, view)?
     } else {
+        tune_small_page(scene, &mut plan);
         band::render_bands(scene, &plan, view, None)?
     };
     Ok((
@@ -188,6 +194,39 @@ pub fn render_timed(
     ))
 }
 
+/// Filas por banda de una página pequeña (medido: 64–256 rinden igual).
+const SMALL_PAGE_BAND_HEIGHT: usize = 128;
+
+/// Alto de banda de una página pequeña que se dibuja en un solo hilo: con
+/// bandas altas cada trazado se aplana pocas veces, y el lienzo de la banda
+/// sigue cabiendo en la caché.
+fn tune_small_page(scene: &Scene, plan: &mut plan::Plan) {
+    if band::is_small_page(scene, plan) {
+        plan.small = true;
+        plan::relayout(plan, SMALL_PAGE_BAND_HEIGHT);
+    }
+}
+
+/// Dibuja la escena una sola vez sobre `base`, la página ya pintada. `None`
+/// si eso no da lo mismo que dibujarlo todo junto (mezclas distintas de la
+/// normal, que dependen de si debajo hay algo; grupos knockout) o si falla.
+pub(crate) fn render_over(scene: &Scene, view: &View, base: &Image) -> Option<Image> {
+    let plain = |s: &crate::scene::State| s.blend == crate::scene::Blend::Normal;
+    if !scene.states.iter().all(plain) || knockout::needed(scene) {
+        return None;
+    }
+    scene.validate().ok()?;
+    let materialized = stream_image::materialize(scene, view).ok()?;
+    let scene = materialized.as_ref().unwrap_or(scene);
+    let mut under = Vec::with_capacity(base.rgb.len() / 3 * 4);
+    for pixel in base.rgb.as_chunks::<3>().0 {
+        under.extend(pixel.map(|c| f32::from(c) / 255.0));
+        under.push(1.0);
+    }
+    let plan = plan::prepare(scene, view, plan::BAND_HEIGHT).ok()?;
+    band::render_bands(scene, &plan, view, Some(&under)).ok()
+}
+
 /// Dibuja la escena por el camino general rápido.
 pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, Error> {
     scene.validate()?;
@@ -197,6 +236,9 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     if view.page_to_pixel.invert().is_none() {
         let total = (view.width as usize) * (view.height as usize) * 3;
         return Image::new(view.width, view.height, vec![255u8; total]);
+    }
+    if knockout::needed(scene) {
+        return knockout::render(scene, view);
     }
     if let Some(job) = stream_image::recognize(scene, view)? {
         let root_ops = scene.nodes[scene.root.index()].ops.len();
@@ -215,9 +257,6 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     let scene = materialized.as_ref().unwrap_or(scene);
     if let Some(density) = density::recognize(scene, view) {
         return Ok(density.render());
-    }
-    if let Some(ovillo) = ovillo::recognize(scene, view) {
-        return Ok(ovillo.render());
     }
     if let Some(image) = shrink::recognize(scene, view).and_then(|s| s.render()) {
         return Ok(image);
@@ -245,10 +284,11 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     if let Some(simple) = subpixel::try_prepare(scene, view)? {
         return subpixel::render_simple(scene, &simple, view);
     }
-    let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
+    let mut plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
     if subpixel::eligible(scene, &plan) {
         return subpixel::render(scene, &plan, view);
     }
+    tune_small_page(scene, &mut plan);
     band::render_bands(scene, &plan, view, None)
 }
 

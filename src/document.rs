@@ -1,5 +1,7 @@
 //! Documento PDF: tabla de referencias cruzadas, flujos de objetos y caché.
 
+use crate::content::image_mask::MaskCache;
+use crate::crypt::Decryption;
 use crate::error::Error;
 use crate::filters::{self, Cap};
 use crate::pool::{parallel_chunks, parallel_map};
@@ -528,6 +530,11 @@ pub struct Document {
     trailer: Dict,
     objstm_cache: Mutex<ObjStreamCache>,
     incremental: bool,
+    /// `None` si el fichero no está cifrado.
+    crypt: Option<Box<Decryption>>,
+    pub(crate) image_masks: MaskCache,
+    /// Fuentes sustituidas vivas, para acotar su memoria.
+    pub(crate) substitutes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct Section {
@@ -1010,13 +1017,6 @@ fn parse_xref_stream(data: &[u8], mut lex: Lexer<'_>, first_num: i64) -> Result<
     })
 }
 
-fn check_encrypt(dict: &Dict) -> Result<(), Error> {
-    match dict.get(b"Encrypt") {
-        None | Some(Obj::Null) => Ok(()),
-        Some(_) => Err(Error::Unsupported("Encrypt".into())),
-    }
-}
-
 fn merge_missing(dst: &mut Dict, src: &Dict) {
     for (key, value) in src.iter() {
         if dst.get(key).is_none() {
@@ -1067,7 +1067,6 @@ impl Document {
             }
             visited.push(offset);
             let section = parse_section(data, offset)?;
-            check_encrypt(&section.trailer)?;
             merge_missing(&mut trailer, &section.trailer);
             let mut prev = section.prev;
             let xref_stm = section.xref_stm;
@@ -1078,7 +1077,6 @@ impl Document {
                 }
                 visited.push(xref_stream_offset);
                 let hybrid = parse_section(data, xref_stream_offset)?;
-                check_encrypt(&hybrid.trailer)?;
                 merge_missing(&mut trailer, &hybrid.trailer);
                 let hybrid_prev = hybrid.prev;
                 sections.push(hybrid);
@@ -1094,7 +1092,7 @@ impl Document {
         let incremental = sections.len() > 1;
         let xref = build_xref(sections);
         source.release(0..source.len());
-        Ok(Self {
+        let mut doc = Self {
             source,
             xref,
             trailer,
@@ -1104,7 +1102,13 @@ impl Document {
                 tick: 0,
             }),
             incremental,
-        })
+            crypt: None,
+            image_masks: MaskCache::default(),
+            substitutes: Default::default(),
+        };
+        // Se resuelve con `crypt` aún vacío: `/Encrypt` no va cifrado.
+        doc.crypt = Decryption::open(&doc.trailer, doc.source.len(), &mut |obj| doc.deref(obj))?;
+        Ok(doc)
     }
 
     /// Diccionario del trailer.
@@ -1308,7 +1312,10 @@ impl Document {
         }
         let obj = lex.parse_object()?;
         match lex.next()? {
-            Token::Keyword(word) if word.as_ref() == b"endobj" => Ok(obj),
+            Token::Keyword(word) if word.as_ref() == b"endobj" => match &self.crypt {
+                Some(crypt) => crypt.object(reference, obj),
+                None => Ok(obj),
+            },
             Token::Keyword(word) if word.as_ref() == b"stream" => {
                 let dict = match obj {
                     Obj::Dict(d) => d,
@@ -1325,8 +1332,13 @@ impl Document {
                     .checked_add(length)
                     .ok_or_else(|| syntax(data_start, "longitud de flujo desbordada"))?;
                 validate_stream_tail(data, data_end)?;
+                let dict = match &self.crypt {
+                    Some(crypt) => crypt.dict(reference, &dict)?,
+                    None => (*dict).clone(),
+                };
                 Ok(Obj::Stream(Arc::new(Stream {
-                    dict: (*dict).clone(),
+                    id: reference,
+                    dict,
                     range: data_start as u64..data_end as u64,
                 })))
             }
@@ -1508,8 +1520,33 @@ impl Document {
         self.load_object_stream(stream_num, &mut stack, 0)
     }
 
-    /// Bytes en bruto de un flujo, sin descomprimir, dentro del archivo.
+    /// Indica si los flujos del fichero no se pueden leer tal cual de él.
+    pub(crate) fn is_encrypted(&self) -> bool {
+        self.crypt.is_some()
+    }
+
+    /// Bytes de un flujo, descifrados y sin descomprimir.
     pub fn raw_stream<'a>(&'a self, stream: &Stream) -> Result<&'a [u8], Error> {
+        self.raw_stream_inner(stream, &mut Vec::new(), 0)
+    }
+
+    fn raw_stream_inner<'a>(
+        &'a self,
+        stream: &Stream,
+        stack: &mut Vec<ObjRef>,
+        depth: usize,
+    ) -> Result<&'a [u8], Error> {
+        let raw = self.file_stream(stream)?;
+        match &self.crypt {
+            None => Ok(raw),
+            Some(crypt) => crypt.stream(stream, raw, &mut |obj| {
+                self.deref_obj(obj, stack, depth + 1)
+            }),
+        }
+    }
+
+    /// Los bytes del flujo tal como están en el archivo.
+    fn file_stream<'a>(&'a self, stream: &Stream) -> Result<&'a [u8], Error> {
         let data: &[u8] = &self.source;
         let start =
             usize::try_from(stream.range.start).map_err(|_| Error::Invalid("range".into()))?;
@@ -1545,7 +1582,7 @@ impl Document {
         stack: &mut Vec<ObjRef>,
         depth: usize,
     ) -> Result<Vec<u8>, Error> {
-        let raw = self.raw_stream(stream)?;
+        let raw = self.raw_stream_inner(stream, stack, depth)?;
         let raw_len = raw.len();
         let mut decoded = decode_filters(&stream.dict, raw, cap, |obj| {
             self.deref_obj(obj, stack, depth + 1)

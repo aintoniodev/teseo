@@ -64,7 +64,7 @@ impl Drop for Opener {
     }
 }
 
-/// Par final, ya en `[0, m)`, de cada par inicial.
+/// Par final de cada par inicial, tal como lo deja el núcleo.
 pub(super) struct States {
     low: [i32; 2],
     width: usize,
@@ -133,10 +133,6 @@ impl Rounds {
                 }
             }
             self.run(&mut a, &mut b, threads);
-            let m = self.table[self.table.len() - 1][2];
-            for v in a.iter_mut().chain(&mut b) {
-                *v = v.rem_euclid(m);
-            }
             States {
                 low: [low_a, low_b],
                 width,
@@ -151,7 +147,7 @@ impl Rounds {
     /// `gate` se abre cuando termina de prepararla, bien o mal.
     fn open_gpu(&self, threads: usize, gate: &Arc<Gate>) -> Option<Receiver<Gpu>> {
         let off = std::env::var_os("TESEO_GPU").is_some_and(|v| v == "0");
-        if off || threads < 2 || self.table.iter().any(|r| r[2] < GPU_MIN_MODULUS) {
+        if off || threads < 2 || self.table.iter().any(|r| r[3] < GPU_MIN_MODULUS) {
             return None;
         }
         #[cfg(test)]
@@ -161,7 +157,7 @@ impl Rounds {
         let table: Vec<[f32; 4]> = self
             .table
             .iter()
-            .map(|&[k, _, m, _]| [k as f32, 1.0 / m as f32, m as f32, 0.0])
+            .map(|step| step.map(|v| v as f32))
             .collect();
         let mixed = self.exact_each_round;
         let (sender, receiver) = channel();
@@ -225,7 +221,7 @@ impl Rounds {
                 let Some((a, b)) = take(queue, false, |_| CPU_CELLS) else {
                     return;
                 };
-                sys::modular_rounds(&self.table, self.exact_each_round, a, b);
+                sys::modular_rounds(&self.table, &self.inverses, self.exact_each_round, a, b);
                 continue;
             };
             // La mitad de lo que queda: la CPU sigue con el resto y los dos
@@ -276,7 +272,7 @@ mod tests {
     }
 
     fn reduced(rounds: &Rounds, (a, b): (Vec<i32>, Vec<i32>)) -> Vec<i32> {
-        let m = rounds.table[rounds.table.len() - 1][2];
+        let [m, _] = rounds.moduli();
         a.iter().chain(&b).map(|v| v.rem_euclid(m)).collect()
     }
 

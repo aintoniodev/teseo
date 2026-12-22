@@ -40,6 +40,7 @@ struct Record {
 #[derive(Clone, Default)]
 pub(super) struct NodeAttrs {
     pub media: Option<Rect>,
+    pub crop: Option<Rect>,
     pub rotate: Option<Rotate>,
     pub resources: Option<Arc<Dict>>,
 }
@@ -261,6 +262,41 @@ fn looks_like_page_node(dict: &Dict) -> bool {
     .any(|key| dict.get(key).is_some())
 }
 
+/// Atributos heredables de un nodo de un object stream; `None` si alguno no
+/// es directo o no tiene la forma habitual, y lo resuelve el camino general.
+fn node_attrs(dict: &Dict) -> Option<Option<NodeAttrs>> {
+    let mut attrs = NodeAttrs::default();
+    let mut any_attr = false;
+    if let Some(value) = dict.get(b"MediaBox")
+        && !matches!(value, Obj::Null)
+    {
+        attrs.media = Some(index_rect(value)?);
+        any_attr = true;
+    }
+    if let Some(value) = dict.get(b"CropBox")
+        && !matches!(value, Obj::Null)
+    {
+        attrs.crop = Some(index_rect(value)?);
+        any_attr = true;
+    }
+    if let Some(value) = dict.get(b"Rotate")
+        && !matches!(value, Obj::Null)
+    {
+        attrs.rotate = Some(index_rotate(value)?);
+        any_attr = true;
+    }
+    if let Some(value) = dict.get(b"Resources")
+        && !matches!(value, Obj::Null)
+    {
+        let Obj::Dict(resources) = value else {
+            return None;
+        };
+        attrs.resources = Some(Arc::clone(resources));
+        any_attr = true;
+    }
+    Some(any_attr.then_some(attrs))
+}
+
 fn extract_record(out: &mut StreamOut, num: u32, dict: &Dict) {
     let kids_array = match dict.get(b"Kids") {
         None | Some(Obj::Null) => None,
@@ -292,35 +328,9 @@ fn extract_record(out: &mut StreamOut, num: u32, dict: &Dict) {
         },
         _ => return,
     };
-    let mut attrs = NodeAttrs::default();
-    let mut any_attr = false;
-    if let Some(value) = dict.get(b"MediaBox")
-        && !matches!(value, Obj::Null)
-    {
-        let Some(rect) = index_rect(value) else {
-            return;
-        };
-        attrs.media = Some(rect);
-        any_attr = true;
-    }
-    if let Some(value) = dict.get(b"Rotate")
-        && !matches!(value, Obj::Null)
-    {
-        let Some(rotate) = index_rotate(value) else {
-            return;
-        };
-        attrs.rotate = Some(rotate);
-        any_attr = true;
-    }
-    if let Some(value) = dict.get(b"Resources")
-        && !matches!(value, Obj::Null)
-    {
-        let Obj::Dict(resources) = value else {
-            return;
-        };
-        attrs.resources = Some(Arc::clone(resources));
-        any_attr = true;
-    }
+    let Some(attrs) = node_attrs(dict) else {
+        return;
+    };
     let mut kids = Vec::with_capacity(items.len());
     for item in items.iter() {
         if let Some(reference) = item.as_ref() {
@@ -333,7 +343,7 @@ fn extract_record(out: &mut StreamOut, num: u32, dict: &Dict) {
         &Scanned {
             kind: TAG_NODE,
             count,
-            attrs: if any_attr { Some(attrs) } else { None },
+            attrs,
         },
         &kids,
     );
@@ -812,8 +822,7 @@ fn scan_record(data: &[u8], scratch: &mut Scratch) -> ScanOutcome {
     let mut kids_present = false;
     let mut count: Option<u32> = None;
     let mut count_bad = false;
-    let mut media: Option<Rect> = None;
-    let mut rotate: Option<Rotate> = None;
+    let mut attrs = NodeAttrs::default();
 
     loop {
         reader.skip_white();
@@ -879,20 +888,20 @@ fn scan_record(data: &[u8], scratch: &mut Scratch) -> ScanOutcome {
             }
             b"MediaBox" => {
                 other_relevant = true;
-                media = None;
+                attrs.media = None;
                 if !reader.consume_null() {
                     match reader.parse_rect_array() {
-                        Ok(rect) => media = Some(rect),
+                        Ok(rect) => attrs.media = Some(rect),
                         Err(()) => return ScanOutcome::Invalid,
                     }
                 }
             }
             b"Rotate" => {
                 other_relevant = true;
-                rotate = None;
+                attrs.rotate = None;
                 if !reader.consume_null() {
                     match reader.parse_int_exact().and_then(rotate_from_i64) {
-                        Some(value) => rotate = Some(value),
+                        Some(value) => attrs.rotate = Some(value),
                         None => return ScanOutcome::Invalid,
                     }
                 }
@@ -903,7 +912,17 @@ fn scan_record(data: &[u8], scratch: &mut Scratch) -> ScanOutcome {
                     return ScanOutcome::Slow;
                 }
             }
-            b"Contents" | b"CropBox" | b"UserUnit" => {
+            b"CropBox" => {
+                other_relevant = true;
+                attrs.crop = None;
+                if !reader.consume_null() {
+                    match reader.parse_rect_array() {
+                        Ok(rect) => attrs.crop = Some(rect),
+                        Err(()) => return ScanOutcome::Slow,
+                    }
+                }
+            }
+            b"Contents" | b"UserUnit" => {
                 other_relevant = true;
                 if reader.skip_value(0).is_err() {
                     return ScanOutcome::Slow;
@@ -931,15 +950,8 @@ fn scan_record(data: &[u8], scratch: &mut Scratch) -> ScanOutcome {
     if count_bad || count.is_none() {
         return ScanOutcome::Invalid;
     }
-    let attrs = if media.is_some() || rotate.is_some() {
-        Some(NodeAttrs {
-            media,
-            rotate,
-            resources: None,
-        })
-    } else {
-        None
-    };
+    let geometry = attrs.media.is_some() || attrs.crop.is_some() || attrs.rotate.is_some();
+    let attrs = geometry.then_some(attrs);
     ScanOutcome::Record(Scanned {
         kind: TAG_NODE,
         count: count.unwrap(),
@@ -966,6 +978,7 @@ struct NodeOut {
 #[derive(Default)]
 struct ChainAttrs {
     media: Vec<(u32, Rect)>,
+    crops: Vec<(u32, Rect)>,
     rotates: Vec<(u32, Rotate)>,
     resources: Vec<(u32, Obj)>,
 }
@@ -973,6 +986,7 @@ struct ChainAttrs {
 impl ChainAttrs {
     fn append(&mut self, other: &mut Self) {
         self.media.append(&mut other.media);
+        self.crops.append(&mut other.crops);
         self.rotates.append(&mut other.rotates);
         self.resources.append(&mut other.resources);
     }
@@ -1216,6 +1230,7 @@ impl Probe {
 pub(super) struct ChainIndex {
     chain: SharedChain,
     media: Vec<(u32, Rect)>,
+    crops: Vec<(u32, Rect)>,
     rotates: Vec<(u32, Rotate)>,
     resources: Vec<(u32, Obj)>,
 }
@@ -1260,11 +1275,13 @@ impl ChainIndex {
         }
         let mut attrs = attrs.filter(|_| valid)?;
         attrs.media.sort_by_key(|(depth, _)| *depth);
+        attrs.crops.sort_by_key(|(depth, _)| *depth);
         attrs.rotates.sort_by_key(|(depth, _)| *depth);
         attrs.resources.sort_by_key(|(depth, _)| *depth);
         Some(Self {
             chain,
             media: attrs.media,
+            crops: attrs.crops,
             rotates: attrs.rotates,
             resources: attrs.resources,
         })
@@ -1281,6 +1298,7 @@ impl ChainIndex {
             .ok_or_else(|| Error::Invalid(format!("página {number} fuera de rango")))?;
         let mut inherited = NodeAttrs {
             media: latest(&self.media, depth).map(|(_, rect)| *rect),
+            crop: latest(&self.crops, depth).map(|(_, rect)| *rect),
             rotate: latest(&self.rotates, depth).map(|(_, rotate)| *rotate),
             resources: self.nearest_resources(doc, depth)?,
         };
@@ -1321,6 +1339,7 @@ const KIND_COUNT: u8 = 1;
 const KIND_MEDIA: u8 = 2;
 const KIND_ROTATE: u8 = 3;
 const KIND_RESOURCES: u8 = 4;
+const KIND_CROP: u8 = 5;
 
 struct NodeAcc {
     has_kids: bool,
@@ -1328,9 +1347,10 @@ struct NodeAcc {
     kids_len: u8,
     count: Option<u32>,
     media: Option<Rect>,
+    crop: Option<Rect>,
     rotate: Option<Rotate>,
     resources: Option<Obj>,
-    seen: [u8; 5],
+    seen: [u8; 6],
     bad: bool,
 }
 
@@ -1342,9 +1362,10 @@ impl Default for NodeAcc {
             kids_len: 0,
             count: None,
             media: None,
+            crop: None,
             rotate: None,
             resources: None,
-            seen: [0; 5],
+            seen: [0; 6],
             bad: false,
         }
     }
@@ -1426,6 +1447,9 @@ impl ScanState<'_> {
         self.placed += 1;
         if let Some(rect) = acc.media {
             self.attrs.media.push((depth, rect));
+        }
+        if let Some(rect) = acc.crop {
+            self.attrs.crops.push((depth, rect));
         }
         if let Some(rotate) = acc.rotate {
             self.attrs.rotates.push((depth, rotate));
@@ -1752,12 +1776,14 @@ fn classify_name(data: &[u8], start: usize) -> FastName {
     const LOW4: u64 = 0xffff_ffff;
     const LOW5: u64 = 0xff_ffff_ffff;
     const LOW6: u64 = 0xffff_ffff_ffff;
+    const LOW7: u64 = 0xff_ffff_ffff_ffff;
     let word = load_word(data, start);
     let ends_at = |len: usize| is_boundary_at(data, start + len);
     // La primera letra descarta de un golpe casi todos los nombres
     // (`/Type`, `/Pages`, `/Parent`...), cuyo orden cambia de un objeto a otro.
     let matched = match word as u8 {
         b'K' => (word & LOW4 == name_word(b"Kids") && ends_at(4)).then_some(FastName::Kids),
+        b'C' if word & LOW7 == name_word(b"CropBox") => ends_at(7).then_some(FastName::Inherited),
         b'C' => (word & LOW5 == name_word(b"Count") && ends_at(5)).then_some(FastName::Count),
         b'M' => (word == name_word(b"MediaBox") && ends_at(8)).then_some(FastName::Inherited),
         b'R' => ((word & LOW6 == name_word(b"Rotate") && ends_at(6))
@@ -1839,6 +1865,7 @@ fn parse_node_object(slice: &[u8]) -> NodeAcc {
             b"Kids" => Some(KIND_KIDS),
             b"Count" => Some(KIND_COUNT),
             b"MediaBox" => Some(KIND_MEDIA),
+            b"CropBox" => Some(KIND_CROP),
             b"Rotate" => Some(KIND_ROTATE),
             b"Resources" => Some(KIND_RESOURCES),
             _ => None,
@@ -1896,6 +1923,14 @@ fn apply_event(acc: &mut NodeAcc, kind: u8, value: &[u8]) {
             if !reader.consume_null() {
                 match reader.parse_rect_array() {
                     Ok(rect) => acc.media = Some(rect),
+                    Err(()) => acc.bad = true,
+                }
+            }
+        }
+        KIND_CROP => {
+            if !reader.consume_null() {
+                match reader.parse_rect_array() {
+                    Ok(rect) => acc.crop = Some(rect),
                     Err(()) => acc.bad = true,
                 }
             }
@@ -2267,6 +2302,7 @@ mod tests {
                 == general.kids[..usize::from(general.kids_len.min(2))]
             && fast.count == general.count
             && general.media.is_none()
+            && general.crop.is_none()
             && general.rotate.is_none()
             && general.resources.is_none()
     }

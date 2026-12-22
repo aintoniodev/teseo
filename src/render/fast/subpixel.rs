@@ -6,7 +6,8 @@
 //! por igual; al final se promedia la rejilla para obtener el píxel.
 
 use super::flatten::{Line, Region};
-use super::glyphs::{GlyphBBoxes, GlyphCache, GlyphKey, TINY_GLYPH_MAX};
+use super::font_glyphs::FontStore;
+use super::glyphs::{GlyphBBoxes, GlyphCache, GlyphKey, LabelPiece, TINY_GLYPH_MAX};
 use super::plan::Plan;
 use super::rect_stroke::{Corner, RectF, RectStroke, ring_axis, ring_cells, ring_coverage};
 use super::tiny::{SmallGrid, SubGrid, invertible, polygon_small_grid, polygon_subgrid};
@@ -845,7 +846,7 @@ fn draw_fill(
         .rasterizer
         .fill(&worker.lines, rule, &region, &mut worker.coverage);
     let coverage = std::mem::take(&mut worker.coverage);
-    draw_coverage(worker, &coverage, &region, color);
+    draw_coverage(worker, &coverage, &region, color, 1.0);
     worker.coverage = coverage;
 }
 
@@ -916,12 +917,13 @@ fn draw_coverage(
     coverage: &super::coverage::Coverage,
     region: &Region,
     color: [f32; 3],
+    tone: f32,
 ) {
     for span in coverage.spans() {
         let py = region.y0 + span.y as i32;
         let col0 = region.x0 + span.x as i32;
         for i in 0..span.len {
-            let cov = coverage.alpha_of(span, i) as f32 / 65535.0;
+            let cov = coverage.alpha_of(span, i) as f32 / 65535.0 * tone;
             if cov > 0.0 {
                 worker.composite_pixel(col0 + i as i32, py, color, cov);
             }
@@ -974,7 +976,8 @@ fn draw_stroke_op(
         .get(target.style.index())
         .ok_or_else(|| Error::Invalid("estilo de trazo inexistente".into()))?;
     let m = target.scene.matrices[target.to_node.index()].then(target.node_to_device);
-    super::stroke::stroke(target.data, style, &m, &region, &mut worker.lines)?;
+    // El tono de los guiones más finos que el píxel multiplica la cobertura.
+    let tone = super::stroke::stroke(target.data, style, &m, &region, &mut worker.lines)?;
     worker.rasterizer.fill(
         &worker.lines,
         FillRule::NonZero,
@@ -982,7 +985,7 @@ fn draw_stroke_op(
         &mut worker.coverage,
     );
     let coverage = std::mem::take(&mut worker.coverage);
-    draw_coverage(worker, &coverage, &region, color);
+    draw_coverage(worker, &coverage, &region, color, tone.0);
     worker.coverage = coverage;
     Ok(())
 }
@@ -1158,41 +1161,29 @@ fn draw_label_run(
     region: Region,
     color: [f32; 3],
 ) {
-    let mut area_em = 0.0f64;
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for &item in items {
-        let Some(info) = tables.area(item.glyph) else {
-            continue;
-        };
-        let a = f64::from(info.area_em);
-        if a <= 0.0 {
-            continue;
-        }
-        area_em += a;
-        let x = f64::from(item.x);
-        let b = info.bbox;
-        min_x = min_x.min(x + b.x0());
-        max_x = max_x.max(x + b.x1());
-        min_y = min_y.min(b.y0());
-        max_y = max_y.max(b.y1());
-    }
-    if area_em <= 0.0 || max_x <= min_x || max_y <= min_y {
-        return;
-    }
-    let bx0 = r.a * min_x + r.e;
-    let bx1 = r.a * max_x + r.e;
+    tables.label_pieces(items, r.a.abs(), |piece| {
+        draw_label_piece(worker, piece, r, region, color);
+    });
+}
+
+fn draw_label_piece(
+    worker: &mut Worker,
+    piece: &LabelPiece,
+    r: &Matrix,
+    region: Region,
+    color: [f32; 3],
+) {
+    let bx0 = r.a * piece.min_x + r.e;
+    let bx1 = r.a * piece.max_x + r.e;
     let (dxl, dxr) = if bx0 <= bx1 { (bx0, bx1) } else { (bx1, bx0) };
-    let by0 = r.d * min_y + r.f;
-    let by1 = r.d * max_y + r.f;
+    let by0 = r.d * piece.min_y + r.f;
+    let by1 = r.d * piece.max_y + r.f;
     let (dyt, dyb) = if by0 <= by1 { (by0, by1) } else { (by1, by0) };
     let px0 = (dxl.floor() as i64).max(region.x0 as i64) as i32;
     let px1 = ((dxr.ceil() as i64) - 1).min(region.x1 as i64 - 1) as i32;
     let py0 = (dyt.floor() as i64).max(region.y0 as i64) as i32;
     let py1 = ((dyb.ceil() as i64) - 1).min(region.y1 as i64 - 1) as i32;
-    let density = area_em / ((max_x - min_x) * (max_y - min_y));
+    let density = piece.area_em / ((piece.max_x - piece.min_x) * (piece.max_y - piece.min_y));
     worker.ensure_batch_color(color);
     for py in py0..=py1 {
         for px in px0..=px1 {
@@ -1367,6 +1358,11 @@ impl StreamBands {
             height: view.height as usize,
             band_height,
         }
+    }
+
+    /// Fuentes del PDF cuyos glifos pueden salir en los bloques.
+    pub(super) fn use_fonts(&mut self, fonts: Arc<FontStore>) {
+        self.scratch.glyph_cache.fonts = Some(fonts);
     }
 
     /// Banda blanca nueva para el índice global `band`.

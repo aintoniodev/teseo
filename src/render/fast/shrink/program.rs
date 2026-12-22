@@ -225,7 +225,7 @@ pub(super) fn build_from_stream(
 /// fila a fila en todas las bandas: se deja a la composición por capas.
 fn covers_page(shape: &Shape, view: &View) -> bool {
     matches!(*shape, Shape::Rect { x0, y0, x1, y1 }
-        if x0 <= 0.0 && y0 <= 0.0 && x1 >= view.width as f32 && y1 >= view.height as f32)
+        if view.is_filled_by((x0.into(), y0.into(), x1.into(), y1.into())))
 }
 
 /// Hay un relleno sin recorte que no cubre la página. Solo prepara las figuras

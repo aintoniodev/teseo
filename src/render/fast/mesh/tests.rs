@@ -169,6 +169,7 @@ fn pair_scene(
         blend,
         fill_alpha: alpha,
         soft_mask: mask_node.map(|node| SoftMask {
+            params: None,
             node,
             to_node: Matrix::identity(),
         }),

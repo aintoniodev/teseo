@@ -111,7 +111,9 @@ fn state_supported(scene: &Scene, id: StateId, mask: &[bool]) -> bool {
         return false;
     }
     if let Some(m) = &st.soft_mask
-        && (m.to_node.invert().is_none() || !mask.get(m.node.index()).copied().unwrap_or(false))
+        && (m.params.is_some()
+            || m.to_node.invert().is_none()
+            || !mask.get(m.node.index()).copied().unwrap_or(false))
     {
         return false;
     }

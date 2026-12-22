@@ -2,6 +2,7 @@
 
 pub mod color;
 pub mod content;
+mod crypt;
 pub mod diag;
 pub mod document;
 pub mod error;
@@ -19,6 +20,7 @@ pub mod pool;
 pub mod render;
 pub mod scene;
 pub mod shading;
+pub mod soft_mask;
 pub mod source;
 pub mod syntax;
 pub mod sys;

@@ -228,14 +228,23 @@ impl<'a> Exec<'a, '_, '_> {
         let Some((_, entry)) = self.font.as_ref() else {
             return;
         };
+        if entry.codes.is_some() {
+            // La fuente sale un momento del estado para no copiar su tabla.
+            let font = self.font.take();
+            if let Some(codes) = font.as_ref().and_then(|(_, e)| e.codes.as_deref()) {
+                self.show_codes(codes, bytes, run);
+            }
+            self.font = font;
+            return;
+        }
         let font_size = self.state.font_size;
         let hscale = self.state.horizontal_scale / 100.0;
         let char_spacing = self.state.char_spacing;
         let word_spacing = self.state.word_spacing;
         let render_text = self.state.render_mode == 0;
-        let outline = crate::content::text::outline_table();
-        let glyph_codes = crate::font::code_to_glyph_table();
-        let advances = crate::content::text::advance_table();
+        let tables = crate::content::text::code_tables(entry.standard_encoding);
+        let (outline, glyph_codes) = (&tables.outline, &tables.glyphs);
+        let advances = &tables.advances;
         let scale_x = font_size * hscale;
         let mut m = self.state.text_matrix;
         let mut local_x = run.local_x;
@@ -269,7 +278,50 @@ impl<'a> Exec<'a, '_, '_> {
         run.local_x = local_x;
     }
 
+    /// Como `show_bytes`, con los glifos y avances de una fuente del PDF: las
+    /// mismas cuentas que `embedded_text::advance`.
+    fn show_codes(&mut self, codes: &[(Option<GlyphId>, f64); 256], bytes: &[u8], run: &mut Run) {
+        let font_size = self.state.font_size;
+        let hscale = self.state.horizontal_scale / 100.0;
+        let char_spacing = self.state.char_spacing;
+        let word_spacing = self.state.word_spacing;
+        let render_text = self.state.render_mode == 0;
+        let scale_x = font_size * hscale;
+        let mut m = self.state.text_matrix;
+        let mut local_x = run.local_x;
+        for &code in bytes {
+            let (glyph, width) = codes[usize::from(code)];
+            if let Some(glyph) = glyph.filter(|_| render_text)
+                && self.has_ink(glyph)
+            {
+                let x = if scale_x == 0.0 {
+                    0.0
+                } else {
+                    local_x / scale_x
+                };
+                run.glyphs.push(RunGlyph { glyph, x: x as f32 });
+            }
+            let spacing = char_spacing + if code == 32 { word_spacing } else { 0.0 };
+            let tx = (width * font_size + spacing) * hscale;
+            m = Matrix::new(m.a, m.b, m.c, m.d, tx * m.a + m.e, tx * m.b + m.f);
+            local_x += tx;
+        }
+        self.state.text_matrix = m;
+        run.local_x = local_x;
+    }
+
+    /// Un glifo que no se puede preparar anula el bloque al acabar la serie.
+    fn has_ink(&mut self, glyph: GlyphId) -> bool {
+        self.res.inked(glyph).unwrap_or_else(|_| {
+            self.glyph_refused = true;
+            false
+        })
+    }
+
     fn finish_run(&mut self, run: Run) -> Result<(), Fail> {
+        if self.glyph_refused {
+            return Err(Fail::Unsupported);
+        }
         let to_node = run.to_node();
         let mut glyphs = run.glyphs;
         if !glyphs.is_empty() {

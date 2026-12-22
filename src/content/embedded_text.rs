@@ -60,12 +60,13 @@ impl TextStyle {
             let index = usize::try_from(i64::from(code) - table.first_char).ok()?;
             table.widths.get(index).copied()
         });
-        let width = listed.unwrap_or(text::advance_table()[usize::from(code)]);
-        let outline = text::outline_table()[usize::from(code)];
+        let tables = text::code_tables(self.font.standard_encoding);
+        let width = listed.unwrap_or(tables.advances[usize::from(code)]);
+        let outline = tables.outline[usize::from(code)];
         Shown {
             len: 1,
             word_space: code == 32,
-            glyph: outline.then(|| font::glyph_for_code(code).0),
+            glyph: outline.then_some(tables.glyphs[usize::from(code)]),
             width: width / 1000.0,
             vertical: None,
         }

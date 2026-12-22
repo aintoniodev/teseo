@@ -82,7 +82,9 @@ fn same_soft_mask(
     match (ma, mb) {
         (None, None) => true,
         (Some(x), Some(y)) => {
-            matrix_bits_eq(&x.to_node, &y.to_node) && same_node(a, x.node, b, y.node, depth + 1)
+            x.params == y.params
+                && matrix_bits_eq(&x.to_node, &y.to_node)
+                && same_node(a, x.node, b, y.node, depth + 1)
         }
         _ => false,
     }
@@ -274,6 +276,12 @@ fn same_image_data(a: &crate::scene::ImageData, b: &crate::scene::ImageData) -> 
     match (a, b) {
         (ImageData::Rgb(x), ImageData::Rgb(y)) => x.as_ref() == y.as_ref(),
         (ImageData::Flate { range: ra, .. }, ImageData::Flate { range: rb, .. }) => ra == rb,
+        (ImageData::Masked { rgb: x, alpha: m }, ImageData::Masked { rgb: y, alpha: n }) => {
+            x == y
+                && (m.width, m.height, m.interpolate, m.replaces_soft_mask)
+                    == (n.width, n.height, n.interpolate, n.replaces_soft_mask)
+                && m.data == n.data
+        }
         _ => false,
     }
 }

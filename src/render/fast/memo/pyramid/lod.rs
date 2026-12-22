@@ -9,11 +9,14 @@
 //! nivel inferior, que cuesta menos que dibujarla y remuestrearla. El nodo base
 //! (las hojas, que no son grupos) se integra por área evaluándolo punto a punto.
 //!
+//! Los niveles se componen de abajo arriba sobre las texturas ya promediadas
+//! (`texel.rs`).
+//!
 //! Es una aproximación: solo se usa cuando todo cabe en texturas acotadas y la
 //! composición se puede hacer por capas sin cambiar la semántica; si no, se
 //! vuelve al estimador puntual.
 
-mod moments;
+mod texel;
 
 use super::super::types::Sample;
 use super::plan::{MaskRef, Plan, RootKind, RootOp};
@@ -25,13 +28,22 @@ use crate::pool;
 use crate::scene::{Blend, Scene};
 use crate::sys::F4;
 use crate::view::View;
-use moments::{EMPTY, Texel, over, over_moments, point_texel, premultiplied, scaled};
 use std::ops::Range;
 use std::sync::Mutex;
 use std::time::Instant;
+use texel::{EMPTY, Texel, over, premultiplied, scaled};
 
 /// Texeles por píxel proyectado en cada lado de una textura.
 const SUPERSAMPLE: f64 = 2.0;
+/// Lo mismo, y muestras de página por lado del píxel, cuando el nodo base se
+/// distingue en la página (mide `RESOLVED_BASE_PX` o más): ahí los bordes de
+/// las copias pesan en el píxel y una sola muestra por píxel los deforma. Con
+/// copias menores el píxel ya promedia varias y no compensa el coste.
+const RESOLVED_SUPERSAMPLE: f64 = 4.0;
+const RESOLVED_PAGE_SAMPLES: usize = 2;
+const RESOLVED_BASE_PX: f64 = 4.0;
+/// Lado máximo de una textura con `RESOLVED_SUPERSAMPLE`, por la memoria.
+const RESOLVED_MAX_SIDE: f64 = 2048.0;
 /// Lado mínimo de una textura. Los niveles hondos se ven diminutos, pero cada
 /// texel se reutiliza en miles de copias: su error de muestreo se vuelve sesgo
 /// del color medio si la textura es demasiado basta.
@@ -40,7 +52,7 @@ const MIN_SIDE: usize = 32;
 const MAX_SIDE: f64 = 4096.0;
 /// Muestras por lado con que se integra el nodo base entero, repartidas entre
 /// sus texeles (entre 2 y 16 por texel y lado).
-const BASE_SAMPLES_PER_SIDE: f64 = 128.0;
+const BASE_SAMPLES_PER_SIDE: f64 = 256.0;
 /// Filas de la página que dibuja cada tarea, con las mismas filas de trabajo.
 const PAGE_BLOCK_ROWS: usize = 8;
 /// Filas de textura que dibuja cada tarea.
@@ -48,7 +60,7 @@ const TEXTURE_BLOCK_ROWS: usize = 4;
 /// Filas a partir de las cuales una pasada se reparte entre hilos.
 const PARALLEL_ROWS: usize = 64;
 
-/// Textura de texeles con momentos sobre un rectángulo de su espacio.
+/// Textura de texeles sobre un rectángulo de su espacio.
 ///
 /// Se guarda en un solo bloque con un marco de un texel vacío alrededor, para
 /// que el remuestreo bilineal lea sus cuatro vecinos sin comprobar bordes.
@@ -120,16 +132,14 @@ impl Texture {
         let corners = &self.texels[top..top + stride + 2];
         let (a, b) = (&corners[0], &corners[1]);
         let (c, d) = (&corners[stride], &corners[stride + 1]);
+        let (a, b) = (F4::load(a, 0), F4::load(b, 0));
+        let (c, d) = (F4::load(c, 0), F4::load(d, 0));
+        let upper = a.mul_add(b - a, F4::splat(tx));
+        let lower = c.mul_add(d - c, F4::splat(tx));
         let mut out = EMPTY;
-        for half in [0, 4] {
-            let (a, b) = (F4::load(a, half), F4::load(b, half));
-            let (c, d) = (F4::load(c, half), F4::load(d, half));
-            let upper = a.mul_add(b - a, F4::splat(tx));
-            let lower = c.mul_add(d - c, F4::splat(tx));
-            upper
-                .mul_add(lower - upper, F4::splat(ty))
-                .store(&mut out, half);
-        }
+        upper
+            .mul_add(lower - upper, F4::splat(ty))
+            .store(&mut out, 0);
         out
     }
 }
@@ -187,6 +197,14 @@ impl Pass<'_> {
         }
     }
 
+    /// Como `compose`, para quien lee la fila entera: fuera del tramo queda
+    /// vacía en vez de con restos de la fila anterior.
+    fn compose_row(&self, y: f64, line: &mut [Texel], rows: &mut RowBuffers) {
+        let span = self.compose(y, line, rows);
+        line[..span.start].fill(EMPTY);
+        line[span.end..].fill(EMPTY);
+    }
+
     /// Compone todas las colocaciones en la fila de centros a altura `y`.
     /// Solo escribe en el tramo devuelto; `rows` da las filas de trabajo.
     fn compose(&self, y: f64, line: &mut [Texel], rows: &mut RowBuffers) -> Range<usize> {
@@ -212,7 +230,7 @@ impl Pass<'_> {
                 }
                 let factor = group.alpha * rows.mask[k];
                 if factor > 0.0 {
-                    over_moments(&mut line[k], scaled(sample, factor.min(1.0)), group.blend);
+                    over(&mut line[k], scaled(sample, factor.min(1.0)), group.blend);
                 }
             }
         }
@@ -243,8 +261,7 @@ impl Pass<'_> {
             }
             let p = self.grid_to_node.apply(Point::new(k as f64 + 0.5, y));
             let coverage = rect_coverage(rect, cell, p);
-            // El píxel mezcla contenido y vacío: media y segundo momento
-            // escalan igual.
+            // El píxel mezcla contenido y vacío.
             line[k] = line[k].map(|c| c * coverage);
         }
     }
@@ -272,7 +289,7 @@ impl Pass<'_> {
             }
             let factor = placement.alpha * mask[k];
             if factor > 0.0 {
-                over_moments(
+                over(
                     &mut line[k],
                     scaled(sample, factor.min(1.0)),
                     placement.blend,
@@ -399,22 +416,59 @@ fn projected_scales(plan: &Plan) -> Option<(f64, f64)> {
     (top.is_finite() && top > 0.0 && child.is_finite() && child > 0.0).then_some((1.0 / top, child))
 }
 
-/// Tamaño en texeles de un rectángulo proyectado a `scale` píxeles por unidad.
-fn texture_size(bbox: &Rect, scale: f64) -> Option<(usize, usize)> {
-    let w = (bbox.width() * scale * SUPERSAMPLE).ceil().max(1.0);
-    let h = (bbox.height() * scale * SUPERSAMPLE).ceil().max(1.0);
+/// Tamaño en texeles de un rectángulo proyectado a `scale` píxeles por unidad,
+/// con `density` texeles por píxel y lado.
+fn texture_size(bbox: &Rect, scale: f64, density: f64) -> Option<(usize, usize)> {
+    let w = (bbox.width() * scale * density).ceil().max(1.0);
+    let h = (bbox.height() * scale * density).ceil().max(1.0);
     if !(w <= MAX_SIDE && h <= MAX_SIDE) {
         return None;
     }
     Some(((w as usize).max(MIN_SIDE), (h as usize).max(MIN_SIDE)))
 }
 
+/// Finura con que se dibuja una cadena.
+#[derive(Clone, Copy)]
+struct Sampling {
+    /// Texeles por píxel proyectado en cada lado de las texturas.
+    density: f64,
+    /// Muestras de la cadena por lado de cada píxel de la página.
+    page: usize,
+}
+
+/// Fina si el nodo base se distingue en la página y sus texturas son
+/// moderadas; corriente si no. La usan la comprobación y la construcción.
+fn sampling(plan: &Plan) -> Sampling {
+    let coarse = Sampling {
+        density: SUPERSAMPLE,
+        page: 1,
+    };
+    let Some(scales) = projected_scales(plan) else {
+        return coarse;
+    };
+    let side = plan.base_bbox.width().max(plan.base_bbox.height());
+    let base = side * level_scale(plan, scales, 1);
+    // La textura mayor es la del nivel más alto, o la del base si las
+    // colocaciones amplían.
+    let largest = (1..=cached_levels(plan).max(1))
+        .map(|level| side * level_scale(plan, scales, level))
+        .fold(0.0f64, f64::max);
+    if base >= RESOLVED_BASE_PX && largest * RESOLVED_SUPERSAMPLE <= RESOLVED_MAX_SIDE {
+        Sampling {
+            density: RESOLVED_SUPERSAMPLE,
+            page: RESOLVED_PAGE_SAMPLES,
+        }
+    } else {
+        coarse
+    }
+}
+
 /// Dibuja el nodo base (nivel 1) evaluando sus hojas punto a punto e
 /// integrando por área cada texel. Así las hojas, que no son grupos, se
 /// componen con su modo de fusión sobre lo ya dibujado, como manda la norma.
-fn base_texture(scene: &Scene, plan: &Plan, scale: f64) -> Option<Texture> {
+fn base_texture(scene: &Scene, plan: &Plan, scale: f64, density: f64) -> Option<Texture> {
     let bbox = plan.base_bbox;
-    let (width, height) = texture_size(&bbox, scale)?;
+    let (width, height) = texture_size(&bbox, scale, density)?;
     let grid = (BASE_SAMPLES_PER_SIDE / width.min(height) as f64)
         .ceil()
         .clamp(2.0, 16.0) as usize;
@@ -437,8 +491,8 @@ fn base_texture(scene: &Scene, plan: &Plan, scale: f64) -> Option<Texture> {
                     );
                     let mut canvas = [0.0f32; 4];
                     eval_base_point(scene, plan, p, &mut worker, &mut ranges, &mut canvas);
-                    let point = point_texel(premultiplied(canvas));
-                    for ch in 0..8 {
+                    let point = premultiplied(canvas);
+                    for ch in 0..4 {
                         sum[ch] += point[ch];
                     }
                 }
@@ -469,9 +523,9 @@ impl Jitter {
 
 /// Dibuja un nivel de la cadena aplicando la plantilla a la textura del
 /// nivel inferior.
-fn group_texture(plan: &Plan, scale: f64, below: &Texture) -> Option<Texture> {
+fn group_texture(plan: &Plan, scale: f64, density: f64, below: &Texture) -> Option<Texture> {
     let bbox = plan.base_bbox;
-    let (width, height) = texture_size(&bbox, scale)?;
+    let (width, height) = texture_size(&bbox, scale, density)?;
     let grid_to_node = Matrix::new(
         bbox.width() / width as f64,
         0.0,
@@ -548,22 +602,18 @@ impl<'a> RootOps<'a> {
         self.rows.contains(&row) && self.cols.contains(&col)
     }
 
-    /// Compone las operaciones sobre `canvas` (color recto) en el centro del píxel.
+    /// Compone las operaciones sobre `canvas` (color recto) en el punto
+    /// `(x, y)` de la página.
     #[inline]
     fn paint(
         &self,
         ctx: &EvalCtx<'_>,
-        col: usize,
-        row: usize,
+        (x, y): (f64, f64),
         canvas: &mut Sample,
         worker: &mut RootWorker,
     ) {
-        if !self.covers(col, row) {
-            return;
-        }
-        let centre = Point::new(col as f64 + 0.5, row as f64 + 0.5);
         let run = RunState {
-            origin: ctx.plan.device_to_root.apply(centre),
+            origin: ctx.plan.device_to_root.apply(Point::new(x, y)),
             dir: Point::new(1.0, 0.0),
             t: 0.0,
         };
@@ -603,27 +653,66 @@ fn straight(premul: Sample) -> Sample {
     [premul[0] / a, premul[1] / a, premul[2] / a, a].map(|c| c.clamp(0.0, 1.0))
 }
 
+/// Lo que rodea a la cadena en la página.
+#[derive(Clone, Copy)]
+struct Roots<'a> {
+    before: &'a RootOps<'a>,
+    after: &'a RootOps<'a>,
+    /// RGB opaco ya pintado debajo de la cadena; `None`: papel blanco.
+    below: Option<&'a [u8]>,
+}
+
+/// El píxel `index` de `below` como color opaco.
+#[inline]
+fn opaque(below: &[u8], index: usize) -> Sample {
+    let byte = |k: usize| f32::from(below[index * 3 + k]) / 255.0;
+    [byte(0), byte(1), byte(2), 1.0]
+}
+
 /// Dibuja la página directamente a RGB sobre fondo blanco: las operaciones de
 /// la raíz anteriores, la cadena encima (media de cada píxel) y después las
 /// posteriores, evaluadas en el centro del píxel sobre lo ya compuesto.
-fn page_rgb(
+fn page_rgb(ctx: &EvalCtx<'_>, pass: &Pass<'_>, roots: Roots<'_>) -> Vec<u8> {
+    // Sin nada debajo, el bucle por píxel no llega a mirarlo.
+    match roots.below {
+        None => page_rows::<false>(ctx, pass, roots),
+        Some(_) => page_rows::<true>(ctx, pass, roots),
+    }
+}
+
+fn page_rows<const UNDER: bool>(
     ctx: &EvalCtx<'_>,
     pass: &Pass<'_>,
-    (before, after): (&RootOps<'_>, &RootOps<'_>),
+    Roots {
+        before,
+        after,
+        below,
+    }: Roots<'_>,
 ) -> Vec<u8> {
-    let width = pass.width;
-    let mut rgb = vec![0u8; width * pass.height * 3];
+    let width = ctx.width;
+    let samples = pass.width / width.max(1);
+    let mut rgb = vec![0u8; width * (pass.height / samples.max(1)) * 3];
     let block = width * 3 * PAGE_BLOCK_ROWS;
     for_each_block(&mut rgb, block, true, |index, out| {
         let mut line = vec![EMPTY; width];
-        let groups = if pass.groups.is_empty() { 0 } else { width };
-        let mut buffers = RowBuffers::new(groups, width);
+        let mut sub = vec![EMPTY; pass.width];
+        let groups = if pass.groups.is_empty() {
+            0
+        } else {
+            pass.width
+        };
+        let mut buffers = RowBuffers::new(groups, pass.width);
         let mut worker = RootWorker::default();
         for (k, out) in out.chunks_exact_mut(width * 3).enumerate() {
             let row = index * PAGE_BLOCK_ROWS + k;
-            pass.compose(row as f64 + 0.5, &mut line, &mut buffers);
+            compose_pixels(pass, row, samples, &mut line, &mut sub, &mut buffers);
             for (col, (texel, pixel)) in line.iter().zip(out.as_chunks_mut::<3>().0).enumerate() {
-                let mut canvas = [texel[0], texel[1], texel[2], texel[3]];
+                let mut canvas = *texel;
+                if UNDER && let Some(below) = below {
+                    let mut under = opaque(below, row * width + col);
+                    over(&mut under, canvas, Blend::Normal);
+                    canvas = under;
+                }
                 if before.covers(col, row) || after.covers(col, row) {
                     canvas = paint_roots(ctx, before, after, (col, row), canvas, &mut worker);
                 }
@@ -637,6 +726,37 @@ fn page_rgb(
         }
     });
     rgb
+}
+
+/// Deja en `line` la cadena de la fila `row` de la página: la media de las
+/// `samples × samples` muestras de cada píxel, con `sub` de fila de trabajo.
+fn compose_pixels(
+    pass: &Pass<'_>,
+    row: usize,
+    samples: usize,
+    line: &mut [Texel],
+    sub: &mut [Texel],
+    buffers: &mut RowBuffers,
+) {
+    if samples <= 1 {
+        pass.compose_row(row as f64 + 0.5, line, buffers);
+        return;
+    }
+    line.fill(EMPTY);
+    for j in 0..samples {
+        pass.compose_row((row * samples + j) as f64 + 0.5, sub, buffers);
+        for (sum, group) in line.iter_mut().zip(sub.chunks_exact(samples)) {
+            for texel in group {
+                for ch in 0..4 {
+                    sum[ch] += texel[ch];
+                }
+            }
+        }
+    }
+    let inv = 1.0 / (samples * samples) as f32;
+    for sum in line {
+        *sum = sum.map(|c| c * inv);
+    }
 }
 
 /// Reparte `data` en bloques de `block` elementos y llama a `f(índice,
@@ -671,6 +791,14 @@ fn for_each_block<T: Send>(
     pool::run_workers(threads, &drain);
 }
 
+/// Muestras por lado del píxel con que se pintan las operaciones de la raíz
+/// que van sobre o bajo la cadena: son formas nítidas (rótulos, trazos) y con
+/// una sola salían sin suavizar.
+const ROOT_SAMPLES: usize = 4;
+/// Casillas de la rejilla que se miran primero, una por fila y columna: si
+/// coinciden, el píxel no corta ningún borde y no hace falta el resto.
+const ROOT_PROBES: [(usize, usize); ROOT_SAMPLES] = [(1, 0), (3, 1), (0, 2), (2, 3)];
+
 /// Compone sobre el píxel la cadena (`chain`, premultiplicada) entre las
 /// operaciones de la raíz anteriores y posteriores; devuelve premultiplicado.
 fn paint_roots(
@@ -681,15 +809,71 @@ fn paint_roots(
     chain: Sample,
     worker: &mut RootWorker,
 ) -> Sample {
+    let step = 1.0 / ROOT_SAMPLES as f64;
+    let mut sample = |i: usize, j: usize| {
+        let at = (
+            col as f64 + (i as f64 + 0.5) * step,
+            row as f64 + (j as f64 + 0.5) * step,
+        );
+        paint_sample(ctx, before, after, (col, row), at, chain, worker)
+    };
+    let probes = ROOT_PROBES.map(|(i, j)| sample(i, j));
+    if let Some(mean) = flat_mean(&probes) {
+        return mean;
+    }
+    let mut sum = [0.0f32; 4];
+    for j in 0..ROOT_SAMPLES {
+        for i in 0..ROOT_SAMPLES {
+            let value = ROOT_PROBES
+                .iter()
+                .position(|&at| at == (i, j))
+                .map_or_else(|| sample(i, j), |k| probes[k]);
+            for ch in 0..4 {
+                sum[ch] += value[ch];
+            }
+        }
+    }
+    let inv = 1.0 / (ROOT_SAMPLES * ROOT_SAMPLES) as f32;
+    sum.map(|c| c * inv)
+}
+
+/// La media de las sondas si ningún canal difiere entre ellas 1/510 (medio
+/// nivel de 8 bits) o más: un degradado suave no necesita las demás muestras.
+fn flat_mean(probes: &[Sample; ROOT_SAMPLES]) -> Option<Sample> {
+    let mut mean = [0.0f32; 4];
+    for (ch, out) in mean.iter_mut().enumerate() {
+        let (mut low, mut high) = (probes[0][ch], probes[0][ch]);
+        for probe in probes {
+            low = low.min(probe[ch]);
+            high = high.max(probe[ch]);
+            *out += probe[ch] / ROOT_SAMPLES as f32;
+        }
+        if high - low >= 1.0 / 510.0 {
+            return None;
+        }
+    }
+    Some(mean)
+}
+
+/// Una muestra de [`paint_roots`] en el punto `at` del píxel `(col, row)`.
+fn paint_sample(
+    ctx: &EvalCtx<'_>,
+    before: &RootOps<'_>,
+    after: &RootOps<'_>,
+    (col, row): (usize, usize),
+    at: (f64, f64),
+    chain: Sample,
+    worker: &mut RootWorker,
+) -> Sample {
     let mut canvas = [0.0f32; 4];
     if before.covers(col, row) {
-        before.paint(ctx, col, row, &mut canvas, worker);
+        before.paint(ctx, at, &mut canvas, worker);
         canvas = premultiplied(canvas);
     }
     over(&mut canvas, chain, Blend::Normal);
     if after.covers(col, row) {
         let mut color = straight(canvas);
-        after.paint(ctx, col, row, &mut color, worker);
+        after.paint(ctx, at, &mut color, worker);
         canvas = premultiplied(color);
     }
     canvas
@@ -702,14 +886,15 @@ fn fused_page_rgb(
     ctx: &EvalCtx<'_>,
     view: &View,
     top: &Texture,
-    roots: (&RootOps<'_>, &RootOps<'_>),
+    samples: usize,
+    roots: Roots<'_>,
 ) -> Vec<u8> {
     let plan = ctx.plan;
     let inner: Vec<(Matrix, Vec<Placement<'_>>)> = plan
         .template
         .iter()
         .map(|op| {
-            let grid_to_child = plan.top_inv.then(op.inv);
+            let grid_to_child = page_grid(plan, samples).then(op.inv);
             (grid_to_child, template_placements(plan, top, grid_to_child))
         })
         .collect();
@@ -720,8 +905,8 @@ fn fused_page_rgb(
         .filter(|(op, _)| op.state.alpha > 0.0)
         .map(|(op, (grid_to_child, placements))| GroupPlacement {
             pass: Pass {
-                width: view.width as usize,
-                height: view.height as usize,
+                width: view.width as usize * samples,
+                height: view.height as usize * samples,
                 grid_to_node: *grid_to_child,
                 clip: Some((plan.base_bbox, grid_to_child.determinant().abs().sqrt())),
                 placements,
@@ -733,21 +918,32 @@ fn fused_page_rgb(
             blend: op.state.blend,
         })
         .collect();
-    page_rgb(ctx, &page_pass(view, plan, &[], &groups), roots)
+    page_rgb(ctx, &page_pass(view, plan, samples, &[], &groups), roots)
+}
+
+/// De la rejilla de muestras de la página, `samples` por píxel y lado, al nodo
+/// superior.
+fn page_grid(plan: &Plan, samples: usize) -> Matrix {
+    let step = 1.0 / samples as f64;
+    Matrix::new(step, 0.0, 0.0, step, 0.0, 0.0).then(plan.top_inv)
 }
 
 /// Pasada de la página sobre el nodo superior, recortada por su `BBox`.
 fn page_pass<'a>(
     view: &View,
     plan: &'a Plan,
+    samples: usize,
     placements: &'a [Placement<'a>],
     groups: &'a [GroupPlacement<'a>],
 ) -> Pass<'a> {
     Pass {
-        width: view.width as usize,
-        height: view.height as usize,
-        grid_to_node: plan.top_inv,
-        clip: Some((plan.base_bbox, plan.top_inv.determinant().abs().sqrt())),
+        width: view.width as usize * samples,
+        height: view.height as usize * samples,
+        grid_to_node: page_grid(plan, samples),
+        clip: Some((
+            plan.base_bbox,
+            page_grid(plan, samples).determinant().abs().sqrt(),
+        )),
         placements,
         groups,
         masks: &plan.masks,
@@ -756,9 +952,30 @@ fn page_pass<'a>(
 
 /// Indica si la cadena encaja en las texturas: la plantilla no recorta (el
 /// estimador puntual tampoco lo admite) y hay al menos un nivel.
-fn supported(plan: &Plan) -> bool {
+pub(crate) fn cacheable(plan: &Plan) -> bool {
     let unclipped = plan.template.iter().all(|op| op.state.clips.is_empty());
-    unclipped && plan.template_count > 0
+    unclipped && plan.template_count > 0 && levels_fit(plan)
+}
+
+/// Niveles que se guardan en textura: el más alto se compone en la página.
+fn cached_levels(plan: &Plan) -> usize {
+    plan.template_count - usize::from(plan.template_count >= 2)
+}
+
+/// Píxeles por unidad de la textura del nivel `level`.
+fn level_scale(plan: &Plan, (top, child): (f64, f64), level: usize) -> f64 {
+    top * child.powi((plan.template_count + 1 - level) as i32)
+}
+
+/// Indica si las texturas de todos los niveles guardados caben.
+fn levels_fit(plan: &Plan) -> bool {
+    let density = sampling(plan).density;
+    projected_scales(plan).is_some_and(|scales| {
+        (1..=cached_levels(plan)).all(|level| {
+            let scale = level_scale(plan, scales, level);
+            texture_size(&plan.base_bbox, scale, density).is_some()
+        })
+    })
 }
 
 /// Construye las texturas del nodo base hacia arriba hasta `levels`; `None`
@@ -767,16 +984,15 @@ fn build_levels(
     scene: &Scene,
     plan: &Plan,
     levels: usize,
+    density: f64,
     timings: &mut Timings,
 ) -> Option<Texture> {
-    let (top_scale, child_scale) = projected_scales(plan)?;
-    let all = plan.template_count;
-    let level_scale = |level: usize| top_scale * child_scale.powi((all + 1 - level) as i32);
+    let scales = projected_scales(plan)?;
     let start = Instant::now();
-    let mut texture = base_texture(scene, plan, level_scale(1))?;
+    let mut texture = base_texture(scene, plan, level_scale(plan, scales, 1), density)?;
     let base_done = Instant::now();
     for level in 2..=levels {
-        texture = group_texture(plan, level_scale(level), &texture)?;
+        texture = group_texture(plan, level_scale(plan, scales, level), density, &texture)?;
     }
     timings.leaf_ms = ms(base_done - start);
     timings.levels_ms = ms(base_done.elapsed());
@@ -794,7 +1010,30 @@ pub(super) fn render_timed(
     view: &View,
     plan: &Plan,
 ) -> Option<Result<(Image, Timings), Error>> {
-    if !supported(plan) {
+    render_on(scene, view, plan, None)
+}
+
+/// Dibuja la cadena sobre `below` (RGB opaco) o, sin él, sobre papel blanco;
+/// `None` si no cabe en texturas y había algo debajo.
+pub(crate) fn render_over(
+    scene: &Scene,
+    view: &View,
+    plan: &Plan,
+    below: Option<&[u8]>,
+) -> Option<Result<Image, Error>> {
+    if below.is_none() {
+        return Some(super::render::render_plan(scene, view, &[], &[], plan));
+    }
+    render_on(scene, view, plan, below).map(|result| result.map(|(image, _)| image))
+}
+
+fn render_on(
+    scene: &Scene,
+    view: &View,
+    plan: &Plan,
+    below: Option<&[u8]>,
+) -> Option<Result<(Image, Timings), Error>> {
+    if !cacheable(plan) {
         return None;
     }
     let start = Instant::now();
@@ -802,8 +1041,9 @@ pub(super) fn render_timed(
     // El nivel más alto se ve a tamaño de página: se compone en cada píxel en
     // vez de dibujar su textura.
     let fused = plan.template_count >= 2;
-    let levels = plan.template_count - usize::from(fused);
-    let top = build_levels(scene, plan, levels, &mut timings)?;
+    let fine = sampling(plan);
+    let levels = cached_levels(plan);
+    let top = build_levels(scene, plan, levels, fine.density, &mut timings)?;
     let page_start = Instant::now();
     let before = RootOps::new(view, plan, &plan.root_before);
     let after = RootOps::new(view, plan, &plan.root_after);
@@ -814,14 +1054,101 @@ pub(super) fn render_timed(
         prune: false,
         batches: &[],
     };
-    let roots = (&before, &after);
+    let roots = Roots {
+        before: &before,
+        after: &after,
+        below,
+    };
     let rgb = if fused {
-        fused_page_rgb(&ctx, view, &top, roots)
+        fused_page_rgb(&ctx, view, &top, fine.page, roots)
     } else {
-        let placements = template_placements(plan, &top, plan.top_inv);
-        page_rgb(&ctx, &page_pass(view, plan, &placements, &[]), roots)
+        let placements = template_placements(plan, &top, page_grid(plan, fine.page));
+        page_rgb(
+            &ctx,
+            &page_pass(view, plan, fine.page, &placements, &[]),
+            roots,
+        )
     };
     timings.page_ms = ms(page_start.elapsed());
     timings.draw_ms = ms(start.elapsed());
     Some(Image::new(view.width, view.height, rgb).map(|image| (image, timings)))
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    #[test]
+    fn a_row_outside_the_clip_keeps_nothing_of_the_previous_one() {
+        let pass = Pass {
+            width: 8,
+            height: 8,
+            grid_to_node: Matrix::identity(),
+            clip: Some((Rect::new(0.0, 0.0, 4.0, 4.0), 1.0)),
+            placements: &[],
+            groups: &[],
+            masks: &[],
+        };
+        let mut line = vec![[1.0; 4]; 8];
+        let mut rows = RowBuffers::new(0, 8);
+        pass.compose_row(7.5, &mut line, &mut rows);
+        assert!(line.iter().all(|texel| *texel == EMPTY));
+    }
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::super::plan::{PyState, TemplateOp};
+    use super::*;
+
+    /// Tres grupos de 28 unidades a 2 px por unidad, colocados al triple.
+    fn enlarging_plan() -> Plan {
+        let bbox = Rect::new(0.0, 0.0, 28.0, 28.0);
+        let halve = Matrix::new(0.5, 0.0, 0.0, 0.5, 0.0, 0.0);
+        let third = Matrix::new(1.0 / 3.0, 0.0, 0.0, 1.0 / 3.0, 0.0, 0.0);
+        let state = PyState {
+            clips: Vec::new(),
+            blend: Blend::Normal,
+            alpha: 1.0,
+            mask: None,
+        };
+        Plan {
+            top_inv: halve,
+            root_inv: Matrix::identity(),
+            device_to_root: Matrix::identity(),
+            base_bbox: bbox,
+            template: vec![TemplateOp {
+                inv: third,
+                placed: bbox,
+                state,
+            }],
+            bottom: Vec::new(),
+            leaves: Vec::new(),
+            masks: Vec::new(),
+            template_count: 3,
+            root_before: Vec::new(),
+            root_after: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_base_level_larger_than_the_top_one_still_fits() {
+        let plan = enlarging_plan();
+        assert!(cacheable(&plan));
+        let density = sampling(&plan).density;
+        let scales = projected_scales(&plan).expect("escalas");
+        for level in 1..=cached_levels(&plan) {
+            let scale = level_scale(&plan, scales, level);
+            let size = texture_size(&plan.base_bbox, scale, density);
+            assert!(size.is_some(), "nivel {level} con densidad {density}");
+        }
+    }
+
+    #[test]
+    fn probes_that_barely_differ_stand_for_the_pixel() {
+        let near = |step: f32| [0, 1, 2, 3].map(|k| [0.5 + step * k as f32, 0.2, 0.1, 1.0]);
+        let mean = flat_mean(&near(0.000_4)).expect("casi iguales");
+        assert!((mean[0] - 0.5006).abs() < 1e-6);
+        assert!(flat_mean(&near(1.0 / 255.0)).is_none());
+    }
 }

@@ -591,6 +591,58 @@ fn check_streamed(label: &str, got: Option<&Image>, expected: &Result<Option<Ima
     }
 }
 
+#[test]
+fn the_direct_reader_draws_embedded_truetype_but_not_substitutes() {
+    let content = "BT /F1 9 Tf 2 50 Td (Sustituida) Tj ET\n".repeat(40);
+    let packed = zlib_stored(content.as_bytes(), &mut Rng::new(1));
+    let mut stream = format!(
+        "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+        packed.len()
+    )
+    .into_bytes();
+    stream.extend_from_slice(&packed);
+    stream.extend_from_slice(b"\nendstream");
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R \
+                /Resources << /Font << /F1 5 0 R >> >> >>";
+    let program = include_bytes!("../../../../assets/liberation-sans/LiberationSans-Regular.ttf");
+    let mut file = format!("<< /Length {} >>\nstream\n", program.len()).into_bytes();
+    file.extend_from_slice(program);
+    file.extend_from_slice(b"\nendstream");
+    let fonts = [
+        ("/Type1 /BaseFont /Helvetica", true),
+        ("/Type1 /BaseFont /Times-BoldItalic", false),
+        // Incrustada: la dibuja el directo con sus contornos, no con los de la
+        // Helvetica incluida, diga lo que diga su nombre.
+        ("/TrueType /BaseFont /Helvetica /FontDescriptor 6 0 R", true),
+    ];
+    for (font, expected) in fonts {
+        let pdf = classic_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            page.into(),
+            stream.clone(),
+            format!("<< /Type /Font /Subtype {font} >>").into_bytes(),
+            b"<< /Type /FontDescriptor /FontName /Helvetica /Flags 32 /FontFile2 7 0 R >>".to_vec(),
+            file.clone(),
+        ]);
+        let doc = Document::from_bytes(pdf).unwrap();
+        let tree = PageTree::open(&doc).unwrap();
+        let page = tree.page(&doc, 1).unwrap();
+        let view = View::new(&page, SIDE);
+        let tuning = StreamTuning {
+            threads: 1,
+            direct: true,
+            block: 1 << 20,
+            min_ops: 0,
+            early_min_ops: 0,
+            ..StreamTuning::default()
+        };
+        let raws = raw_contents(&doc, &page);
+        let (_, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
+        assert_eq!(direct, expected, "{font}");
+    }
+}
+
 /// Compara el directo con la escena general en un caso, con bloques de
 /// tamaño al azar y todos los umbrales a cero.
 fn check_case(
@@ -618,6 +670,7 @@ fn check_case(
         block: 1 << 20,
         min_ops: 0,
         early_min_ops: 0,
+        ..StreamTuning::default()
     };
     let (general, _) = render_streaming_tuned(&doc, &page, &raws, &view, base);
     check_streamed(
@@ -811,6 +864,7 @@ fn check_blocks(label: &str, content: &str, needs_direct: bool) {
                 block,
                 min_ops: 0,
                 early_min_ops: 0,
+                ..StreamTuning::default()
             };
             let (got, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
             assert!(
@@ -893,6 +947,7 @@ fn check_boundary(head: &str, tail: &str) {
                 block: 1 << 20,
                 min_ops: 0,
                 early_min_ops: 0,
+                ..StreamTuning::default()
             };
             let (got, _) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
             let label = format!("semilla {seed}, directo {direct}, {threads} hilos");
@@ -960,6 +1015,7 @@ fn straight_curves_and_split_sides_draw_like_lines() {
             block,
             min_ops: 0,
             early_min_ops: 0,
+            ..StreamTuning::default()
         };
         let (image, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
         assert!(direct, "bloques de {block}, {threads} hilos");
@@ -990,6 +1046,7 @@ fn stream_pixels(content: &str, block: usize, threads: usize) -> Image {
         block,
         min_ops: 0,
         early_min_ops: 0,
+        ..StreamTuning::default()
     };
     let (image, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
     assert!(direct, "bloques de {block}, {threads} hilos");
@@ -1137,4 +1194,40 @@ fn a_straight_curve_after_a_closed_subpath_draws_the_same_at_any_block_size() {
             assert!(got == first, "bloques de {block}, {threads} hilos");
         }
     }
+}
+
+/// Página de `rects` rectángulos opacos y un trazo de guiones de 1/50 pt
+/// (menos de 1/16 px a esta escala), que da tono en vez de guiones.
+fn fine_dash_content(rects: u32) -> String {
+    let mut content = String::from("1 1 1 rg 0 0 200 150 re f\n0 1 0 rg\n");
+    for i in 0..rects {
+        let (x, y) = (f64::from(i % 200), f64::from(i / 200 % 50));
+        content.push_str(&format!("{x} {y} 0.3 0.3 re f\n"));
+    }
+    content.push_str("0 0 0 RG 20 w [0.01 0.01] 0 d 0 75 m 200 75 l S\n");
+    content
+}
+
+#[test]
+fn fine_dashes_keep_their_tone_in_the_subpixel_and_stream_paths() {
+    // Con pocos rectángulos va por el camino por bandas: es la referencia.
+    let few = stream_pixels(&fine_dash_content(10), 1 << 20, 1);
+    let expected = pixel_at(&few, 100.0, 75.0);
+    assert!((125..=131).contains(&expected[0]), "{expected:?}");
+    let content = fine_dash_content(25_000);
+    for (block, threads) in [(1 << 20, 1), (512, 4)] {
+        let streamed = stream_pixels(&content, block, threads);
+        assert_eq!(pixel_at(&streamed, 100.0, 75.0), expected);
+    }
+    // Escena entera: más de `MIN_OPS` operaciones.
+    let mut rng = Rng::new(1);
+    let pdf = page_pdf(content.as_bytes(), &[], &mut rng, false);
+    let doc = Document::from_bytes(pdf).unwrap();
+    let tree = PageTree::open(&doc).unwrap();
+    let page = tree.page(&doc, 1).unwrap();
+    let view = View::new(&page, SIDE);
+    let scene = crate::content::build_scene(&doc, &page).unwrap();
+    let options = crate::render::Options::default();
+    let whole = crate::render::fast::render(&scene, &view, &options).unwrap();
+    assert_eq!(pixel_at(&whole, 100.0, 75.0), expected);
 }

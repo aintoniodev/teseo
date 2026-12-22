@@ -92,7 +92,7 @@ fn sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
 }
 
 /// Glifos: 0 vacío, 1 caja, 2 caja ancha, 3 compuesto por puntos.
-fn truetype(cmaps: &[(i32, i32, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn truetype(cmaps: &[(i32, i32, Vec<u8>)]) -> Vec<u8> {
     let glyphs = [
         Vec::new(),
         tt_box(100, 0, 200, 300),
@@ -571,7 +571,7 @@ fn probe(data: Vec<u8>) {
     let count = match &program {
         Program::TrueType(f) => f.num_glyphs,
         Program::Cff(f, _) => f.glyph_count(),
-        Program::Type1(_) => 1,
+        Program::Type1(_) | Program::Substitute(_) => 1,
     };
     for gid in 0..count.min(8) {
         program.outline(gid).ok();
