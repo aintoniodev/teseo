@@ -1,16 +1,13 @@
 //! Estado gráfico de la ruta de trazos sueltos: se aplica en el orden del
 //! contenido y convierte cada racha de trazos en un encargo de pintado.
 
-use super::paint::{Canvas, Layer, SAMPLES, SampleRect, capsule, disc};
+use super::paint::{Canvas, Layer, MIN_RADIUS, SAMPLES, SampleRect, capsule, disc};
 use super::parse::{Item, Op, Parsed, Unsupported};
 use crate::content::state::DeviceSpace;
 use crate::geom::{Matrix, Point};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// Medio grosor mínimo, en muestras: con media diagonal de su celda (0,708)
-/// todo disco cubre al menos un centro.
-const MIN_RADIUS: f64 = 0.71;
 /// Medio grosor máximo, en muestras (8 píxeles).
 const MAX_RADIUS: f64 = 64.0;
 /// Largo máximo de un trazo, en muestras (32 píxeles).
@@ -74,7 +71,11 @@ impl Spec {
                 continue;
             }
             let q = map(x1, y1);
-            if !self.round || (q[0] - p[0]).hypot(q[1] - p[1]) > MAX_LENGTH {
+            // Una línea más fina que la rejilla saldría a trozos.
+            if !self.round
+                || self.radius < MIN_RADIUS
+                || (q[0] - p[0]).hypot(q[1] - p[1]) > MAX_LENGTH
+            {
                 return false;
             }
             capsule(canvas, &self.layer, self.clip, p, q, self.radius);
@@ -129,9 +130,8 @@ impl State {
             return Err(Unsupported);
         }
         let radius = self.now.width * 0.5 * u.sqrt();
-        // El grosor cero es la línea más fina del aparato, y un disco muy fino
-        // puede no tocar ningún centro de muestra: otro dibujo.
-        if !(MIN_RADIUS..=MAX_RADIUS).contains(&radius) {
+        // El grosor cero es la línea más fina del aparato: otro dibujo.
+        if !(radius > 0.0 && radius <= MAX_RADIUS) {
             return Err(Unsupported);
         }
         let color = self.now.color;

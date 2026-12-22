@@ -3,6 +3,7 @@
 //! operador de los de esta ruta se rechaza y la página va por el camino
 //! general (ISO 32000, 8.4 y 8.5).
 
+use super::quick;
 use crate::content::state::DeviceSpace;
 
 /// Cifras que caben exactas en un `f64`; con más, el número no se lee aquí.
@@ -132,7 +133,7 @@ fn spaced_word(data: &[u8], pos: usize, op: u8) -> Option<usize> {
 
 /// Un trazo suelto `x y m x y l S` desde `pos`, sin blancos delante.
 #[inline(always)]
-fn segment(data: &[u8], pos: usize) -> Option<([f64; 4], usize)> {
+pub(super) fn segment(data: &[u8], pos: usize) -> Option<([f64; 4], usize)> {
     let (x0, i) = number(data, pos)?;
     let (y0, i) = spaced_number(data, i)?;
     let i = spaced_word(data, i, b'm')?;
@@ -276,7 +277,7 @@ pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
     let mut pos = skip_white(data, 0);
     while pos < data.len() {
         if args.is_empty()
-            && let Some((seg, end)) = segment(data, pos)
+            && let Some((seg, end)) = quick::segment(data, pos).or_else(|| segment(data, pos))
         {
             out.segments.push(seg);
             pos = skip_white(data, end);
