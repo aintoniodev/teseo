@@ -12,10 +12,11 @@ const FLAT: f32 = 0.05;
 /// la media.
 const STEEP: f32 = 0.25;
 /// Distancia entre el centro y la media de las sondas hasta la que el color se
-/// tiene por suave: con `SMOOTH_GRID` muestras por lado el error queda por
-/// debajo de medio nivel de 8 bits.
+/// tiene por suave. El error de la regla del punto medio cae con el cuadrado de
+/// las muestras por lado: con `SMOOTH_GRID` no pasa de un cuarto de esto, poco
+/// más de un nivel de 8 bits.
 const BENT: f32 = 0.02;
-const SMOOTH_GRID: usize = 4;
+const SMOOTH_GRID: usize = 2;
 /// Sondas de un píxel entero.
 const PROBES: usize = 9;
 /// Muestras por lado con saltos o con bordes de dominio.
