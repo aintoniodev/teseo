@@ -1,5 +1,6 @@
 //! Programa compilado de una página solo de mallas y evaluación en un punto.
 
+use super::vertex_cache::VertexCache;
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::Blend;
 
@@ -193,6 +194,7 @@ pub(super) struct SampleScratch {
     color_stamp: Vec<u64>,
     epoch: u64,
     color_cache: Vec<[f32; 3]>,
+    pub(super) vertices: VertexCache,
 }
 
 impl SampleScratch {
@@ -202,6 +204,7 @@ impl SampleScratch {
             color_stamp: vec![0; geom_count],
             epoch: 0,
             color_cache: vec![[0.0; 3]; geom_count],
+            vertices: VertexCache::new(geom_count),
         }
     }
 
