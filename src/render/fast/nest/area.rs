@@ -8,6 +8,7 @@
 //! de la huella pesa la media de la celda.
 
 use super::model::{Cell, Piece, STOP_AREA, Slot};
+use super::raster::{MAX_CELLS, MIN_SPAN};
 
 /// Lado de huella, en celdas, a partir del cual se usa el color medio: acota
 /// las baldosas que toca un píxel.
@@ -17,7 +18,7 @@ const MAX_SIDE: f64 = 64.0;
 const MAX_TILES: f64 = 1e12;
 /// Vértices de una huella recortada. Cada nivel añade como mucho cuatro; si no
 /// caben, el trozo pesa su color medio.
-const MAX_VERTICES: usize = 24;
+pub(super) const MAX_VERTICES: usize = 16;
 
 /// Si desde `from` se puede repartir el lado `side` de una huella sobre `cell`.
 /// Un NaN no pasa ninguna de las comparaciones.
@@ -70,8 +71,23 @@ impl Polygon {
         out
     }
 
+    pub fn rectangle([x0, y0, x1, y1]: Box4) -> Self {
+        let mut out = Self::EMPTY;
+        out.points[..4].copy_from_slice(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+        out.len = 4;
+        out
+    }
+
+    /// Cambia cada vértice por `f(vértice)`; `f` es afín.
     #[inline(always)]
-    fn points(&self) -> &[(f64, f64)] {
+    pub fn map(&mut self, f: impl Fn((f64, f64)) -> (f64, f64)) {
+        for point in &mut self.points[..self.len] {
+            *point = f(*point);
+        }
+    }
+
+    #[inline(always)]
+    pub fn points(&self) -> &[(f64, f64)] {
         &self.points[..self.len]
     }
 
@@ -204,6 +220,14 @@ impl<'a> Coverage<'a> {
     fn cell(&mut self, index: u32, area: f64, polygon: &Polygon, weight: f64) {
         let cells = self.cells;
         let cell = &cells[index as usize];
+        // Una huella que la textura resuelve no recorre piezas.
+        let size = 0.5 * polygon.twice_area().abs();
+        if cells.len() <= MAX_CELLS && size > MIN_SPAN * MIN_SPAN * cell.area {
+            let raster = cell.rasters.get(cells, cell, area);
+            if let Some(color) = raster.color(cell, polygon, (size / cell.area).sqrt()) {
+                return self.add(color.map(|v| v as f32), weight * size);
+            }
+        }
         let bounds = polygon.bounds();
         let (lo_x, lo_y) = (cell.bbox.x0(), cell.bbox.y0());
         let tile = |p: f64, lo: f64, inv: f64| ((p - lo) * inv).floor();
@@ -323,13 +347,13 @@ impl<'a> Coverage<'a> {
         }
         let inv = &child.inv;
         let mut down = *part;
-        for point in &mut down.points[..down.len] {
-            let (x, y) = (point.0 - off.0, point.1 - off.1);
-            *point = (
+        down.map(|(x, y)| {
+            let (x, y) = (x - off.0, y - off.1);
+            (
                 inv.a * x + inv.c * y + inv.e,
                 inv.b * x + inv.d * y + inv.f,
-            );
-        }
+            )
+        });
         self.cell(
             child.cell,
             area * child.det_abs,

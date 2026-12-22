@@ -8,6 +8,7 @@
 //! devuelve `None` y la página sigue por el camino general.
 
 use super::leaf::{Table, TableKey};
+use super::raster::Rasters;
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{
     Blend, FillRule, LineJoin, MatrixId, NodeId, Op, Paint, PathId, Scene, Segment, StateId,
@@ -153,6 +154,8 @@ pub(super) struct Cell {
     pub slots: Vec<Slot>,
     /// La misma cuadrícula en rectángulos lo más grandes posible.
     pub pieces: Vec<Piece>,
+    /// Texturas ya pedidas de la celda.
+    pub rasters: Rasters,
     pub children: Vec<Child>,
     /// Color medio exacto de la celda.
     pub mean: [f32; 3],
@@ -416,6 +419,7 @@ impl Builder<'_> {
             axis_x: Axis::new(&xs),
             axis_y: Axis::new(&ys),
             pieces: pieces(&xs, &ys, &slots),
+            rasters: Rasters::default(),
             xs,
             ys,
             slots,
