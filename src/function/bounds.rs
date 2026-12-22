@@ -12,6 +12,10 @@ use super::{Function, FunctionKind, Instr, Op, Program, STACK_CAP, Value};
 /// Mayor magnitud de un valor intermedio para dar cota.
 const LARGEST: f64 = 1e9;
 
+/// Mayor programa que se interpreta: la cota lo recorre entero en cada bloque,
+/// mientras que las muestras pueden tenerlo ya plegado.
+const MOST_INSTRUCTIONS: usize = 4096;
+
 /// Una entrada sobre la caja: su rango y cuánto cambia como mucho por cada
 /// unidad de paso (un píxel).
 #[derive(Debug, Clone, Copy)]
@@ -165,6 +169,9 @@ fn round_up(x: f64) -> f64 {
 #[derive(Default)]
 struct Machine {
     stack: Vec<Abs>,
+    /// Los operadores y saltos que de verdad se han ejecutado.
+    #[cfg(test)]
+    executed: Vec<String>,
 }
 
 impl Machine {
@@ -207,13 +214,23 @@ impl Machine {
                 Instr::Push(Value::Int(v)) => self.give(Jet::exact(f64::from(v)))?,
                 Instr::Push(Value::Real(v)) => self.give(Jet::exact(v))?,
                 Instr::Push(Value::Bool(v)) => self.push(Abs::Bool(v))?,
-                Instr::Jump(target) => next = target,
+                Instr::Jump(target) => {
+                    #[cfg(test)]
+                    self.executed.push("ifelse".into());
+                    next = target;
+                }
                 Instr::JumpIfFalse(target) => {
+                    #[cfg(test)]
+                    self.executed.push("if".into());
                     if !self.truth()? {
                         next = target;
                     }
                 }
-                Instr::Op(op) => self.apply(op)?,
+                Instr::Op(op) => {
+                    #[cfg(test)]
+                    self.executed.push(format!("{op:?}").to_lowercase());
+                    self.apply(op)?;
+                }
             }
             // El programa no tiene bucles: un salto hacia atrás no es suyo.
             (next > pc).then_some(())?;
@@ -338,6 +355,10 @@ fn program_bend(
 ) -> Option<f64> {
     let mut machine = Machine::default();
     (domain.len() == inputs.len()).then_some(())?;
+    // Cada segmento cuenta al menos uno: se deja de contar en el tope.
+    (0..program.segment_count()).try_fold(MOST_INSTRUCTIONS, |left, segment| {
+        left.checked_sub(program.segment(segment).len().max(1))
+    })?;
     for (axis, &(lo, hi)) in inputs.iter().zip(domain) {
         (axis.lo >= lo && axis.hi <= hi).then_some(())?;
         machine.give(Jet {

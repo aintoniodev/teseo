@@ -16,6 +16,7 @@
 //! composición se puede hacer por capas sin cambiar la semántica; si no, se
 //! vuelve al estimador puntual.
 
+pub(super) mod disjoint;
 mod texel;
 
 use super::super::types::Sample;
@@ -160,6 +161,8 @@ struct Placement<'a> {
     alpha: f32,
     mask: Option<MaskRef>,
     blend: Blend,
+    /// No se solapa con las anteriores de su tanda: sus áreas se suman.
+    joins: bool,
 }
 
 /// Un grupo de la cadena colocado sin textura propia: su contenido se compone
@@ -171,6 +174,7 @@ struct GroupPlacement<'a> {
     alpha: f32,
     mask: Option<MaskRef>,
     blend: Blend,
+    joins: bool,
 }
 
 /// Una pasada: compone las colocaciones en cada texel (o píxel) del destino,
@@ -218,28 +222,15 @@ impl Pass<'_> {
     fn compose(&self, y: f64, line: &mut [Texel], rows: &mut RowBuffers) -> Range<usize> {
         let span = self.span(y, line.len());
         line[span.clone()].fill(EMPTY);
-        for placement in self.placements {
-            self.compose_texture(placement, y, span.clone(), line, &mut rows.mask);
-        }
-        for group in self.groups {
-            // El grupo usa la fila de máscara antes que su colocación.
-            let mut inner_rows = RowBuffers {
-                group: Vec::new(),
-                mask: std::mem::take(&mut rows.mask),
-            };
-            let inner = group.pass.compose(y, &mut rows.group, &mut inner_rows);
-            rows.mask = inner_rows.mask;
-            let range = overlap(&span, &inner);
-            self.mask_row(group.mask, y, range.clone(), &mut rows.mask);
-            for k in range {
-                let sample = rows.group[k];
-                if sample[3] <= 0.0 {
-                    continue;
-                }
-                let factor = group.alpha * rows.mask[k];
-                if factor > 0.0 {
-                    over(&mut line[k], scaled(sample, factor.min(1.0)), group.blend);
-                }
+        if self.placements.iter().any(|p| p.joins) || self.groups.iter().any(|g| g.joins) {
+            self.compose_runs(y, span.clone(), line, rows);
+        } else {
+            for placement in self.placements {
+                let buffers = (&mut rows.mask[..], &[][..]);
+                self.compose_texture::<false>(placement, y, span.clone(), line, buffers);
+            }
+            for group in self.groups {
+                self.compose_group(group, y, span.clone(), line, rows, None);
             }
         }
         if let Some((rect, cell)) = &self.clip {
@@ -274,13 +265,84 @@ impl Pass<'_> {
         }
     }
 
-    fn compose_texture(
+    /// Como el bucle de `compose`, sumando las tandas de copias que se tocan.
+    /// Solo hace falta sumar donde el tramo de una cruza el de las anteriores.
+    #[inline(never)]
+    fn compose_runs(&self, y: f64, span: Range<usize>, line: &mut [Texel], rows: &mut RowBuffers) {
+        for run in self.placements.chunk_by(|_, next| next.joins) {
+            if run.len() > 1 {
+                rows.keep_backdrop(line, &span);
+            }
+            let mut covered = span.start..span.start;
+            for placement in run {
+                let rect = placement.texture.texel_rect();
+                let inside = clip_span(&placement.grid_to_texel, y, line.len(), &rect);
+                for (part, sum) in split(overlap(&span, &inside), &mut covered) {
+                    let buffers = (&mut rows.mask[..], &rows.backdrop[..]);
+                    if sum {
+                        self.compose_texture::<true>(placement, y, part, line, buffers);
+                    } else if !part.is_empty() {
+                        self.compose_texture::<false>(placement, y, part, line, buffers);
+                    }
+                }
+            }
+        }
+        for run in self.groups.chunk_by(|_, next| next.joins) {
+            if run.len() > 1 {
+                rows.keep_backdrop(line, &span);
+            }
+            let mut covered = span.start..span.start;
+            for group in run {
+                self.compose_group(group, y, span.clone(), line, rows, Some(&mut covered));
+            }
+        }
+    }
+
+    /// Compone un grupo; con `covered`, el tramo de las copias anteriores de su
+    /// tanda, suma donde las cruza.
+    #[inline(always)]
+    fn compose_group(
+        &self,
+        group: &GroupPlacement<'_>,
+        y: f64,
+        span: Range<usize>,
+        line: &mut [Texel],
+        rows: &mut RowBuffers,
+        covered: Option<&mut Range<usize>>,
+    ) {
+        // El grupo usa la fila de máscara antes que su colocación.
+        let mut inner_rows = RowBuffers {
+            group: Vec::new(),
+            backdrop: std::mem::take(&mut rows.inner_backdrop),
+            inner_backdrop: Vec::new(),
+            mask: std::mem::take(&mut rows.mask),
+        };
+        let inner = group.pass.compose(y, &mut rows.group, &mut inner_rows);
+        rows.mask = inner_rows.mask;
+        rows.inner_backdrop = inner_rows.backdrop;
+        let range = overlap(&span, &inner);
+        self.mask_row(group.mask, y, range.clone(), &mut rows.mask);
+        match covered {
+            None => blend_row::<false>(group, range, line, rows),
+            Some(covered) => {
+                for (part, sum) in split(range, covered) {
+                    if sum {
+                        blend_row::<true>(group, part, line, rows);
+                    } else {
+                        blend_row::<false>(group, part, line, rows);
+                    }
+                }
+            }
+        }
+    }
+
+    fn compose_texture<const SUM: bool>(
         &self,
         placement: &Placement<'_>,
         y: f64,
         span: Range<usize>,
         line: &mut [Texel],
-        mask: &mut [f32],
+        (mask, backdrop): (&mut [f32], &[Texel]),
     ) {
         let m = &placement.grid_to_texel;
         let inside = clip_span(m, y, line.len(), &placement.texture.texel_rect());
@@ -297,11 +359,8 @@ impl Pass<'_> {
             }
             let factor = placement.alpha * mask[k];
             if factor > 0.0 {
-                over(
-                    &mut line[k],
-                    scaled(sample, factor.min(1.0)),
-                    placement.blend,
-                );
+                let top = scaled(sample, factor.min(1.0));
+                put::<SUM>(&mut line[k], backdrop, k, top, placement.blend);
             }
         }
     }
@@ -360,6 +419,10 @@ impl Pass<'_> {
 /// los valores de la máscara.
 struct RowBuffers {
     group: Vec<Texel>,
+    /// Lo que había bajo la tanda que se está sumando, y la fila equivalente
+    /// para las pasadas de los grupos.
+    backdrop: Vec<Texel>,
+    inner_backdrop: Vec<Texel>,
     mask: Vec<f32>,
 }
 
@@ -367,8 +430,42 @@ impl RowBuffers {
     fn new(group: usize, mask: usize) -> Self {
         Self {
             group: vec![EMPTY; group],
+            backdrop: Vec::new(),
+            inner_backdrop: Vec::new(),
             mask: vec![1.0; mask],
         }
+    }
+
+    fn keep_backdrop(&mut self, line: &[Texel], span: &Range<usize>) {
+        self.backdrop.resize(line.len(), EMPTY);
+        self.backdrop[span.clone()].copy_from_slice(&line[span.clone()]);
+    }
+}
+
+/// Compone `top` en `texel`. Con `SUM` lo compone sobre `backdrop[k]` y suma la
+/// diferencia: las copias de una tanda no se ven entre sí.
+#[inline(always)]
+fn put<const SUM: bool>(texel: &mut Texel, backdrop: &[Texel], k: usize, top: Texel, blend: Blend) {
+    // Un texel que la tanda aún no ha tocado es el caso corriente.
+    if !SUM || *texel == backdrop[k] {
+        over(texel, top, blend);
+        return;
+    }
+    let under = backdrop[k];
+    let mut alone = under;
+    over(&mut alone, top, blend);
+    for ((sum, with), without) in texel.iter_mut().zip(alone).zip(under) {
+        *sum += with - without;
+    }
+    // Dos rampas de distinto ancho pueden sumar algo más que el píxel entero,
+    // y las diferencias de dos capas sobre lo mismo, pasarse del color.
+    if texel[3] > 1.0 {
+        let inv = 1.0 / texel[3];
+        *texel = texel.map(|c| c * inv);
+    }
+    let alpha = texel[3].max(0.0);
+    for channel in &mut texel[..3] {
+        *channel = channel.clamp(0.0, alpha);
     }
 }
 
@@ -386,6 +483,45 @@ fn rect_coverage(rect: &Rect, cell: f64, p: Point) -> f32 {
 fn overlap(a: &Range<usize>, b: &Range<usize>) -> Range<usize> {
     let start = a.start.max(b.start);
     start..a.end.min(b.end).max(start)
+}
+
+/// Parte `own` en lo que va antes, dentro y después de `covered` (dentro se
+/// suma), y añade `own` a `covered`.
+fn split(own: Range<usize>, covered: &mut Range<usize>) -> [(Range<usize>, bool); 3] {
+    let shared = overlap(&own, covered);
+    if !own.is_empty() {
+        *covered = if covered.start >= covered.end {
+            own.clone()
+        } else {
+            covered.start.min(own.start)..covered.end.max(own.end)
+        };
+    }
+    if shared.is_empty() {
+        return [(own, false), (0..0, false), (0..0, false)];
+    }
+    let (before, after) = (own.start..shared.start, shared.end..own.end);
+    [(before, false), (shared, true), (after, false)]
+}
+
+/// Funde en `line` la fila ya compuesta de un grupo.
+#[inline(always)]
+fn blend_row<const SUM: bool>(
+    group: &GroupPlacement<'_>,
+    range: Range<usize>,
+    line: &mut [Texel],
+    rows: &RowBuffers,
+) {
+    for k in range {
+        let sample = rows.group[k];
+        if sample[3] <= 0.0 {
+            continue;
+        }
+        let factor = group.alpha * rows.mask[k];
+        if factor > 0.0 {
+            let top = scaled(sample, factor.min(1.0));
+            put::<SUM>(&mut line[k], &rows.backdrop, k, top, group.blend);
+        }
+    }
 }
 
 /// Índices `k` de la fila cuyo centro `(k + 0.5, y)`, llevado por `m`, cae en `rect`.
@@ -565,13 +701,15 @@ fn template_placements<'a>(
 ) -> Vec<Placement<'a>> {
     plan.template
         .iter()
-        .filter(|op| op.state.alpha > 0.0)
-        .map(|op| Placement {
+        .zip(&plan.joins)
+        .filter(|(op, _)| op.state.alpha > 0.0)
+        .map(|(op, &joins)| Placement {
             texture,
             grid_to_texel: grid_to_node.then(op.inv).then(texture.to_texel),
             alpha: op.state.alpha.clamp(0.0, 1.0),
             mask: op.state.mask,
             blend: op.state.blend,
+            joins,
         })
         .collect()
 }
@@ -913,21 +1051,25 @@ fn fused_page_rgb(
         .template
         .iter()
         .zip(&inner)
-        .filter(|(op, _)| op.state.alpha > 0.0)
-        .map(|(op, (grid_to_child, placements))| GroupPlacement {
-            pass: Pass {
-                width: view.width as usize * samples,
-                height: view.height as usize * samples,
-                grid_to_node: *grid_to_child,
-                clip: Some((plan.base_bbox, grid_to_child.determinant().abs().sqrt())),
-                placements,
-                groups: &[],
-                masks: &plan.masks,
+        .zip(&plan.joins)
+        .filter(|((op, _), _)| op.state.alpha > 0.0)
+        .map(
+            |((op, (grid_to_child, placements)), &joins)| GroupPlacement {
+                pass: Pass {
+                    width: view.width as usize * samples,
+                    height: view.height as usize * samples,
+                    grid_to_node: *grid_to_child,
+                    clip: Some((plan.base_bbox, grid_to_child.determinant().abs().sqrt())),
+                    placements,
+                    groups: &[],
+                    masks: &plan.masks,
+                },
+                alpha: op.state.alpha.clamp(0.0, 1.0),
+                mask: op.state.mask,
+                blend: op.state.blend,
+                joins,
             },
-            alpha: op.state.alpha.clamp(0.0, 1.0),
-            mask: op.state.mask,
-            blend: op.state.blend,
-        })
+        )
         .collect();
     page_rgb(ctx, &page_pass(view, plan, samples, &[], &groups), roots)
 }
@@ -1151,6 +1293,7 @@ mod sampling_tests {
             leaves: Vec::new(),
             masks: Vec::new(),
             template_count: 3,
+            joins: vec![false],
             root_before: Vec::new(),
             root_after: Vec::new(),
         }
