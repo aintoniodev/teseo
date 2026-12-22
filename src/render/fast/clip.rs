@@ -217,19 +217,18 @@ fn integer_rect(rc: &ResolvedClip, scene: &Scene, width: u32, height: u32) -> Op
     };
     let dev = rect.transform_bbox(&rc.to_device);
     let coords = [dev.x0(), dev.y0(), dev.x1(), dev.y1()];
-    if coords
-        .iter()
-        .any(|v| !v.is_finite() || (v - v.round()).abs() >= 1e-9 || v.abs() > 1.0e9)
-    {
+    if coords.iter().any(|v| !v.is_finite() || v.abs() > 1.0e9) {
         return None;
     }
-    let [x0, y0, x1, y1] = coords.map(f64::round);
-    Some(Region {
-        x0: x0.clamp(0.0, width as f64) as i32,
-        y0: y0.clamp(0.0, height as f64) as i32,
-        x1: x1.clamp(0.0, width as f64) as i32,
-        y1: y1.clamp(0.0, height as f64) as i32,
-    })
+    // Lo que sobresale del lienzo no corta ningún píxel: se acota antes de
+    // mirar si los bordes son enteros.
+    let limits = [width, height, width, height];
+    let coords: [f64; 4] = std::array::from_fn(|i| coords[i].clamp(0.0, f64::from(limits[i])));
+    if coords.iter().any(|v| (v - v.round()).abs() >= 1e-9) {
+        return None;
+    }
+    let [x0, y0, x1, y1] = coords.map(|v| v.round() as i32);
+    Some(Region { x0, y0, x1, y1 })
 }
 
 /// Añade los recortes del estado a `out`; falso si la cadena queda vacía.
@@ -498,6 +497,8 @@ mod tests {
             let whole = side as i32;
             assert_eq!(region(14400.0, side), Some([0, 0, whole, whole]), "{side}");
             assert_eq!(region(14399.0, side), None, "{side}");
+            // Sobresale del lienzo por una fracción de píxel.
+            assert_eq!(region(14400.3, side), Some([0, 0, whole, whole]), "{side}");
         }
     }
 }
