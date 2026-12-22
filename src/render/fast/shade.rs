@@ -1,8 +1,6 @@
 //! Sombreados de función, axiales y radiales: color en el centro del píxel, evaluado
 //! por lotes grandes con la banda visible entera.
 
-mod adaptive;
-
 use super::band::BandWorker;
 use super::canvas::intersect;
 use super::draw::{DrawCtx, MaskMul};
@@ -25,8 +23,6 @@ struct ShadePaint {
     shading_bbox: Option<crate::geom::Rect>,
     alpha_base: f32,
     blend: Blend,
-    /// A `FULL_GRID`, probar antes cada píxel con una rejilla rala.
-    adapt: bool,
 }
 
 impl BandWorker<'_> {
@@ -141,10 +137,10 @@ impl BandWorker<'_> {
         if bounds.is_empty() {
             return Ok(());
         }
-        let (grid, adapt): (usize, bool) = if to_domain.is_none() {
-            (8, false)
+        let grid: usize = if to_domain.is_none() {
+            8
         } else if self.plan.samples_once(shading_id) {
-            (1, false)
+            1
         } else {
             const THRESHOLD: f32 = 0.05;
             let mut sampled: Vec<(i32, i32)> = Vec::new();
@@ -220,7 +216,6 @@ impl BandWorker<'_> {
                 self.st.batch_groups.push((col, row_abs, start, count));
             }
             let mut varied = candidates.is_empty();
-            let mut adapt = false;
             if !self.st.batch_groups.is_empty() {
                 self.st.batch_results.clear();
                 self.st
@@ -267,12 +262,8 @@ impl BandWorker<'_> {
                 if total_pixels == 0 {
                     varied = true;
                 }
-                adapt = adaptive::worthwhile(&self.st.batch_results, &self.st.batch_groups, pn);
             }
-            match (varied, adapt) {
-                (false, _) => (1, false),
-                (true, adapt) => (adaptive::FULL_GRID, adapt),
-            }
+            if varied { 10 } else { 1 }
         };
         let _ = dctx;
         let paint = ShadePaint {
@@ -282,8 +273,6 @@ impl BandWorker<'_> {
             shading_bbox,
             alpha_base,
             blend,
-            // Con `/BBox` una rejilla rala podría no ver un píxel apenas tocado.
-            adapt: adapt && shading_bbox.is_none(),
         };
         self.paint_shade_slabs(&paint, bounds, grid, clip, mask)
     }
@@ -339,17 +328,7 @@ impl BandWorker<'_> {
         clip: &super::clip::ClipMask,
         mask: Option<&std::sync::Arc<MaskData>>,
     ) -> Result<(), Error> {
-        if paint.adapt {
-            return self.paint_adaptive_rows(paint, rows, clip, mask);
-        }
         self.collect_shade_points(paint, rows, grid);
-        self.eval_shade_points(paint)?;
-        self.composite_shade_groups(paint, grid, clip, mask);
-        Ok(())
-    }
-
-    /// Evalúa los puntos recogidos.
-    fn eval_shade_points(&mut self, paint: &ShadePaint) -> Result<(), Error> {
         if self.st.batch_groups.is_empty() {
             return Ok(());
         }
@@ -364,23 +343,12 @@ impl BandWorker<'_> {
         let shade = &self.scene.shadings[index];
         let st = &mut *self.st;
         shade.colors_at(batch, &st.batch_points, &mut st.batch_results);
+        self.composite_shade_groups(paint, grid, clip, mask);
         Ok(())
     }
 
     /// Los puntos a evaluar en las filas `rows`, agrupados por píxel.
     fn collect_shade_points(&mut self, paint: &ShadePaint, rows: Region, grid: usize) {
-        self.st.batch_points.clear();
-        self.st.batch_pixels.clear();
-        self.st.batch_groups.clear();
-        for row in rows.y0..rows.y1 {
-            for col in rows.x0..rows.x1 {
-                self.push_pixel_samples(paint, col, row, grid);
-            }
-        }
-    }
-
-    /// Añade el grupo de un píxel: las muestras de la rejilla que caen dentro.
-    fn push_pixel_samples(&mut self, paint: &ShadePaint, col: i32, row: i32, grid: usize) {
         let ShadePaint {
             inv_device,
             to_domain,
@@ -388,29 +356,36 @@ impl BandWorker<'_> {
             ..
         } = *paint;
         let step = 1.0 / grid as f64;
-        let start = self.st.batch_points.len() as u32;
-        for sy in 0..grid {
-            for sx in 0..grid {
-                let p_dev = Point::new(
-                    f64::from(col) + (sx as f64 + 0.5) * step,
-                    f64::from(row) + (sy as f64 + 0.5) * step,
-                );
-                let p_shading = inv_device.apply(p_dev);
-                if let Some(bbox) = shading_bbox
-                    && !bbox.contains(p_shading)
-                {
-                    continue;
+        self.st.batch_points.clear();
+        self.st.batch_pixels.clear();
+        self.st.batch_groups.clear();
+        for row_abs in rows.y0..rows.y1 {
+            for col in rows.x0..rows.x1 {
+                let start = self.st.batch_points.len() as u32;
+                for sy in 0..grid {
+                    for sx in 0..grid {
+                        let p_dev = Point::new(
+                            f64::from(col) + (sx as f64 + 0.5) * step,
+                            f64::from(row_abs) + (sy as f64 + 0.5) * step,
+                        );
+                        let p_shading = inv_device.apply(p_dev);
+                        if let Some(bbox) = shading_bbox
+                            && !bbox.contains(p_shading)
+                        {
+                            continue;
+                        }
+                        let point = match &to_domain {
+                            Some(m) => m.apply(p_dev),
+                            None => p_shading,
+                        };
+                        self.st.batch_points.push(point);
+                    }
                 }
-                let point = match &to_domain {
-                    Some(m) => m.apply(p_dev),
-                    None => p_shading,
-                };
-                self.st.batch_points.push(point);
+                let count = self.st.batch_points.len() as u32 - start;
+                if count > 0 {
+                    self.st.batch_groups.push((col, row_abs, start, count));
+                }
             }
-        }
-        let count = self.st.batch_points.len() as u32 - start;
-        if count > 0 {
-            self.st.batch_groups.push((col, row, start, count));
         }
     }
 
