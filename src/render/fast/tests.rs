@@ -1031,7 +1031,7 @@ fn band_height_changes_the_image_by_at_most_one_level() {
 }
 
 #[test]
-fn small_page_is_drawn_in_tall_bands() {
+fn small_page_uses_its_own_band_height() {
     let mut scene = Scene::new();
     let star = star_path(&mut scene, (40.0, 40.0), 30.0, 15, 7);
     push_star(&mut scene, star, FillRule::NonZero, [0.9, 0.1, 0.1], 1.0);

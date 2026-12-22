@@ -16,10 +16,10 @@ const BATCH_POINTS: usize = 4096;
 
 /// Lo que no cambia entre los lotes de filas de un sombreado.
 #[derive(Clone, Copy)]
-struct ShadePaint {
-    shading_id: ShadingId,
-    inv_device: crate::geom::Matrix,
-    to_domain: Option<crate::geom::Matrix>,
+pub(super) struct ShadePaint {
+    pub(super) shading_id: ShadingId,
+    pub(super) inv_device: crate::geom::Matrix,
+    pub(super) to_domain: Option<crate::geom::Matrix>,
     shading_bbox: Option<crate::geom::Rect>,
     alpha_base: f32,
     blend: Blend,
@@ -275,11 +275,11 @@ impl BandWorker<'_> {
             alpha_base,
             blend,
         };
-        self.paint_shade_slabs(&paint, bounds, grid, clip, mask)
+        self.paint_shade_blocks(&paint, bounds, grid, clip, mask)
     }
     /// Evalúa el sombreado por lotes: el resultado es el mismo y la memoria
     /// de la evaluación no crece con la franja ni con el ancho.
-    fn paint_shade_slabs(
+    pub(super) fn paint_shade_slabs(
         &mut self,
         paint: &ShadePaint,
         bounds: Region,

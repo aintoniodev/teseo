@@ -94,12 +94,13 @@ pub(crate) fn stream_direct(
     let work = &work;
     thread::scope(|scope| {
         let pipeline = &pipeline;
+        // Antes de lanzar: si falla la creación de un hilo, los demás acaban.
+        let _guard = pipeline.abort_on_panic();
         let doc = source.doc;
         scope.spawn(move || produce_blocks(doc.source(), source.raws, pipeline, work));
         for _ in 0..interpreters.max(1) {
             scope.spawn(move || pipeline.serve(work));
         }
-        let _guard = pipeline.abort_on_panic();
         let mut delivery = Delivery::new(&res, pool, source.tail_after, on_chunk);
         let mut expected = 0usize;
         loop {

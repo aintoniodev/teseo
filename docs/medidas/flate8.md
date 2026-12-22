@@ -40,6 +40,6 @@ cubierto por `difftests` pero sin ganancia medida.
   limpiar antes la ventana (propagar la ventana conocida del trozo anterior, o
   trozos que empiecen en un bloque con ventana corta). Eso vive en `chain.rs`,
   fuera de este terreno.
-- Entrelazar dos flujos exige tocar `chain.rs`.
+- Entrelazar dos flujos exige tocar `chain.rs`. (Probado después en un banco: no gana, `flate_doble.md`.)
 - Aligerar `build_combined`/`build_table` (~8 % de las instrucciones) reutilizando
   tablas entre bloques con las mismas longitudes de código.

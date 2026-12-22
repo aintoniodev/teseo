@@ -13,6 +13,7 @@
 use super::Grid;
 use crate::geom::Point;
 use crate::pool;
+use std::ops::Range;
 use std::sync::Mutex;
 
 /// Lado de una baldosa en píxeles.
@@ -55,13 +56,60 @@ fn tiles(grid: Grid) -> (usize, usize) {
     (grid.width.div_ceil(TILE), grid.height.div_ceil(TILE))
 }
 
-/// Llama a `f` con cada baldosa que toca el lazo convexo.
-fn touched(points: &[[f32; 2]], grid: Grid, mut f: impl FnMut(usize)) {
+/// Una arista con lo que no cambia de una fila de baldosas a otra.
+#[derive(Clone, Copy, Default)]
+struct Edge {
+    y0: f32,
+    y1: f32,
+    /// Extremo de partida, y la `x` del otro.
+    x: f32,
+    y: f32,
+    other: f32,
+    slope: f32,
+}
+
+impl Edge {
+    fn new(a: [f32; 2], b: [f32; 2]) -> Self {
+        let (y0, y1) = (a[1].min(b[1]), a[1].max(b[1]));
+        Edge {
+            y0,
+            y1,
+            x: a[0],
+            y: a[1],
+            other: b[0],
+            slope: if y1 > y0 {
+                (b[0] - a[0]) / (b[1] - a[1])
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+/// Llama a `f` con cada tramo de baldosas seguidas, uno por fila, que toca el
+/// lazo convexo.
+fn touched(points: &[[f32; 2]], grid: Grid, f: impl FnMut(Range<usize>)) {
+    // Los triángulos, casi todos, aparte: así el compilador desenrolla.
+    if let &[a, b, c] = points {
+        let edges = [Edge::new(a, b), Edge::new(b, c), Edge::new(c, a)];
+        rows_of(&edges, grid, f);
+        return;
+    }
+    let mut edges = [Edge::default(); MAX_SIDES];
+    let count = points.len().min(MAX_SIDES);
+    for (i, edge) in edges[..count].iter_mut().enumerate() {
+        *edge = Edge::new(points[i], points[(i + 1) % count]);
+    }
+    rows_of(&edges[..count], grid, f);
+}
+
+#[inline(always)]
+fn rows_of(edges: &[Edge], grid: Grid, mut f: impl FnMut(Range<usize>)) {
     let (columns, rows) = tiles(grid);
     let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
-    for p in points {
-        low = low.min(p[1]);
-        high = high.max(p[1]);
+    for edge in edges {
+        low = low.min(edge.y);
+        high = high.max(edge.y);
     }
     let side = TILE as f32;
     if high <= 0.0 || low >= grid.height as f32 {
@@ -71,18 +119,15 @@ fn touched(points: &[[f32; 2]], grid: Grid, mut f: impl FnMut(usize)) {
     for row in (low.max(0.0) / side) as usize..=last {
         let top = row as f32 * side;
         let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
-        for (i, &a) in points.iter().enumerate() {
-            let b = points[(i + 1) % points.len()];
-            let (y0, y1) = (a[1].min(b[1]), a[1].max(b[1]));
-            let (from, to) = (y0.max(top), y1.min(top + side));
+        for e in edges {
+            let (from, to) = (e.y0.max(top), e.y1.min(top + side));
             if from > to {
                 continue;
             }
-            let (x0, x1) = if y1 > y0 {
-                let slope = (b[0] - a[0]) / (b[1] - a[1]);
-                (a[0] + (from - a[1]) * slope, a[0] + (to - a[1]) * slope)
+            let (x0, x1) = if e.y1 > e.y0 {
+                (e.x + (from - e.y) * e.slope, e.x + (to - e.y) * e.slope)
             } else {
-                (a[0], b[0])
+                (e.x, e.other)
             };
             left = left.min(x0.min(x1));
             right = right.max(x0.max(x1));
@@ -91,9 +136,8 @@ fn touched(points: &[[f32; 2]], grid: Grid, mut f: impl FnMut(usize)) {
             continue;
         }
         let end = ((right / side) as usize).min(columns - 1);
-        for column in (left.max(0.0) / side) as usize..=end {
-            f(row * columns + column);
-        }
+        let start = (left.max(0.0) / side) as usize;
+        f(row * columns + start..row * columns + end + 1);
     }
 }
 
@@ -107,8 +151,10 @@ impl Loops {
         let v = p.map(|q| [q.x as f32, q.y as f32]);
         let counts = &mut self.counts;
         let bin = bin(axis);
-        touched(&v, grid, |tile| {
-            counts[tile][bin] = counts[tile][bin].saturating_add(1);
+        touched(&v, grid, |run| {
+            for tile in &mut counts[run] {
+                tile[bin] = tile[bin].saturating_add(1);
+            }
         });
         self.needles
             .push([v[0][0], v[0][1], v[1][0], v[1][1], v[2][0], v[2][1]]);
@@ -215,9 +261,9 @@ pub(super) fn resolve(loops: &[Loops], grid: Grid) -> Option<Exact> {
     let mut entries = 0usize;
     for part in loops {
         for shape in part.shapes() {
-            touched(shape, grid, |t| {
-                wanted[t] = true;
-                entries += 1;
+            touched(shape, grid, |run| {
+                entries += run.len();
+                wanted[run].fill(true);
             });
             // Dentro del bucle: un lazo grande toca miles de baldosas.
             if entries > MAX_ENTRIES {
@@ -259,29 +305,41 @@ fn gather(loops: &[Loops], grid: Grid, slot: &[u32], chosen: usize) -> Vec<Vec<E
         }
     };
     for (w, part) in loops.iter().enumerate() {
-        let worker = w as u16;
-        pool::parallel_chunks(part.needles.len(), 4096, |_, range| {
-            for i in range {
-                let n = &part.needles[i];
-                let v = [[n[0], n[1]], [n[2], n[3]], [n[4], n[5]]];
-                let index = i as u32;
-                let entry = Entry {
-                    worker,
-                    shape: false,
-                    index,
-                };
-                touched(&v, grid, |t| add(t, entry));
-            }
-        });
         for (i, shape) in part.shapes().enumerate() {
             let entry = Entry {
-                worker,
+                worker: w as u16,
                 shape: true,
                 index: i as u32,
             };
-            touched(shape, grid, |t| add(t, entry));
+            touched(shape, grid, |run| run.for_each(|t| add(t, entry)));
         }
     }
+    // Las agujas de todos los hilos en una sola región.
+    const CHUNK: usize = 4096;
+    let jobs: Vec<(u16, usize)> = loops
+        .iter()
+        .enumerate()
+        .flat_map(|(w, part)| {
+            (0..part.needles.len())
+                .step_by(CHUNK)
+                .map(move |from| (w as u16, from))
+        })
+        .collect();
+    pool::parallel_chunks(jobs.len(), 1, |_, range| {
+        for &(worker, from) in &jobs[range] {
+            let needles = &loops[usize::from(worker)].needles;
+            let to = needles.len().min(from + CHUNK);
+            for (i, n) in needles[from..to].iter().enumerate() {
+                let v = [[n[0], n[1]], [n[2], n[3]], [n[4], n[5]]];
+                let entry = Entry {
+                    worker,
+                    shape: false,
+                    index: (from + i) as u32,
+                };
+                touched(&v, grid, |run| run.for_each(|t| add(t, entry)));
+            }
+        }
+    });
     lists
         .into_iter()
         .map(|l| l.into_inner().unwrap_or_default())
@@ -421,3 +479,6 @@ mod tests {
         assert!(!computed(&[(3, 300), (13, 300), (23, 300)]));
     }
 }
+
+#[cfg(test)]
+mod touched_tests;

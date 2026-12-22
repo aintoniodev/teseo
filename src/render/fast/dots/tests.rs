@@ -146,7 +146,7 @@ fn anything_it_cannot_draw_falls_back() {
         "0 J 1 1 m 9 9 l S",
         "2 0 0 1 0 0 cm 1 1 m 1 1 l S",
         "1 J 0 w 1 1 m 1 1 l S",
-        "1 J 0.15 w 1 1 m 1 1 l S",
+        "1 J 0.15 w 1 1 m 9 9 l S",
         "1 J 1 1 m 5 5 l 9 1 l S",
         "0 0 m 9 0 l 5 9 l h W n",
         "Q",
@@ -175,4 +175,34 @@ fn a_chunk_that_never_arrives_stops_the_reading() {
     run.stall = std::time::Duration::from_millis(20);
     run.chunk(100_000, text.as_bytes());
     assert!(run.failed());
+}
+
+#[test]
+fn dots_finer_than_a_sample_still_show() {
+    // Rejilla de puntos de 0,08 px: entre varios no cubren ningún centro de
+    // muestra en una fila, y uno suelto casi nunca.
+    let dots = "10 10 m 10 10 l S\n".repeat(220);
+    let text = format!("1 J 0.01 w\n{dots}30.001 30.001 m 30.001 30.001 l S\n");
+    let raw = zlib_stored(text.as_bytes());
+    let image = render(&[&raw], &view()).expect("también los finísimos");
+    for (x, y) in [(10, 30), (30, 9)] {
+        let [r, g, b] = pixel(&image.rgb, x, y);
+        assert_eq!([r, g, b], [251; 3], "una muestra de 64 en {x},{y}");
+    }
+    assert_eq!(pixel(&image.rgb, 20, 20), [255; 3]);
+}
+
+#[test]
+fn a_dense_field_of_tiny_dots_is_solid() {
+    let mut text = String::from("1 J 0.15 w\n");
+    for j in 0..200 {
+        for i in 0..200 {
+            let (x, y) = (10.0 + f64::from(i) * 0.05, 10.0 + f64::from(j) * 0.05);
+            text.push_str(&format!("{x:.2} {y:.2} m {x:.2} {y:.2} l S\n"));
+        }
+    }
+    let raw = zlib_stored(text.as_bytes());
+    let image = render(&[&raw], &view()).expect("también los finísimos");
+    assert_eq!(pixel(&image.rgb, 15, 40 - 15), [0; 3]);
+    assert_eq!(pixel(&image.rgb, 25, 40 - 15), [255; 3]);
 }

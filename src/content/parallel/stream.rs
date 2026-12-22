@@ -16,6 +16,7 @@ use crate::document::Document;
 use crate::error::Error;
 use crate::handoff::Signal;
 use crate::pages::PageInfo;
+use crate::pauses::{Point, pause_at};
 use crate::scene::Scene;
 use crate::source::Source;
 use std::collections::{HashMap, VecDeque};
@@ -141,6 +142,7 @@ impl<R> Pipeline<R> {
     /// sitio, el productor interpreta él mismo un bloque con `help`; solo
     /// duerme si no hay ninguno que pueda tomar.
     fn push_block(&self, block: Vec<u8>, help: &dyn Fn(usize, Vec<u8>)) {
+        pause_at(Point::Publish);
         let mut st = self.state.lock().unwrap();
         loop {
             if st.aborted {
@@ -226,6 +228,7 @@ impl<R> Pipeline<R> {
     pub(super) fn serve(&self, work: &dyn Fn(usize, Vec<u8>)) {
         let _guard = self.abort_on_panic();
         while let Some((index, block)) = self.pop_block() {
+            pause_at(Point::Start);
             work(index, block);
         }
     }
@@ -242,6 +245,7 @@ impl<R> Pipeline<R> {
     }
 
     pub(super) fn put_result(&self, index: usize, result: R) {
+        pause_at(Point::Publish);
         let mut st = self.state.lock().unwrap();
         st.results.insert(index, result);
         st.active -= 1;
@@ -669,13 +673,14 @@ pub(crate) fn build_scene_streaming(
     };
     let work = &work;
     let completed = std::thread::scope(|scope| {
+        // Antes de lanzar: si falla la creación de un hilo, los demás acaban.
+        let _guard = pipeline.abort_on_panic();
         // En flujo y no inflado entero de antemano: el contenido inflado
         // sería lo más grande de la memoria y no acorta la página.
         scope.spawn(move || produce_blocks(doc.source(), raws, pipeline_ref, work));
         for _ in 0..threads.clamp(1, SCENE_LIMITS.max_ahead) {
             scope.spawn(move || pipeline_ref.serve(work));
         }
-        let _guard = pipeline.abort_on_panic();
         let ok = consume_results(&pipeline, &predicted, &mut session, &mut merger, &recycled);
         pipeline.fail();
         ok
