@@ -27,7 +27,8 @@ unas 70 000. Con un hilo, sin LTO, en `outn5`/`outn6` (992/1008 px):
 | 2 | 211 / 201 | 1,0046 / 1,0414 |
 | 1 | 200 / 193 | 1,0105 / 1,0540 |
 
-Ahora deciden la curvatura y el rango de las sondas (`shade_probe.rs`): suave, 2 × 2; con saltos o bordes de dominio,
+Ahora deciden la curvatura y el rango de las sondas (`shade_probe.rs`): suave (curvatura ≤ 1/32 y rango ≤ 0,5; en
+`outn6` llegan a 0,028 y 0,47), 2 × 2; con saltos o bordes de dominio,
 10 × 10.
 
 Reparto de la CPU antes (perfil con un hilo): sombreado Tipo 4 46 %, trazo y cobertura 23 %, pirámide 23 %. Con 4 × 4:
