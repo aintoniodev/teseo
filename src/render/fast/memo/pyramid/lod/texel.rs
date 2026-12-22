@@ -125,7 +125,9 @@ fn set_lum(c: F4, lum: f32, top: f32) -> F4 {
 /// Escala un texel por un factor de opacidad constante en su área.
 #[inline(always)]
 pub(super) fn scaled(texel: Texel, factor: f32) -> Texel {
-    texel.map(|c| c * factor)
+    let mut out = EMPTY;
+    F4::load(&texel, 0).scale(factor).store(&mut out, 0);
+    out
 }
 
 #[inline(always)]

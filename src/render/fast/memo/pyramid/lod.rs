@@ -763,16 +763,16 @@ fn compose_pixels(
     for j in 0..samples {
         pass.compose_row((row * samples + j) as f64 + 0.5, sub, buffers);
         for (sum, group) in line.iter_mut().zip(sub.chunks_exact(samples)) {
+            let mut acc = F4::load(sum, 0);
             for texel in group {
-                for ch in 0..4 {
-                    sum[ch] += texel[ch];
-                }
+                acc = acc + F4::load(texel, 0);
             }
+            acc.store(sum, 0);
         }
     }
     let inv = 1.0 / (samples * samples) as f32;
     for sum in line {
-        *sum = sum.map(|c| c * inv);
+        *sum = scaled(*sum, inv);
     }
 }
 

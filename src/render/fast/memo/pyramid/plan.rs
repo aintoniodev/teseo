@@ -56,6 +56,9 @@ pub(crate) struct BottomOp {
 
 /// Glifo compilado para consultas puntuales.
 pub(crate) struct GlyphShape {
+    /// Caja del glifo en el sistema de la raíz, para descartar puntos antes de
+    /// transformarlos.
+    pub(super) placed: Option<Rect>,
     pub(super) inv: Matrix,
     pub(super) bbox: Option<Rect>,
     pub(super) fast: Arc<FastFill>,
@@ -548,13 +551,19 @@ fn compile_root_ops(
                     let bbox = path.bbox();
                     let segments: Vec<Segment> = path.segments().collect();
                     let fast = Arc::new(cache.build_fill(&segments, &matrix));
-                    if let Some(page_bbox) = bbox.map(|b| b.transform_bbox(&matrix)) {
+                    let placed = bbox.map(|b| b.transform_bbox(&matrix));
+                    if let Some(page_bbox) = placed {
                         union = Some(match union {
                             Some(existing) => existing.union(&page_bbox),
                             None => page_bbox,
                         });
                     }
-                    shapes.push(GlyphShape { inv, bbox, fast });
+                    shapes.push(GlyphShape {
+                        placed,
+                        inv,
+                        bbox,
+                        fast,
+                    });
                 }
                 out.push(RootOp {
                     state: st,
