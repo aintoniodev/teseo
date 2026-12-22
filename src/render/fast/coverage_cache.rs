@@ -64,12 +64,17 @@ impl Entry {
     }
 
     fn bytes(&self) -> usize {
-        size_of::<Entry>()
-            + self.verbs.len()
-            + size_of_val(self.points.as_slice())
-            + size_of_val(self.coverage.spans.as_slice())
-            + size_of_val(self.coverage.alphas.as_slice())
+        entry_bytes(self.verbs.len(), self.points.len(), &self.coverage)
     }
+}
+
+/// Lo que ocupa una entrada con `verbs` órdenes y `points` puntos.
+fn entry_bytes(verbs: usize, points: usize, coverage: &Coverage) -> usize {
+    size_of::<Entry>()
+        + verbs
+        + points * size_of::<[u64; 2]>()
+        + size_of_val(coverage.spans.as_slice())
+        + size_of_val(coverage.alphas.as_slice())
 }
 
 #[derive(Default)]
@@ -188,6 +193,9 @@ fn coverage_in(
         Lookup::Candidate(_) | Lookup::Skip => draw(out),
         Lookup::Keep => {
             draw(out);
+            if entry_bytes(path.verbs.len(), points, out) > MAX_BYTES {
+                return;
+            }
             let entry = Entry::new(at, path, out);
             if let Some(mut store) = try_lock(store) {
                 store.insert(key, entry);
@@ -263,6 +271,49 @@ mod tests {
         assert_eq!(ask(&cache, &store, id, 96).0, 1);
         let other = polygon(&mut store, 40, 31.5);
         assert_eq!(ask(&cache, &store, other, 97).0, 1);
+    }
+
+    #[test]
+    fn an_entry_only_matches_its_whole_key() {
+        let mut store = PathStore::new();
+        let id = polygon(&mut store, 40, 31.25);
+        let moved = polygon(&mut store, 40, 31.5);
+        let path = store.get(id).expect("trazado");
+        let at = Placement {
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(f64::to_bits),
+            region: [0, 0, 97, 100],
+            rule: FillRule::NonZero,
+        };
+        let entry = Entry::new(at, path, &Coverage::new());
+        assert!(entry.matches(&at, path));
+        // Cada campo por separado: con dos huellas iguales, esta comparación
+        // es lo único que evita dibujar otra figura.
+        for i in 0..6 {
+            let mut other = at;
+            other.matrix[i] = 0.25f64.to_bits();
+            assert!(!entry.matches(&other, path), "matriz {i}");
+            assert_ne!(fingerprint(&other, path), fingerprint(&at, path));
+        }
+        for i in 0..4 {
+            let mut other = at;
+            other.region[i] += 1;
+            assert!(!entry.matches(&other, path), "región {i}");
+            assert_ne!(fingerprint(&other, path), fingerprint(&at, path));
+        }
+        let other = Placement {
+            rule: FillRule::EvenOdd,
+            ..at
+        };
+        assert!(!entry.matches(&other, path), "regla");
+        assert_ne!(fingerprint(&other, path), fingerprint(&at, path));
+        assert!(!entry.matches(&at, store.get(moved).expect("trazado")));
+        let mut verbs = path.verbs.to_vec();
+        verbs[20] = VERB_MOVE;
+        let cut = store.add(PathData {
+            verbs,
+            points: store.get(id).expect("trazado").points.to_vec(),
+        });
+        assert!(!entry.matches(&at, store.get(cut).expect("trazado")));
     }
 
     #[test]
