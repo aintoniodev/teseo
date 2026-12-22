@@ -21,13 +21,17 @@ fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
     [head.as_bytes(), data, b"\nendstream"].concat()
 }
 
-/// zlib con un solo bloque sin comprimir.
+/// zlib con bloques sin comprimir.
 fn zlib(data: &[u8]) -> Vec<u8> {
-    let len = u16::try_from(data.len()).unwrap();
-    let mut out = vec![0x78, 0x01, 0x01];
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&(!len).to_le_bytes());
-    out.extend_from_slice(data);
+    let mut out = vec![0x78, 0x01];
+    let count = data.len().div_ceil(0xffff);
+    for (i, block) in data.chunks(0xffff).enumerate() {
+        let len = u16::try_from(block.len()).unwrap();
+        out.push(u8::from(i + 1 == count));
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(block);
+    }
     let (mut a, mut b) = (1u32, 0u32);
     for &byte in data {
         a = (a + u32::from(byte)) % 65521;
@@ -60,7 +64,7 @@ fn pdf(content: &str, layers: bool) -> Vec<u8> {
         .into_bytes(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources \
-          << /Font << /F1 5 0 R /F2 6 0 R /T0 7 0 R >> /Properties << /capa 11 0 R >> \
+          << /Font << /F1 5 0 R /F2 6 0 R /T0 7 0 R /H 12 0 R >> /Properties << /capa 11 0 R >> \
           /ExtGState << /Mul << /BM /Difference >> >> >> >>"
             .to_vec(),
         stream("/Filter /FlateDecode", &zlib(content.as_bytes())),
@@ -76,6 +80,7 @@ fn pdf(content: &str, layers: bool) -> Vec<u8> {
         stream("", &program([1, 2, 3])),
         stream("", &program([2, 3, 1])),
         b"<< /Type /OCG /Name (capa) >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
     ];
     let mut out = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
@@ -204,4 +209,38 @@ fn a_tail_with_blending_goes_to_the_general_reader() {
         false,
         false,
     );
+}
+
+/// Muy separadas, a 0,1 px por em, y repetidas para que la tinta se vea.
+#[test]
+fn far_apart_letters_of_a_tiny_run_leave_the_gap_white() {
+    // Helvetica dibuja rótulos en los dos caminos; la incrustada, en el directo.
+    for font in ["/H", "/F1"] {
+        let line = format!("BT {font} 0.1 Tf 20 100 Td [(A) -1000000 (B)] TJ ET\n");
+        let content = line.repeat(3000);
+        let doc = Document::from_bytes(pdf(&content, false)).unwrap();
+        let page = PageTree::open(&doc).unwrap().page(&doc, 1).unwrap();
+        let view = View::new(&page, SIDE);
+        let contents = doc.resolve(page.contents[0]).unwrap();
+        let raws = [doc.raw_stream(contents.as_stream().unwrap()).unwrap()];
+        let tuning = StreamTuning {
+            min_ops: 0,
+            early_min_ops: 0,
+            ..StreamTuning::default()
+        };
+        let (streamed, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
+        assert!(direct);
+        let scene = crate::content::build_scene(&doc, &page).unwrap();
+        let whole = crate::render::fast::render(&scene, &view, &Default::default()).unwrap();
+        for (label, image) in [("flujo", streamed.unwrap()), ("escena", whole)] {
+            let columns = |from: usize, to: usize| {
+                let rows = (0..SIDE as usize).flat_map(|y| (from..to).map(move |x| (x, y)));
+                rows.map(|(x, y)| image.rgb[(y * SIDE as usize + x) * 3])
+                    .min()
+                    .unwrap()
+            };
+            assert!(columns(18, 24) < 250, "{font} {label}: falta la A");
+            assert_eq!(columns(30, 110), 255, "{font} {label}: tinta en el hueco");
+        }
+    }
 }
