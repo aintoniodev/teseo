@@ -7,6 +7,10 @@
 //! llegada al primer punto: la misma semilla da la misma secuencia al hilo
 //! que llega n-ésimo, pero qué hilo llega antes, y cómo se cruzan, lo decide
 //! el sistema. Un fallo se repite a menudo con su semilla, no siempre.
+//!
+//! Con `TESEO_PANICOS` (otra semilla) además entra en pánico, una sola vez,
+//! un hilo al azar al publicar, avisar o empezar una tarea: el programa tiene
+//! que acabar con error y no colgarse.
 
 /// Qué va a hacer el hilo que pasa por el punto.
 #[derive(Clone, Copy, Debug)]
@@ -15,6 +19,14 @@ pub(crate) enum Point {
     Publish,
     /// Avisar a un hilo dormido.
     Notify,
+    /// Empezar una tarea.
+    Start,
+    /// Dormir o girar esperando. Aquí solo se pausa: lo cruza la espera que
+    /// hace segura a `scoped`, que no puede salir antes de tiempo.
+    Sleep,
+    /// Cuentas del pool fuera de toda tarea. Solo se pausa: un pánico ahí no
+    /// puede pasar de verdad y dejaría la región sin cerrar.
+    Pool,
 }
 
 #[cfg(not(feature = "pausas"))]
@@ -29,15 +41,38 @@ mod enabled {
     use super::Point;
     use std::cell::Cell;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
 
     /// Incremento de splitmix64.
     const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
 
-    fn seed() -> Option<u64> {
-        static SEED: OnceLock<Option<u64>> = OnceLock::new();
-        *SEED.get_or_init(|| std::env::var("TESEO_PAUSAS").ok()?.trim().parse().ok())
+    /// Uno de cada tantos cruces entra en pánico, hasta que uno lo hace.
+    const PANIC_ONE_IN: u64 = 128;
+
+    fn env_seed(name: &str) -> Option<u64> {
+        std::env::var(name).ok()?.trim().parse().ok()
+    }
+
+    /// Semillas de las pausas y de los pánicos.
+    fn seeds() -> (Option<u64>, Option<u64>) {
+        static SEEDS: OnceLock<(Option<u64>, Option<u64>)> = OnceLock::new();
+        *SEEDS.get_or_init(|| (env_seed("TESEO_PAUSAS"), env_seed("TESEO_PANICOS")))
+    }
+
+    /// Entra en pánico si toca. Nunca dos veces ni durante otro pánico.
+    fn maybe_panic(seed: u64, point: Point) {
+        static CROSSINGS: AtomicU64 = AtomicU64::new(0);
+        static FIRED: AtomicBool = AtomicBool::new(false);
+        if matches!(point, Point::Sleep | Point::Pool) || std::thread::panicking() {
+            return;
+        }
+        // Relaxed: solo se cuentan cruces.
+        let crossing = CROSSINGS.fetch_add(1, Ordering::Relaxed);
+        let random = mix(seed ^ mix(crossing.wrapping_add(GOLDEN)));
+        if random % PANIC_ONE_IN == 0 && !FIRED.swap(true, Ordering::Relaxed) {
+            panic!("pánico provocado en el cruce {crossing} ({point:?})");
+        }
     }
 
     /// Paso de splitmix64.
@@ -67,8 +102,12 @@ mod enabled {
     }
 
     /// Sigue, gira un poco, cede el núcleo o duerme unos microsegundos.
-    pub(crate) fn pausa_en(_point: Point) {
-        let Some(seed) = seed() else { return };
+    pub(crate) fn pausa_en(point: Point) {
+        let (pauses, panics) = seeds();
+        if let Some(seed) = panics {
+            maybe_panic(seed, point);
+        }
+        let Some(seed) = pauses else { return };
         let random = number(seed);
         let amount = random >> 8;
         match random % 8 {

@@ -16,6 +16,7 @@ use crate::document::Document;
 use crate::error::Error;
 use crate::handoff::Signal;
 use crate::pages::PageInfo;
+use crate::pausas::{Point, pausa_en};
 use crate::scene::Scene;
 use crate::source::Source;
 use std::collections::{HashMap, VecDeque};
@@ -141,6 +142,7 @@ impl<R> Pipeline<R> {
     /// sitio, el productor interpreta él mismo un bloque con `help`; solo
     /// duerme si no hay ninguno que pueda tomar.
     fn push_block(&self, block: Vec<u8>, help: &dyn Fn(usize, Vec<u8>)) {
+        pausa_en(Point::Publish);
         let mut st = self.state.lock().unwrap();
         loop {
             if st.aborted {
@@ -226,6 +228,7 @@ impl<R> Pipeline<R> {
     pub(super) fn serve(&self, work: &dyn Fn(usize, Vec<u8>)) {
         let _guard = self.abort_on_panic();
         while let Some((index, block)) = self.pop_block() {
+            pausa_en(Point::Start);
             work(index, block);
         }
     }
@@ -242,6 +245,7 @@ impl<R> Pipeline<R> {
     }
 
     pub(super) fn put_result(&self, index: usize, result: R) {
+        pausa_en(Point::Publish);
         let mut st = self.state.lock().unwrap();
         st.results.insert(index, result);
         st.active -= 1;

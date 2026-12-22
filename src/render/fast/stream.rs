@@ -22,6 +22,7 @@ use crate::error::Error;
 use crate::handoff::Signal;
 use crate::image::Image;
 use crate::pages::PageInfo;
+use crate::pausas::{Point, pausa_en};
 use crate::scene::{Blend, Op, Paint, PathData, PathId, Scene, VERB_CUBIC, VERB_MOVE};
 use crate::view::View;
 use std::collections::VecDeque;
@@ -97,6 +98,7 @@ impl Inbox {
 
 fn push_all(inboxes: &[Arc<Inbox>], chunk: &Arc<PreparedChunk>) -> bool {
     for inbox in inboxes {
+        pausa_en(Point::Publish);
         let mut st = inbox.state.lock().unwrap();
         while st.queue.len() >= QUEUE_PER_WORKER && !st.aborted {
             st = inbox.space.wait(&inbox.state, st, SPIN);
@@ -456,6 +458,7 @@ fn run_band_worker(
         let Some(chunk) = chunk else {
             return Some(finish_bands(bands));
         };
+        pausa_en(Point::Start);
         let start = Instant::now();
         let ok = draw_prepared(&mut bands, &chunk, glyph_bbox, view);
         add_phase(Phase::Draw, start);

@@ -105,6 +105,7 @@ impl Signal {
     ) -> (MutexGuard<'a, T>, bool) {
         let seen = self.epoch.load(Ordering::Acquire);
         drop(guard);
+        pausa_en(Point::Sleep);
         self.spin_until(seen, spin);
         let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
         // Se mira la cuenta ya con el cerrojo: un aviso llegado justo al
@@ -129,6 +130,7 @@ impl Signal {
         // Con el cerrojo tomado: todo aviso posterior es nuevo para este hilo.
         let seen = self.epoch.load(Ordering::Acquire);
         drop(guard);
+        pausa_en(Point::Sleep);
         // Con despertares baratos el presupuesto es cero: girar solo le quita
         // el núcleo a otro.
         let spin = spin.max(threads::spin_budget()).min(threads::MAX_SPIN);
@@ -219,6 +221,14 @@ mod tests {
     /// la anterior, así que un solo aviso dado por no recibido la cuelga.
     #[test]
     fn spin_wait_reports_every_notify_to_a_caller_that_trusts_it() {
+        // Sin giro, el aviso cae a menudo en la ventana; con el giro del
+        // productor de la tubería, casi solo si las pausas lo llevan al borde.
+        for spin in [Duration::ZERO, Duration::from_micros(30)] {
+            trusting_caller_rounds(spin);
+        }
+    }
+
+    fn trusting_caller_rounds(spin: Duration) {
         let shared = Arc::new((Mutex::new(0u32), Signal::default(), AtomicU32::new(0)));
         let other = Arc::clone(&shared);
         let rounds = 20_000;
@@ -228,7 +238,7 @@ mod tests {
             let mut guard = state.lock().unwrap();
             for round in 1..=rounds {
                 while *guard < round {
-                    let (next, notified) = signal.spin_wait(state, guard, Duration::ZERO);
+                    let (next, notified) = signal.spin_wait(state, guard, spin);
                     guard = next;
                     if !notified {
                         guard = signal.wait(state, guard, Duration::ZERO);
@@ -248,7 +258,7 @@ mod tests {
             while seen.load(Ordering::Acquire) < round {
                 assert!(
                     start.elapsed() < Duration::from_secs(5),
-                    "aviso perdido en la ronda {round}"
+                    "aviso perdido en la ronda {round} con giro {spin:?}"
                 );
                 std::thread::yield_now();
             }
