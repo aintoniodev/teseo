@@ -5,25 +5,10 @@
 
 use super::{MAX_PIECES, peel};
 use crate::error::Error;
-use crate::geom::{Point, Rect};
 use crate::image::Image;
 use crate::render::fast::hatch;
 use crate::scene::{Blend, Op, Scene};
 use crate::view::View;
-
-/// La vista cabe entera en `rect`, que está en el espacio que `view` dibuja.
-fn covers(rect: Rect, view: &View) -> bool {
-    let Some(inverse) = view.page_to_pixel.invert() else {
-        return false;
-    };
-    let (w, h) = (f64::from(view.width), f64::from(view.height));
-    [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
-        .into_iter()
-        .all(|(x, y)| {
-            let p = inverse.apply(Point::new(x, y));
-            p.x >= rect.x0() && p.x <= rect.x1() && p.y >= rect.y0() && p.y <= rect.y1()
-        })
-}
 
 /// Las operaciones del único Form de la página y la vista con que se dibujan,
 /// si son casi todas trazos.
@@ -57,7 +42,10 @@ pub(super) fn page_hatch<'a>(scene: &'a Scene, view: &View) -> Option<(&'a [Op],
             .get(to_node.index())?
             .then(view.page_to_pixel),
     };
-    if child.bbox.is_some_and(|bbox| !covers(bbox, &inner)) {
+    if child
+        .bbox
+        .is_some_and(|bbox| !inner.is_inside(bbox, &inner.page_to_pixel))
+    {
         return None;
     }
     let strokes = child

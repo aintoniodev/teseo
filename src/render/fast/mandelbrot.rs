@@ -13,7 +13,7 @@ mod lanes;
 mod tiles;
 
 use crate::error::Error;
-use crate::geom::{Matrix, Point};
+use crate::geom::Matrix;
 use crate::image::Image;
 use crate::render::fast::layers::{Paper, clip_covers_view};
 use crate::scene::{Blend, ClipId, Op, Scene};
@@ -169,12 +169,7 @@ fn unwrap_forms<'a>(
             return None;
         }
         if let Some(bbox) = child.bbox {
-            let inverse = to_pixel.invert()?;
-            let (w, h) = (f64::from(view.width), f64::from(view.height));
-            let inside = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)]
-                .into_iter()
-                .all(|(x, y)| bbox.contains(inverse.apply(Point::new(x, y))));
-            if !inside {
+            if !view.is_inside(bbox, &to_pixel) {
                 return None;
             }
         }
