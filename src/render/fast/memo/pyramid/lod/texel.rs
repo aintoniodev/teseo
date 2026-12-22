@@ -36,21 +36,51 @@ pub(super) fn over(dst: &mut Texel, src: Texel, mode: Blend) {
         sm.mul_add(dm, F4::splat(1.0 - sa)).store(dst, 0);
         return;
     }
-    // Colores rectos; en el cuarto carril, el alfa entre sí mismo: 1.
+    match premultiplied_blend(sm, dm, sa, da, mode) {
+        Some(out) => out.store(dst, 0),
+        None => straight_blend(sm, dm, sa, da, mode).store(dst, 0),
+    }
+}
+
+/// Los modos de las cadenas, escritos en premultiplicado para no dividir por el
+/// alfa de cada lado: `cs (1 − αb) + cb (1 − αs) + αs αb B(Cb, Cs)` con el
+/// último término desarrollado. `None` con los demás modos.
+#[inline(always)]
+fn premultiplied_blend(sm: F4, dm: F4, sa: f32, da: f32, mode: Blend) -> Option<F4> {
+    // El cuarto carril, el alfa de la unión, que no todas las fórmulas dan.
+    let union = sa + da - sa * da;
+    let apart = || sm.scale(1.0 - da) + dm.scale(1.0 - sa);
+    let out = match mode {
+        Blend::Multiply => apart() + sm * dm,
+        Blend::Screen => sm + dm - sm * dm,
+        Blend::Difference => {
+            let both = sm + dm;
+            (both - dm.scale(sa).min(sm.scale(da)).scale(2.0)).with_lane::<3>(union)
+        }
+        // `SetLum` es homogénea: aplicada a los colores por `αs αb`, con ese
+        // tope en el recorte, da `αs αb B`.
+        Blend::Luminosity => {
+            let mixed = set_lum(dm.scale(sa), lum(sm) * da, sa * da);
+            (apart() + mixed).with_lane::<3>(union)
+        }
+        Blend::Color => {
+            let mixed = set_lum(sm.scale(da), lum(dm) * sa, sa * da);
+            (apart() + mixed).with_lane::<3>(union)
+        }
+        _ => return None,
+    };
+    Some(out)
+}
+
+/// Cualquier otro modo, sobre los colores rectos.
+#[inline(always)]
+fn straight_blend(sm: F4, dm: F4, sa: f32, da: f32, mode: Blend) -> F4 {
+    // En el cuarto carril, el alfa entre sí mismo: 1.
     let cb = unit(dm.scale(1.0 / da));
     let cs = unit(sm.scale(1.0 / sa));
-    let mixed = match mode {
-        Blend::Multiply => cb * cs,
-        Blend::Screen => cb + cs - cb * cs,
-        Blend::Difference => cb.abs_diff(cs),
-        Blend::Luminosity => set_lum(cb, lum(cs)),
-        Blend::Color => set_lum(cs, lum(cb)),
-        _ => general_blend(mode, cb, cs),
-    }
     // Con el cuarto carril de la fusión a 1, la fórmula da el alfa resultante.
-    .with_lane::<3>(1.0);
-    let out = cs.scale((1.0 - da) * sa) + cb.scale((1.0 - sa) * da) + mixed.scale(sa * da);
-    out.store(dst, 0);
+    let mixed = general_blend(mode, cb, cs).with_lane::<3>(1.0);
+    cs.scale((1.0 - da) * sa) + cb.scale((1.0 - sa) * da) + mixed.scale(sa * da)
 }
 
 /// Recorta los cuatro carriles a [0, 1].
@@ -73,9 +103,9 @@ fn general_blend(mode: Blend, cb: F4, cs: F4) -> F4 {
     F4::new([out[0], out[1], out[2], 1.0])
 }
 
-/// `SetLum` y `ClipColor` de ISO 32000 (11.3.5.3).
+/// `SetLum` y `ClipColor` de ISO 32000 (11.3.5.3), con el blanco en `top`.
 #[inline(always)]
-fn set_lum(c: F4, lum: f32) -> F4 {
+fn set_lum(c: F4, lum: f32, top: f32) -> F4 {
     let v = c + F4::splat(lum - self::lum(c));
     let [r, g, b, _] = v.to_array();
     let n = r.min(g).min(b);
@@ -83,8 +113,8 @@ fn set_lum(c: F4, lum: f32) -> F4 {
     // Los dos recortes se encadenan, con los extremos del color antes del
     // primero; cada factor vale 1 cuando no hay que recortar.
     let low = if n < 0.0 { lum / (lum - n) } else { 1.0 };
-    let high = if x > 1.0 {
-        (1.0 - lum) / (x - lum)
+    let high = if x > top {
+        (top - lum) / (x - lum)
     } else {
         1.0
     };
