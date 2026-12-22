@@ -1102,3 +1102,60 @@ fn stream_len(doc: &Document, value: &Obj) -> usize {
         })
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod large_shading_tests {
+    use super::{Document, Obj, ObjRef, parse_large_shadings};
+    use crate::shading::ShadingKind;
+
+    fn document(bodies: &[String]) -> Document {
+        let mut all = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [] /Count 0 >>".to_string(),
+        ];
+        all.extend_from_slice(bodies);
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", all.len() + 1);
+        for (i, body) in all.iter().enumerate() {
+            table.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+            pdf.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
+        }
+        let start = pdf.len();
+        pdf.push_str(&table);
+        pdf.push_str(&format!(
+            "trailer\n<< /Root 1 0 R /Size {} >>\nstartxref\n{start}\n%%EOF\n",
+            all.len() + 1
+        ));
+        Document::from_bytes(pdf.into_bytes()).unwrap()
+    }
+
+    #[test]
+    fn concurrent_reading_keeps_order_and_errors() {
+        let axial = |x: u32| {
+            format!(
+                "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 {x} 0] \
+                 /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >>"
+            )
+        };
+        let bodies = [
+            axial(1),
+            axial(2),
+            "<< /ShadingType 9 >>".to_string(),
+            axial(4),
+            axial(5),
+        ];
+        let doc = document(&bodies);
+        let items: Vec<(ObjRef, Obj)> = (3..8)
+            .map(|num| ObjRef { num, r#gen: 0 })
+            .map(|r| (r, Obj::Ref(r)))
+            .collect();
+        let ends: Vec<Option<f64>> = parse_large_shadings(&doc, &items)
+            .into_iter()
+            .map(|parsed| match parsed.map(|s| s.kind) {
+                Ok(ShadingKind::Axial { coords, .. }) => Some(coords[2]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [Some(1.0), Some(2.0), None, Some(4.0), Some(5.0)]);
+    }
+}
