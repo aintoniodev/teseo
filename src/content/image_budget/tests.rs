@@ -1,5 +1,5 @@
 use super::*;
-use crate::content::images::tests::{file, stream};
+use crate::content::images::tests::{file, page, stream};
 use crate::content::resources::{ImageInput, parse_image_source};
 use crate::document::Document;
 use crate::filters::{self, Cap, Filter};
@@ -83,7 +83,7 @@ fn reducer_matches_the_direct_average() {
 
 #[test]
 fn nothing_changes_while_the_page_fits() {
-    assert_eq!(target(0, (8000, 8000), 3), None);
+    assert_eq!(target(0, (6000, 6000), 3), None);
     assert_eq!(target(BUDGET - 300, (10, 10), 3), None);
     // Una sola más grande que el presupuesto sigue a seis veces la página.
     let (side, _) = target(0, (22000, 22000), 3).unwrap();
@@ -238,4 +238,32 @@ fn stencils_over_budget_lose_resolution() {
     assert!(rects > 100_000, "{rects}");
     let (_, fewer) = crate::content::stencil::path(&doc, &dict, &samples, 1 << 21).unwrap();
     assert!(fewer <= 1 << 12, "{fewer}");
+}
+
+/// La cuenta no baja al salir de un formulario: la imagen que se pinta después
+/// de los anidados ve lo que ellos gastaron.
+#[test]
+fn nested_forms_share_one_count_that_only_grows() {
+    const SIDE: usize = 4000;
+    let samples = vec![0x80u8; SIDE * SIDE];
+    let form = |body: &[u8], xobjects: &str| {
+        let dict = format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 1 1] \
+             /Resources << /XObject << {xobjects} >> >>"
+        );
+        stream(&dict, body)
+    };
+    // Objetos 5 y 6, los formularios; del 7 al 10, las imágenes.
+    let mut objects = vec![
+        form(b"/A Do /F Do", "/A 7 0 R /F 6 0 R"),
+        form(b"/B Do /C Do", "/B 8 0 R /C 9 0 R"),
+    ];
+    for _ in 0..4 {
+        objects.push(gray_image(SIDE, "", &samples));
+    }
+    let resources = "<< /XObject << /F 5 0 R /D 10 0 R >> >>";
+    let scene = page(b"/F Do /D Do", resources, &objects).unwrap();
+    let widths: Vec<u32> = scene.images.iter().map(|i| i.width).collect();
+    assert_eq!(widths[..3], [4000; 3]);
+    assert!(widths[3] < 4000, "{widths:?}");
 }

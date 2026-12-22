@@ -14,9 +14,9 @@ const MAX_SCANS: usize = 256;
 /// Bloques de coeficientes como máximo (512 MiB), además del límite que
 /// imponen los datos.
 const MAX_BLOCKS: u64 = 1 << 22;
-/// Bloques de coeficientes que se guardan a la vez (128 MiB). Con más, los
+/// Bloques de coeficientes que se guardan a la vez (96 MiB). Con más, los
 /// barridos se recorren una vez por cada banda de filas de MCU.
-const BAND_BLOCKS: u64 = 1 << 20;
+const BAND_BLOCKS: u64 = 3 << 18;
 /// Mayor desplazamiento de la aproximación sucesiva (T.81, tabla B.3).
 const MAX_SHIFT: u8 = 13;
 /// Coeficiente que ningún barrido ha traído todavía.

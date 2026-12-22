@@ -29,10 +29,10 @@ pub(super) fn load(image: &ImageSource, held: u64) -> Result<ImageSource, Error>
         return Ok(image.clone());
     };
     let size = (image.width, image.height);
-    // Medio presupuesto queda para el inflado y las capas de quien dibuja.
+    // Un presupuesto entero queda para el inflado y las capas de quien dibuja.
     let held = usize::try_from(held)
         .unwrap_or(usize::MAX)
-        .saturating_add(image_budget::BUDGET / 2);
+        .saturating_add(image_budget::BUDGET);
     let target = image_budget::target(held, size, 3);
     let raw = source
         .get(range.clone())
