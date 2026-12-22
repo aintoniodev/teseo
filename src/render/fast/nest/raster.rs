@@ -16,10 +16,10 @@ use std::sync::OnceLock;
 const SIDE: usize = 128;
 const SMALLEST: usize = 16;
 /// Téxeles por lado de huella, como poco, del nivel que la resuelve.
-const TEXELS: f64 = 8.0;
+const TEXELS: f64 = 12.0;
 /// Huella, en fracción de celda (lado del cuadrado de igual área), desde la
 /// que la textura la resuelve: 16 téxeles.
-pub(super) const MIN_SPAN: f64 = 1.0 / 16.0;
+pub(super) const MIN_SPAN: f64 = 1.0 / 8.0;
 /// Celdas de un modelo por encima de las cuales no se hacen texturas: acota la
 /// memoria ante un fichero hostil.
 pub(super) const MAX_CELLS: usize = 256;
