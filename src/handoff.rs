@@ -3,6 +3,7 @@
 //! algunas máquinas y el trabajo suele llegar mucho antes. Ese coste se mide
 //! en el propio proceso; si es pequeño no se gira nada.
 
+use crate::pausas::{Point, pausa_en};
 use crate::sys::threads;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -40,6 +41,7 @@ pub(crate) struct Signal {
 impl Signal {
     /// Avisa a todos: a los que giran, con la cuenta, y a los dormidos.
     pub(crate) fn notify(&self) {
+        pausa_en(Point::Publish);
         // Release: quien gira lee la cuenta con Acquire y, al ver el cambio,
         // vuelve a tomar el cerrojo, que ya contiene el estado nuevo.
         self.epoch.fetch_add(1, Ordering::Release);
@@ -47,6 +49,7 @@ impl Signal {
         // que ya ordena este acceso con el de quien se duerme.
         if self.sleepers.load(Ordering::Relaxed) > 0 {
             self.woken_at.store(now_ns(), Ordering::Relaxed);
+            pausa_en(Point::Notify);
             self.cond.notify_all();
         }
     }
@@ -54,9 +57,11 @@ impl Signal {
     /// Como `notify`, pero despierta como mucho a un hilo dormido: para un
     /// aviso que solo puede aprovechar uno (un bloque nuevo en la cola).
     pub(crate) fn notify_one(&self) {
+        pausa_en(Point::Publish);
         self.epoch.fetch_add(1, Ordering::Release);
         if self.sleepers.load(Ordering::Relaxed) > 0 {
             self.woken_at.store(now_ns(), Ordering::Relaxed);
+            pausa_en(Point::Notify);
             self.cond.notify_one();
         }
     }
@@ -155,8 +160,9 @@ impl Signal {
 #[cfg(test)]
 mod tests {
     use super::Signal;
-    use std::sync::Mutex;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn wait_returns_after_a_notify_while_spinning_or_sleeping() {
@@ -206,6 +212,47 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// Como la tubería con la cola llena: quien llama se fía de lo devuelto
+    /// y, sin aviso, duerme sin volver a mirar el estado. Cada ronda espera a
+    /// la anterior, así que un solo aviso dado por no recibido la cuelga.
+    #[test]
+    fn spin_wait_reports_every_notify_to_a_caller_that_trusts_it() {
+        let shared = Arc::new((Mutex::new(0u32), Signal::default(), AtomicU32::new(0)));
+        let other = Arc::clone(&shared);
+        let rounds = 20_000;
+        // Sin `scope`: si se cuelga, el hilo dormido se queda y la prueba falla.
+        std::thread::spawn(move || {
+            let (state, signal, seen) = &*other;
+            let mut guard = state.lock().unwrap();
+            for round in 1..=rounds {
+                while *guard < round {
+                    let (next, notified) = signal.spin_wait(state, guard, Duration::ZERO);
+                    guard = next;
+                    if !notified {
+                        guard = signal.wait(state, guard, Duration::ZERO);
+                    }
+                }
+                seen.store(round, Ordering::Release);
+            }
+        });
+        let (state, signal, seen) = &*shared;
+        for round in 1..=rounds {
+            {
+                let mut guard = state.lock().unwrap();
+                *guard = round;
+                signal.notify();
+            }
+            let start = Instant::now();
+            while seen.load(Ordering::Acquire) < round {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "aviso perdido en la ronda {round}"
+                );
+                std::thread::yield_now();
+            }
+        }
     }
 
     #[test]

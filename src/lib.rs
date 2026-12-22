@@ -17,6 +17,7 @@ pub(crate) mod handoff;
 pub mod image;
 pub mod jpeg;
 pub mod pages;
+pub(crate) mod pausas;
 pub mod pool;
 pub mod render;
 pub mod scene;
