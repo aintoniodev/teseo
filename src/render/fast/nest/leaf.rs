@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// huella, entre estos límites.
 const MIN_GRID: usize = 32;
 const MAX_GRID: usize = 96;
-const NODES_PER_SIDE: f64 = 8.0;
+const NODES_PER_SIDE: f64 = 10.0;
 /// Ancho mínimo de la huella, en celdas, que la rejilla resuelve: 1/16 de
 /// celda son cuatro pasos de rejilla como poco.
 pub(super) const MIN_WIDTH: f64 = 1.0 / 16.0;
