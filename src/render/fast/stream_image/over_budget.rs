@@ -85,11 +85,11 @@ pub(super) fn load(image: &ImageSource, shrink: Shrink) -> Result<ImageSource, E
         Ok(())
     })?;
     let (width, height) = target.unwrap_or(size);
-    let rgb = reducer.map_or(whole, AreaReducer::finish);
+    let rgb = reducer.map_or_else(|| Arc::from(whole), AreaReducer::finish);
     Ok(ImageSource {
         width,
         height,
         interpolate: image.interpolate,
-        data: ImageData::Rgb(Arc::from(rgb)),
+        data: ImageData::Rgb(rgb),
     })
 }

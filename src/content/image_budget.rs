@@ -6,6 +6,7 @@
 //! más de `CEILING`: eso ya no lo enseña ninguna página.
 
 use crate::content::image_mask::Weights;
+use std::sync::Arc;
 
 /// Bytes decodificados a partir de los que la página reduce.
 pub(crate) const BUDGET: usize = 128 << 20;
@@ -76,7 +77,10 @@ pub(crate) struct AreaReducer {
     /// La fila de salida que se está llenando.
     sums: Vec<u64>,
     row: usize,
-    out: Vec<u8>,
+    /// El resultado, ya en el `Arc` donde se quedará: copiarlo al final doblaba
+    /// cada imagen reducida.
+    out: Arc<[u8]>,
+    filled: usize,
     /// Con ellos el color se promedia por el alfa: lo escondido no tiñe. Cada
     /// píxel lleva entonces `[c·w…, w, c…]`, con `c` por si nada pesa.
     weights: Option<Weights>,
@@ -104,7 +108,8 @@ impl AreaReducer {
             line: vec![0; target.0 * channels],
             sums: vec![0; target.0 * channels],
             row: 0,
-            out: Vec::with_capacity(target.0 * target.1 * channels),
+            out: std::iter::repeat_n(0, target.0 * target.1 * channels).collect(),
+            filled: 0,
             weights: None,
         }
     }
@@ -194,25 +199,34 @@ impl AreaReducer {
     fn flush(&mut self) {
         let area = self.source.0 as u64 * self.source.1 as u64;
         let mean = |sum: u64, of: u64| ((sum + of / 2) / of) as u8;
-        if self.weights.is_none() {
-            self.out.extend(self.sums.iter().map(|&v| mean(v, area)));
-        } else {
-            let channels = self.channels;
-            for pixel in self.sums.chunks_exact(2 * channels + 1) {
-                let weight = pixel[channels];
-                self.out.extend((0..channels).map(|c| match weight {
-                    0 => mean(pixel[channels + 1 + c], area),
-                    _ => mean(pixel[c], weight),
-                }));
+        let length = self.target.0 * self.channels;
+        let row = Arc::get_mut(&mut self.out)
+            .and_then(|out| out.get_mut(self.filled..self.filled + length));
+        if let Some(row) = row {
+            if self.weights.is_none() {
+                for (out, &sum) in row.iter_mut().zip(&self.sums) {
+                    *out = mean(sum, area);
+                }
+            } else {
+                let channels = self.channels;
+                let pixels = self.sums.chunks_exact(2 * channels + 1);
+                for (out, pixel) in row.chunks_exact_mut(channels).zip(pixels) {
+                    let weight = pixel[channels];
+                    for (c, out) in out.iter_mut().enumerate() {
+                        *out = match weight {
+                            0 => mean(pixel[channels + 1 + c], area),
+                            _ => mean(pixel[c], weight),
+                        };
+                    }
+                }
             }
         }
+        self.filled += length;
         self.sums.fill(0);
     }
 
     /// Las filas de salida; las que no hayan llegado quedan a cero.
-    pub(crate) fn finish(mut self) -> Vec<u8> {
-        self.out
-            .resize(self.target.0 * self.target.1 * self.channels, 0);
+    pub(crate) fn finish(self) -> Arc<[u8]> {
         self.out
     }
 }

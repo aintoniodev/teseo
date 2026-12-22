@@ -139,7 +139,7 @@ fn soft_mask(doc: &Document, stream: &Stream, target: Option<Size>) -> Result<Im
         height,
         interpolate: parse_interpolate(doc, dict)?,
         replaces_soft_mask: true,
-        data: Arc::from(data),
+        data,
     })
 }
 
@@ -254,13 +254,15 @@ impl Plane {
     }
 
     fn alpha(self, interpolate: bool, replaces_soft_mask: bool) -> ImageAlpha {
-        let data = self.reducer.map_or(self.data, AreaReducer::finish);
+        let data = self
+            .reducer
+            .map_or_else(|| Arc::from(self.data), AreaReducer::finish);
         ImageAlpha {
             width: self.size.0,
             height: self.size.1,
             interpolate,
             replaces_soft_mask,
-            data: Arc::from(data),
+            data,
         }
     }
 }

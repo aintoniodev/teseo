@@ -73,7 +73,7 @@ fn reducer_matches_the_direct_average() {
             reducer.push(row);
         }
         assert_eq!(
-            reducer.finish(),
+            reducer.finish()[..],
             direct(&source, size, target),
             "{size:?} a {target:?}"
         );

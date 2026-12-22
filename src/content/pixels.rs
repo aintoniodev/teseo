@@ -45,7 +45,7 @@ pub(crate) fn decode_image(
 ) -> Result<ImageData, Error> {
     let reducer = target.map(|target| AreaReducer::new(size, target, 3).weighted(weights));
     let rgb = read_plane(doc, dict, input, (size, bits), (3, reducer))?;
-    Ok(ImageData::Rgb(Arc::from(rgb)))
+    Ok(ImageData::Rgb(rgb))
 }
 
 /// Como `decode_image`, quedándose con las `channels` primeras componentes de
@@ -56,7 +56,7 @@ pub(crate) fn decode_plane(
     input: &ImageInput<'_>,
     (size, bits, target): (Size, i64, Option<Size>),
     channels: usize,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Arc<[u8]>, Error> {
     let reducer = target.map(|target| AreaReducer::new(size, target, channels));
     read_plane(doc, dict, input, (size, bits), (channels, reducer))
 }
@@ -67,7 +67,7 @@ fn read_plane(
     input: &ImageInput<'_>,
     (size, bits): (Size, i64),
     (channels, mut reducer): (usize, Option<AreaReducer>),
-) -> Result<Vec<u8>, Error> {
+) -> Result<Arc<[u8]>, Error> {
     let pixels = u64::from(size.0) * u64::from(size.1);
     let shape = (size, bits, reducer.is_some());
     let mut plane = Vec::new();
@@ -83,7 +83,7 @@ fn read_plane(
             }
         }
     })?;
-    Ok(reducer.map_or(plane, AreaReducer::finish))
+    Ok(reducer.map_or_else(|| Arc::from(plane), AreaReducer::finish))
 }
 
 /// Las filas de la imagen ya convertidas; con `streamed`, sin guardar entero lo
