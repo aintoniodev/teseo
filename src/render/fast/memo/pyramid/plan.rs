@@ -89,6 +89,9 @@ pub(crate) struct RootOp {
     pub(super) kind: RootKind,
 }
 
+/// Hojas mínimas para que una cadena compense componerse sobre medias.
+pub(crate) const MIN_LEAVES: u64 = 256;
+
 /// Plan completo del estimador puntual.
 pub(crate) struct Plan {
     pub top_inv: Matrix,
@@ -102,6 +105,27 @@ pub(crate) struct Plan {
     pub template_count: usize,
     pub root_before: Vec<RootOp>,
     pub root_after: Vec<RootOp>,
+}
+
+impl Plan {
+    /// Hojas que dibuja la cadena.
+    pub(crate) fn leaf_count(&self) -> u64 {
+        let levels = u32::try_from(self.template_count).unwrap_or(u32::MAX);
+        (self.template.len() as u64)
+            .saturating_pow(levels)
+            .saturating_mul(self.bottom.len() as u64)
+    }
+
+    /// Si la pirámide puede dibujarla. Componer medias es una aproximación que
+    /// con mezclas no lineales yerra mucho: solo se admite en cadenas enormes,
+    /// o cuando toda la plantilla es `Normal` y sin máscara.
+    pub(crate) fn averaging_allowed(&self) -> bool {
+        self.leaf_count() >= MIN_LEAVES
+            || self
+                .template
+                .iter()
+                .all(|op| op.state.blend == Blend::Normal && op.state.mask.is_none())
+    }
 }
 
 fn child_of(op: &Op) -> Option<NodeId> {

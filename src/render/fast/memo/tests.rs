@@ -1,5 +1,6 @@
 //! Pruebas del camino memorizado.
 
+use super::compile;
 use super::recognize;
 use crate::function::{Function, FunctionKind};
 use crate::geom::{Matrix, Point, Rect};
@@ -765,16 +766,18 @@ fn channel_bias(a: &Image, b: &Image) -> [f64; 3] {
 #[test]
 fn lod_cache_blend_modes_and_soft_mask_match_exact() {
     let mut cases: Vec<(Blend, bool, usize)> = Vec::new();
-    for depth in [1, 2, 4] {
+    for depth in [1, 2, 4, 7] {
         cases.extend(BLENDS.iter().map(|&b| (b, false, depth)));
         cases.extend(BLENDS.iter().map(|&b| (b, true, depth)));
     }
     for (blend, with_mask, depth) in cases {
         let scene = pyramid_scene(blend, with_mask, depth);
         let view = page_view(128);
-        assert!(
+        // Con menos de 256 hojas solo va por la pirámide lo que no mezcla.
+        assert_eq!(
             recognize(&scene, &view).is_some(),
-            "no se reconoció la pirámide {blend:?} máscara {with_mask} niveles {depth}"
+            depth >= 7 || (blend == Blend::Normal && !with_mask),
+            "ruta inesperada {blend:?} máscara {with_mask} niveles {depth}"
         );
         let exact = render::render(
             &scene,
@@ -796,4 +799,19 @@ fn lod_cache_blend_modes_and_soft_mask_match_exact() {
             "{blend:?} máscara {with_mask} niveles {depth}: media {mean:.3}, p99 {p99}, sesgo {bias:?}"
         );
     }
+}
+
+/// Con pocas hojas, una plantilla que mezcla o enmascara no se compone sobre
+/// medias: va por el camino general.
+#[test]
+fn a_small_chain_that_blends_is_not_averaged() {
+    let view = page_view(128);
+    let pyramid = |blend, mask, depth| {
+        let scene = pyramid_scene(blend, mask, depth);
+        compile::compile(&scene, &view).is_some_and(|plan| plan.pyramid.is_some())
+    };
+    assert!(!pyramid(Blend::Multiply, false, 3));
+    assert!(!pyramid(Blend::Normal, true, 3));
+    assert!(pyramid(Blend::Normal, false, 3));
+    assert!(pyramid(Blend::Multiply, false, 7));
 }
