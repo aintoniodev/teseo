@@ -77,7 +77,7 @@ pub fn render_page_streaming(
     let total: usize = raws.iter().map(|raw| raw.len()).sum();
     // Las rutas en flujo leen solo el contenido: con anotaciones que dibujar,
     // decide la escena.
-    if total >= MIN_SHRINK_STREAM_BYTES && !annotations::drawable(doc, page)?.is_empty() {
+    if total >= MIN_SHRINK_STREAM_BYTES && annotations::adds_ink(doc, page)? {
         return Ok(None);
     }
     // Con poco contenido la escena entera es barata, y probar el flujo para

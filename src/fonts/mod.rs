@@ -7,6 +7,7 @@
 mod bytes;
 pub mod cff;
 pub mod cmap;
+mod dingbats;
 pub mod encoding;
 pub mod load;
 mod metrics;

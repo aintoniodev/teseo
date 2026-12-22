@@ -232,15 +232,31 @@ fn check_pixels(width: u64, height: u64) -> Result<()> {
 /// Dibuja la página al tamaño de su escaneo, al lado pedido o a 300 ppp.
 fn render_page(doc: &Document, info: &PageInfo, side: Option<u32>) -> Result<Image> {
     let scene = teseo::content::build_scene(doc, info)?;
-    let walk = Walk::new(&scene);
+    // La resolución la decide el contenido: un sello no convierte un escaneo
+    // en una página con dos imágenes.
+    let bare = match info.annots {
+        Some(_) => {
+            let info = PageInfo {
+                annots: None,
+                ..info.clone()
+            };
+            Some(teseo::content::build_scene(doc, &info)?)
+        }
+        None => None,
+    };
+    let content = bare.as_ref().unwrap_or(&scene);
+    // Con anotaciones puestas, los píxeles del escaneo ya no son la página.
+    let annotated = content.nodes.len() != scene.nodes.len();
+    let walk = Walk::new(content);
     let side = match side {
         Some(side) => f64::from(side),
         None => {
-            if let Some(image) = walk.as_ref().and_then(|w| w.native_pixels(&scene, info)) {
+            let native = walk.as_ref().filter(|_| !annotated);
+            if let Some(image) = native.and_then(|w| w.native_pixels(content, info)) {
                 return Ok(image);
             }
             walk.as_ref()
-                .and_then(|w| w.scan_side(&scene, info))
+                .and_then(|w| w.scan_side(content, info))
                 .unwrap_or_else(|| {
                     let (w, h) = page_size_pt(info);
                     w.max(h) * DEFAULT_DPI / 72.0

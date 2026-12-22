@@ -1,5 +1,6 @@
 //! Páginas de 100 × 100 puntos dibujadas a 100 píxeles: un punto es un píxel.
 
+use super::MAX_ANNOTATIONS;
 use crate::content::{
     ParallelOptions, build_scene, build_scene_with_options, render_page_streaming,
 };
@@ -141,7 +142,6 @@ fn what_is_not_shown() {
 
 #[test]
 fn hidden_layer_on_the_annotation_or_its_form() {
-    let layers = "/OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >>";
     let layered = form(
         "/BBox [0 0 10 10] /OC 5 0 R /Resources << >>",
         "1 0 0 rg 0 0 10 10 re f",
@@ -152,8 +152,11 @@ fn hidden_layer_on_the_annotation_or_its_form() {
         (annot("0 0 100 100", 4, ""), layered),
     ] {
         let page = format!("/Annots [{body}]");
-        let doc = document(layers, &page, vec![object, ocg.clone()]);
-        assert_eq!(at(&draw(&doc).unwrap(), 50, 50), WHITE);
+        for (off, expected) in [("5 0 R", WHITE), ("", RED)] {
+            let layers = format!("/OCProperties << /OCGs [5 0 R] /D << /OFF [{off}] >> >>");
+            let doc = document(&layers, &page, vec![object.clone(), ocg.clone()]);
+            assert_eq!(at(&draw(&doc).unwrap(), 50, 50), expected, "{off}");
+        }
     }
 }
 
@@ -245,15 +248,135 @@ fn malformed_annotations_are_skipped() {
     }
 }
 
+/// Apariencias que Teseo no sabe dibujar; las dos primeras pintan algo antes
+/// de fallar.
+fn unsupported_appearances() -> Vec<(&'static str, Vec<u8>)> {
+    let with_font = |font: &str, text: &str| {
+        let entries = format!("/BBox [0 0 10 10] /Resources << /Font << /F {font} >> >>");
+        form(
+            &entries,
+            &format!("1 0 0 rg 0 0 10 10 re f BT /F 8 Tf {text} Tj ET"),
+        )
+    };
+    let dingbats = "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>";
+    let cid = "<< /Type /Font /Subtype /Type0 /BaseFont /Mincho /Encoding /Identity-H \
+               /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Mincho \
+               /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 0 >> >>] >>";
+    let group = "/BBox [0 0 10 10] /Group << /S /Otro >>";
+    let jpx = "/BBox [0 0 10 10] /Resources << /XObject << /I 6 0 R >> >>";
+    vec![
+        ("código sin figura", with_font(dingbats, "(A)")),
+        ("CIDFont sin incrustar", with_font(cid, "<0001>")),
+        ("grupo desconocido", form(group, "1 0 0 rg 0 0 10 10 re f")),
+        (
+            "imagen JPX",
+            form(jpx, "1 0 0 rg 0 0 10 10 re f q 10 0 0 10 0 0 cm /I Do Q"),
+        ),
+    ]
+}
+
 #[test]
-fn unsupported_still_fails_the_page() {
-    let odd = form("/BBox [0 0 10 10] /Group << /S /Otro >>", "0 0 10 10 re f");
-    for (body, object) in [
-        (annot("0 0 100 100", 4, ""), odd),
-        (annot("0 0 100 100", 4, "/BM /Multiply"), solid("1 0 0")),
-    ] {
-        let doc = document("", &format!("/Annots [{body}]"), vec![object]);
-        assert!(matches!(draw(&doc), Err(Error::Unsupported(_))), "{body}");
+fn what_is_not_supported_is_skipped_without_a_trace() {
+    let jpx = stream(
+        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /Filter /JPXDecode \
+         /ColorSpace /DeviceRGB /BitsPerComponent 8",
+        b"jp2",
+    );
+    let good = annot("60 60 90 90", 5, "");
+    let scene_of = |annots: &str, bad: &[u8]| {
+        let page = format!("/Annots [{annots}]");
+        let objects = vec![bad.to_vec(), solid("0 0 1"), jpx.clone()];
+        let doc = document("", &page, objects);
+        build_scene(&doc, &page_info(&doc)).unwrap()
+    };
+    let mut cases = unsupported_appearances();
+    cases.push(("/BM desconocido", solid("1 0 0")));
+    for (name, bad) in cases {
+        let extra = if name == "/BM desconocido" {
+            "/BM /Inventado"
+        } else {
+            ""
+        };
+        let bad_annot = annot("10 10 40 40", 4, extra);
+        let both = scene_of(&format!("{bad_annot} {good}"), &bad);
+        let alone = scene_of(&good, &bad);
+        assert!(crate::content::same_scene(&both, &alone), "{name}");
+        assert_eq!(both.images.len(), 0, "{name}");
+        assert_eq!(both.paths.spans.len(), alone.paths.spans.len(), "{name}");
+    }
+}
+
+#[test]
+fn annotation_blend_mode() {
+    let content = stream("", b"0 1 1 rg 0 0 100 100 re f");
+    let grouped = form(
+        "/BBox [0 0 10 10] /Group << /S /Transparency >> /Resources << >>",
+        "1 1 0 rg 0 0 10 10 re f",
+    );
+    for object in [solid("1 1 0"), grouped] {
+        let page = format!(
+            "/Contents 4 0 R /Annots [{}]",
+            annot("10 10 90 90", 5, "/BM /Multiply")
+        );
+        let doc = document("", &page, vec![content.clone(), object]);
+        assert_eq!(at(&draw(&doc).unwrap(), 50, 50), GREEN);
+    }
+}
+
+#[test]
+fn form_check_marks_are_drawn() {
+    // Cada marca, a 80 puntos: se cuenta la tinta que deja.
+    let ink = |code: u8| {
+        let content = format!("BT /ZaDb 80 Tf 10 10 Td <{code:02x}> Tj ET");
+        let font = "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>";
+        let entries = format!("/BBox [0 0 100 100] /Resources << /Font << /ZaDb {font} >> >>");
+        let widget = "<< /Subtype /Widget /Rect [0 0 100 100] /AP << /N 4 0 R >> >>";
+        let image = with_annots(&[widget.to_string()], vec![form(&entries, &content)]);
+        let dark = image.rgb.iter().step_by(3).filter(|&&v| v < 128).count();
+        (dark, at(&image, 41, 37))
+    };
+    let area = |code: u8| ink(code).0;
+    for code in [0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x48, 0x6c, 0x6e, 0x75] {
+        assert!(area(code) > 300, "{code:#x}: {}", area(code));
+    }
+    for (thin, heavy) in [(0x33, 0x34), (0x35, 0x36), (0x37, 0x38)] {
+        assert!(area(thin) < area(heavy), "{thin:#x}");
+    }
+    assert_eq!(ink(0x6c).1, BLACK);
+    assert_eq!(area(b'A'), 0);
+}
+
+#[test]
+fn text_annotations_never_rotate() {
+    let body = "<< /Subtype /Text /Rect [10 70 50 90] /AP << /N 4 0 R >> >>";
+    let page = format!("/Rotate 90 /Annots [{body}]");
+    let image = draw(&document("", &page, vec![solid("1 0 0")])).unwrap();
+    assert_eq!(at(&image, 92, 80), RED);
+    assert_eq!(at(&image, 80, 70), WHITE);
+}
+
+#[test]
+fn empty_appearance_adds_nothing() {
+    let empty = form("/BBox [0 0 10 10] /Resources << >>", "/Tx BMC EMC");
+    let page = format!(
+        "/Group << /S /Transparency >> /Annots [{}]",
+        annot("0 0 100 100", 4, "")
+    );
+    let doc = document("", &page, vec![empty]);
+    let page = page_info(&doc);
+    let scene = build_scene(&doc, &page).unwrap();
+    assert_eq!((scene.nodes.len(), scene.nodes[0].ops.len()), (1, 0));
+    assert!(scene.nodes[0].group.is_some());
+    assert!(!super::adds_ink(&doc, &page).unwrap());
+}
+
+#[test]
+fn only_so_many_entries_are_examined() {
+    for (nulls, expected) in [(MAX_ANNOTATIONS - 1, RED), (MAX_ANNOTATIONS, WHITE)] {
+        let mut items = vec!["null".to_string(); nulls];
+        items.push(annot("0 0 100 100", 4, ""));
+        let image = with_annots(&items, vec![solid("1 0 0")]);
+        assert_eq!(at(&image, 50, 50), expected, "{nulls}");
     }
 }
 

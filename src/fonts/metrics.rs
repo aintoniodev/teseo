@@ -619,3 +619,20 @@ pub const SYMBOL: [(i16, &str, u16); 190] = [
     (254, "bracerightbt", 494),
     (-1, "apple", 790),
 ];
+
+/// Código, nombre y ancho de las figuras de ZapfDingbats que se dibujan.
+pub const DINGBATS: [(u8, &str, u16); 13] = [
+    (0x20, "space", 278),
+    (0x33, "a19", 755),
+    (0x34, "a20", 846),
+    (0x35, "a21", 762),
+    (0x36, "a22", 761),
+    (0x37, "a23", 571),
+    (0x38, "a24", 677),
+    (0x48, "a35", 816),
+    (0x6c, "a71", 791),
+    (0x6e, "a73", 761),
+    (0x73, "a76", 892),
+    (0x74, "a77", 892),
+    (0x75, "a78", 788),
+];

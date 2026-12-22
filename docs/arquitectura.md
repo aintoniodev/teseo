@@ -129,7 +129,7 @@ pub struct ImageSource {
 - **Origen flotante.** Un punto baja de un nodo a otro multiplicando por la inversa de la matriz. Al buscar su celda en un patrón, solo se resta el desplazamiento si el índice de celda no es cero. Así un punto a 5e-18 del origen no pierde sus cifras.
 - **Números en `f64`.** Las coordenadas usan `f64` en todo el recorrido. Los colores usan `f32`.
 - **Sin recursión sobre datos del archivo** que puedan anidarse sin límite. `content` da error por encima de 256 niveles de formularios.
-- **Errores con causa.** Lo que v1 no admite da `Error::Unsupported` con el nombre de la función del PDF. Nunca se dibuja a medias en silencio.
+- **Errores con causa.** Lo que v1 no admite da `Error::Unsupported` con el nombre de la función del PDF. Nunca se dibuja a medias en silencio. La excepción son las anotaciones: la que no se sabe dibujar se salta entera y la página sale con el resto.
 - **Memoria.** Un *stream* de más de 64 MB no se descomprime entero en memoria si quien lo usa puede leerlo por trozos.
 
 ## Orden de construcción
