@@ -949,18 +949,13 @@ impl<'d> Builder<'d> {
             return;
         }
         let doc = self.doc;
-        // Los flujos grandes ya se inflan en paralelo por dentro; leerlos a la
-        // vez no acelera y suma la memoria en vuelo de cada inflado.
         let (large, small): (Vec<_>, Vec<_>) = items
             .into_iter()
             .partition(|(_, value)| stream_len(doc, value) >= LARGE_SHADING_STREAM);
         let parsed = crate::pool::parallel_map(small.len(), |i| {
             crate::shading::Shading::parse(doc, &small[i].1)
         });
-        let large_parsed: Vec<_> = large
-            .iter()
-            .map(|(_, value)| crate::shading::Shading::parse(doc, value))
-            .collect();
+        let large_parsed = parse_large_shadings(doc, &large);
         let results = small
             .into_iter()
             .zip(parsed)
@@ -1059,8 +1054,43 @@ impl<'d> Builder<'d> {
     }
 }
 
-/// Flujos de sombreado a partir de este tamaño comprimido se leen de uno en uno.
+/// Flujos de sombreado a partir de este tamaño comprimido se infla cada uno en
+/// paralelo por dentro y se leen de [`LARGE_SHADINGS_AT_ONCE`] en
+/// [`LARGE_SHADINGS_AT_ONCE`].
 const LARGE_SHADING_STREAM: usize = 8 << 20;
+
+/// El inflado en paralelo no llena los núcleos (la cadena tiene tramos en
+/// serie), así que dos a la vez acaban antes que uno detrás de otro. Más
+/// sumarían memoria en vuelo sin núcleos que usar.
+const LARGE_SHADINGS_AT_ONCE: usize = 2;
+
+/// Lee los sombreados grandes por grupos, el primero de cada grupo en el hilo
+/// que llama; los resultados van en el orden de `items`.
+fn parse_large_shadings(
+    doc: &Document,
+    items: &[(ObjRef, Obj)],
+) -> Vec<Result<crate::shading::Shading, Error>> {
+    let parse = |(_, value): &(ObjRef, Obj)| crate::shading::Shading::parse(doc, value);
+    let at_once = LARGE_SHADINGS_AT_ONCE.min(crate::pool::thread_count());
+    let mut parsed = Vec::with_capacity(items.len());
+    for group in items.chunks(at_once) {
+        std::thread::scope(|scope| {
+            let rest: Vec<_> = group[1..]
+                .iter()
+                .map(|item| scope.spawn(move || parse(item)))
+                .collect();
+            parsed.push(parse(&group[0]));
+            for handle in rest {
+                parsed.push(
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                );
+            }
+        });
+    }
+    parsed
+}
 
 /// Bytes comprimidos del flujo de `value`, o 0 si no es un flujo.
 fn stream_len(doc: &Document, value: &Obj) -> usize {
