@@ -64,7 +64,8 @@ Teseo incluye material de terceros.
 
 5. Métricas «Core 14» de Adobe (src/fonts/metrics.rs): anchos de glifo extraídos
    de Times-Roman, Times-Bold, Times-Italic, Times-BoldItalic, Helvetica-Bold y
-   Symbol (.afm), en la copia que distribuye matplotlib
+   Symbol (.afm), y los de trece glifos de ZapfDingbats (.afm), en la copia
+   que distribuye matplotlib
    (mpl-data/fonts/pdfcorefonts). Modificación: solo se conservan el código, el
    nombre y el ancho de cada glifo, convertidos a tablas de Rust.
 

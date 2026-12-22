@@ -1,9 +1,13 @@
 //! Anotaciones de la página (ISO 32000, 12.5): se dibuja su apariencia normal
 //! (`/AP /N`) por encima del contenido. Sin apariencia no se dibuja nada.
 //!
+//! A diferencia del contenido de la página, una anotación que no se sabe
+//! dibujar (`Error::Unsupported`) o está mal formada se salta ella sola: la
+//! página sale con el resto, y de la que falla no queda nada en la escena.
+//!
 //! `NoZoom` (12.5.3) no se aplica: la anotación escala con la página.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::content::builder::Builder;
@@ -11,15 +15,19 @@ use crate::content::optional::OptionalContent;
 use crate::content::resources::{
     ResourceScopeId, get_optional, parse_form_def, parse_number_array, parse_rect_array,
 };
-use crate::content::state::GraphicsState;
+use crate::content::state::{GraphicsState, parse_blend_name};
 use crate::document::Document;
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::pages::{PageInfo, Rotate};
-use crate::scene::{Node, Op, Scene, State};
+use crate::scene::{Blend, Group, Node, NodeId, Op, Scene, State};
 use crate::syntax::{Dict, Obj, ObjRef};
 
-/// Anotaciones dibujables que se admiten en una página.
+use rewind::Mark;
+
+mod rewind;
+
+/// Entradas de `/Annots` que se examinan; las siguientes no se miran.
 const MAX_ANNOTATIONS: usize = 1 << 16;
 
 const FLAG_INVISIBLE: i64 = 1;
@@ -63,20 +71,70 @@ pub(crate) struct Appearance {
     form: ObjRef,
     /// Del espacio del Form al de la página.
     placement: Matrix,
+    /// `/BM` de la anotación (PDF 2.0).
+    blend: Blend,
 }
 
-/// Lo mal formado se salta; lo que no se admite sí tira la página.
+/// Lo que de un Form hace falta para colocarlo; `None` si no se dibuja.
+type FormBox = Option<(Rect, Matrix)>;
+
+/// Lo leído que comparten las anotaciones de una página.
+#[derive(Default)]
+struct Reader {
+    layers: Option<OptionalContent>,
+    /// Cada apariencia se mira una vez, aunque se repita o se rechace.
+    forms: HashMap<ObjRef, FormBox>,
+}
+
+impl Reader {
+    fn hidden(&mut self, doc: &Document, object: &Obj) -> bool {
+        self.layers
+            .get_or_insert_with(|| OptionalContent::load(doc))
+            .is_hidden(doc, object)
+    }
+
+    fn form_box(&mut self, doc: &Document, form: ObjRef) -> Result<FormBox, Error> {
+        if let Some(known) = self.forms.get(&form) {
+            return Ok(*known);
+        }
+        let read = lenient(self.read_form(doc, form))?.flatten();
+        self.forms.insert(form, read);
+        Ok(read)
+    }
+
+    fn read_form(&mut self, doc: &Document, form: ObjRef) -> Result<FormBox, Error> {
+        let Some(stream) = doc.resolve(form)?.as_stream().cloned() else {
+            return Ok(None);
+        };
+        if let Some(subtype) = get_optional(doc, &stream.dict, b"Subtype")?
+            && subtype.as_name() != Some(b"Form")
+        {
+            return Ok(None);
+        }
+        if stream
+            .dict
+            .get(b"OC")
+            .is_some_and(|oc| self.hidden(doc, oc))
+        {
+            return Ok(None);
+        }
+        let def = parse_form_def(doc, form, Arc::new(stream))?;
+        Ok(def.bbox.map(|bbox| (bbox, def.matrix)))
+    }
+}
+
+/// Lo que no se sabe leer o dibujar se salta; un fallo de lectura, no.
 fn lenient<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(error @ (Error::Unsupported(_) | Error::Io(_))) => Err(error),
+        Err(error @ Error::Io(_)) => Err(error),
         Err(_) => Ok(None),
     }
 }
 
 /// Las apariencias que se ven en pantalla, en el orden de `/Annots`. No
 /// ejecuta ningún contenido.
-pub(crate) fn drawable(doc: &Document, page: &PageInfo) -> Result<Vec<Appearance>, Error> {
+fn drawable(doc: &Document, page: &PageInfo) -> Result<Vec<Appearance>, Error> {
     let mut found = Vec::new();
     let Some(raw) = &page.annots else {
         return Ok(found);
@@ -84,17 +142,9 @@ pub(crate) fn drawable(doc: &Document, page: &PageInfo) -> Result<Vec<Appearance
     let Some(Obj::Array(items)) = lenient(doc.deref(raw))? else {
         return Ok(found);
     };
-    let mut layers = None;
-    for item in items.iter() {
-        let Some(appearance) = lenient(appearance(doc, page, &mut layers, item))?.flatten() else {
-            continue;
-        };
-        if found.len() == MAX_ANNOTATIONS {
-            return Err(Error::Unsupported(format!(
-                "más de {MAX_ANNOTATIONS} anotaciones en una página"
-            )));
-        }
-        found.push(appearance);
+    let mut reader = Reader::default();
+    for item in items.iter().take(MAX_ANNOTATIONS) {
+        found.extend(lenient(appearance(doc, page, &mut reader, item))?.flatten());
     }
     Ok(found)
 }
@@ -103,7 +153,7 @@ pub(crate) fn drawable(doc: &Document, page: &PageInfo) -> Result<Vec<Appearance
 fn appearance(
     doc: &Document,
     page: &PageInfo,
-    layers: &mut Option<OptionalContent>,
+    reader: &mut Reader,
     item: &Obj,
 ) -> Result<Option<Appearance>, Error> {
     let Obj::Dict(dict) = doc.deref(item)? else {
@@ -112,40 +162,30 @@ fn appearance(
     let Some(flags) = visible_flags(doc, &dict)? else {
         return Ok(None);
     };
-    let mut hidden = |object: &Obj| {
-        layers
-            .get_or_insert_with(|| OptionalContent::load(doc))
-            .is_hidden(doc, object)
-    };
-    if dict.get(b"OC").is_some_and(&mut hidden) {
+    if dict.get(b"OC").is_some_and(|oc| reader.hidden(doc, oc)) {
         return Ok(None);
     }
     let Some(form) = normal_appearance(doc, &dict)? else {
         return Ok(None);
     };
-    let Some(stream) = doc.resolve(form)?.as_stream().cloned() else {
+    let Some((bbox, matrix)) = reader.form_box(doc, form)? else {
         return Ok(None);
     };
-    if let Some(subtype) = get_optional(doc, &stream.dict, b"Subtype")?
-        && subtype.as_name() != Some(b"Form")
-    {
-        return Ok(None);
-    }
-    if stream.dict.get(b"OC").is_some_and(&mut hidden) {
-        return Ok(None);
-    }
-    let def = parse_form_def(doc, form, Arc::new(stream))?;
-    let (Some(bbox), Some(rect)) = (def.bbox, annotation_rect(doc, &dict)?) else {
+    let Some(rect) = annotation_rect(doc, &dict)? else {
         return Ok(None);
     };
-    let Some(mut placement) = fit(bbox, def.matrix, rect) else {
+    let Some(mut placement) = fit(bbox, matrix, rect) else {
         return Ok(None);
     };
     if flags & FLAG_NO_ROTATE != 0 {
         placement = placement.then(keep_upright(page.rotate, Point::new(rect.x0(), rect.y1())));
     }
-    check_blend(doc, &dict)?;
-    Ok(Some(Appearance { form, placement }))
+    let blend = blend_mode(doc, &dict)?;
+    Ok(Some(Appearance {
+        form,
+        placement,
+        blend,
+    }))
 }
 
 /// `/F` de una anotación que se ve en pantalla (12.5.3); `None` si no se ve.
@@ -169,7 +209,13 @@ fn visible_flags(doc: &Document, dict: &Dict) -> Result<Option<i64>, Error> {
     if flags & (FLAG_HIDDEN | FLAG_NO_VIEW) != 0 || (unknown && flags & FLAG_INVISIBLE != 0) {
         return Ok(None);
     }
-    Ok(Some(flags))
+    // Las notas de texto nunca giran con la página (12.5.6.4).
+    let fixed = if subtype == b"Text" {
+        FLAG_NO_ROTATE
+    } else {
+        0
+    };
+    Ok(Some(flags | fixed))
 }
 
 /// El Form de `/AP /N`: directo, o el estado que elige `/AS`.
@@ -238,15 +284,20 @@ fn keep_upright(rotate: Rotate, corner: Point) -> Matrix {
         .then(Matrix::translate(corner.x, corner.y))
 }
 
-/// El `/BM` de la anotación (PDF 2.0) solo se admite si es el normal.
-fn check_blend(doc: &Document, dict: &Dict) -> Result<(), Error> {
+fn blend_mode(doc: &Document, dict: &Dict) -> Result<Blend, Error> {
     let Some(mode) = get_optional(doc, dict, b"BM")? else {
-        return Ok(());
+        return Ok(Blend::Normal);
     };
-    match mode.as_name() {
-        Some(b"Normal" | b"Compatible") => Ok(()),
-        _ => Err(Error::Unsupported("anotación con /BM".into())),
-    }
+    mode.as_name()
+        .and_then(parse_blend_name)
+        .ok_or_else(|| Error::Unsupported("anotación con /BM desconocido".into()))
+}
+
+/// Si al dibujar la página hay que poner alguna anotación: las rutas que no
+/// construyen la escena renuncian entonces.
+pub(crate) fn adds_ink(doc: &Document, page: &PageInfo) -> Result<bool, Error> {
+    let scene = append(doc, page, Scene::new())?;
+    Ok(!scene.nodes[scene.root.index()].ops.is_empty())
 }
 
 /// Pinta las anotaciones de la página encima de la escena de su contenido.
@@ -255,10 +306,7 @@ pub(crate) fn append(doc: &Document, page: &PageInfo, scene: Scene) -> Result<Sc
     if found.is_empty() {
         return Ok(scene);
     }
-    let mut builder = Builder::new_seeded(doc, Vec::new(), Vec::new(), scene);
-    builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
-    let ops = paint(&mut builder, &found)?;
-    let (mut scene, _, _) = builder.into_parts();
+    let (mut scene, ops) = paint(doc, page, scene, &found)?;
     if !ops.is_empty() {
         isolate_page_group(&mut scene);
         scene.nodes[scene.root.index()].ops.extend(ops);
@@ -266,33 +314,87 @@ pub(crate) fn append(doc: &Document, page: &PageInfo, scene: Scene) -> Result<Sc
     Ok(scene)
 }
 
-/// Cada apariencia es un Form con el estado gráfico por defecto.
-fn paint(builder: &mut Builder<'_>, found: &[Appearance]) -> Result<Vec<Op>, Error> {
-    let initial = GraphicsState::default();
+fn builder_for<'d>(doc: &'d Document, page: &PageInfo, scene: Scene) -> Builder<'d> {
+    let mut builder = Builder::new_seeded(doc, Vec::new(), Vec::new(), scene);
+    builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
+    builder
+}
+
+/// Cada apariencia es un Form con el estado gráfico por defecto. La que falla
+/// o no pinta nada se deshace: se recorta la escena y se olvidan las cachés.
+fn paint(
+    doc: &Document,
+    page: &PageInfo,
+    scene: Scene,
+    found: &[Appearance],
+) -> Result<(Scene, Vec<Op>), Error> {
+    let mut builder = builder_for(doc, page, scene);
     let mut ops = Vec::with_capacity(found.len());
-    // Un Form que falla no se vuelve a ejecutar.
-    let mut failed = HashSet::new();
+    // El nodo de cada Form no depende de dónde se ponga.
+    let mut nodes = HashMap::new();
     for appearance in found {
-        if failed.contains(&appearance.form) {
-            continue;
-        }
-        let built = builder.get_form_def(appearance.form).and_then(|def| {
-            let page = ResourceScopeId::Page;
-            builder.build_form_node(&def, page, &initial, appearance.placement, 1)
-        });
-        let Some(node) = lenient(built)? else {
-            failed.insert(appearance.form);
-            continue;
+        let node = match nodes.get(&appearance.form) {
+            Some(known) => *known,
+            None => {
+                let mark = Mark::of(&builder.scene);
+                let node = lenient(form_node(&mut builder, appearance))?.flatten();
+                if node.is_none() {
+                    let (mut scene, _, _) = builder.into_parts();
+                    mark.rewind(&mut scene);
+                    builder = builder_for(doc, page, scene);
+                }
+                nodes.insert(appearance.form, node);
+                node
+            }
         };
-        let state = builder.intern_state(State::default());
-        let to_node = builder.intern_matrix(appearance.placement);
-        ops.push(Op::Child {
+        if let Some(node) = node {
+            ops.push(child(&mut builder, node, appearance));
+        }
+    }
+    let (scene, _, _) = builder.into_parts();
+    Ok((scene, ops))
+}
+
+/// El nodo del Form; `None` si no tiene ninguna operación.
+fn form_node(builder: &mut Builder<'_>, appearance: &Appearance) -> Result<Option<NodeId>, Error> {
+    let def = builder.get_form_def(appearance.form)?;
+    let node = builder.build_form_node(
+        &def,
+        ResourceScopeId::Page,
+        &GraphicsState::default(),
+        appearance.placement,
+        1,
+    )?;
+    Ok((!builder.scene.nodes[node.index()].ops.is_empty()).then_some(node))
+}
+
+/// La operación que pone el nodo en la página. Para mezclar, el nodo necesita
+/// grupo: a un Form sin él se le da uno no aislado (12.5.5).
+fn child(builder: &mut Builder<'_>, mut node: NodeId, appearance: &Appearance) -> Op {
+    let blend = appearance.blend;
+    if blend != Blend::Normal && builder.scene.nodes[node.index()].group.is_none() {
+        let inner = Op::Child {
             node,
-            to_node,
-            state,
+            to_node: builder.intern_matrix(Matrix::identity()),
+            state: builder.intern_state(State::default()),
+        };
+        node = builder.scene.add_node(Node {
+            bbox: builder.scene.nodes[node.index()].bbox,
+            group: Some(Group {
+                isolated: false,
+                knockout: false,
+            }),
+            ops: vec![inner],
         });
     }
-    Ok(ops)
+    Op::Child {
+        node,
+        to_node: builder.intern_matrix(appearance.placement),
+        state: builder.intern_state(State {
+            blend,
+            ..State::default()
+        }),
+    }
 }
 
 /// El grupo de la página compone su contenido, no las anotaciones: pasa a un
