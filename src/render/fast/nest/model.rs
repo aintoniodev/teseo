@@ -8,13 +8,14 @@
 //! devuelve `None` y la página sigue por el camino general.
 
 use super::leaf::{MAX_TABLES, Table, TableKey};
-use super::raster::Rasters;
+use super::raster::{BUDGET, Rasters};
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{
     Blend, FillRule, LineJoin, MatrixId, NodeId, Op, Paint, PathId, Scene, Segment, StateId,
     StrokeId, TilingId,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Niveles de mosaico dentro de mosaico que se aceptan.
@@ -254,6 +255,7 @@ impl Model {
             cells: Vec::new(),
             done: HashMap::new(),
             failed: HashSet::new(),
+            textures: Arc::new(AtomicUsize::new(BUDGET)),
         };
         let mut roots = HashMap::new();
         for index in 0..scene.tilings.len() {
@@ -286,6 +288,7 @@ struct Builder<'a> {
     cells: Vec<Cell>,
     done: HashMap<usize, u32>,
     failed: HashSet<usize>,
+    textures: Arc<AtomicUsize>,
 }
 
 impl Builder<'_> {
@@ -437,7 +440,7 @@ impl Builder<'_> {
             axis_x: Axis::new(&xs),
             axis_y: Axis::new(&ys),
             pieces: pieces(&xs, &ys, &slots),
-            rasters: Rasters::default(),
+            rasters: Rasters::new(Arc::clone(&self.textures)),
             xs,
             ys,
             slots,

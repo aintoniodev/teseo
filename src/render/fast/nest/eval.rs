@@ -379,6 +379,12 @@ impl<'a> Instance<'a> {
                         Some((seen, color)) if seen == index => color,
                         _ => {
                             let child = frame.descend(&cell.children[index as usize], off);
+                            // Una huella que daría la media por alargada no
+                            // vale para una parte del píxel: que se recorte.
+                            let below = &self.cells[child.cell as usize];
+                            if !affordable(below, (child.a, child.b), (child.c, child.d)) {
+                                return None;
+                            }
                             let color = self.cover(&child, kinds, at);
                             last = Some((index, color));
                             color

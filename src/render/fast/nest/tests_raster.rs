@@ -50,7 +50,7 @@ fn raster_matches_clipped_area() {
             );
             let polygon = Polygon::parallelogram(center, footprint);
             let area = edge * edge;
-            let raster = cell.rasters.get(&model.cells, cell, area);
+            let raster = cell.rasters.get(&model.cells, cell, area).expect("textura");
             let fast = raster.color(cell, &polygon, span).expect("con área");
             // Sin textura: un modelo con las mismas celdas y huellas pequeñas.
             let exact = sampled(&model, root, center, footprint);
@@ -106,17 +106,23 @@ fn deep_zoom_rows_match_single_pixels() {
 }
 
 /// Un vértice justo en el borde de una baldosa deja una franja reducida a un
-/// punto: no debe contar como una baldosa entera.
+/// punto: no debe contar como una baldosa entera. El color es el de la huella
+/// movida una nada, que no toca el borde.
 #[test]
 fn vertex_on_a_tile_edge_adds_nothing() {
     let (model, root) = compiled(Matrix::scale(1.0, 1.0));
-    let cell = &model.cells[root as usize];
-    let (side, half) = (cell.step_x, 1.5);
-    // Rombo con la punta de abajo en el borde entre dos filas de baldosas.
-    for x in [0.0, 17.0, -40.0] {
-        let diamond = [half, half, -half, half];
-        let polygon = Polygon::parallelogram((x, -side + half), diamond);
-        let color = Coverage::mean(&model.cells, root, side * side, &polygon);
-        assert!(color.iter().all(|v| (0.0..=1.0).contains(v)), "{color:?}");
+    let side = model.cells[root as usize].step_x;
+    let diamond = [1.5, 1.5, -1.5, 1.5];
+    let color = |x: f64, y: f64| {
+        let polygon = Polygon::parallelogram((x, y), diamond);
+        Coverage::mean(&model.cells, root, side * side, &polygon)
+    };
+    // La punta de arriba cae en el borde entre dos filas de baldosas.
+    for x in [1.0, 17.0, -40.0] {
+        let got = color(x, -side - 1.5);
+        let want = color(x, -side - 1.5 - 1e-7);
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-3, "x={x}: {got:?} frente a {want:?}");
+        }
     }
 }

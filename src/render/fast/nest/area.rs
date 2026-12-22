@@ -8,7 +8,7 @@
 //! de la huella pesa la media de la celda.
 
 use super::model::{Cell, Piece, Slot};
-use super::raster::{MAX_CELLS, MIN_SPAN};
+use super::raster::MIN_SPAN;
 
 /// Lado de huella, en celdas, a partir del cual se usa el color medio: acota
 /// las baldosas que toca un píxel.
@@ -19,8 +19,8 @@ const MAX_SKEW: f64 = 144.0;
 /// Celdas de distancia al origen a partir de las cuales las coordenadas ya no
 /// distinguen una baldosa de la siguiente.
 const MAX_TILES: f64 = 1e12;
-/// Vértices de una huella recortada. Cada nivel añade como mucho cuatro; si no
-/// caben, el trozo pesa su color medio.
+/// Vértices de una huella recortada. Cada nivel añade como mucho cuatro; antes
+/// de bajar a un hijo se mira que quepan.
 pub(super) const MAX_VERTICES: usize = 16;
 
 /// Si desde `from` se puede repartir el lado `side` de una huella sobre `cell`.
@@ -233,11 +233,11 @@ impl<'a> Coverage<'a> {
         let cell = &cells[index as usize];
         // Una huella que la textura resuelve no recorre piezas.
         let size = 0.5 * polygon.twice_area().abs();
-        if cells.len() <= MAX_CELLS && size > MIN_SPAN * MIN_SPAN * cell.area {
-            let raster = cell.rasters.get(cells, cell, area);
-            if let Some(color) = raster.color(cell, polygon, (size / cell.area).sqrt()) {
-                return self.add(color.map(|v| v as f32), weight * size);
-            }
+        if size > MIN_SPAN * MIN_SPAN * cell.area
+            && let Some(raster) = cell.rasters.get(cells, cell, area)
+            && let Some(color) = raster.color(cell, polygon, (size / cell.area).sqrt())
+        {
+            return self.add(color.map(|v| v as f32), weight * size);
         }
         let bounds = polygon.bounds();
         let (lo_x, lo_y) = (cell.bbox.x0(), cell.bbox.y0());
@@ -348,7 +348,9 @@ impl<'a> Coverage<'a> {
             Slot::Child(index) => index,
         };
         let child = &cell.children[index as usize];
-        if area > child.stop_area {
+        // Un nivel más añade como mucho cuatro vértices: si no caben, el trozo
+        // pesa su color medio.
+        if area > child.stop_area || part.len + 4 > MAX_VERTICES {
             return self.add(child.mean, weight * size);
         }
         let inv = &child.inv;
