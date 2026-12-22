@@ -16,10 +16,10 @@ const BATCH_POINTS: usize = 4096;
 
 /// Lo que no cambia entre los lotes de filas de un sombreado.
 #[derive(Clone, Copy)]
-struct ShadePaint {
-    shading_id: ShadingId,
-    inv_device: crate::geom::Matrix,
-    to_domain: Option<crate::geom::Matrix>,
+pub(super) struct ShadePaint {
+    pub(super) shading_id: ShadingId,
+    pub(super) inv_device: crate::geom::Matrix,
+    pub(super) to_domain: Option<crate::geom::Matrix>,
     shading_bbox: Option<crate::geom::Rect>,
     alpha_base: f32,
     blend: Blend,
@@ -143,6 +143,7 @@ impl BandWorker<'_> {
         } else if to_domain.as_ref().is_some_and(once) {
             1
         } else {
+            const THRESHOLD: f32 = 0.05;
             let mut sampled: Vec<(i32, i32)> = Vec::new();
             let bw = bounds.width().max(1);
             let bh = bounds.height().max(1);
@@ -215,7 +216,7 @@ impl BandWorker<'_> {
                 let count = self.st.batch_points.len() as u32 - start;
                 self.st.batch_groups.push((col, row_abs, start, count));
             }
-            let mut grid = super::shade_probe::grid_for(&[], &[]);
+            let mut varied = candidates.is_empty();
             if !self.st.batch_groups.is_empty() {
                 self.st.batch_results.clear();
                 self.st
@@ -225,9 +226,45 @@ impl BandWorker<'_> {
                     let st = &mut *self.st;
                     shade.colors_at(batch, &st.batch_points, &mut st.batch_results);
                 }
-                grid = super::shade_probe::grid_for(&self.st.batch_groups, &self.st.batch_results);
+                let mut partial_pixels = 0usize;
+                let mut varied_pixels = 0usize;
+                let mut painted_pixels = 0usize;
+                let total_pixels = self.st.batch_groups.len();
+                for &(_, _, start, count) in &self.st.batch_groups {
+                    let mut any_some = false;
+                    let mut any_none = false;
+                    let mut min = [1.0f32; 3];
+                    let mut max = [0.0f32; 3];
+                    for k in start..start + count {
+                        match self.st.batch_results[k as usize] {
+                            Some(c) => {
+                                any_some = true;
+                                for ch in 0..3 {
+                                    min[ch] = min[ch].min(c[ch]);
+                                    max[ch] = max[ch].max(c[ch]);
+                                }
+                            }
+                            None => any_none = true,
+                        }
+                    }
+                    if any_some {
+                        painted_pixels += 1;
+                    }
+                    if any_some && any_none {
+                        partial_pixels += 1;
+                    }
+                    if any_some && (0..3).any(|ch| max[ch] - min[ch] > THRESHOLD) {
+                        varied_pixels += 1;
+                    }
+                }
+                varied = total_pixels > 0
+                    && ((painted_pixels > 0 && varied_pixels * 2 >= painted_pixels)
+                        || partial_pixels * 2 >= total_pixels);
+                if total_pixels == 0 {
+                    varied = true;
+                }
             }
-            grid
+            if varied { 10 } else { 1 }
         };
         let _ = dctx;
         let paint = ShadePaint {
@@ -238,11 +275,11 @@ impl BandWorker<'_> {
             alpha_base,
             blend,
         };
-        self.paint_shade_slabs(&paint, bounds, grid, clip, mask)
+        self.paint_shade_blocks(&paint, bounds, grid, clip, mask)
     }
     /// Evalúa el sombreado por lotes: el resultado es el mismo y la memoria
     /// de la evaluación no crece con la franja ni con el ancho.
-    fn paint_shade_slabs(
+    pub(super) fn paint_shade_slabs(
         &mut self,
         paint: &ShadePaint,
         bounds: Region,
