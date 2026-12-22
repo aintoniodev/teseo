@@ -72,7 +72,7 @@ mod enabled {
         // Relaxed: solo se cuentan cruces.
         let crossing = CROSSINGS.fetch_add(1, Ordering::Relaxed);
         let random = mix(seed ^ mix(crossing.wrapping_add(GOLDEN)));
-        if random % PANIC_ONE_IN == 0 && !FIRED.swap(true, Ordering::Relaxed) {
+        if random.is_multiple_of(PANIC_ONE_IN) && !FIRED.swap(true, Ordering::Relaxed) {
             panic!("pánico provocado en el cruce {crossing} ({point:?})");
         }
     }
