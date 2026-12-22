@@ -222,27 +222,16 @@ impl Pass<'_> {
     fn compose(&self, y: f64, line: &mut [Texel], rows: &mut RowBuffers) -> Range<usize> {
         let span = self.span(y, line.len());
         line[span.clone()].fill(EMPTY);
-        for run in self.placements.chunk_by(|_, next| next.joins) {
-            if let [alone] = run {
-                self.compose_texture::<false>(alone, y, span.clone(), line, rows);
-                continue;
+        if self.placements.iter().any(|p| p.joins) || self.groups.iter().any(|g| g.joins) {
+            self.compose_runs(y, span.clone(), line, rows);
+        } else {
+            for placement in self.placements {
+                let buffers = (&mut rows.mask[..], &[][..]);
+                self.compose_texture::<false>(placement, y, span.clone(), line, buffers);
             }
-            rows.keep_backdrop(line, &span);
-            for placement in run {
-                self.compose_texture::<true>(placement, y, span.clone(), line, rows);
+            for group in self.groups {
+                self.compose_group(group, y, span.clone(), line, rows, None);
             }
-            clamp_alpha(&mut line[span.clone()]);
-        }
-        for run in self.groups.chunk_by(|_, next| next.joins) {
-            if let [alone] = run {
-                self.compose_group::<false>(alone, y, span.clone(), line, rows);
-                continue;
-            }
-            rows.keep_backdrop(line, &span);
-            for group in run {
-                self.compose_group::<true>(group, y, span.clone(), line, rows);
-            }
-            clamp_alpha(&mut line[span.clone()]);
         }
         if let Some((rect, cell)) = &self.clip {
             self.clip_edges(rect, *cell, y, span.clone(), line);
@@ -276,13 +265,50 @@ impl Pass<'_> {
         }
     }
 
-    fn compose_group<const SUM: bool>(
+    /// Como el bucle de `compose`, sumando las tandas de copias que se tocan.
+    /// Solo hace falta sumar donde el tramo de una cruza el de las anteriores.
+    #[inline(never)]
+    fn compose_runs(&self, y: f64, span: Range<usize>, line: &mut [Texel], rows: &mut RowBuffers) {
+        for run in self.placements.chunk_by(|_, next| next.joins) {
+            if run.len() > 1 {
+                rows.keep_backdrop(line, &span);
+            }
+            let mut covered = span.start..span.start;
+            for placement in run {
+                let rect = placement.texture.texel_rect();
+                let inside = clip_span(&placement.grid_to_texel, y, line.len(), &rect);
+                for (part, sum) in split(overlap(&span, &inside), &mut covered) {
+                    let buffers = (&mut rows.mask[..], &rows.backdrop[..]);
+                    if sum {
+                        self.compose_texture::<true>(placement, y, part, line, buffers);
+                    } else if !part.is_empty() {
+                        self.compose_texture::<false>(placement, y, part, line, buffers);
+                    }
+                }
+            }
+        }
+        for run in self.groups.chunk_by(|_, next| next.joins) {
+            if run.len() > 1 {
+                rows.keep_backdrop(line, &span);
+            }
+            let mut covered = span.start..span.start;
+            for group in run {
+                self.compose_group(group, y, span.clone(), line, rows, Some(&mut covered));
+            }
+        }
+    }
+
+    /// Compone un grupo; con `covered`, el tramo de las copias anteriores de su
+    /// tanda, suma donde las cruza.
+    #[inline(always)]
+    fn compose_group(
         &self,
         group: &GroupPlacement<'_>,
         y: f64,
         span: Range<usize>,
         line: &mut [Texel],
         rows: &mut RowBuffers,
+        covered: Option<&mut Range<usize>>,
     ) {
         // El grupo usa la fila de máscara antes que su colocación.
         let mut inner_rows = RowBuffers {
@@ -296,15 +322,16 @@ impl Pass<'_> {
         rows.inner_backdrop = inner_rows.backdrop;
         let range = overlap(&span, &inner);
         self.mask_row(group.mask, y, range.clone(), &mut rows.mask);
-        for k in range {
-            let sample = rows.group[k];
-            if sample[3] <= 0.0 {
-                continue;
-            }
-            let factor = group.alpha * rows.mask[k];
-            if factor > 0.0 {
-                let top = scaled(sample, factor.min(1.0));
-                put::<SUM>(&mut line[k], &rows.backdrop, k, top, group.blend);
+        match covered {
+            None => blend_row::<false>(group, range, line, rows),
+            Some(covered) => {
+                for (part, sum) in split(range, covered) {
+                    if sum {
+                        blend_row::<true>(group, part, line, rows);
+                    } else {
+                        blend_row::<false>(group, part, line, rows);
+                    }
+                }
             }
         }
     }
@@ -315,13 +342,13 @@ impl Pass<'_> {
         y: f64,
         span: Range<usize>,
         line: &mut [Texel],
-        rows: &mut RowBuffers,
+        (mask, backdrop): (&mut [f32], &[Texel]),
     ) {
         let m = &placement.grid_to_texel;
         let inside = clip_span(m, y, line.len(), &placement.texture.texel_rect());
         let start = m.apply(Point::new(0.5, y));
         let range = overlap(&span, &inside);
-        self.mask_row(placement.mask, y, range.clone(), &mut rows.mask);
+        self.mask_row(placement.mask, y, range.clone(), mask);
         for k in range {
             let kf = k as f64;
             let sample = placement
@@ -330,10 +357,10 @@ impl Pass<'_> {
             if sample[3] <= 0.0 {
                 continue;
             }
-            let factor = placement.alpha * rows.mask[k];
+            let factor = placement.alpha * mask[k];
             if factor > 0.0 {
                 let top = scaled(sample, factor.min(1.0));
-                put::<SUM>(&mut line[k], &rows.backdrop, k, top, placement.blend);
+                put::<SUM>(&mut line[k], backdrop, k, top, placement.blend);
             }
         }
     }
@@ -419,7 +446,8 @@ impl RowBuffers {
 /// diferencia: las copias de una tanda no se ven entre sí.
 #[inline(always)]
 fn put<const SUM: bool>(texel: &mut Texel, backdrop: &[Texel], k: usize, top: Texel, blend: Blend) {
-    if !SUM {
+    // Un texel que la tanda aún no ha tocado es el caso corriente.
+    if !SUM || *texel == backdrop[k] {
         over(texel, top, blend);
         return;
     }
@@ -429,15 +457,10 @@ fn put<const SUM: bool>(texel: &mut Texel, backdrop: &[Texel], k: usize, top: Te
     for ((sum, with), without) in texel.iter_mut().zip(alone).zip(under) {
         *sum += with - without;
     }
-}
-
-/// Dos rampas de distinto ancho pueden sumar algo más que el píxel entero.
-fn clamp_alpha(line: &mut [Texel]) {
-    for texel in line {
-        if texel[3] > 1.0 {
-            let inv = 1.0 / texel[3];
-            *texel = texel.map(|c| c * inv);
-        }
+    // Dos rampas de distinto ancho pueden sumar algo más que el píxel entero.
+    if texel[3] > 1.0 {
+        let inv = 1.0 / texel[3];
+        *texel = texel.map(|c| c * inv);
     }
 }
 
@@ -455,6 +478,45 @@ fn rect_coverage(rect: &Rect, cell: f64, p: Point) -> f32 {
 fn overlap(a: &Range<usize>, b: &Range<usize>) -> Range<usize> {
     let start = a.start.max(b.start);
     start..a.end.min(b.end).max(start)
+}
+
+/// Parte `own` en lo que va antes, dentro y después de `covered` (dentro se
+/// suma), y añade `own` a `covered`.
+fn split(own: Range<usize>, covered: &mut Range<usize>) -> [(Range<usize>, bool); 3] {
+    let shared = overlap(&own, covered);
+    if !own.is_empty() {
+        *covered = if covered.start >= covered.end {
+            own.clone()
+        } else {
+            covered.start.min(own.start)..covered.end.max(own.end)
+        };
+    }
+    if shared.is_empty() {
+        return [(own, false), (0..0, false), (0..0, false)];
+    }
+    let (before, after) = (own.start..shared.start, shared.end..own.end);
+    [(before, false), (shared, true), (after, false)]
+}
+
+/// Funde en `line` la fila ya compuesta de un grupo.
+#[inline(always)]
+fn blend_row<const SUM: bool>(
+    group: &GroupPlacement<'_>,
+    range: Range<usize>,
+    line: &mut [Texel],
+    rows: &RowBuffers,
+) {
+    for k in range {
+        let sample = rows.group[k];
+        if sample[3] <= 0.0 {
+            continue;
+        }
+        let factor = group.alpha * rows.mask[k];
+        if factor > 0.0 {
+            let top = scaled(sample, factor.min(1.0));
+            put::<SUM>(&mut line[k], &rows.backdrop, k, top, group.blend);
+        }
+    }
 }
 
 /// Índices `k` de la fila cuyo centro `(k + 0.5, y)`, llevado por `m`, cae en `rect`.

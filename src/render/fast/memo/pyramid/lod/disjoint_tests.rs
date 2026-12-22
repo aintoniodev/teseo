@@ -49,8 +49,12 @@ fn touching_copies_add_up_and_overlapping_ones_do_not() {
 
 #[test]
 fn turned_copies_are_told_apart_by_their_sides() {
-    // Dos rombos cuyas cajas se pisan y ellos no.
-    let apart = [(5.0, 0.0, 0.5, 45.0, 1.0), (9.0, 4.0, 0.5, 45.0, 1.0)];
+    // Dos rombos pegados por un lado cuyas cajas se pisan y ellos no.
+    let half = std::f64::consts::FRAC_1_SQRT_2 * 5.0;
+    let apart = [
+        (5.0, 0.0, 0.5, 45.0, 1.0),
+        (5.0 + half, half, 0.5, 45.0, 1.0),
+    ];
     assert_eq!(run(&apart), [false, true]);
     let across = [(5.0, 0.0, 0.5, 45.0, 1.0), (6.0, 2.0, 0.5, 45.0, 1.0)];
     assert_eq!(run(&across), [false, false]);
@@ -64,6 +68,17 @@ fn a_transparent_copy_neither_joins_nor_breaks_a_run() {
         (5.0, 0.0, 0.5, 0.0, 1.0),
     ];
     assert_eq!(run(&list), [false, false, true]);
+}
+
+/// Separadas no hay junta que arreglar; si luego una las toca, la tanda suma.
+#[test]
+fn copies_apart_are_only_summed_with_one_that_touches() {
+    let third = |x| (x, 0.0, 0.3, 0.0, 1.0);
+    assert_eq!(run(&[third(0.0), third(6.0)]), [false, false]);
+    assert_eq!(
+        run(&[third(0.0), third(6.0), third(3.0)]),
+        [false, true, true]
+    );
 }
 
 /// La causa de la junta: dos mitades de píxel compuestas con `over` no llenan
