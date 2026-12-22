@@ -181,6 +181,12 @@ impl<'a> Instance<'a> {
         }
     }
 
+    /// Esquina del píxel `(x, y)` respecto al origen del patrón.
+    #[inline(always)]
+    fn corner(&self, x: i32, y: i32) -> (f64, f64) {
+        (f64::from(x) - self.origin.0, f64::from(y) - self.origin.1)
+    }
+
     /// Píxeles `[x0, x1)` de la fila `y`, todos dentro de la celda de `frame`.
     /// Mientras la huella siga en las mismas casillas se avanza de golpe; solo
     /// los píxeles a caballo de casillas distintas se cubren uno a uno.
