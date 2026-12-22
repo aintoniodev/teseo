@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Muestras por lado de píxel.
 pub(super) const SAMPLES: i64 = 8;
+/// Medio grosor, en muestras, desde el que todo disco cubre al menos un
+/// centro: media diagonal de su celda (0,708).
+pub(super) const MIN_RADIUS: f64 = 0.71;
 /// Lado de una tesela, en píxeles.
 const TILE: usize = 64;
 /// Tope de teselas entre todas las capas (32 KiB cada una).
@@ -48,6 +51,9 @@ pub(super) struct Layer {
     pub(super) color: [f32; 3],
     across: usize,
     tiles: Vec<OnceLock<Option<Tile>>>,
+    /// Por tesela, la muestra de cada píxel tocado por un disco que no cubrió
+    /// ningún centro. Solo cuenta si el píxel queda sin nada más.
+    dust: Vec<OnceLock<Option<Tile>>>,
 }
 
 impl Canvas {
@@ -76,6 +82,7 @@ impl Canvas {
             color,
             across,
             tiles: (0..count).map(|_| OnceLock::new()).collect(),
+            dust: (0..count).map(|_| OnceLock::new()).collect(),
         }
     }
 
@@ -106,10 +113,65 @@ impl Layer {
         }
     }
 
+    /// Si la caja de muestras, no vacía, ya está entera: en las manchas
+    /// macizas casi todos los discos caen así y no hay más que hacer. Solo
+    /// mira cajas de hasta dos píxeles por lado.
+    #[inline(always)]
+    fn holds(&self, area: SampleRect) -> bool {
+        let (x0, x1) = (area.x0 / SAMPLES, (area.x1 - 1) / SAMPLES);
+        let (y0, y1) = (area.y0 / SAMPLES, (area.y1 - 1) / SAMPLES);
+        if x1 - x0 > 1 || y1 - y0 > 1 {
+            return false;
+        }
+        if x0 == x1 && y0 == y1 {
+            let row = ((1u64 << (area.x1 - area.x0)) - 1) << (area.x0 % SAMPLES);
+            let rows = u64::MAX >> (64 - (area.y1 - area.y0) * SAMPLES);
+            let mask = ((row * 0x0101_0101_0101_0101) & rows) << (area.y0 % SAMPLES * SAMPLES);
+            return self.coverage(x0 as usize, y0 as usize) & mask == mask;
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if self.coverage(x as usize, y as usize) != u64::MAX {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Apunta la muestra `(i, j)` de un disco que no cubrió ningún centro.
+    fn touch(&self, canvas: &Canvas, i: i64, j: i64) {
+        let (x, y) = ((i / SAMPLES) as usize, (j / SAMPLES) as usize);
+        let slot = &self.dust[y / TILE * self.across + x / TILE];
+        if let Some(tile) = slot.get_or_init(|| canvas.new_tile()) {
+            let bit = 1u64 << (j % SAMPLES * SAMPLES + i % SAMPLES);
+            tile[(y % TILE) * TILE + x % TILE].fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+
     /// Muestras cubiertas del píxel.
+    #[inline(always)]
     pub(super) fn coverage(&self, x: usize, y: usize) -> u64 {
-        match self.tiles[y / TILE * self.across + x / TILE].get() {
+        let index = y / TILE * self.across + x / TILE;
+        match self.tiles[index].get() {
             Some(Some(tile)) => tile[(y % TILE) * TILE + x % TILE].load(Ordering::Relaxed),
+            _ => 0,
+        }
+    }
+
+    /// Lo que se compone: las muestras cubiertas o, si no hay ninguna y solo
+    /// pasaron discos finísimos, la primera de ellos (no depende del orden).
+    pub(super) fn shown(&self, x: usize, y: usize) -> u64 {
+        let covered = self.coverage(x, y);
+        if covered != 0 {
+            return covered;
+        }
+        match self.dust[y / TILE * self.across + x / TILE].get() {
+            Some(Some(tile)) => {
+                let marks = tile[(y % TILE) * TILE + x % TILE].load(Ordering::Relaxed);
+                // La más baja, o ninguna.
+                1u64.checked_shl(marks.trailing_zeros()).unwrap_or(0)
+            }
             _ => 0,
         }
     }
@@ -176,10 +238,25 @@ fn end_sample(hi: f64) -> i64 {
     ((hi - 0.5).floor() as i64).saturating_add(1)
 }
 
-/// Disco de centro y radio en muestras.
+/// Disco de centro y radio en muestras. Uno tan fino que no cubre ningún
+/// centro de muestra deja apuntado su píxel, para que no desaparezca.
 #[inline(always)]
 pub(super) fn disc(canvas: &Canvas, layer: &Layer, clip: SampleRect, c: [f64; 2], r: f64) {
     let rows = first_sample(c[1] - r).max(clip.y0)..end_sample(c[1] + r).min(clip.y1);
+    let left = first_sample(c[0] - r).max(clip.x0);
+    let right = end_sample(c[0] + r).min(clip.x1);
+    if left < right
+        && rows.start < rows.end
+        && layer.holds(SampleRect {
+            x0: left,
+            y0: rows.start,
+            x1: right,
+            y1: rows.end,
+        })
+    {
+        return;
+    }
+    let mut hit = false;
     let mut writer = Writer::new(canvas, layer);
     for j in rows {
         let dy = j as f64 + 0.5 - c[1];
@@ -187,10 +264,20 @@ pub(super) fn disc(canvas: &Canvas, layer: &Layer, clip: SampleRect, c: [f64; 2]
         let i0 = first_sample(c[0] - half).max(clip.x0);
         let i1 = end_sample(c[0] + half).min(clip.x1);
         if i0 < i1 {
+            hit = true;
             writer.span(j, i0, i1);
         }
     }
     writer.flush();
+    if !hit && r < MIN_RADIUS {
+        // La muestra que contiene el centro, si el recorte la deja.
+        // Se compara en `f64`: un centro que no es un número no cae dentro.
+        if (clip.x0 as f64..clip.x1 as f64).contains(&c[0])
+            && (clip.y0 as f64..clip.y1 as f64).contains(&c[1])
+        {
+            layer.touch(canvas, c[0] as i64, c[1] as i64);
+        }
+    }
 }
 
 /// Tramo de `x` en el que `lo <= k * x + m <= hi`.
@@ -297,5 +384,48 @@ mod tests {
                 (x - p[0] - t * dx).hypot(y - p[1] - t * dy) <= 6.3 && (3.0..100.0).contains(&x)
             });
         }
+    }
+
+    #[test]
+    fn a_box_is_held_only_when_every_sample_is_there() {
+        let area = SampleRect {
+            x0: 10,
+            y0: 17,
+            x1: 14,
+            y1: 23,
+        };
+        for missing in 0..=24 {
+            let canvas = Canvas::new(16, 16);
+            let layer = canvas.layer([0.0; 3]);
+            for k in (0..24).filter(|&k| k != missing) {
+                let (i, j) = (area.x0 + k % 4, area.y0 + k / 4);
+                let bit = 1u64 << (j % SAMPLES * SAMPLES + i % SAMPLES);
+                layer.or(&canvas, (i / SAMPLES) as usize, (j / SAMPLES) as usize, bit);
+            }
+            assert_eq!(layer.holds(area), missing == 24, "falta {missing}");
+        }
+    }
+
+    #[test]
+    fn piled_discs_cover_the_same_as_their_union() {
+        let canvas = Canvas::new(16, 16);
+        let layer = canvas.layer([0.0; 3]);
+        let clip = canvas.bounds();
+        // Paso menor que el radio: casi todos caen sobre muestras ya puestas.
+        let discs: Vec<([f64; 2], f64)> = (0..900)
+            .map(|k| {
+                let k = k as f64;
+                let center = [30.0 + (k * 7.31) % 41.7, 30.0 + (k * 3.77) % 37.9];
+                (center, 1.5 + (k * 0.37) % 4.0)
+            })
+            .collect();
+        for &(c, r) in &discs {
+            disc(&canvas, &layer, clip, c, r);
+        }
+        check(&layer, |x, y| {
+            discs
+                .iter()
+                .any(|&(c, r)| (x - c[0]).powi(2) + (y - c[1]).powi(2) <= r * r)
+        });
     }
 }

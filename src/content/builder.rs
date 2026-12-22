@@ -960,18 +960,13 @@ impl<'d> Builder<'d> {
             return;
         }
         let doc = self.doc;
-        // Los flujos grandes ya se inflan en paralelo por dentro; leerlos a la
-        // vez no acelera y suma la memoria en vuelo de cada inflado.
         let (large, small): (Vec<_>, Vec<_>) = items
             .into_iter()
             .partition(|(_, value)| stream_len(doc, value) >= LARGE_SHADING_STREAM);
         let parsed = crate::pool::parallel_map(small.len(), |i| {
             crate::shading::Shading::parse(doc, &small[i].1)
         });
-        let large_parsed: Vec<_> = large
-            .iter()
-            .map(|(_, value)| crate::shading::Shading::parse(doc, value))
-            .collect();
+        let large_parsed = parse_large_shadings(doc, &large);
         let results = small
             .into_iter()
             .zip(parsed)
@@ -1070,8 +1065,43 @@ impl<'d> Builder<'d> {
     }
 }
 
-/// Flujos de sombreado a partir de este tamaño comprimido se leen de uno en uno.
+/// Flujos de sombreado a partir de este tamaño comprimido se infla cada uno en
+/// paralelo por dentro y se leen de [`LARGE_SHADINGS_AT_ONCE`] en
+/// [`LARGE_SHADINGS_AT_ONCE`].
 const LARGE_SHADING_STREAM: usize = 8 << 20;
+
+/// El inflado en paralelo no llena los núcleos (la cadena tiene tramos en
+/// serie), así que dos a la vez acaban antes que uno detrás de otro. Más
+/// sumarían memoria en vuelo sin núcleos que usar.
+const LARGE_SHADINGS_AT_ONCE: usize = 2;
+
+/// Lee los sombreados grandes por grupos, el primero de cada grupo en el hilo
+/// que llama; los resultados van en el orden de `items`.
+fn parse_large_shadings(
+    doc: &Document,
+    items: &[(ObjRef, Obj)],
+) -> Vec<Result<crate::shading::Shading, Error>> {
+    let parse = |(_, value): &(ObjRef, Obj)| crate::shading::Shading::parse(doc, value);
+    let at_once = LARGE_SHADINGS_AT_ONCE.min(crate::pool::thread_count());
+    let mut parsed = Vec::with_capacity(items.len());
+    for group in items.chunks(at_once) {
+        std::thread::scope(|scope| {
+            let rest: Vec<_> = group[1..]
+                .iter()
+                .map(|item| scope.spawn(move || parse(item)))
+                .collect();
+            parsed.push(parse(&group[0]));
+            for handle in rest {
+                parsed.push(
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                );
+            }
+        });
+    }
+    parsed
+}
 
 /// Bytes comprimidos del flujo de `value`, o 0 si no es un flujo.
 fn stream_len(doc: &Document, value: &Obj) -> usize {
@@ -1082,4 +1112,61 @@ fn stream_len(doc: &Document, value: &Obj) -> usize {
                 .and_then(|stream| doc.raw_stream(stream).ok().map(<[u8]>::len))
         })
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod large_shading_tests {
+    use super::{Document, Obj, ObjRef, parse_large_shadings};
+    use crate::shading::ShadingKind;
+
+    fn document(bodies: &[String]) -> Document {
+        let mut all = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [] /Count 0 >>".to_string(),
+        ];
+        all.extend_from_slice(bodies);
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", all.len() + 1);
+        for (i, body) in all.iter().enumerate() {
+            table.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+            pdf.push_str(&format!("{} 0 obj\n{body}\nendobj\n", i + 1));
+        }
+        let start = pdf.len();
+        pdf.push_str(&table);
+        pdf.push_str(&format!(
+            "trailer\n<< /Root 1 0 R /Size {} >>\nstartxref\n{start}\n%%EOF\n",
+            all.len() + 1
+        ));
+        Document::from_bytes(pdf.into_bytes()).unwrap()
+    }
+
+    #[test]
+    fn concurrent_reading_keeps_order_and_errors() {
+        let axial = |x: u32| {
+            format!(
+                "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 {x} 0] \
+                 /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >>"
+            )
+        };
+        let bodies = [
+            axial(1),
+            axial(2),
+            "<< /ShadingType 9 >>".to_string(),
+            axial(4),
+            axial(5),
+        ];
+        let doc = document(&bodies);
+        let items: Vec<(ObjRef, Obj)> = (3..8)
+            .map(|num| ObjRef { num, r#gen: 0 })
+            .map(|r| (r, Obj::Ref(r)))
+            .collect();
+        let ends: Vec<Option<f64>> = parse_large_shadings(&doc, &items)
+            .into_iter()
+            .map(|parsed| match parsed.map(|s| s.kind) {
+                Ok(ShadingKind::Axial { coords, .. }) => Some(coords[2]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [Some(1.0), Some(2.0), None, Some(4.0), Some(5.0)]);
+    }
 }

@@ -7,6 +7,7 @@ mod program;
 #[cfg(test)]
 mod tests;
 mod tiles;
+mod vertex_cache;
 
 use super::band::BandWorker;
 use super::canvas::intersect;
