@@ -28,6 +28,7 @@ use std::sync::Arc;
 mod axial;
 mod compact;
 mod freeform;
+mod span_code;
 mod tessellate;
 mod vertices;
 #[cfg(test)]

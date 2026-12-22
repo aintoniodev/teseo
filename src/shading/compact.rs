@@ -14,6 +14,7 @@
 //! duplicar la malla al terminar.
 
 use super::MeshVertex;
+use super::span_code::encode_span;
 use super::vertices::{PACKED_VERTEX_BYTES, VertexTables};
 use std::sync::{Arc, Mutex};
 
@@ -72,17 +73,18 @@ impl Slab {
     /// parte en la caja del grupo.
     #[inline(always)]
     fn store_span(&mut self, span_in_slab: usize, group_in_slab: usize, span_bytes: &[u8]) {
-        let [mut x0, mut y0, mut x1, mut y1] = self.extents[group_in_slab];
-        for v in span_bytes.chunks_exact(PACKED_VERTEX_BYTES) {
-            let x = u16::from_be_bytes([v[0], v[1]]);
-            let y = u16::from_be_bytes([v[2], v[3]]);
-            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
-        }
-        self.extents[group_in_slab] = [x0, y0, x1, y1];
-        let mut res = [0u16; INTERIOR];
-        if try_encode_span(span_bytes, &mut res) {
+        let span_bytes: &[u8; SPAN_BYTES] = span_bytes.try_into().expect("tramo completo");
+        let (residuals, [x0, y0, x1, y1]) = encode_span(span_bytes);
+        let extent = &mut self.extents[group_in_slab];
+        *extent = [
+            extent[0].min(x0),
+            extent[1].min(y0),
+            extent[2].max(x1),
+            extent[3].max(y1),
+        ];
+        if let Some(residuals) = residuals {
             self.residuals[span_in_slab * INTERIOR..span_in_slab * INTERIOR + INTERIOR]
-                .copy_from_slice(&res);
+                .copy_from_slice(&residuals);
         } else {
             let raw: [u8; RAW_INTERIOR_BYTES] = span_bytes
                 [PACKED_VERTEX_BYTES..SPAN * PACKED_VERTEX_BYTES]
@@ -148,48 +150,6 @@ fn unpack_xy(v: &[u8]) -> (i32, i32) {
         i32::from(u16::from_be_bytes([v[0], v[1]])),
         i32::from(u16::from_be_bytes([v[2], v[3]])),
     )
-}
-
-#[inline(always)]
-fn try_encode_span(src: &[u8], out: &mut [u16; INTERIOR]) -> bool {
-    let v0 = unpack_raw(&src[..PACKED_VERTEX_BYTES]);
-    let v1 = unpack_raw(&src[SPAN * PACKED_VERTEX_BYTES..(SPAN + 1) * PACKED_VERTEX_BYTES]);
-    let dx = v1[0] - v0[0];
-    let dy = v1[1] - v0[1];
-    let dr = v1[2] - v0[2];
-    let dg = v1[3] - v0[3];
-    let db = v1[4] - v0[4];
-    let (mut ax, mut ay, mut ar, mut ag, mut ab) = (dx, dy, dr, dg, db);
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let base = (idx + 1) * PACKED_VERTEX_BYTES;
-        let vk = unpack_raw(&src[base..base + PACKED_VERTEX_BYTES]);
-        let ex = vk[0] - (v0[0] + (ax >> SHIFT));
-        let ey = vk[1] - (v0[1] + (ay >> SHIFT));
-        let er = vk[2] - (v0[2] + (ar >> SHIFT));
-        let eg = vk[3] - (v0[3] + (ag >> SHIFT));
-        let eb = vk[4] - (v0[4] + (ab >> SHIFT));
-        if ((ex + 16) | (ey + 16)) as u32 > 31
-            || ((er + 2) | (eg + 2) | (eb + 2)) as u32 > 3
-            || (ex + 16) < 0
-            || (ey + 16) < 0
-            || (er + 2) < 0
-            || (eg + 2) < 0
-            || (eb + 2) < 0
-        {
-            return false;
-        }
-        *slot = ((ex + 16) as u16)
-            | (((ey + 16) as u16) << 5)
-            | (((er + 2) as u16) << 10)
-            | (((eg + 2) as u16) << 12)
-            | (((eb + 2) as u16) << 14);
-        ax += dx;
-        ay += dy;
-        ar += dr;
-        ag += dg;
-        ab += db;
-    }
-    true
 }
 
 impl CompactVertices {
