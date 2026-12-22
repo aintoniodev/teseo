@@ -16,6 +16,16 @@ const MAX_SIDE: f64 = 64.0;
 /// Producto máximo de los cuadrados de los lados de una huella, en celdas: su
 /// raíz.
 const MAX_SKEW: f64 = 144.0;
+/// Trabajo de un recorte, en unidades: una baldosa (más una por cada 16 piezas
+/// de la celda), una bajada a un hijo o, `RASTER_WORK` de golpe, una consulta a
+/// una textura. Gastado, lo que queda pesa su color medio. Sin este tope, hijos
+/// desplazados que parten cada trozo en cuatro dan `4^niveles` trozos. El
+/// recorrido es siempre el mismo, así que el color no depende de los hilos.
+pub(super) const PIXEL_WORK: u32 = 4096;
+/// Lo mismo para un téxel de una textura, que tiene miles.
+pub(super) const TEXEL_WORK: u32 = 256;
+/// Una textura recorre como mucho 1024 filas.
+const RASTER_WORK: u32 = 16;
 /// Celdas de distancia al origen a partir de las cuales las coordenadas ya no
 /// distinguen una baldosa de la siguiente.
 const MAX_TILES: f64 = 1e12;
@@ -207,16 +217,25 @@ pub(super) struct Coverage<'a> {
     cells: &'a [Cell],
     /// Color por área, en unidades de la celda raíz de la huella.
     sum: [f64; 3],
+    /// Trabajo que queda.
+    left: u32,
 }
 
 impl<'a> Coverage<'a> {
     /// Color medio de la celda `index` sobre `polygon`; `area` es la de un
-    /// píxel en unidades de esa celda.
-    pub fn mean(cells: &'a [Cell], index: u32, area: f64, polygon: &Polygon) -> [f64; 3] {
+    /// píxel en unidades de esa celda y `work`, el trabajo que se puede gastar.
+    pub fn mean(
+        cells: &'a [Cell],
+        index: u32,
+        area: f64,
+        polygon: &Polygon,
+        work: u32,
+    ) -> [f64; 3] {
         let total = 0.5 * polygon.twice_area().abs();
         let mut coverage = Coverage {
             cells,
             sum: [0.0; 3],
+            left: work,
         };
         if total > 0.0 && total.is_finite() {
             coverage.cell(index, area, polygon, 1.0 / total);
@@ -224,6 +243,14 @@ impl<'a> Coverage<'a> {
         } else {
             cells[index as usize].mean.map(f64::from)
         }
+    }
+
+    /// Gasta `units` si quedan; si no, agota lo que haya.
+    #[inline(always)]
+    fn spend(&mut self, units: u32) -> bool {
+        let left = self.left.checked_sub(units);
+        self.left = left.unwrap_or(0);
+        left.is_some()
     }
 
     /// Suma el color de la celda `index` sobre `polygon`, con `weight` por
@@ -234,6 +261,7 @@ impl<'a> Coverage<'a> {
         // Una huella que la textura resuelve no recorre piezas.
         let size = 0.5 * polygon.twice_area().abs();
         if size > MIN_SPAN * MIN_SPAN * cell.area
+            && self.spend(RASTER_WORK)
             && let Some(raster) = cell.rasters.get(cells, cell, area)
             && let Some(color) = raster.color(cell, polygon, (size / cell.area).sqrt())
         {
@@ -253,6 +281,11 @@ impl<'a> Coverage<'a> {
         let limit = MAX_SIDE * 2.0;
         if !(rows[1] - rows[0] <= limit && columns[1] - columns[0] <= limit) {
             let size = 0.5 * polygon.twice_area().abs();
+            return self.add(cell.mean, weight * size);
+        }
+        // Como mucho 129 × 129.
+        let tiles = (rows[1] - rows[0] + 1.0) * (columns[1] - columns[0] + 1.0);
+        if !self.spend(tiles as u32) {
             return self.add(cell.mean, weight * size);
         }
         if rows[0] == rows[1] && columns[0] == columns[1] {
@@ -300,6 +333,10 @@ impl<'a> Coverage<'a> {
         off: (f64, f64),
         weight: f64,
     ) {
+        if !self.spend(1 + (cell.pieces.len() / 16) as u32) {
+            let size = 0.5 * polygon.twice_area().abs();
+            return self.add(cell.mean, weight * size);
+        }
         let local = [
             bounds[0] - off.0,
             bounds[1] - off.1,
@@ -350,7 +387,7 @@ impl<'a> Coverage<'a> {
         let child = &cell.children[index as usize];
         // Un nivel más añade como mucho cuatro vértices: si no caben, el trozo
         // pesa su color medio.
-        if area > child.stop_area || part.len + 4 > MAX_VERTICES {
+        if area > child.stop_area || part.len + 4 > MAX_VERTICES || !self.spend(1) {
             return self.add(child.mean, weight * size);
         }
         let inv = &child.inv;

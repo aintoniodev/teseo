@@ -8,14 +8,13 @@
 //! devuelve `None` y la página sigue por el camino general.
 
 use super::leaf::{MAX_TABLES, Table, TableKey};
-use super::raster::{BUDGET, Rasters};
+use super::raster::{Rasters, TEXTURED_CELLS};
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{
     Blend, FillRule, LineJoin, MatrixId, NodeId, Op, Paint, PathId, Scene, Segment, StateId,
     StrokeId, TilingId,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Niveles de mosaico dentro de mosaico que se aceptan.
@@ -254,8 +253,8 @@ impl Model {
             scene,
             cells: Vec::new(),
             done: HashMap::new(),
+            heights: Vec::new(),
             failed: HashSet::new(),
-            textures: Arc::new(AtomicUsize::new(BUDGET)),
         };
         let mut roots = HashMap::new();
         for index in 0..scene.tilings.len() {
@@ -265,6 +264,7 @@ impl Model {
                 roots.insert(index, cell);
             }
         }
+        enable_textures(&mut builder.cells);
         Model {
             cells: builder.cells,
             roots,
@@ -283,12 +283,38 @@ impl Model {
     }
 }
 
+/// Da textura a las `TEXTURED_CELLS` celdas más cercanas a las que no son hijas
+/// de ninguna, por niveles. No sirve partir de los mosaicos raíz: lo es
+/// cualquiera con hijos.
+fn enable_textures(cells: &mut [Cell]) {
+    let mut has_parent = vec![false; cells.len()];
+    for child in cells.iter().flat_map(|cell| &cell.children) {
+        has_parent[child.cell as usize] = true;
+    }
+    let mut queue: Vec<usize> = (0..cells.len()).filter(|&i| !has_parent[i]).collect();
+    let mut queued: Vec<bool> = has_parent.iter().map(|&has| !has).collect();
+    let mut next = 0;
+    while next < queue.len().min(TEXTURED_CELLS) {
+        let cell = &mut cells[queue[next]];
+        cell.rasters.enabled = true;
+        next += 1;
+        for child in &cell.children {
+            let index = child.cell as usize;
+            if !std::mem::replace(&mut queued[index], true) {
+                queue.push(index);
+            }
+        }
+    }
+}
+
 struct Builder<'a> {
     scene: &'a Scene,
     cells: Vec<Cell>,
     done: HashMap<usize, u32>,
+    /// Niveles de cada celda contando el suyo: el recorte baja recursivo, y un
+    /// hijo ya compilado no pasa por el límite de `depth`.
+    heights: Vec<usize>,
     failed: HashSet<usize>,
-    textures: Arc<AtomicUsize>,
 }
 
 impl Builder<'_> {
@@ -316,9 +342,15 @@ impl Builder<'_> {
             return None;
         }
         let (layers, children) = self.parse_layers(tiling.cell, &bbox, depth)?;
+        let below = children.iter().map(|c| self.heights[c.cell as usize]);
+        let height = 1 + below.max().unwrap_or(0);
+        if height > MAX_DEPTH {
+            return None;
+        }
         let cell = self.finish_cell(bbox, &layers, children)?;
         let index = self.cells.len() as u32;
         self.cells.push(cell);
+        self.heights.push(height);
         self.done.insert(id.index(), index);
         Some(index)
     }
@@ -440,7 +472,7 @@ impl Builder<'_> {
             axis_x: Axis::new(&xs),
             axis_y: Axis::new(&ys),
             pieces: pieces(&xs, &ys, &slots),
-            rasters: Rasters::new(Arc::clone(&self.textures)),
+            rasters: Rasters::default(),
             xs,
             ys,
             slots,

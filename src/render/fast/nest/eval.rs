@@ -9,12 +9,16 @@
 //! caiga entera en las mismas casillas. Si son lisas, o ya pasó del umbral, el
 //! tramo tiene un solo color. Un píxel a caballo de varias casillas sale de una tabla por fase
 //! (`leaf.rs`) si su huella mide al menos 1/16 de celda de ancho. Si es más
-//! estrecha, se reparte entre las casillas en fórmula cerrada y, si cruza varios
-//! cortes, se recorta contra la celda (`area.rs`).
+//! estrecha, se recorta contra la celda (`area.rs`).
+//!
+//! Coste de un píxel, con cualquier fichero: la bajada (`common`, `row`)
+//! sigue un solo hijo por nivel, así que es lineal en los niveles (128 como
+//! mucho). Solo ramifica por hijo el recorte, que se hace como mucho una vez, o
+//! cuatro si son nodos de una tabla, y cada uno con `PIXEL_WORK` de trabajo.
 
-use super::area::{Coverage, Polygon, affordable, walkable};
+use super::area::{Coverage, PIXEL_WORK, Polygon, affordable, walkable};
 use super::leaf::{self, MIN_WIDTH, MIN_WIDTH_PERIODIC, Table};
-use super::model::{Axis, Cell, Model, STOP_AREA, Slot};
+use super::model::{Cell, Model, STOP_AREA, Slot};
 use crate::geom::Matrix;
 use std::sync::Arc;
 
@@ -304,7 +308,8 @@ impl<'a> Instance<'a> {
         })
     }
 
-    /// Color del píxel de esquina `at`.
+    /// Color del píxel de esquina `at`, como lo daría `row`.
+    #[cfg(test)]
     fn cover(&self, frame: &Frame, kinds: &mut Kinds, at: (f64, f64)) -> [f64; 3] {
         let mut frame = *frame;
         loop {
@@ -340,63 +345,8 @@ impl<'a> Instance<'a> {
             Kind::Table(table) => self
                 .tabulated(table, cell, frame.cell, center())
                 .map(f64::from),
-            Kind::Exact => {
-                // Un periodo es poco trabajo: ahí las huellas se recortan exactas.
-                let split = (!self.periodic)
-                    .then(|| self.split(frame, kinds, at))
-                    .flatten();
-                split.unwrap_or_else(|| self.integrate(frame.cell, frame.area, center(), footprint))
-            }
+            Kind::Exact => self.integrate(frame.cell, frame.area, center(), footprint),
         }
-    }
-
-    /// Reparte el píxel entre las casillas cuando cruza como mucho un corte por
-    /// eje: la parte a cada lado de un corte sale en fórmula cerrada, y la de una
-    /// esquina, como producto de las dos. Cada hijo pesa su parte con el color
-    /// que da en el píxel entero. `None` si cruza más cortes o cambia de baldosa.
-    fn split(&self, frame: &Frame, kinds: &mut Kinds, at: (f64, f64)) -> Option<[f64; 3]> {
-        let cell = &self.cells[frame.cell as usize];
-        let (x, y) = frame.point(at.0 + 0.5, at.1 + 0.5);
-        let off = (
-            offset(tile_of(x, cell.bbox.x0(), cell.inv_step_x), cell.step_x),
-            offset(tile_of(y, cell.bbox.y0(), cell.inv_step_y), cell.step_y),
-        );
-        let columns = sides(&cell.xs, &cell.axis_x, x - off.0, (frame.a, frame.c))?;
-        let rows = sides(&cell.ys, &cell.axis_y, y - off.1, (frame.b, frame.d))?;
-        let nx = cell.xs.len() - 1;
-        let mut sum = [0.0; 3];
-        // El último hijo evaluado: las casillas vecinas suelen repetirlo.
-        let mut last: Option<(u32, [f64; 3])> = None;
-        for (iy, high) in rows {
-            for (ix, wide) in columns {
-                let weight = high * wide;
-                if weight <= 0.0 {
-                    continue;
-                }
-                let color = match cell.slots[iy * nx + ix] {
-                    Slot::Solid(color) => color.map(f64::from),
-                    Slot::Child(index) => match last {
-                        Some((seen, color)) if seen == index => color,
-                        _ => {
-                            let child = frame.descend(&cell.children[index as usize], off);
-                            // Una huella que daría la media por alargada no
-                            // vale para una parte del píxel: que se recorte.
-                            let below = &self.cells[child.cell as usize];
-                            if !affordable(below, (child.a, child.b), (child.c, child.d)) {
-                                return None;
-                            }
-                            let color = self.cover(&child, kinds, at);
-                            last = Some((index, color));
-                            color
-                        }
-                    },
-                };
-                for (total, value) in sum.iter_mut().zip(color) {
-                    *total += value * weight;
-                }
-            }
-        }
-        Some(sum)
     }
 
     /// Media de la celda `index` sobre el paralelogramo de lados `(a, b)` y
@@ -413,7 +363,7 @@ impl<'a> Instance<'a> {
             return cell.mean.map(f64::from);
         }
         let polygon = Polygon::parallelogram((x, y), footprint);
-        Coverage::mean(self.cells, index, area, &polygon)
+        Coverage::mean(self.cells, index, area, &polygon, PIXEL_WORK)
     }
 
     /// Valor de la tabla de la celda `index` en `center`.
@@ -494,41 +444,6 @@ impl<'a> Block<'a> {
             chunk.copy_from_slice(&color);
         }
     }
-}
-
-/// Las casillas de un eje que toca la huella centrada en `at` (relativo a su
-/// baldosa), de lados proyectados `side`, con la parte del píxel en cada una.
-/// `None` si toca más de dos o se sale de la baldosa.
-#[inline(always)]
-fn sides(cuts: &[f64], axis: &Axis, at: f64, side: (f64, f64)) -> Option<[(usize, f64); 2]> {
-    let (p, q) = (side.0.abs(), side.1.abs());
-    let half = 0.5 * (p + q);
-    let (low, high) = (at - half, at + half);
-    if !(low >= cuts[0] && high <= cuts[cuts.len() - 1]) {
-        return None;
-    }
-    let (first, last) = (axis.index(low), axis.index(high));
-    match last - first {
-        0 => Some([(first, 1.0), (first, 0.0)]),
-        1 => {
-            let below = share_below(cuts[last] - at, p.max(q), p.min(q));
-            Some([(first, below), (last, 1.0 - below)])
-        }
-        _ => None,
-    }
-}
-
-/// Parte de la huella que queda por debajo de un corte a `d` de su centro,
-/// siendo `p >= q` las proyecciones de sus lados: la distribución de la suma de
-/// dos variables uniformes de anchos `p` y `q`.
-#[inline(always)]
-fn share_below(d: f64, p: f64, q: f64) -> f64 {
-    if d.abs() <= 0.5 * (p - q) {
-        return 0.5 + d / p;
-    }
-    let rest = (0.5 * (p + q) - d.abs()).max(0.0);
-    let tail = rest * rest / (2.0 * p * q);
-    if d < 0.0 { tail } else { 1.0 - tail }
 }
 
 /// Mínimo y máximo de `base`, `base + e`, `base + f` y `base + e + f`.

@@ -3,8 +3,10 @@
 use super::Model;
 use super::area::{Coverage, Polygon};
 use super::eval::{Block, Instance};
-use super::tests::nest_case;
-use crate::geom::Matrix;
+use super::raster::TEXTURED_CELLS;
+use super::tests::{nest_case, push_fill, rect_path};
+use crate::geom::{Matrix, Rect};
+use crate::scene::{FillRule, Node, Paint, Scene, State, Tiling, TilingId};
 
 fn compiled(root: Matrix) -> (Model, u32) {
     let (scene, tiling) = nest_case(root);
@@ -80,7 +82,7 @@ fn sampled(model: &Model, root: u32, (x, y): (f64, f64), [a, b, c, d]: [f64; 4])
         let at = (x + a * s + c * t, y + b * s + d * t);
         let polygon = Polygon::parallelogram(at, small);
         assert!(area / (N * N) as f64 <= cell.area / 64.0);
-        let color = Coverage::mean(&model.cells, root, area, &polygon);
+        let color = Coverage::mean(&model.cells, root, area, &polygon, u32::MAX);
         for (total, value) in sum.iter_mut().zip(color) {
             *total += value / (N * N) as f64;
         }
@@ -115,7 +117,7 @@ fn vertex_on_a_tile_edge_adds_nothing() {
     let diamond = [1.5, 1.5, -1.5, 1.5];
     let color = |x: f64, y: f64| {
         let polygon = Polygon::parallelogram((x, y), diamond);
-        Coverage::mean(&model.cells, root, side * side, &polygon)
+        Coverage::mean(&model.cells, root, side * side, &polygon, u32::MAX)
     };
     // La punta de arriba cae en el borde entre dos filas de baldosas.
     for x in [1.0, 17.0, -40.0] {
@@ -125,4 +127,77 @@ fn vertex_on_a_tile_edge_adds_nothing() {
             assert!((g - w).abs() < 1e-3, "x={x}: {got:?} frente a {want:?}");
         }
     }
+}
+
+/// Qué celdas tienen textura no depende del orden en que se piden, que cambia
+/// con el número de hilos, y son las más cercanas a la raíz.
+#[test]
+fn textures_do_not_depend_on_the_request_order() {
+    let mut scene = Scene::new();
+    // Dos cadenas de cien: ocho celdas más que el tope.
+    let tops = [
+        chain_of_cells(&mut scene, 100),
+        chain_of_cells(&mut scene, 100),
+    ];
+    for reverse in [false, true] {
+        let model = Model::build(&scene);
+        assert!(tops.iter().all(|&top| model.root(top).is_some()));
+        assert_eq!(model.cells.len(), TEXTURED_CELLS + 8);
+        // Las cuatro de abajo de cada cadena y las cuatro de arriba.
+        let mut asked: Vec<usize> = [0, 1, 2, 3, 96, 97, 98, 99]
+            .into_iter()
+            .flat_map(|i| [i, 100 + i])
+            .collect();
+        if reverse {
+            asked.reverse();
+        }
+        for index in asked {
+            let cell = &model.cells[index];
+            let raster = cell.rasters.get(&model.cells, cell, 0.5 * cell.area);
+            assert_eq!(raster.is_some(), index % 100 >= 4, "celda {index}");
+        }
+    }
+}
+
+/// Una cadena definida de abajo arriba no esquiva el límite de niveles: cada
+/// hijo ya está compilado cuando llega su madre.
+#[test]
+fn chains_deeper_than_the_limit_are_left_out() {
+    let mut scene = Scene::new();
+    let deep = chain_of_cells(&mut scene, 129);
+    let mut other = Scene::new();
+    let allowed = chain_of_cells(&mut other, 128);
+    assert!(Model::build(&other).root(allowed).is_some());
+    assert!(Model::build(&scene).root(deep).is_none());
+}
+
+/// `levels` mosaicos, cada uno con media celda pintada con el anterior.
+fn chain_of_cells(scene: &mut Scene, levels: usize) -> TilingId {
+    let bbox = Rect::new(0.0, 0.0, 8.0, 8.0);
+    let mut paint = Paint::Rgb([0.0; 3]);
+    let mut last = None;
+    for _ in 0..levels {
+        let cell = scene.add_node(Node {
+            bbox: Some(bbox),
+            group: None,
+            ops: Vec::new(),
+        });
+        for (rect, fill) in [
+            (bbox, Paint::Rgb([1.0; 3])),
+            (Rect::new(0.0, 0.0, 4.0, 8.0), paint.clone()),
+        ] {
+            let path = rect_path(scene, rect);
+            push_fill(scene, cell, path, FillRule::NonZero, fill, State::default());
+        }
+        let tiling = scene.add_tiling(Tiling {
+            cell,
+            to_node: Matrix::scale(1.0, 1.0),
+            bbox,
+            x_step: 8.0,
+            y_step: 8.0,
+        });
+        paint = Paint::Tiling(tiling);
+        last = Some(tiling);
+    }
+    last.expect("al menos un nivel")
 }

@@ -8,10 +8,9 @@
 //! La idea de la textura de celda con un número entero de téxeles es la de
 //! Galgo y PDFinitivo (MIT).
 
-use super::area::{MAX_VERTICES, Polygon};
+use super::area::{MAX_VERTICES, Polygon, TEXEL_WORK};
 use super::model::{Cell, Piece, Slot};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 /// Téxeles a lo ancho de la textura de una celda, filas del nivel más fino y
 /// filas del más reducido.
@@ -29,41 +28,37 @@ const TEXELS: f64 = 6.0;
 /// Huella, en fracción de celda (lado del cuadrado de igual área), desde la
 /// que la textura la resuelve: 16 téxeles.
 pub(super) const MIN_SPAN: f64 = 1.0 / 8.0;
-/// Texturas que hace un modelo como mucho: con 230 KiB cada una, 32 MiB. Pasado
-/// el tope, las huellas siguen por el recorte de piezas. Un fichero que pida más
-/// no garantiza los mismos bytes con distinto número de hilos: depende de cuáles
-/// lleguen antes.
-pub(super) const BUDGET: usize = 140;
-/// Una textura deja de resolver sus hijos antes que un píxel suelto: como si
-/// este fuera `DETAIL` veces mayor. Lo que se pierde queda por debajo del téxel.
+/// Celdas con textura, como mucho (`enable_textures`). La memoria se pide al
+/// usarlas; con 230 KiB por nivel de detalle y dos niveles, 87 MiB en el peor
+/// caso. `babel` tiene 163 celdas y usa 4 texturas, pero de cuáles depende la
+/// escala. Las que quedan fuera siguen por el recorte de piezas.
+pub(super) const TEXTURED_CELLS: usize = 192;
+/// La textura aplana un hijo como si el píxel fuera `DETAIL` veces el
+/// representativo de su nivel. Lo que se pierde puede pasar del téxel: en el
+/// nivel 1 se aplanan hijos de hasta 1/4 de celda de lado. Medido con un píxel
+/// de 0,24 celdas y un hijo de 0,2: 5,8 niveles en el peor píxel y 1,3 de
+/// media.
 const DETAIL: f64 = 9.0;
 /// Niveles de detalle: huellas de menos de 1/4 de celda de lado, y las demás.
 const LEVELS: usize = 2;
 
 /// Texturas de una celda, una por nivel de detalle.
+#[derive(Default)]
 pub(super) struct Rasters {
     levels: [OnceLock<Option<Box<Raster>>>; LEVELS],
-    /// Texturas que le quedan al modelo.
-    left: Arc<AtomicUsize>,
+    /// Se decide al compilar el modelo, no según qué hilo llegue antes.
+    pub enabled: bool,
 }
 
 impl Rasters {
-    pub fn new(left: Arc<AtomicUsize>) -> Self {
-        Self {
-            levels: Default::default(),
-            left,
-        }
-    }
-
-    /// La textura para un píxel de área `area`, en unidades de la celda, si
-    /// quedaba presupuesto cuando se pidió por primera vez.
+    /// La textura para un píxel de área `area`, en unidades de la celda, si la
+    /// celda es de las que la tienen.
     pub fn get(&self, cells: &[Cell], cell: &Cell, area: f64) -> Option<&Raster> {
+        if !self.enabled {
+            return None;
+        }
         let level = usize::from(area >= cell.area / 16.0);
         let raster = self.levels[level].get_or_init(|| {
-            let take = |left: usize| left.checked_sub(1);
-            self.left
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, take)
-                .ok()?;
             // El área que decide qué hijos se ven depende solo del nivel: la
             // textura es la misma la pida quien la pida.
             let share = [1.0 / 64.0, 0.25][level];
@@ -340,5 +335,5 @@ fn slot_color(cells: &[Cell], cell: &Cell, area: f64, slot: Slot, rect: [f64; 4]
     {
         return color;
     }
-    super::area::Coverage::mean(cells, child.cell, area, &polygon)
+    super::area::Coverage::mean(cells, child.cell, area, &polygon, TEXEL_WORK)
 }

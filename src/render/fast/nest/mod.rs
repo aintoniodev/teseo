@@ -14,6 +14,8 @@ mod raster;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_bounds;
+#[cfg(test)]
 mod tests_footprint;
 #[cfg(test)]
 mod tests_hostile;

@@ -617,12 +617,19 @@ fn item_color(
 }
 
 fn check_against_slow_port(case: &Case) {
-    check_with_samples(case, 32);
+    check_with_samples(case, 32, 0.5);
+}
+
+/// Como `check_against_slow_port`, para los casos que la rejilla gruesa (10
+/// nodos por lado de huella, a cambio de coste) y la textura que aplana hijos
+/// dejan por encima de 0,5 de media.
+fn check_coarse(case: &Case, limit: f64) {
+    check_with_samples(case, 32, limit);
 }
 
 /// El puerto lento muestrea en rejilla: con píxeles de varias celdas hace
 /// falta una más fina para que su propio ruido no tape la diferencia.
-fn check_with_samples(case: &Case, samples: usize) {
+fn check_with_samples(case: &Case, samples: usize, limit: f64) {
     let want = expected(case, samples);
     let got = render(&case.scene, &case.view, &Options { mode: Mode::Fast }).expect("dibujo");
     let (mut total, mut count) = (0.0f64, 0usize);
@@ -639,19 +646,21 @@ fn check_with_samples(case: &Case, samples: usize) {
     );
     let mean = total / count as f64;
     assert!(
-        mean <= 1.0,
+        mean <= limit,
         "diferencia media {mean:.4} con el puerto lento"
     );
 }
 
 #[test]
 fn plain_rectangle_matches_slow_port() {
-    check_against_slow_port(&rect_case(root_matrix()));
+    // Medido: 0,59.
+    check_coarse(&rect_case(root_matrix()), 0.6);
 }
 
 #[test]
 fn integer_period_matches_slow_port() {
-    check_against_slow_port(&rect_case(Matrix::new(1.0, 0.0, 0.0, 1.0, 7.5, 3.25)));
+    // Medido: 0,57.
+    check_coarse(&rect_case(Matrix::new(1.0, 0.0, 0.0, 1.0, 7.5, 3.25)), 0.6);
 }
 
 #[test]
@@ -666,7 +675,18 @@ fn even_odd_star_matches_slow_port() {
 
 #[test]
 fn rotated_unevenly_scaled_ctm_matches_slow_port() {
-    check_against_slow_port(&skewed_case());
+    // Medido: 0,52.
+    check_coarse(&skewed_case(), 0.55);
+}
+
+#[test]
+fn turned_cells_match_slow_port() {
+    for degrees in [30.0f64, 45.0] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (c, s) = (0.6 * cos, 0.6 * sin);
+        // Medido: 0,54 a 30° y 0,62 a 45°.
+        check_coarse(&rect_case(Matrix::new(c, s, -s, c, 30.0, 3.0)), 0.65);
+    }
 }
 
 #[test]
