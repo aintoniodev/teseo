@@ -36,6 +36,7 @@ pub use mesh::{MeshTimings, render_timed as render_mesh_timed};
 mod plan;
 mod rect_stroke;
 mod shade;
+mod shade_probe;
 #[cfg(test)]
 mod shade_tests;
 mod stream;

@@ -143,7 +143,6 @@ impl BandWorker<'_> {
         } else if to_domain.as_ref().is_some_and(once) {
             1
         } else {
-            const THRESHOLD: f32 = 0.05;
             let mut sampled: Vec<(i32, i32)> = Vec::new();
             let bw = bounds.width().max(1);
             let bh = bounds.height().max(1);
@@ -216,7 +215,7 @@ impl BandWorker<'_> {
                 let count = self.st.batch_points.len() as u32 - start;
                 self.st.batch_groups.push((col, row_abs, start, count));
             }
-            let mut varied = candidates.is_empty();
+            let mut grid = super::shade_probe::grid_for(&[], &[]);
             if !self.st.batch_groups.is_empty() {
                 self.st.batch_results.clear();
                 self.st
@@ -226,45 +225,9 @@ impl BandWorker<'_> {
                     let st = &mut *self.st;
                     shade.colors_at(batch, &st.batch_points, &mut st.batch_results);
                 }
-                let mut partial_pixels = 0usize;
-                let mut varied_pixels = 0usize;
-                let mut painted_pixels = 0usize;
-                let total_pixels = self.st.batch_groups.len();
-                for &(_, _, start, count) in &self.st.batch_groups {
-                    let mut any_some = false;
-                    let mut any_none = false;
-                    let mut min = [1.0f32; 3];
-                    let mut max = [0.0f32; 3];
-                    for k in start..start + count {
-                        match self.st.batch_results[k as usize] {
-                            Some(c) => {
-                                any_some = true;
-                                for ch in 0..3 {
-                                    min[ch] = min[ch].min(c[ch]);
-                                    max[ch] = max[ch].max(c[ch]);
-                                }
-                            }
-                            None => any_none = true,
-                        }
-                    }
-                    if any_some {
-                        painted_pixels += 1;
-                    }
-                    if any_some && any_none {
-                        partial_pixels += 1;
-                    }
-                    if any_some && (0..3).any(|ch| max[ch] - min[ch] > THRESHOLD) {
-                        varied_pixels += 1;
-                    }
-                }
-                varied = total_pixels > 0
-                    && ((painted_pixels > 0 && varied_pixels * 2 >= painted_pixels)
-                        || partial_pixels * 2 >= total_pixels);
-                if total_pixels == 0 {
-                    varied = true;
-                }
+                grid = super::shade_probe::grid_for(&self.st.batch_groups, &self.st.batch_results);
             }
-            if varied { 10 } else { 1 }
+            grid
         };
         let _ = dctx;
         let paint = ShadePaint {
