@@ -64,7 +64,7 @@ impl Drop for Opener {
     }
 }
 
-/// Par final, ya en `[0, m)`, de cada par inicial.
+/// Par final de cada par inicial, tal como lo deja el núcleo.
 pub(super) struct States {
     low: [i32; 2],
     width: usize,
@@ -133,9 +133,6 @@ impl Rounds {
                 }
             }
             self.run(&mut a, &mut b, threads);
-            let [first, second] = self.moduli();
-            a.iter_mut().for_each(|v| *v = v.rem_euclid(first));
-            b.iter_mut().for_each(|v| *v = v.rem_euclid(second));
             States {
                 low: [low_a, low_b],
                 width,

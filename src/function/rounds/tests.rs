@@ -225,7 +225,7 @@ const MIXED: [&str; 6] = [
 ];
 
 fn mixed(i: usize) -> String {
-    let c = (i * 733 + 2) % 3001;
+    let c = (i * 733) % 2999 + 2;
     // Las cuadráticas con factor propio no pueden salirse de 2^24.
     let form = MIXED[(i * 7 + i / 5) % (MIXED.len() - 1)];
     form.replace('C', &c.to_string())
@@ -295,4 +295,29 @@ fn each_exit_value_keeps_the_modulus_of_its_round() {
             assert_eq!(got, Some(expected.map(|v| v as f32)), "{point:?}");
         }
     }
+}
+
+/// Las constantes que se mueven al desplazamiento de cada valor no cambian los
+/// colores, tampoco con la tabla calculada de antemano.
+#[test]
+fn mixed_rounds_keep_their_colors_in_the_precomputed_table() {
+    let source = program(40_001, mixed);
+    let f = function(&source, 300.0);
+    let rounds = Rounds::recognize(&f).expect("se reconoce");
+    assert_eq!(rounds.table.len(), 40_001);
+    assert_ne!(rounds.shift, [0, 0]);
+    let flat: Vec<f64> = (0..600u32).map(|i| f64::from(i * 37 % 301)).collect();
+    let mut expected = vec![None; flat.len() / 2];
+    for (point, color) in flat.chunks(2).zip(&mut expected) {
+        let mut out = [0.0; 3];
+        f.eval(point, &mut out).unwrap();
+        *color = Some(out.map(|v| v as f32));
+    }
+    let mut got = vec![None; expected.len()];
+    rounds.eval_flat(&flat, &mut got);
+    assert_eq!(got, expected);
+    rounds.precompute(301 * 301, 4);
+    assert!(rounds.states.get().is_some(), "la tabla se calcula");
+    rounds.eval_flat(&flat, &mut got);
+    assert_eq!(got, expected);
 }
