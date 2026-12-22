@@ -4,6 +4,7 @@ pub mod color;
 pub mod content;
 mod crypt;
 pub mod diag;
+pub(crate) mod digits;
 pub mod document;
 pub mod error;
 pub mod filters;
