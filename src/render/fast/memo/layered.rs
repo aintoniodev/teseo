@@ -53,7 +53,8 @@ impl Finder {
             return Found::Plain;
         };
         let group = scene.nodes.get(node.index()).and_then(|n| n.group);
-        if group.is_none() || self.plain.contains(&node.index()) {
+        // Antes que la memoria, que es por Form: lo que depende de este `Do`.
+        if group.is_none() || !placed_plainly(scene, op) || self.plain.contains(&node.index()) {
             return Found::Plain;
         }
         self.attempts += 1;
@@ -71,6 +72,19 @@ impl Finder {
             Found::GiveUp
         }
     }
+}
+
+/// El estado y la matriz del `Do` admiten una pirámide; si no, no dicen nada
+/// de la Form.
+fn placed_plainly(scene: &Scene, op: &Op) -> bool {
+    let Op::Child { to_node, state, .. } = *op else {
+        return false;
+    };
+    let state = scene.states.get(state.index());
+    let matrix = scene.matrices.get(to_node.index());
+    state.is_some_and(|s| {
+        s.blend == Blend::Normal && s.fill_alpha == 1.0 && s.clip.is_none() && s.soft_mask.is_none()
+    }) && matrix.is_some_and(|m| m.invert().is_some())
 }
 
 /// Hojas que dibuja la cadena.
