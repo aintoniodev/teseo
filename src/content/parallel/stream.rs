@@ -669,13 +669,14 @@ pub(crate) fn build_scene_streaming(
     };
     let work = &work;
     let completed = std::thread::scope(|scope| {
+        // Antes de lanzar: si falla la creación de un hilo, los demás acaban.
+        let _guard = pipeline.abort_on_panic();
         // En flujo y no inflado entero de antemano: el contenido inflado
         // sería lo más grande de la memoria y no acorta la página.
         scope.spawn(move || produce_blocks(doc.source(), raws, pipeline_ref, work));
         for _ in 0..threads.clamp(1, SCENE_LIMITS.max_ahead) {
             scope.spawn(move || pipeline_ref.serve(work));
         }
-        let _guard = pipeline.abort_on_panic();
         let ok = consume_results(&pipeline, &predicted, &mut session, &mut merger, &recycled);
         pipeline.fail();
         ok

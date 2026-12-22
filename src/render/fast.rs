@@ -6,6 +6,7 @@
 mod accum;
 mod adaptive;
 pub mod coverage;
+mod coverage_cache;
 pub mod density;
 mod dots;
 pub mod flatten;
@@ -194,12 +195,14 @@ pub fn render_timed(
     ))
 }
 
-/// Filas por banda de una página pequeña (medido: 64–256 rinden igual).
-const SMALL_PAGE_BAND_HEIGHT: usize = 128;
+/// Filas por banda de una página pequeña. Con 128 salían 8 bandas desiguales
+/// para 10 hilos; con 32 (31 bandas a 992 px) el reparto se equilibra y en un
+/// solo hilo cuesta un 4 % más de instrucciones. Vale también en serie: el
+/// dibujo no puede depender de quién lo haga.
+const SMALL_PAGE_BAND_HEIGHT: usize = 32;
 
-/// Alto de banda de una página pequeña que se dibuja en un solo hilo: con
-/// bandas altas cada trazado se aplana pocas veces, y el lienzo de la banda
-/// sigue cabiendo en la caché.
+/// Marca las páginas pequeñas, las que eligen entre uno o varios hilos, y les
+/// pone su alto de banda.
 fn tune_small_page(scene: &Scene, plan: &mut plan::Plan) {
     if band::is_small_page(scene, plan) {
         plan.small = true;
@@ -218,13 +221,42 @@ pub(crate) fn render_over(scene: &Scene, view: &View, base: &Image) -> Option<Im
     scene.validate().ok()?;
     let materialized = stream_image::materialize(scene, view).ok()?;
     let scene = materialized.as_ref().unwrap_or(scene);
-    let mut under = Vec::with_capacity(base.rgb.len() / 3 * 4);
-    for pixel in base.rgb.as_chunks::<3>().0 {
-        under.extend(pixel.map(|c| f32::from(c) / 255.0));
-        under.push(1.0);
-    }
+    let under = backdrop(&base.rgb);
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT).ok()?;
     band::render_bands(scene, &plan, view, Some(&under)).ok()
+}
+
+/// Píxeles que convierte cada tarea de `backdrop`.
+const BACKDROP_TASK: usize = 1 << 15;
+
+/// El fondo RGB en `f32` con alfa 1, como lo leen las bandas. Se reparte: es
+/// la página entera y va después de todo lo demás, sin nada que la solape.
+fn backdrop(rgb: &[u8]) -> Vec<f32> {
+    let mut under = vec![0.0f32; rgb.len() / 3 * 4];
+    let parts: Vec<_> = under
+        .chunks_mut(BACKDROP_TASK * 4)
+        .zip(rgb.chunks(BACKDROP_TASK * 3))
+        .map(std::sync::Mutex::new)
+        .collect();
+    crate::pool::parallel_chunks(parts.len(), 1, |_, range| {
+        for index in range {
+            let mut part = parts[index]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (out, bytes) = &mut *part;
+            for (to, from) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<3>().0)
+            {
+                let [r, g, b] = from.map(|c| f32::from(c) / 255.0);
+                *to = [r, g, b, 1.0];
+            }
+        }
+    });
+    drop(parts);
+    under
 }
 
 /// Dibuja la escena por el camino general rápido.
@@ -341,4 +373,21 @@ pub(crate) fn render_shrink_streaming(
 #[doc(hidden)]
 pub fn bench_row_sum(bytes: &[u8]) -> [u64; 3] {
     stream_image::sum_row_bench(bytes)
+}
+
+#[cfg(test)]
+mod backdrop_tests {
+    use super::{BACKDROP_TASK, backdrop};
+
+    #[test]
+    fn every_pixel_of_every_task_gets_its_color_and_an_opaque_alpha() {
+        let pixels = BACKDROP_TASK * 2 + 7;
+        let rgb: Vec<u8> = (0..pixels * 3).map(|i| (i % 251) as u8).collect();
+        let under = backdrop(&rgb);
+        assert_eq!(under.len(), pixels * 4);
+        for (to, from) in under.as_chunks::<4>().0.iter().zip(rgb.as_chunks::<3>().0) {
+            let [r, g, b] = from.map(|c| f32::from(c) / 255.0);
+            assert_eq!(*to, [r, g, b, 1.0]);
+        }
+    }
 }

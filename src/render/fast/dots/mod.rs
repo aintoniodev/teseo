@@ -4,11 +4,13 @@
 //! El contenido se infla en paralelo por trozos y cada hilo lee el suyo nada
 //! más inflarlo, sin guardar escena. El estado gráfico se aplica en el orden
 //! del contenido y los discos se pintan en máscaras de cobertura por color
-//! (`paint`). Lo que no sea un trazo opaco sin uniones con estado sencillo
+//! (`paint`), y la frase de cada trazo se lee por la vía corta (`quick`) si
+//! viene escrita como la escriben los productores. Lo que no sea un trazo opaco sin uniones con estado sencillo
 //! hace que la página siga por el camino general.
 
 mod paint;
 mod parse;
+mod quick;
 mod state;
 
 #[cfg(test)]
@@ -267,7 +269,7 @@ fn compose(canvas: &Canvas, layers: &[Arc<Layer>]) -> Vec<u8> {
             let mut taken = 0u64;
             let mut sum = [0.0f32; 3];
             for layer in layers.iter().rev() {
-                let own = layer.coverage(x, y) & !taken;
+                let own = layer.shown(x, y) & !taken;
                 if own != 0 {
                     let count = own.count_ones() as f32;
                     for (s, c) in sum.iter_mut().zip(layer.color) {

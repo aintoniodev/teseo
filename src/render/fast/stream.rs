@@ -952,6 +952,9 @@ fn render_parallel(
     let inboxes: Vec<Arc<Inbox>> = (0..workers).map(|_| Arc::new(Inbox::new())).collect();
     let pool = crate::content::parallel::render::new_scene_pool();
     thread::scope(|scope| {
+        // Antes de lanzar ninguno: si falla la creación de un hilo, los que ya
+        // están esperando en su buzón tienen que acabar.
+        let _guard = AbortOnPanic(&inboxes);
         let mut handles = Vec::with_capacity(workers);
         for (worker, &(first, end)) in ranges.iter().enumerate() {
             let inboxes = inboxes.clone();
@@ -973,7 +976,6 @@ fn render_parallel(
                 .expect("no se pudo crear un hilo de bandas");
             handles.push(handle);
         }
-        let _guard = AbortOnPanic(&inboxes);
         let mut progress = Progress::new(run.tuning);
         let mut spill = PathSpill::default();
         let read = read_parallel(
