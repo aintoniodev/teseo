@@ -188,7 +188,10 @@ impl Canvas {
 /// Estado reutilizable por hilo para evaluar muestras.
 pub(super) struct SampleScratch {
     canvases: Vec<Canvas>,
-    color_valid: Vec<u8>,
+    /// Marca de cada malla: `epoch` si no tiene color en esta muestra,
+    /// `epoch + 1` si está en `color_cache`; menor si no se ha mirado.
+    color_stamp: Vec<u64>,
+    epoch: u64,
     color_cache: Vec<[f32; 3]>,
 }
 
@@ -196,17 +199,21 @@ impl SampleScratch {
     pub fn new(geom_count: usize) -> Self {
         Self {
             canvases: vec![Canvas::default(); 4],
-            color_valid: vec![0; geom_count],
+            color_stamp: vec![0; geom_count],
+            epoch: 0,
             color_cache: vec![[0.0; 3]; geom_count],
         }
     }
 
+    /// Olvida los colores de la muestra anterior sin tocar las marcas: poner a
+    /// cero unos pocos bytes por muestra costaba una llamada a `memset`.
+    #[inline(always)]
     fn begin(&mut self, geom_count: usize) {
-        if self.color_valid.len() < geom_count {
-            self.color_valid.resize(geom_count, 0);
+        if self.color_stamp.len() < geom_count {
+            self.color_stamp.resize(geom_count, 0);
             self.color_cache.resize(geom_count, [0.0; 3]);
         }
-        self.color_valid[..geom_count].fill(0);
+        self.epoch += 2;
     }
 
     fn ensure_canvas(&mut self, depth: usize) {
@@ -251,8 +258,7 @@ pub(super) fn evaluate_simple<G: GeometrySource>(
     p_dev: Point,
     scratch: &mut SampleScratch,
 ) -> [f32; 3] {
-    let num = scratch.color_valid.len();
-    scratch.color_valid[..num].fill(0);
+    scratch.begin(0);
     let mut canvas = Canvas::isolated();
     let mut opaque = false;
     let mut acc = [0.0f32; 3];
@@ -429,11 +435,11 @@ fn geometry_color<G: GeometrySource>(
     geom: usize,
     p_dev: Point,
 ) -> Option<[f32; 3]> {
-    let state = scratch.color_valid[geom];
-    if state == 2 {
+    let stamp = scratch.color_stamp[geom];
+    if stamp > scratch.epoch {
         return Some(scratch.color_cache[geom]);
     }
-    if state == 1 {
+    if stamp == scratch.epoch {
         return None;
     }
     let tri_key = vis[geom][sample_index];
@@ -444,12 +450,12 @@ fn geometry_color<G: GeometrySource>(
     };
     match result {
         Some(color) => {
-            scratch.color_valid[geom] = 2;
+            scratch.color_stamp[geom] = scratch.epoch + 1;
             scratch.color_cache[geom] = color;
             Some(color)
         }
         None => {
-            scratch.color_valid[geom] = 1;
+            scratch.color_stamp[geom] = scratch.epoch;
             None
         }
     }
