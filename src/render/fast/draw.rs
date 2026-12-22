@@ -5,7 +5,7 @@ use super::canvas::intersect;
 use super::clip::{CLIP_NONE, ClipMask, ResolvedClip};
 use super::coverage::Coverage;
 use super::flatten::Region;
-use super::glyphs::{GlyphKey, TINY_GLYPH_MAX, emit_translated};
+use super::glyphs::{GlyphKey, LabelPiece, TINY_GLYPH_MAX, emit_translated};
 use super::mask::MaskData;
 use super::rect_stroke::{Corner, RectF, RectStroke, ring_coverage, ring_subcov};
 use super::tiny::{composite_normal, invertible, overlap, polygon_coverage};
@@ -961,38 +961,20 @@ impl<'a> BandWorker<'a> {
         }
     }
 
-    /// Deposita el área total de un rótulo diminuto sobre su caja.
+    /// Deposita el área de cada trozo de un rótulo diminuto sobre su caja.
     fn draw_label_run(&mut self, items: &[crate::scene::RunGlyph], r: &Matrix, region: Region) {
-        let tables = &scene_glyph_tables(self.plan);
-        let mut area_em = 0.0f64;
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for &item in items {
-            let Some(info) = tables.area(item.glyph) else {
-                continue;
-            };
-            let a = f64::from(info.area_em);
-            if a <= 0.0 {
-                continue;
-            }
-            area_em += a;
-            let x = f64::from(item.x);
-            let b = info.bbox;
-            min_x = min_x.min(x + b.x0());
-            max_x = max_x.max(x + b.x1());
-            min_y = min_y.min(b.y0());
-            max_y = max_y.max(b.y1());
-        }
-        if area_em <= 0.0 || max_x <= min_x || max_y <= min_y {
-            return;
-        }
-        let bx0 = r.a * min_x + r.e;
-        let bx1 = r.a * max_x + r.e;
+        let plan = self.plan;
+        scene_glyph_tables(plan).label_pieces(items, r.a.abs(), |piece| {
+            self.draw_label_piece(piece, r, region);
+        });
+    }
+
+    fn draw_label_piece(&mut self, piece: &LabelPiece, r: &Matrix, region: Region) {
+        let bx0 = r.a * piece.min_x + r.e;
+        let bx1 = r.a * piece.max_x + r.e;
         let (dxl, dxr) = if bx0 <= bx1 { (bx0, bx1) } else { (bx1, bx0) };
-        let by0 = r.d * min_y + r.f;
-        let by1 = r.d * max_y + r.f;
+        let by0 = r.d * piece.min_y + r.f;
+        let by1 = r.d * piece.max_y + r.f;
         let (dyt, dyb) = if by0 <= by1 { (by0, by1) } else { (by1, by0) };
         if dxr <= region.x0 as f64
             || dxl >= region.x1 as f64
@@ -1008,7 +990,7 @@ impl<'a> BandWorker<'a> {
         if px0 > px1 || py0 > py1 {
             return;
         }
-        let density = area_em / ((max_x - min_x) * (max_y - min_y));
+        let density = piece.area_em / ((piece.max_x - piece.min_x) * (piece.max_y - piece.min_y));
         for py in py0..=py1 {
             let oy = overlap(py, dyt, dyb);
             if oy <= 0.0 {

@@ -6,6 +6,36 @@
 
 use super::model::{Cell, STOP_AREA, Slot};
 
+/// Lado de huella, en celdas, a partir del cual se usa el color medio: acota
+/// las casillas que cruza una línea y las líneas de un píxel.
+const MAX_SIDE: f64 = 64.0;
+/// Celdas de distancia al origen a partir de las cuales las coordenadas ya no
+/// distinguen una baldosa de la siguiente y el recorrido no avanzaría.
+const MAX_TILES: f64 = 1e12;
+
+/// Si desde `from` se puede recorrer el lado `side` de una huella sobre `cell`.
+/// Un NaN no pasa ninguna de las comparaciones.
+pub(super) fn walkable(cell: &Cell, from: (f64, f64), side: (f64, f64)) -> bool {
+    let (w, h) = (side.0 * cell.inv_step_x, side.1 * cell.inv_step_y);
+    w * w + h * h <= MAX_SIDE * MAX_SIDE
+        && (from.0 * cell.inv_step_x).abs() <= MAX_TILES
+        && (from.1 * cell.inv_step_y).abs() <= MAX_TILES
+}
+
+/// Si los dos lados de una huella se pueden recorrer y su producto, en celdas,
+/// no pasa de cuatro veces el umbral: una huella muy sesgada tiene poca área y
+/// los dos lados largos, y cruzaría miles de casillas por píxel.
+pub(super) fn affordable(cell: &Cell, one: (f64, f64), other: (f64, f64)) -> bool {
+    let square = |(x, y): (f64, f64)| {
+        let (w, h) = (x * cell.inv_step_x, y * cell.inv_step_y);
+        w * w + h * h
+    };
+    let limit = 4.0 * STOP_AREA;
+    walkable(cell, (0.0, 0.0), one)
+        && walkable(cell, (0.0, 0.0), other)
+        && square(one) * square(other) <= limit * limit
+}
+
 /// Celdas y acumulador de un recorrido.
 pub(super) struct Walk<'a> {
     pub cells: &'a [Cell],
@@ -88,7 +118,7 @@ impl Walk<'_> {
     ) {
         let cells = self.cells;
         let cell = &cells[cell as usize];
-        if area > STOP_AREA * cell.area {
+        if area > STOP_AREA * cell.area || !walkable(cell, from, delta) {
             self.add(cell.mean, weight);
             return;
         }
@@ -110,7 +140,7 @@ impl Walk<'_> {
         let mut start = 0.0;
         loop {
             let t = x.next.min(y.next);
-            if t >= 1.0 {
+            if t.is_nan() || t >= 1.0 {
                 break;
             }
             if x.next <= y.next {

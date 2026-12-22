@@ -3,6 +3,7 @@
 //! el glifo ajustado a su anchura. Times, Courier y Symbol se dibujan con el
 //! diseño de LiberationSans y sus propios avances.
 
+use super::dingbats;
 use super::encoding::{BaseEncoding, name_to_unicode};
 use super::load::{Encoding, load_encoding};
 use super::metrics;
@@ -92,16 +93,6 @@ fn symbol_unicode(code: u8) -> Option<u32> {
     };
     Some(u32::from(c))
 }
-
-/// Las figuras geométricas de ZapfDingbats (anexo D.6): código, nombre y
-/// Unicode. El resto de sus glifos no está en la fuente incluida.
-const DINGBATS: [(u8, &str, u32); 5] = [
-    (0x20, "space", 0x20),
-    (0x6c, "a71", 0x25cf),
-    (0x6e, "a73", 0x25a0),
-    (0x73, "a76", 0x25b2),
-    (0x74, "a77", 0x25bc),
-];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
@@ -199,6 +190,8 @@ fn standard_width(face: &Face, encoding: &Encoding, code: u8) -> Option<f64> {
             None => row.0 == i16::from(code),
         });
         row?.2
+    } else if face.family == Family::Dingbats {
+        dingbats::find(name, code)?.2
     } else {
         let at = metrics::NAMES.binary_search(&name?).ok()?;
         face.widths?[at]
@@ -213,6 +206,8 @@ enum Wanted {
     /// Un glifo que la fuente incluida no tiene.
     Missing,
     Glyph(u16),
+    /// Una figura de ZapfDingbats, por su fila en `metrics::DINGBATS`.
+    Dingbat(usize),
 }
 
 fn wanted(font: &TrueTypeFont, family: Family, encoding: &Encoding, code: u8) -> Wanted {
@@ -224,11 +219,7 @@ fn wanted(font: &TrueTypeFont, family: Family, encoding: &Encoding, code: u8) ->
     let name = name.map(|n| std::str::from_utf8(n).unwrap_or_default());
     match (family, name) {
         (Family::Dingbats, name) => {
-            let row = DINGBATS.iter().find(|row| match name {
-                Some(name) => row.1 == name,
-                None => row.0 == code,
-            });
-            found(row.and_then(|row| glyph_for_unicode(font, row.2)))
+            dingbats::index(name, code).map_or(Wanted::Missing, Wanted::Dingbat)
         }
         (_, Some(name)) => found(glyph_for_name(font, name)),
         (Family::Symbol, None) => {
@@ -286,15 +277,15 @@ impl Substitute {
     pub fn outline(&self, code: usize) -> Result<PathData, Error> {
         let cell = self.cells.get(code);
         let cell = cell.ok_or_else(|| Error::Invalid("código fuera de rango".into()))?;
-        let gid = match cell.wanted {
-            Wanted::Glyph(gid) => gid,
+        let mut path = match cell.wanted {
+            Wanted::Glyph(gid) => self.font.outline(usize::from(gid))?,
+            Wanted::Dingbat(row) => dingbats::outline(row),
             Wanted::Nothing => return Ok(PathData::default()),
             Wanted::Missing => {
                 let what = format!("glifo del código {code} en una fuente sin incrustar");
                 return Err(Error::Unsupported(what));
             }
         };
-        let mut path = self.font.outline(usize::from(gid))?;
         if self.bold {
             synthetic::embolden(&mut path);
         }
@@ -308,6 +299,7 @@ impl Substitute {
 fn cell(font: &TrueTypeFont, wanted: Wanted, declared: Option<f64>, centred: bool) -> Cell {
     let natural = match wanted {
         Wanted::Glyph(gid) => font.advance(usize::from(gid)),
+        Wanted::Dingbat(row) => dingbats::advance(row),
         _ => 0.0,
     };
     let width = declared.unwrap_or(natural);
@@ -435,9 +427,6 @@ mod tests {
                 glyph_for_unicode(font, unicode).is_some(),
                 "Symbol {code:#x}"
             );
-        }
-        for (code, _, unicode) in DINGBATS {
-            assert!(glyph_for_unicode(font, unicode).is_some(), "Zapf {code:#x}");
         }
         assert_eq!(symbol_unicode(b'D'), Some(0x394));
         assert_eq!(symbol_unicode(b'w'), Some(0x3c9));

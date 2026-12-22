@@ -21,8 +21,11 @@ const MAX_CARRY: usize = 1 << 16;
 /// Lo que el directo deja para el intérprete general.
 pub(crate) struct Tail {
     pub(crate) bytes: Vec<u8>,
-    /// Estado gráfico donde empieza; la fuente la debe fijar el propio final.
+    /// Estado gráfico donde empieza.
     pub(crate) state: GraphicsState,
+    /// Nombre de la fuente vigente: el identificador del estado es el del
+    /// directo y no vale fuera.
+    pub(crate) font: Option<Vec<u8>>,
 }
 
 pub(super) struct Delivery<'a, 'd, F> {
@@ -102,8 +105,8 @@ impl<'a, 'd, F: FnMut(OutputChunk, OpenPath<'_>) -> bool> Delivery<'a, 'd, F> {
         }
         let tail = self.tail.take().map(|bytes| {
             let mut state = self.session.state.clone();
-            state.font = None;
-            Tail { bytes, state }
+            let font = state.font.take().and_then(|id| self.res.font_name(id));
+            Tail { bytes, state, font }
         });
         (DirectEnd::Completed, tail)
     }

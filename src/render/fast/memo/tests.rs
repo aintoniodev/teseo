@@ -72,6 +72,7 @@ pub(super) fn page_view(side: u32) -> View {
         resources: Arc::new(Dict::new()),
         contents: Vec::new(),
         group: None,
+        annots: None,
     };
     View::new(&page, side)
 }

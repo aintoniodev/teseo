@@ -126,9 +126,13 @@ fn symbol_fonts_never_borrow_a_latin_glyph() {
     let arial = named("Arial");
     assert!(glyph(&symbol, b'a').1 != glyph(&arial, b'a').1);
     let dingbats = substitute("/Subtype /Type1 /BaseFont /ZapfDingbats");
-    let check = dingbats.show(b"3").glyph.unwrap();
+    // Las marcas de formulario tienen figura propia y el ancho de su AFM.
+    assert!(glyph(&dingbats, b'3').1.width() > 0.6);
+    assert_eq!(dingbats.show(b"4").width, 0.846);
+    // La avioneta no está.
+    let plane = dingbats.show(b"(").glyph.unwrap();
     assert!(matches!(
-        dingbats.outline(check),
+        dingbats.outline(plane),
         Err(Error::Unsupported(_))
     ));
     for font in [

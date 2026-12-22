@@ -205,6 +205,26 @@ fn tune_small_page(scene: &Scene, plan: &mut plan::Plan) {
     }
 }
 
+/// Dibuja la escena una sola vez sobre `base`, la página ya pintada. `None`
+/// si eso no da lo mismo que dibujarlo todo junto (mezclas distintas de la
+/// normal, que dependen de si debajo hay algo; grupos knockout) o si falla.
+pub(crate) fn render_over(scene: &Scene, view: &View, base: &Image) -> Option<Image> {
+    let plain = |s: &crate::scene::State| s.blend == crate::scene::Blend::Normal;
+    if !scene.states.iter().all(plain) || knockout::needed(scene) {
+        return None;
+    }
+    scene.validate().ok()?;
+    let materialized = stream_image::materialize(scene, view).ok()?;
+    let scene = materialized.as_ref().unwrap_or(scene);
+    let mut under = Vec::with_capacity(base.rgb.len() / 3 * 4);
+    for pixel in base.rgb.as_chunks::<3>().0 {
+        under.extend(pixel.map(|c| f32::from(c) / 255.0));
+        under.push(1.0);
+    }
+    let plan = plan::prepare(scene, view, plan::BAND_HEIGHT).ok()?;
+    band::render_bands(scene, &plan, view, Some(&under)).ok()
+}
+
 /// Dibuja la escena por el camino general rápido.
 pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, Error> {
     scene.validate()?;

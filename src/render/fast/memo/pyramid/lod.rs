@@ -197,13 +197,21 @@ impl Pass<'_> {
         }
     }
 
-    /// Compone todas las colocaciones en la fila de centros a altura `y`. La
-    /// fila queda vacía fuera del tramo devuelto; `rows` da las de trabajo.
+    /// Como `compose`, para quien lee la fila entera: fuera del tramo queda
+    /// vacía en vez de con restos de la fila anterior.
+    fn compose_row(&self, y: f64, line: &mut [Texel], rows: &mut RowBuffers) {
+        let span = self.compose(y, line, rows);
+        line[..span.start].fill(EMPTY);
+        line[span.end..].fill(EMPTY);
+    }
+
+    /// Compone todas las colocaciones en la fila de centros a altura `y`.
+    /// Solo escribe en el tramo devuelto; `rows` da las filas de trabajo.
     fn compose(&self, y: f64, line: &mut [Texel], rows: &mut RowBuffers) -> Range<usize> {
         let span = self.span(y, line.len());
-        // Entera: quien la lee no se limita al tramo, y sin esto quedarían
-        // restos de la fila anterior.
-        line.fill(EMPTY);
+        line[span.clone()].fill(EMPTY);
+        // También lo de fuera: quien lee la fila no se limita al tramo, y sin
+        // esto quedarían restos de la anterior.
         for placement in self.placements {
             self.compose_texture(placement, y, span.clone(), line, &mut rows.mask);
         }
@@ -730,12 +738,12 @@ fn compose_pixels(
     buffers: &mut RowBuffers,
 ) {
     if samples <= 1 {
-        pass.compose(row as f64 + 0.5, line, buffers);
+        pass.compose_row(row as f64 + 0.5, line, buffers);
         return;
     }
     line.fill(EMPTY);
     for j in 0..samples {
-        pass.compose((row * samples + j) as f64 + 0.5, sub, buffers);
+        pass.compose_row((row * samples + j) as f64 + 0.5, sub, buffers);
         for (sum, group) in line.iter_mut().zip(sub.chunks_exact(samples)) {
             for texel in group {
                 for ch in 0..4 {
@@ -1050,7 +1058,7 @@ mod row_tests {
         };
         let mut line = vec![[1.0; 4]; 8];
         let mut rows = RowBuffers::new(0, 8);
-        pass.compose(7.5, &mut line, &mut rows);
+        pass.compose_row(7.5, &mut line, &mut rows);
         assert!(line.iter().all(|texel| *texel == EMPTY));
     }
 }

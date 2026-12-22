@@ -8,7 +8,7 @@ use super::font_glyphs::{FONT_GLYPH_BASE, FontStore};
 use crate::error::Error;
 use crate::font;
 use crate::geom::{Matrix, Point, Rect};
-use crate::scene::{GlyphId, PathData, PathStore, Scene};
+use crate::scene::{GlyphId, PathData, PathStore, RunGlyph, Scene};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -25,6 +25,76 @@ pub(super) struct GlyphAreaInfo {
 
 /// Caja y área de cada glifo usado en la escena.
 pub(super) const TINY_GLYPH_MAX: f64 = 1.2;
+
+/// Hueco entre tintas, en píxeles, desde el que un rótulo se parte: repartir
+/// por encima de él pintaría donde no hay nada. Es el lado de una subcelda.
+const LABEL_GAP_PX: f64 = 0.25;
+
+/// Trozo de un rótulo diminuto sin huecos visibles: la caja de su tinta, en em,
+/// y el área que tiene dentro.
+#[derive(Clone, Copy)]
+pub(super) struct LabelPiece {
+    pub(super) min_x: f64,
+    pub(super) max_x: f64,
+    pub(super) min_y: f64,
+    pub(super) max_y: f64,
+    pub(super) area_em: f64,
+}
+
+impl LabelPiece {
+    const EMPTY: Self = Self {
+        min_x: f64::INFINITY,
+        max_x: f64::NEG_INFINITY,
+        min_y: f64::INFINITY,
+        max_y: f64::NEG_INFINITY,
+        area_em: 0.0,
+    };
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.area_em <= 0.0 || self.max_x <= self.min_x || self.max_y <= self.min_y
+    }
+}
+
+impl GlyphBBoxes {
+    /// Parte la serie en trozos, en su orden, y pasa cada uno a `paint`.
+    pub(super) fn label_pieces(
+        &self,
+        items: &[RunGlyph],
+        px_per_em: f64,
+        mut paint: impl FnMut(&LabelPiece),
+    ) {
+        let gap = LABEL_GAP_PX / px_per_em;
+        let mut piece = LabelPiece::EMPTY;
+        for &item in items {
+            let Some(info) = self.area(item.glyph) else {
+                continue;
+            };
+            let area = f64::from(info.area_em);
+            if area <= 0.0 {
+                continue;
+            }
+            let b = info.bbox;
+            let x = f64::from(item.x);
+            let (x0, x1) = (x + b.x0(), x + b.x1());
+            if x0 - piece.max_x > gap || piece.min_x - x1 > gap {
+                if !piece.is_empty() {
+                    paint(&piece);
+                }
+                if piece.area_em > 0.0 {
+                    piece = LabelPiece::EMPTY;
+                }
+            }
+            piece.area_em += area;
+            piece.min_x = piece.min_x.min(x0);
+            piece.max_x = piece.max_x.max(x1);
+            piece.min_y = piece.min_y.min(b.y0());
+            piece.max_y = piece.max_y.max(b.y1());
+        }
+        if !piece.is_empty() {
+            paint(&piece);
+        }
+    }
+}
 
 /// Calcula las tablas de la fuente incluida.
 pub(super) fn warm_up() {

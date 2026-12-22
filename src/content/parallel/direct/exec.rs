@@ -139,6 +139,8 @@ pub(super) struct Exec<'a, 'r, 'd> {
     pub(super) font: Option<(Vec<u8>, Arc<FontEntry>)>,
     space: Option<(Vec<u8>, ColorSpace)>,
     pub(super) run_glyphs: Vec<RunGlyph>,
+    /// Un glifo de fuente del PDF no cupo en los topes.
+    pub(super) glyph_refused: bool,
     pub(super) decoded: Vec<u8>,
 }
 
@@ -274,6 +276,7 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
             font: None,
             space: None,
             run_glyphs: Vec::new(),
+            glyph_refused: false,
             decoded: Vec::new(),
         }
     }

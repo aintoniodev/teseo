@@ -13,11 +13,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const MIN_GRID: usize = 64;
 const MAX_GRID: usize = 128;
 const NODES_PER_SIDE: f64 = 12.0;
-/// Huella mínima, como fracción del área de la celda, que la rejilla resuelve:
-/// un lado de 1/16 de celda son ocho pasos de rejilla.
-pub(super) const MIN_FOOTPRINT: f64 = 1.0 / 256.0;
+/// Ancho mínimo de la huella, en celdas, que la rejilla resuelve: 1/16 de
+/// celda son cuatro pasos de rejilla como poco.
+pub(super) const MIN_WIDTH: f64 = 1.0 / 16.0;
 /// Tablas que guarda un modelo (128 KiB como mucho cada una).
 pub(super) const MAX_TABLES: usize = 256;
+/// Pasos por celda con que se cuantiza una huella.
+const QUANTA: f64 = 1e7;
 /// Bit que marca un nodo ya calculado.
 const READY: u64 = 1 << 63;
 const CHANNEL_MAX: u64 = (1 << 21) - 1;
@@ -27,7 +29,7 @@ pub(super) type TableKey = (u32, [i64; 4]);
 
 pub(super) fn key(index: u32, cell: &Cell, footprint: [f64; 4]) -> TableKey {
     let [a, b, c, d] = footprint;
-    let quantize = |value: f64, step: f64| (value / step * 1e7).round() as i64;
+    let quantize = |value: f64, step: f64| (value / step * QUANTA).round() as i64;
     (
         index,
         [
@@ -39,9 +41,27 @@ pub(super) fn key(index: u32, cell: &Cell, footprint: [f64; 4]) -> TableKey {
     )
 }
 
-/// Nodos por lado para una huella de `fraction` del área de la celda.
-pub(super) fn grid_for(fraction: f64) -> usize {
-    ((NODES_PER_SIDE / fraction.sqrt()).ceil() as usize).clamp(MIN_GRID, MAX_GRID)
+/// Huella que representa a una clave. Las tablas se calculan con ella y no con
+/// la del primer píxel que las pide: su valor no depende de quién llegó antes.
+pub(super) fn footprint_of((_, quanta): TableKey, cell: &Cell) -> [f64; 4] {
+    let steps = [cell.step_x, cell.step_y, cell.step_x, cell.step_y];
+    std::array::from_fn(|k| quanta[k] as f64 / QUANTA * steps[k])
+}
+
+/// Cuadrado del ancho menor, en celdas, del paralelogramo de lados `(a, b)` y
+/// `(c, d)`.
+#[inline(always)]
+pub(super) fn width_squared(cell: &Cell, [a, b, c, d]: [f64; 4]) -> f64 {
+    let (ux, uy) = (a * cell.inv_step_x, b * cell.inv_step_y);
+    let (vx, vy) = (c * cell.inv_step_x, d * cell.inv_step_y);
+    let longest = (ux * ux + uy * uy).max(vx * vx + vy * vy);
+    let cross = ux * vy - uy * vx;
+    cross * cross / longest
+}
+
+/// Nodos por lado para una huella de ancho (al cuadrado, en celdas) `width`.
+pub(super) fn grid_for(width: f64) -> usize {
+    ((NODES_PER_SIDE / width.sqrt()).ceil() as usize).clamp(MIN_GRID, MAX_GRID)
 }
 
 pub(super) struct Table {

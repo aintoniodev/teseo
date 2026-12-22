@@ -14,6 +14,7 @@ use super::plan;
 use super::rect_stroke::{GridSpill, RectStroke};
 use super::subpixel::{self, MIN_OPS, SIMPLE_BAND_HEIGHT, StreamBands};
 use super::tiny::invertible;
+use crate::content::optional;
 use crate::content::parallel::render::{OpenPath, Phase, ScenePool, add_phase, reset_phases};
 use crate::content::parallel::{DirectEnd, DirectSource, OutputChunk, Tail};
 use crate::document::Document;
@@ -702,7 +703,8 @@ pub(crate) fn render_streaming_tuned(
     let layout = BandLayout { height, count };
     let mut image = (None, false);
     for reader in [Reader::Direct, Reader::General] {
-        if reader == Reader::Direct && !tuning.direct {
+        // El directo no sabe de capas: con contenido opcional, ni empieza.
+        if reader == Reader::Direct && (!tuning.direct || optional::is_declared(doc)) {
             continue;
         }
         // El directo suma a las tablas los glifos de las fuentes del PDF.
@@ -914,20 +916,21 @@ fn render_serial(
     let results = vec![bands.finish()];
     add_phase(Phase::Finish, start);
     let image = assemble_bands(view, layout.count, layout.height, results);
-    Some(with_tail(doc, page, view, image, tail))
+    with_tail(doc, page, view, image, tail)
 }
 
-/// La imagen de las bandas con el final encima, si lo hay.
+/// La imagen de las bandas con el final encima, si lo hay. `None` si el final
+/// no se supo pintar: queda el lector siguiente.
 fn with_tail(
     doc: &Document,
     page: &PageInfo,
     view: &View,
     image: Option<Image>,
     tail: Option<Tail>,
-) -> Option<Image> {
-    match tail {
-        Some(tail) => tail::paint_tail(doc, page, view, &image?, tail),
-        None => image,
+) -> Option<Option<Image>> {
+    match (image, tail) {
+        (Some(image), Some(tail)) => tail::paint_tail(doc, page, view, &image, tail).map(Some),
+        (image, _) => Some(image),
     }
 }
 
@@ -1001,7 +1004,7 @@ fn render_parallel(
         let results = join_band_workers(handles, completed && progress.ops >= run.tuning.min_ops);
         let (_, tail) = read?;
         let image = results.and_then(|r| assemble_bands(view, layout.count, layout.height, r));
-        Some(with_tail(doc, page, view, image, tail))
+        with_tail(doc, page, view, image, tail)
     })
 }
 

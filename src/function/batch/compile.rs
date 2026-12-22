@@ -250,14 +250,18 @@ pub(crate) struct Compiled {
     pub mandelbrot: Option<MandelbrotPlan>,
 }
 
+/// Vueltas desde las que un bucle de escape se muestrea una vez por píxel:
+/// con menos es barato y sus bordes duros saldrían con dientes.
+const ESCAPE_LAPS: u32 = 64;
+
 impl Compiled {
     /// El bucle es una iteración de escape (Mandelbrot, con o sin trampas):
     /// miles de pasos por muestra y un dibujo sin escala mínima, donde
     /// sobremuestrear una franja cuesta cien veces más sin converger.
     pub(crate) fn is_escape_iteration(&self) -> bool {
         self.ops.iter().any(|op| match op {
-            OuterOp::Trapped { .. } => true,
-            OuterOp::Loop { body, .. } => body.mandelbrot,
+            OuterOp::Trapped { plan, .. } => plan.laps() >= ESCAPE_LAPS,
+            OuterOp::Loop { body, .. } => body.mandelbrot && body.count >= ESCAPE_LAPS,
             OuterOp::Node { .. } => false,
         })
     }

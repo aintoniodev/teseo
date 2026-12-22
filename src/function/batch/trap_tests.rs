@@ -208,3 +208,21 @@ fn a_merged_branch_keeps_the_errors_of_its_condition() {
     assert_eq!(out[0], None);
     assert!(out[1].is_some());
 }
+
+/// Con pocas vueltas la iteración es barata y se sigue sobremuestreando; en el
+/// bucle con trampa cuentan los dos tramos.
+#[test]
+fn only_long_escape_loops_are_sampled_once() {
+    let cases = [
+        (20, 0, false),
+        (100, 0, true),
+        (20, 20, false),
+        (40, 40, true),
+    ];
+    for (plain, trap_steps, once) in cases {
+        let f = function(&program(plain, trap_steps, &mixed_forms(), COLOR));
+        assert_eq!(trapped(&f), trap_steps > 0, "{plain}+{trap_steps}");
+        let compiled = compile(&f, Options::default()).expect("compila");
+        assert_eq!(compiled.is_escape_iteration(), once, "{plain}+{trap_steps}");
+    }
+}
