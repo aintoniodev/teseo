@@ -11,6 +11,7 @@
 //! lazo.
 
 use super::Grid;
+use super::walk;
 use crate::geom::Point;
 use crate::pool;
 use std::sync::Mutex;
@@ -107,7 +108,8 @@ impl Loops {
         let v = p.map(|q| [q.x as f32, q.y as f32]);
         let counts = &mut self.counts;
         let bin = bin(axis);
-        touched(&v, grid, |tile| {
+        let (tip, base) = ends(p);
+        walk::along(base, tip, grid, |tile| {
             counts[tile][bin] = counts[tile][bin].saturating_add(1);
         });
         self.needles
@@ -129,6 +131,21 @@ impl Loops {
             shape
         })
     }
+}
+
+/// Punta y centro de la base de una aguja en píxeles: la base es el lado corto.
+fn ends(p: &[Point; 3]) -> (Point, Point) {
+    let side = |a: Point, b: Point| (b.x - a.x).powi(2) + (b.y - a.y).powi(2);
+    let sides = [side(p[1], p[2]), side(p[2], p[0]), side(p[0], p[1])];
+    let apex = if sides[0] <= sides[1] && sides[0] <= sides[2] {
+        0
+    } else if sides[1] <= sides[2] {
+        1
+    } else {
+        2
+    };
+    let (a, b) = (p[(apex + 1) % 3], p[(apex + 2) % 3]);
+    (p[apex], Point::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y)))
 }
 
 /// Cubo de una dirección sin sentido, con el pseudoángulo del rombo.
@@ -259,33 +276,58 @@ fn gather(loops: &[Loops], grid: Grid, slot: &[u32], chosen: usize) -> Vec<Vec<E
         }
     };
     for (w, part) in loops.iter().enumerate() {
-        let worker = w as u16;
-        pool::parallel_chunks(part.needles.len(), 4096, |_, range| {
-            for i in range {
-                let n = &part.needles[i];
-                let v = [[n[0], n[1]], [n[2], n[3]], [n[4], n[5]]];
-                let index = i as u32;
-                let entry = Entry {
-                    worker,
-                    shape: false,
-                    index,
-                };
-                touched(&v, grid, |t| add(t, entry));
-            }
-        });
         for (i, shape) in part.shapes().enumerate() {
             let entry = Entry {
-                worker,
+                worker: w as u16,
                 shape: true,
                 index: i as u32,
             };
             touched(shape, grid, |t| add(t, entry));
         }
     }
+    // Las agujas de todos los hilos en una sola región.
+    const CHUNK: usize = 4096;
+    let jobs: Vec<(u16, usize)> = loops
+        .iter()
+        .enumerate()
+        .flat_map(|(w, part)| {
+            (0..part.needles.len())
+                .step_by(CHUNK)
+                .map(move |from| (w as u16, from))
+        })
+        .collect();
+    pool::parallel_chunks(jobs.len(), 1, |_, range| {
+        for &(worker, from) in &jobs[range] {
+            let needles = &loops[usize::from(worker)].needles;
+            let to = needles.len().min(from + CHUNK);
+            for (i, n) in needles[from..to].iter().enumerate() {
+                let v = [[n[0], n[1]], [n[2], n[3]], [n[4], n[5]]];
+                // La mayoría no toca ninguna baldosa elegida: se ve con el eje.
+                if !near(&v, grid, slot) {
+                    continue;
+                }
+                let entry = Entry {
+                    worker,
+                    shape: false,
+                    index: (from + i) as u32,
+                };
+                touched(&v, grid, |t| add(t, entry));
+            }
+        }
+    });
     lists
         .into_iter()
         .map(|l| l.into_inner().unwrap_or_default())
         .collect()
+}
+
+/// ¿Pasa la aguja cerca de alguna baldosa elegida?
+fn near(v: &[[f32; 2]; 3], grid: Grid, slot: &[u32]) -> bool {
+    let p = v.map(|q| Point::new(f64::from(q[0]), f64::from(q[1])));
+    let (tip, base) = ends(&p);
+    let mut found = false;
+    walk::along(base, tip, grid, |t| found |= slot[t] != u32::MAX);
+    found
 }
 
 fn draw(

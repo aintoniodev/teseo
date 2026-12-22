@@ -21,6 +21,7 @@
 //! color y el descarte de lo que no encaja (README, «Procedencia»).
 
 mod check;
+mod walk;
 mod zones;
 
 use crate::geom::{Matrix, Point};
@@ -33,7 +34,7 @@ use crate::scene::{
 };
 use crate::view::View;
 use std::ops::Range;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// Mínimo de agujas: con pocas, el modelo estadístico no tiene sentido.
@@ -275,7 +276,7 @@ fn accumulate(path: &PathRef<'_>, matrix: &Matrix, grid: Grid) -> Option<Drawn> 
         if failed.load(Relaxed) {
             return;
         }
-        let Ok(mut slot) = slots[index % SLOTS].lock() else {
+        let Some(mut slot) = free_slot(&slots, index) else {
             failed.store(true, Relaxed);
             return;
         };
@@ -298,6 +299,15 @@ fn accumulate(path: &PathRef<'_>, matrix: &Matrix, grid: Grid) -> Option<Drawn> 
         .filter_map(|s| s.into_inner().ok()?)
         .collect();
     merge(workers)
+}
+
+/// La primera rejilla libre; si están todas cogidas, la que toca por turno.
+/// Las sumas no dependen de qué hilo use cada una.
+fn free_slot<T>(slots: &[Mutex<T>], worker: usize) -> Option<MutexGuard<'_, T>> {
+    let mine = worker % slots.len();
+    (0..slots.len())
+        .find_map(|i| slots[(mine + i) % slots.len()].try_lock().ok())
+        .or_else(|| slots[mine].lock().ok())
 }
 
 /// Exige un solo sentido y direcciones variadas.
@@ -580,21 +590,18 @@ impl Line {
             let (low, high) = ((v - half) >> 32, (v + half) >> 32);
             let amount = weight.max(0) >> 16;
             let row = high.clamp(0, last) as usize;
-            if low == high || low < 0 && high <= 0 {
-                if let Some(cell) = cells.get_mut(row * major + column) {
-                    *cell = cell.saturating_add(amount as u32);
-                }
-            } else {
-                let edge = (v + half) & !0xffff_ffff;
-                let share = ((v + half - edge) as u64 * recip) >> 32;
-                let upper = (amount * share as i64) >> 16;
-                if let Some(cell) = cells.get_mut(row * major + column) {
-                    *cell = cell.saturating_add(upper as u32);
-                }
-                let below = low.clamp(0, last) as usize;
-                if let Some(cell) = cells.get_mut(below * major + column) {
-                    *cell = cell.saturating_add((amount - upper) as u32);
-                }
+            // Sin salto: que cruce o no un borde no se puede predecir. Dentro
+            // de una fila la parte de arriba es cero y todo va a `below`.
+            let edge = (v + half) & !0xffff_ffff;
+            let share = ((v + half - edge) as u64).wrapping_mul(recip) >> 32;
+            let crosses = -i64::from(low != high);
+            let upper = (amount.wrapping_mul(share as i64) >> 16) & crosses;
+            let below = low.clamp(0, last) as usize;
+            if let Some(cell) = cells.get_mut(row * major + column) {
+                *cell = cell.saturating_add(upper as u32);
+            }
+            if let Some(cell) = cells.get_mut(below * major + column) {
+                *cell = cell.saturating_add((amount - upper) as u32);
             }
             v += dv;
             weight -= fall;
