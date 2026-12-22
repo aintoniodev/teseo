@@ -45,18 +45,20 @@ impl Rasters {
     }
 }
 
-/// Un nivel de la textura: `side × side` téxeles en sumas acumuladas por
-/// filas; `rows[y * (side + 1) + x]` es la de los `x` primeros de la fila `y`.
+/// Un nivel de la textura: `height` filas de `SIDE` téxeles en sumas
+/// acumuladas; `rows[y * STRIDE + x]` es la de los `x` primeros de la fila `y`.
 struct Mip {
-    side: usize,
-    inv_side: f32,
+    height: usize,
     rows: Vec<[f32; 4]>,
 }
 
+const STRIDE: usize = SIDE + 1;
+
 impl Mip {
-    fn new(side: usize, texels: &[[f32; 4]]) -> Self {
-        let mut rows = Vec::with_capacity(side * (side + 1));
-        for row in texels.chunks(side) {
+    fn new(texels: &[[f32; 4]]) -> Self {
+        let height = texels.len() / SIDE;
+        let mut rows = Vec::with_capacity(height * STRIDE);
+        for row in texels.chunks(SIDE) {
             let mut sum = [0.0f32; 4];
             rows.push(sum);
             for texel in row {
@@ -66,22 +68,18 @@ impl Mip {
                 rows.push(sum);
             }
         }
-        Self {
-            side,
-            inv_side: 1.0 / side as f32,
-            rows,
-        }
+        Self { height, rows }
     }
 
     /// Suma acumulada de la fila `row` hasta `x` téxeles, con la fila repetida
     /// a ambos lados.
     #[inline(always)]
-    fn upto(&self, row: &[[f32; 4]], x: f32) -> [f32; 4] {
-        let turns = (x * self.inv_side).floor();
-        let at = x - turns * self.side as f32;
-        let index = (at as usize).min(self.side - 1);
+    fn upto(row: &[[f32; 4]; STRIDE], x: f32) -> [f32; 4] {
+        let turns = (x * (1.0 / SIDE as f32)).floor();
+        let at = x - turns * SIDE as f32;
+        let index = (at as usize).min(SIDE - 1);
         let part = at - index as f32;
-        let (low, high, total) = (row[index], row[index + 1], row[self.side]);
+        let (low, high, total) = (row[index], row[index + 1], row[SIDE]);
         std::array::from_fn(|k| turns * total[k] + low[k] + part * (high[k] - low[k]))
     }
 
@@ -90,7 +88,7 @@ impl Mip {
     fn mean(&self, edges: &[Edge], (y0, y1): (f32, f32)) -> Option<[f64; 3]> {
         let (mut sum, mut weight) = ([0.0f32; 4], 0.0f32);
         let mut row = y0.floor();
-        let mut index = (row as i64).rem_euclid(self.side as i64) as usize;
+        let mut index = (row as i64).rem_euclid(self.height as i64) as usize;
         while row < y1 {
             // La fila pesa lo que el polígono cubre de su alto y se mide por el
             // centro de ese tramo.
@@ -105,15 +103,17 @@ impl Mip {
             }
             if to > from {
                 let height = high - low;
-                let texels = &self.rows[index * (self.side + 1)..][..self.side + 1];
-                let (a, b) = (self.upto(texels, from), self.upto(texels, to));
+                let texels = self.rows[index * STRIDE..]
+                    .first_chunk()
+                    .expect("fila entera");
+                let (a, b) = (Self::upto(texels, from), Self::upto(texels, to));
                 for k in 0..4 {
                     sum[k] += height * (b[k] - a[k]);
                 }
                 weight += height * (to - from);
             }
             row += 1.0;
-            index = if index + 1 == self.side { 0 } else { index + 1 };
+            index = if index + 1 == self.height { 0 } else { index + 1 };
         }
         (weight > 0.0).then(|| std::array::from_fn(|k| f64::from(sum[k] / weight)))
     }
@@ -128,7 +128,7 @@ struct Edge {
     slope: f32,
 }
 
-/// La textura de una celda y sus reducciones a la mitad.
+/// La textura de una celda y sus reducciones a la mitad de alto.
 pub(super) struct Raster {
     mips: Vec<Mip>,
 }
@@ -139,12 +139,10 @@ impl Raster {
         for piece in &cell.pieces {
             paint(cells, cell, area, piece, &mut texels);
         }
-        let mut side = SIDE;
-        let mut mips = vec![Mip::new(side, &texels)];
-        while side > SMALLEST {
-            texels = halve(side, &texels);
-            side /= 2;
-            mips.push(Mip::new(side, &texels));
+        let mut mips = vec![Mip::new(&texels)];
+        while texels.len() > SIDE * SMALLEST {
+            texels = halve(&texels);
+            mips.push(Mip::new(&texels));
         }
         Self { mips }
     }
@@ -157,11 +155,11 @@ impl Raster {
             .mips
             .iter()
             .rev()
-            .find(|mip| span * mip.side as f64 >= TEXELS)
+            .find(|mip| span * mip.height as f64 >= TEXELS)
             .unwrap_or(&self.mips[0]);
         let (sx, sy) = (
-            mip.side as f64 * cell.inv_step_x,
-            mip.side as f64 * cell.inv_step_y,
+            SIDE as f64 * cell.inv_step_x,
+            mip.height as f64 * cell.inv_step_y,
         );
         // Relativo a la baldosa del primer vértice: en `f32` basta.
         let (lo_x, lo_y) = (cell.bbox.x0(), cell.bbox.y0());
@@ -192,18 +190,16 @@ impl Raster {
     }
 }
 
-/// Media de cada bloque de 2 × 2 téxeles.
-fn halve(side: usize, texels: &[[f32; 4]]) -> Vec<[f32; 4]> {
-    let half = side / 2;
-    (0..half * half)
-        .map(|k| {
-            let at = (k / half) * 2 * side + (k % half) * 2;
-            std::array::from_fn(|c| {
-                0.25 * (texels[at][c]
-                    + texels[at + 1][c]
-                    + texels[at + side][c]
-                    + texels[at + side + 1][c])
-            })
+/// Media de cada par de filas. Solo se reduce en vertical: a lo ancho una fila
+/// cuesta una resta, tenga los téxeles que tenga.
+fn halve(texels: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    texels
+        .chunks_exact(2 * SIDE)
+        .flat_map(|pair| {
+            let (top, bottom) = pair.split_at(SIDE);
+            top.iter()
+                .zip(bottom)
+                .map(|(a, b)| std::array::from_fn(|c| 0.5 * (a[c] + b[c])))
         })
         .collect()
 }
