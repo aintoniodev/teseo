@@ -806,6 +806,63 @@ mod tests {
         writer.finish().unwrap()
     }
 
+    /// Un escaneo de 412 × 583 a 200 ppp con un sello que es otra imagen.
+    fn stamped_scan() -> Vec<u8> {
+        let stream = |entries: &str, data: &[u8]| {
+            let mut out = format!("<< {entries} /Length {} >>\nstream\n", data.len()).into_bytes();
+            out.extend_from_slice(data);
+            out.extend_from_slice(b"\nendstream");
+            out
+        };
+        let image = |w: u32, h: u32, rgb: &[u8]| {
+            let entries = format!(
+                "/Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8"
+            );
+            stream(&entries, rgb)
+        };
+        let (w, h) = (412.0 * 72.0 / 200.0, 583.0 * 72.0 / 200.0);
+        let page = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Contents 4 0 R \
+             /Resources << /XObject << /I 5 0 R >> >> /Annots [6 0 R] >>"
+        );
+        let form = "/Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /S 8 0 R >> >>";
+        let objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            page.into_bytes(),
+            stream("", format!("{w} 0 0 {h} 0 0 cm /I Do").as_bytes()),
+            image(412, 583, &gradient(412, 583).rgb),
+            b"<< /Subtype /Stamp /Rect [0 0 36 36] /AP << /N 7 0 R >> >>".to_vec(),
+            stream(form, b"/S Do"),
+            image(1, 1, &[255, 0, 0]),
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 9\n0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        let trailer = format!("trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+        pdf.extend_from_slice(trailer.as_bytes());
+        pdf
+    }
+
+    #[test]
+    fn a_stamp_does_not_change_the_scan_resolution() {
+        let page = Input::from_bytes(stamped_scan()).unwrap().page(0).unwrap();
+        assert_eq!((page.image.width, page.image.height), (412, 583));
+        // Y el sello está, abajo a la izquierda.
+        let corner = (582 - 10) * 412 * 3 + 10 * 3;
+        assert_eq!(page.image.rgb[corner..corner + 3], [255, 0, 0]);
+    }
+
     #[test]
     fn scanned_pdf_gives_the_image_pixels_untouched() {
         let image = gradient(412, 583);
