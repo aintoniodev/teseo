@@ -125,7 +125,9 @@ impl Simple {
         let next_lo = &mut self.next_lo[range.clone()];
         let next_hi = &mut self.next_hi[range.clone()];
         for i in 0..lo.len() {
-            let dy = base + (range.start + i) as f32 * step;
+            // Por `u32` la conversión va en vectores de cuatro; desde `usize`
+            // va de una en una. Las subfilas caben de sobra.
+            let dy = base + (range.start + i) as u32 as f32 * step;
             let square = r2 - dy * dy;
             let half = square.max(0.0).sqrt();
             let a = lo[i].max(cx - half);
