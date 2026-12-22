@@ -2,7 +2,7 @@
 name = "teseo-visor"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license-file = "../LICENSE"
 description = "Visor con ventana para Teseo (ADR 0013)"
 
 [[bin]]
