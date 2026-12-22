@@ -36,7 +36,8 @@ Teseo incluye material de terceros.
    copyright están en assets/liberation-sans/LICENSE.
 
 3. Referencias de pdf-arena (medir/referencia.py): el modelo de agujas del
-   ovillo y la rejilla 4x4 de babel; ver la sección «Procedencia» del README.
+   ovillo, el muestreo por centro de guiones, el corte de niveles de babel y
+   el orden de composición del fractal; ver «Procedencia» en el README.
 
 4. papero-engine (pliego/motor/): port a Rust del motor de restauración de
    escaneos de Papero, https://github.com/joshpuckett/papero-engine, commit
