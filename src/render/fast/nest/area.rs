@@ -1,0 +1,347 @@
+//! Media exacta de un mosaico anidado sobre la huella de un píxel.
+//!
+//! La huella es un polígono convexo en las coordenadas de la celda. Se recorta
+//! contra cada pieza (rectángulo de un solo color o de un solo hijo) de las
+//! baldosas que toca: el color sale del área de cada trozo, sin muestrear. Los
+//! trozos sobre un hijo pasan a sus coordenadas y bajan mientras el píxel no
+//! pase del umbral; al pasar, pesan el color medio. Una baldosa entera dentro
+//! de la huella pesa la media de la celda.
+
+use super::model::{Cell, Piece, STOP_AREA, Slot};
+
+/// Lado de huella, en celdas, a partir del cual se usa el color medio: acota
+/// las baldosas que toca un píxel.
+const MAX_SIDE: f64 = 64.0;
+/// Celdas de distancia al origen a partir de las cuales las coordenadas ya no
+/// distinguen una baldosa de la siguiente.
+const MAX_TILES: f64 = 1e12;
+/// Vértices de una huella recortada. Cada nivel añade como mucho cuatro; si no
+/// caben, el trozo pesa su color medio.
+const MAX_VERTICES: usize = 24;
+
+/// Si desde `from` se puede repartir el lado `side` de una huella sobre `cell`.
+/// Un NaN no pasa ninguna de las comparaciones.
+pub(super) fn walkable(cell: &Cell, from: (f64, f64), side: (f64, f64)) -> bool {
+    let (w, h) = (side.0 * cell.inv_step_x, side.1 * cell.inv_step_y);
+    w * w + h * h <= MAX_SIDE * MAX_SIDE
+        && (from.0 * cell.inv_step_x).abs() <= MAX_TILES
+        && (from.1 * cell.inv_step_y).abs() <= MAX_TILES
+}
+
+/// Si los dos lados de una huella se pueden recorrer y su producto, en celdas,
+/// no pasa de cuatro veces el umbral: una huella muy sesgada tiene poca área y
+/// los dos lados largos, y cruzaría miles de baldosas por píxel.
+pub(super) fn affordable(cell: &Cell, one: (f64, f64), other: (f64, f64)) -> bool {
+    let square = |(x, y): (f64, f64)| {
+        let (w, h) = (x * cell.inv_step_x, y * cell.inv_step_y);
+        w * w + h * h
+    };
+    let limit = 4.0 * STOP_AREA;
+    walkable(cell, (0.0, 0.0), one)
+        && walkable(cell, (0.0, 0.0), other)
+        && square(one) * square(other) <= limit * limit
+}
+
+/// Polígono convexo.
+#[derive(Clone, Copy)]
+pub(super) struct Polygon {
+    points: [(f64, f64); MAX_VERTICES],
+    len: usize,
+}
+
+/// Caja `[x0, y0, x1, y1]`.
+type Box4 = [f64; 4];
+
+impl Polygon {
+    const EMPTY: Polygon = Polygon {
+        points: [(0.0, 0.0); MAX_VERTICES],
+        len: 0,
+    };
+
+    /// Paralelogramo de lados `(a, b)` y `(c, d)` centrado en `(x, y)`.
+    pub fn parallelogram((x, y): (f64, f64), [a, b, c, d]: [f64; 4]) -> Self {
+        let mut out = Self::EMPTY;
+        let (x0, y0) = (x - 0.5 * (a + c), y - 0.5 * (b + d));
+        out.points[0] = (x0, y0);
+        out.points[1] = (x0 + a, y0 + b);
+        out.points[2] = (x0 + a + c, y0 + b + d);
+        out.points[3] = (x0 + c, y0 + d);
+        out.len = 4;
+        out
+    }
+
+    #[inline(always)]
+    fn points(&self) -> &[(f64, f64)] {
+        &self.points[..self.len]
+    }
+
+    fn push(&mut self, point: (f64, f64)) -> bool {
+        let fits = self.len < MAX_VERTICES;
+        if fits {
+            self.points[self.len] = point;
+            self.len += 1;
+        }
+        fits
+    }
+
+    fn bounds(&self) -> Box4 {
+        let start = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        self.points().iter().fold(start, |b, &(x, y)| {
+            [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
+        })
+    }
+
+    /// Doble del área, con signo.
+    fn twice_area(&self) -> f64 {
+        let points = self.points();
+        let Some(&first) = points.first() else {
+            return 0.0;
+        };
+        // Relativo al primer vértice: lejos del origen no se pierde precisión.
+        let mut previous = (0.0, 0.0);
+        let mut sum = 0.0;
+        for &(x, y) in &points[1..] {
+            let here = (x - first.0, y - first.1);
+            sum += previous.0 * here.1 - here.0 * previous.1;
+            previous = here;
+        }
+        sum
+    }
+
+    /// Recorta por el semiplano `side * (p[axis] - at) >= 0`.
+    fn clip(&self, axis: usize, at: f64, side: f64) -> Polygon {
+        let mut out = Self::EMPTY;
+        let Some(&last) = self.points().last() else {
+            return out;
+        };
+        let depth = |p: (f64, f64)| side * (if axis == 0 { p.0 } else { p.1 } - at);
+        let (mut from, mut inside) = (last, depth(last));
+        for &to in self.points() {
+            let next = depth(to);
+            if (inside >= 0.0) != (next >= 0.0) {
+                let t = inside / (inside - next);
+                out.push((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t));
+            }
+            if next >= 0.0 {
+                out.push(to);
+            }
+            (from, inside) = (to, next);
+        }
+        out
+    }
+
+    /// Recorta a la caja `to`; `own` es la caja del polígono, para no tocar los
+    /// lados que ya cumplen.
+    fn clipped(&self, own: Box4, to: Box4) -> Polygon {
+        let mut out = *self;
+        if own[0] < to[0] {
+            out = out.clip(0, to[0], 1.0);
+        }
+        if own[2] > to[2] {
+            out = out.clip(0, to[2], -1.0);
+        }
+        if own[1] < to[1] {
+            out = out.clip(1, to[1], 1.0);
+        }
+        if own[3] > to[3] {
+            out = out.clip(1, to[3], -1.0);
+        }
+        out
+    }
+
+    /// Si la caja entera cae dentro del polígono.
+    fn contains(&self, [x0, y0, x1, y1]: Box4) -> bool {
+        let sign = self.twice_area().signum();
+        let points = self.points();
+        let mut from = points[self.len - 1];
+        points.iter().all(|&to| {
+            let (ex, ey) = (to.0 - from.0, to.1 - from.1);
+            let inside = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                .iter()
+                .all(|&(x, y)| sign * (ex * (y - from.1) - ey * (x - from.0)) >= 0.0);
+            from = to;
+            inside
+        })
+    }
+}
+
+#[inline(always)]
+fn overlaps(a: Box4, b: Box4) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// Celdas y acumulador de una huella.
+pub(super) struct Coverage<'a> {
+    cells: &'a [Cell],
+    /// Color por área, en unidades de la celda raíz de la huella.
+    sum: [f64; 3],
+}
+
+impl<'a> Coverage<'a> {
+    /// Color medio de la celda `index` sobre `polygon`; `area` es la de un
+    /// píxel en unidades de esa celda.
+    pub fn mean(cells: &'a [Cell], index: u32, area: f64, polygon: &Polygon) -> [f64; 3] {
+        let total = 0.5 * polygon.twice_area().abs();
+        let mut coverage = Coverage {
+            cells,
+            sum: [0.0; 3],
+        };
+        if total > 0.0 && total.is_finite() {
+            coverage.cell(index, area, polygon, 1.0 / total);
+            coverage.sum
+        } else {
+            cells[index as usize].mean.map(f64::from)
+        }
+    }
+
+    /// Suma el color de la celda `index` sobre `polygon`, con `weight` por
+    /// unidad de área.
+    fn cell(&mut self, index: u32, area: f64, polygon: &Polygon, weight: f64) {
+        let cells = self.cells;
+        let cell = &cells[index as usize];
+        let bounds = polygon.bounds();
+        let (lo_x, lo_y) = (cell.bbox.x0(), cell.bbox.y0());
+        let tile = |p: f64, lo: f64, inv: f64| ((p - lo) * inv).floor();
+        let rows = [
+            tile(bounds[1], lo_y, cell.inv_step_y),
+            tile(bounds[3], lo_y, cell.inv_step_y),
+        ];
+        let columns = [
+            tile(bounds[0], lo_x, cell.inv_step_x),
+            tile(bounds[2], lo_x, cell.inv_step_x),
+        ];
+        let limit = MAX_SIDE * 2.0;
+        if !(rows[1] - rows[0] <= limit && columns[1] - columns[0] <= limit) {
+            let size = 0.5 * polygon.twice_area().abs();
+            return self.add(cell.mean, weight * size);
+        }
+        if rows[0] == rows[1] && columns[0] == columns[1] {
+            let at = (columns[0] * cell.step_x, rows[0] * cell.step_y);
+            return self.tile(cell, area, (polygon, bounds), at, weight);
+        }
+        for row in 0..=(rows[1] - rows[0]) as usize {
+            let off_y = (rows[0] + row as f64) * cell.step_y;
+            let band = [
+                f64::NEG_INFINITY,
+                lo_y + off_y,
+                f64::INFINITY,
+                lo_y + off_y + cell.step_y,
+            ];
+            let strip = polygon.clipped(bounds, band);
+            if strip.len < 3 {
+                continue;
+            }
+            let inner = strip.bounds();
+            let first = tile(inner[0], lo_x, cell.inv_step_x);
+            let count = (tile(inner[2], lo_x, cell.inv_step_x) - first) as usize;
+            for column in 0..=count {
+                let off_x = (first + column as f64) * cell.step_x;
+                let frame = [
+                    lo_x + off_x,
+                    band[1],
+                    lo_x + off_x + cell.step_x,
+                    band[3],
+                ];
+                if strip.contains(frame) {
+                    self.add(cell.mean, weight * cell.area);
+                    continue;
+                }
+                let part = strip.clipped(inner, frame);
+                if part.len >= 3 {
+                    let at = (off_x, off_y);
+                    self.tile(cell, area, (&part, part.bounds()), at, weight);
+                }
+            }
+        }
+    }
+
+    /// Lo mismo para un polígono contenido en la baldosa de desplazamiento
+    /// `off`.
+    fn tile(
+        &mut self,
+        cell: &Cell,
+        area: f64,
+        (polygon, bounds): (&Polygon, Box4),
+        off: (f64, f64),
+        weight: f64,
+    ) {
+        let local = [
+            bounds[0] - off.0,
+            bounds[1] - off.1,
+            bounds[2] - off.0,
+            bounds[3] - off.1,
+        ];
+        for &Piece { rect, slot } in &cell.pieces {
+            if !overlaps(local, rect) {
+                continue;
+            }
+            let within = local[0] >= rect[0]
+                && local[1] >= rect[1]
+                && local[2] <= rect[2]
+                && local[3] <= rect[3];
+            let to = [
+                rect[0] + off.0,
+                rect[1] + off.1,
+                rect[2] + off.0,
+                rect[3] + off.1,
+            ];
+            let part = if within {
+                *polygon
+            } else {
+                polygon.clipped(bounds, to)
+            };
+            if part.len >= 3 {
+                self.piece(cell, area, (slot, off), &part, weight);
+            }
+            if within {
+                break;
+            }
+        }
+    }
+
+    fn piece(
+        &mut self,
+        cell: &Cell,
+        area: f64,
+        (slot, off): (Slot, (f64, f64)),
+        part: &Polygon,
+        weight: f64,
+    ) {
+        let size = 0.5 * part.twice_area().abs();
+        let index = match slot {
+            Slot::Solid(color) => return self.add(color, weight * size),
+            Slot::Child(index) => index,
+        };
+        let child = &cell.children[index as usize];
+        if area > child.stop_area {
+            return self.add(child.mean, weight * size);
+        }
+        let inv = &child.inv;
+        let mut down = *part;
+        for point in &mut down.points[..down.len] {
+            let (x, y) = (point.0 - off.0, point.1 - off.1);
+            *point = (
+                inv.a * x + inv.c * y + inv.e,
+                inv.b * x + inv.d * y + inv.f,
+            );
+        }
+        self.cell(
+            child.cell,
+            area * child.det_abs,
+            &down,
+            weight / child.det_abs,
+        );
+    }
+
+    #[inline(always)]
+    fn add(&mut self, color: [f32; 3], weight: f64) {
+        for (total, value) in self.sum.iter_mut().zip(color) {
+            *total += f64::from(value) * weight;
+        }
+    }
+}

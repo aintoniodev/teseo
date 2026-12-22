@@ -10,10 +10,10 @@
 //! entero en una casilla. Si es lisa, o ya pasó del umbral, el bloque tiene un
 //! solo color. Un píxel a caballo de varias casillas sale de una tabla por fase
 //! (`leaf.rs`) si su huella mide al menos 1/16 de celda de ancho y, si es más
-//! estrecha, se integra por líneas (`line.rs`): exacto a lo largo de cada una.
+//! estrecha, se recorta contra la celda (`area.rs`).
 
 use super::leaf::{self, MAX_TABLES, MIN_WIDTH, Table, TableKey};
-use super::line::{Walk, affordable, walkable};
+use super::area::{Coverage, Polygon, affordable, walkable};
 use super::model::{Cell, Model, STOP_AREA, Slot};
 use crate::geom::Matrix;
 use std::sync::Arc;
@@ -21,9 +21,6 @@ use std::sync::Arc;
 /// Margen del cuadrado, por cada lado, al probar si cae en una sola casilla:
 /// un borde que lo roce no lo parte.
 const HULL_MARGIN: f64 = 1.0 / 256.0;
-/// Líneas al integrar un píxel o un nodo de tabla, por celda que mida el lado
-/// que reparten (16 como poco).
-const LINES: f64 = 16.0;
 /// Tablas que un bloque tiene a mano.
 const BLOCK_TABLES: usize = 32;
 
@@ -265,34 +262,20 @@ impl<'a> Instance<'a> {
     }
 
     /// Media de la celda `index` sobre el paralelogramo de lados `(a, b)` y
-    /// `(c, d)` centrado en `(x, y)`, por líneas paralelas al primero y exacta
-    /// a lo largo de cada una.
+    /// `(c, d)` centrado en `(x, y)`.
     fn integrate(
         &self,
         index: u32,
         area: f64,
         (x, y): (f64, f64),
-        [a, b, c, d]: [f64; 4],
+        footprint: [f64; 4],
     ) -> [f64; 3] {
-        let mut walk = Walk {
-            cells: self.cells,
-            sum: [0.0; 3],
-        };
         let cell = &self.cells[index as usize];
-        if !walkable(cell, (x, y), (c, d)) {
+        if !walkable(cell, (x, y), (footprint[2], footprint[3])) {
             return cell.mean.map(f64::from);
         }
-        // Las líneas se reparten a lo largo de `(c, d)`. El margen evita que un
-        // lado de una celda justa pida una línea de más.
-        let (w, h) = (c * cell.inv_step_x, d * cell.inv_step_y);
-        let side = (w * w + h * h).sqrt();
-        let count = (LINES * side - 1e-6).ceil().max(LINES) as usize;
-        for line in 0..count {
-            let v = (line as f64 + 0.5) / count as f64 - 0.5;
-            let from = (x - 0.5 * a + c * v, y - 0.5 * b + d * v);
-            walk.segment(index, area, from, (a, b), 1.0 / count as f64);
-        }
-        walk.sum
+        let polygon = Polygon::parallelogram((x, y), footprint);
+        Coverage::mean(self.cells, index, area, &polygon)
     }
 
     /// Valor de la tabla de la celda `index` en `center`.
