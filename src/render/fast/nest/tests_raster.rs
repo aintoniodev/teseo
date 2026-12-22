@@ -82,7 +82,7 @@ fn sampled(model: &Model, root: u32, (x, y): (f64, f64), [a, b, c, d]: [f64; 4])
         let at = (x + a * s + c * t, y + b * s + d * t);
         let polygon = Polygon::parallelogram(at, small);
         assert!(area / (N * N) as f64 <= cell.area / 64.0);
-        let color = Coverage::mean(&model.cells, root, area, &polygon, u32::MAX);
+        let color = Coverage::mean(&model.cells, root, area, &polygon, &mut { u32::MAX });
         for (total, value) in sum.iter_mut().zip(color) {
             *total += value / (N * N) as f64;
         }
@@ -117,7 +117,7 @@ fn vertex_on_a_tile_edge_adds_nothing() {
     let diamond = [1.5, 1.5, -1.5, 1.5];
     let color = |x: f64, y: f64| {
         let polygon = Polygon::parallelogram((x, y), diamond);
-        Coverage::mean(&model.cells, root, side * side, &polygon, u32::MAX)
+        Coverage::mean(&model.cells, root, side * side, &polygon, &mut { u32::MAX })
     };
     // La punta de arriba cae en el borde entre dos filas de baldosas.
     for x in [1.0, 17.0, -40.0] {
@@ -171,6 +171,19 @@ fn chains_deeper_than_the_limit_are_left_out() {
     assert!(Model::build(&scene).root(deep).is_none());
 }
 
+/// Los mosaicos sin hijos no son anidados: no gastan puestos de textura.
+#[test]
+fn plain_tilings_do_not_take_texture_places() {
+    let mut scene = Scene::new();
+    for _ in 0..TEXTURED_CELLS {
+        chain_of_cells(&mut scene, 1);
+    }
+    let top = chain_of_cells(&mut scene, 3);
+    let model = Model::build(&scene);
+    let root = model.root(top).expect("raíz compilada");
+    assert!(model.cells[root as usize].rasters.enabled);
+}
+
 /// `levels` mosaicos, cada uno con media celda pintada con el anterior.
 fn chain_of_cells(scene: &mut Scene, levels: usize) -> TilingId {
     let bbox = Rect::new(0.0, 0.0, 8.0, 8.0);
@@ -191,7 +204,8 @@ fn chain_of_cells(scene: &mut Scene, levels: usize) -> TilingId {
         }
         let tiling = scene.add_tiling(Tiling {
             cell,
-            to_node: Matrix::scale(1.0, 1.0),
+            // Reducido: la textura de cada celda no baja toda la cadena.
+            to_node: Matrix::scale(0.25, 0.25),
             bbox,
             x_step: 8.0,
             y_step: 8.0,

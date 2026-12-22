@@ -291,7 +291,10 @@ fn enable_textures(cells: &mut [Cell]) {
     for child in cells.iter().flat_map(|cell| &cell.children) {
         has_parent[child.cell as usize] = true;
     }
-    let mut queue: Vec<usize> = (0..cells.len()).filter(|&i| !has_parent[i]).collect();
+    // Un mosaico sin hijos ni madre no es anidado: no gasta puesto.
+    let mut queue: Vec<usize> = (0..cells.len())
+        .filter(|&i| !has_parent[i] && !cells[i].children.is_empty())
+        .collect();
     let mut queued: Vec<bool> = has_parent.iter().map(|&has| !has).collect();
     let mut next = 0;
     while next < queue.len().min(TEXTURED_CELLS) {

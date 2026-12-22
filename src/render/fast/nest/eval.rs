@@ -363,7 +363,8 @@ impl<'a> Instance<'a> {
             return cell.mean.map(f64::from);
         }
         let polygon = Polygon::parallelogram((x, y), footprint);
-        Coverage::mean(self.cells, index, area, &polygon, PIXEL_WORK)
+        let mut work = PIXEL_WORK;
+        Coverage::mean(self.cells, index, area, &polygon, &mut work)
     }
 
     /// Valor de la tabla de la celda `index` en `center`.

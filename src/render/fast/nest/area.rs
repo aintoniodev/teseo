@@ -17,13 +17,16 @@ const MAX_SIDE: f64 = 64.0;
 /// raíz.
 const MAX_SKEW: f64 = 144.0;
 /// Trabajo de un recorte, en unidades: una baldosa (más una por cada 16 piezas
-/// de la celda), una bajada a un hijo o, `RASTER_WORK` de golpe, una consulta a
+/// de la celda, hasta 256), una bajada a un hijo o, `RASTER_WORK` de golpe, una consulta a
 /// una textura. Gastado, lo que queda pesa su color medio. Sin este tope, hijos
 /// desplazados que parten cada trozo en cuatro dan `4^niveles` trozos. El
 /// recorrido es siempre el mismo, así que el color no depende de los hilos.
 pub(super) const PIXEL_WORK: u32 = 4096;
-/// Lo mismo para un téxel de una textura, que tiene miles.
-pub(super) const TEXEL_WORK: u32 = 256;
+/// Lo mismo para una textura entera, sumados sus téxeles. Agotado, la celda se
+/// queda sin textura: no se guarda un téxel a medias. Construir texturas va
+/// aparte de `PIXEL_WORK`: cada una se intenta una vez, pero un modelo hostil
+/// puede pedir cientos, y eso son segundos.
+pub(super) const TEXTURE_WORK: u32 = 1 << 19;
 /// Una textura recorre como mucho 1024 filas.
 const RASTER_WORK: u32 = 16;
 /// Celdas de distancia al origen a partir de las cuales las coordenadas ya no
@@ -223,22 +226,24 @@ pub(super) struct Coverage<'a> {
 
 impl<'a> Coverage<'a> {
     /// Color medio de la celda `index` sobre `polygon`; `area` es la de un
-    /// píxel en unidades de esa celda y `work`, el trabajo que se puede gastar.
+    /// píxel en unidades de esa celda y `work`, el trabajo que se puede gastar,
+    /// del que se descuenta lo gastado.
     pub fn mean(
         cells: &'a [Cell],
         index: u32,
         area: f64,
         polygon: &Polygon,
-        work: u32,
+        work: &mut u32,
     ) -> [f64; 3] {
         let total = 0.5 * polygon.twice_area().abs();
         let mut coverage = Coverage {
             cells,
             sum: [0.0; 3],
-            left: work,
+            left: *work,
         };
         if total > 0.0 && total.is_finite() {
             coverage.cell(index, area, polygon, 1.0 / total);
+            *work = coverage.left;
             coverage.sum
         } else {
             cells[index as usize].mean.map(f64::from)
@@ -333,7 +338,7 @@ impl<'a> Coverage<'a> {
         off: (f64, f64),
         weight: f64,
     ) {
-        if !self.spend(1 + (cell.pieces.len() / 16) as u32) {
+        if !self.spend((1 + cell.pieces.len() / 16).min(256) as u32) {
             let size = 0.5 * polygon.twice_area().abs();
             return self.add(cell.mean, weight * size);
         }

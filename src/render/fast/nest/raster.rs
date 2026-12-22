@@ -8,7 +8,7 @@
 //! La idea de la textura de celda con un número entero de téxeles es la de
 //! Galgo y PDFinitivo (MIT).
 
-use super::area::{MAX_VERTICES, Polygon, TEXEL_WORK};
+use super::area::{MAX_VERTICES, Polygon, TEXTURE_WORK};
 use super::model::{Cell, Piece, Slot};
 use std::sync::OnceLock;
 
@@ -24,7 +24,7 @@ const MAX_TURNS: f32 = 64.0;
 /// Filas por debajo de las cuales la textura emborrona una huella aplastada.
 const MIN_ROWS: f32 = 2.0;
 /// Téxeles por lado de huella, como poco, del nivel que la resuelve.
-const TEXELS: f64 = 6.0;
+const TEXELS: f64 = 8.0;
 /// Huella, en fracción de celda (lado del cuadrado de igual área), desde la
 /// que la textura la resuelve: 16 téxeles.
 pub(super) const MIN_SPAN: f64 = 1.0 / 8.0;
@@ -33,14 +33,10 @@ pub(super) const MIN_SPAN: f64 = 1.0 / 8.0;
 /// caso. `babel` tiene 163 celdas y usa 4 texturas, pero de cuáles depende la
 /// escala. Las que quedan fuera siguen por el recorte de piezas.
 pub(super) const TEXTURED_CELLS: usize = 192;
-/// La textura aplana un hijo como si el píxel fuera `DETAIL` veces el
-/// representativo de su nivel. Lo que se pierde puede pasar del téxel: en el
-/// nivel 1 se aplanan hijos de hasta 1/4 de celda de lado. Medido con un píxel
-/// de 0,24 celdas y un hijo de 0,2: 5,8 niveles en el peor píxel y 1,3 de
-/// media.
-const DETAIL: f64 = 9.0;
 /// Niveles de detalle: huellas de menos de 1/4 de celda de lado, y las demás.
 const LEVELS: usize = 2;
+/// Píxel más pequeño que sirve cada nivel, en partes del área de la celda.
+const SMALLEST_PIXEL: [f64; LEVELS] = [1.0 / 64.0, 1.0 / 16.0];
 
 /// Texturas de una celda, una por nivel de detalle.
 #[derive(Default)]
@@ -57,16 +53,13 @@ impl Rasters {
         if !self.enabled {
             return None;
         }
-        let level = usize::from(area >= cell.area / 16.0);
+        let level = usize::from(area >= cell.area * SMALLEST_PIXEL[1]);
         let raster = self.levels[level].get_or_init(|| {
-            // El área que decide qué hijos se ven depende solo del nivel: la
-            // textura es la misma la pida quien la pida.
-            let share = [1.0 / 64.0, 0.25][level];
-            Some(Box::new(Raster::new(
-                cells,
-                cell,
-                cell.area * share * DETAIL,
-            )))
+            // Los hijos se aplanan solo si también lo haría el píxel más
+            // pequeño del nivel: ninguno de los demás pierde un hijo que
+            // vería recortando. Depende solo del nivel, así que la textura es
+            // la misma la pida quien la pida.
+            Raster::new(cells, cell, cell.area * SMALLEST_PIXEL[level]).map(Box::new)
         });
         raster.as_deref()
     }
@@ -183,10 +176,14 @@ pub(super) struct Raster {
 }
 
 impl Raster {
-    fn new(cells: &[Cell], cell: &Cell, area: f64) -> Self {
+    fn new(cells: &[Cell], cell: &Cell, area: f64) -> Option<Self> {
         let mut texels = vec![[0.0f32; 4]; SIDE * HEIGHT];
+        let mut work = TEXTURE_WORK;
         for piece in &cell.pieces {
-            paint(cells, cell, area, piece, &mut texels);
+            paint(cells, cell, area, piece, &mut work, &mut texels);
+            if work == 0 {
+                return None;
+            }
         }
         let mut mips = vec![Mip::new(&texels)];
         while texels.len() > SIDE * SMALLEST {
@@ -197,7 +194,7 @@ impl Raster {
             texels = halve(&texels);
         }
         let profile = Mip::new(&texels);
-        Self { mips, profile }
+        Some(Self { mips, profile })
     }
 
     /// Color medio de la huella `polygon`, en coordenadas de la celda, que
@@ -284,7 +281,14 @@ fn scale(cell: &Cell) -> (f64, f64) {
 }
 
 /// Pinta la pieza en los téxeles que toca, cada uno por el área que le cubre.
-fn paint(cells: &[Cell], cell: &Cell, area: f64, piece: &Piece, texels: &mut [[f32; 4]]) {
+fn paint(
+    cells: &[Cell],
+    cell: &Cell,
+    area: f64,
+    piece: &Piece,
+    work: &mut u32,
+    texels: &mut [[f32; 4]],
+) {
     let (sx, sy) = scale(cell);
     let [x0, y0, x1, y1] = piece.rect;
     let (u0, u1) = ((x0 - cell.bbox.x0()) * sx, (x1 - cell.bbox.x0()) * sx);
@@ -294,7 +298,7 @@ fn paint(cells: &[Cell], cell: &Cell, area: f64, piece: &Piece, texels: &mut [[f
         for i in (u0.max(0.0) as usize)..(u1.ceil() as usize).min(SIDE) {
             let (left, right) = (u0.max(i as f64), u1.min(i as f64 + 1.0));
             let cover = (right - left) * (high - low);
-            if cover <= 0.0 {
+            if cover <= 0.0 || *work == 0 {
                 continue;
             }
             let rect = [
@@ -303,7 +307,7 @@ fn paint(cells: &[Cell], cell: &Cell, area: f64, piece: &Piece, texels: &mut [[f
                 cell.bbox.x0() + right / sx,
                 cell.bbox.y0() + high / sy,
             ];
-            let color = slot_color(cells, cell, area, piece.slot, rect);
+            let color = slot_color(cells, cell, area, piece.slot, rect, work);
             for (total, value) in texels[j * SIDE + i].iter_mut().zip(color) {
                 *total += (value * cover) as f32;
             }
@@ -312,7 +316,14 @@ fn paint(cells: &[Cell], cell: &Cell, area: f64, piece: &Piece, texels: &mut [[f
 }
 
 /// Color del contenido `slot` sobre el rectángulo `rect` de la celda.
-fn slot_color(cells: &[Cell], cell: &Cell, area: f64, slot: Slot, rect: [f64; 4]) -> [f64; 3] {
+fn slot_color(
+    cells: &[Cell],
+    cell: &Cell,
+    area: f64,
+    slot: Slot,
+    rect: [f64; 4],
+    work: &mut u32,
+) -> [f64; 3] {
     let index = match slot {
         Slot::Solid(color) => return color.map(f64::from),
         Slot::Child(index) => index,
@@ -329,11 +340,17 @@ fn slot_color(cells: &[Cell], cell: &Cell, area: f64, slot: Slot, rect: [f64; 4]
     let below = &cells[child.cell as usize];
     let area = area * child.det_abs;
     let texel = ((x1 - x0) * (y1 - y0) * child.det_abs / below.area).sqrt();
+    // La textura del hijo solo sirve si el píxel cae cerca de aquel para el que
+    // se dibuja: por debajo aplanaría de más, y muy por encima resolvería nietos
+    // que este píxel no ve, y así en cadena por todos los niveles. Recortando,
+    // el umbral los aplana enseguida.
+    let pixel = area / below.area;
     if texel * SIDE as f64 > 2.0
+        && (SMALLEST_PIXEL[0]..=4.0 * SMALLEST_PIXEL[1]).contains(&pixel)
         && let Some(raster) = below.rasters.get(cells, below, area)
         && let Some(color) = raster.color(below, &polygon, texel)
     {
         return color;
     }
-    super::area::Coverage::mean(cells, child.cell, area, &polygon, TEXEL_WORK)
+    super::area::Coverage::mean(cells, child.cell, area, &polygon, work)
 }

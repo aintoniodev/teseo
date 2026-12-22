@@ -9,7 +9,8 @@ use super::model::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Nodos por lado del periodo: los que ponen `NODES_PER_SIDE` en un lado de la
-/// huella, entre estos límites.
+/// huella, entre estos límites. Con huellas estrechas manda el tope: con 1/16
+/// de celda quedan 6 por lado.
 const MIN_GRID: usize = 32;
 const MAX_GRID: usize = 96;
 const NODES_PER_SIDE: f64 = 10.0;

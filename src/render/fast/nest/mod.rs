@@ -21,5 +21,7 @@ mod tests_footprint;
 mod tests_hostile;
 #[cfg(test)]
 mod tests_raster;
+#[cfg(test)]
+mod tests_texture;
 
 pub use model::Model;
