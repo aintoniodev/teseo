@@ -61,6 +61,7 @@ mod enabled {
     }
 
     /// Entra en pánico si toca. Nunca dos veces ni durante otro pánico.
+    #[track_caller]
     fn maybe_panic(seed: u64, point: Point) {
         static CROSSINGS: AtomicU64 = AtomicU64::new(0);
         static FIRED: AtomicBool = AtomicBool::new(false);
@@ -102,6 +103,7 @@ mod enabled {
     }
 
     /// Sigue, gira un poco, cede el núcleo o duerme unos microsegundos.
+    #[track_caller]
     pub(crate) fn pausa_en(point: Point) {
         let (pauses, panics) = seeds();
         if let Some(seed) = panics {
