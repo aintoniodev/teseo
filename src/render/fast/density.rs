@@ -22,7 +22,6 @@
 
 mod check;
 mod line;
-mod walk;
 mod zones;
 
 use crate::geom::{Matrix, Point};
