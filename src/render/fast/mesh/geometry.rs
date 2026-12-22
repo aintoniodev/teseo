@@ -5,8 +5,8 @@ use crate::geom::Matrix;
 use crate::pool;
 use crate::scene::ShadingId;
 use crate::shading::{
-    CompactVertices, CoordTable, MeshVertex, PACKED_VERTEX_BYTES, PackedVertices, SPAN,
-    VertexSource, coord_table, raw_xy,
+    CompactVertices, CoordTable, GROUP_CELLS, MeshVertex, PACKED_VERTEX_BYTES, PackedVertices,
+    SPAN, VertexSource, coord_table, raw_xy,
 };
 use std::sync::Mutex;
 
@@ -76,6 +76,11 @@ pub(super) trait DevicePoints: Sync {
         for index in start..start + count {
             bbox.include(self.point(index));
         }
+    }
+
+    /// Caja de las celdas `start..end` de la rejilla.
+    fn block_bbox(&self, cols: usize, cells_x: usize, start: usize, end: usize) -> BBox {
+        block_cells_bbox(self, cols, cells_x, start, end)
     }
 
     /// Recorre las celdas `start..end` en orden inverso con sus cuatro esquinas.
@@ -239,6 +244,33 @@ impl DevicePoints for CompactAxisPoints<'_> {
         }
     }
 
+    /// Un bloque alineado por fila sale de las cajas que dejó el empaquetado;
+    /// solo el resto final de la fila se lee vértice a vértice.
+    fn block_bbox(&self, cols: usize, cells_x: usize, start: usize, end: usize) -> BBox {
+        let (row, first) = (start / cells_x, start % cells_x);
+        let last = first + (end - start);
+        let full = (cells_x / SPAN) * SPAN;
+        if !first.is_multiple_of(GROUP_CELLS) || last > cells_x || first >= full {
+            return block_cells_bbox(self, cols, cells_x, start, end);
+        }
+        let group = first / GROUP_CELLS;
+        let upper = self.compact.group_extent(row, group);
+        let lower = self.compact.group_extent(row + 1, group);
+        let mut bbox = BBox::empty();
+        bbox.include([
+            self.x[usize::from(upper[0].min(lower[0]))],
+            self.y[usize::from(upper[1].min(lower[1]))],
+        ]);
+        bbox.include([
+            self.x[usize::from(upper[2].max(lower[2]))],
+            self.y[usize::from(upper[3].max(lower[3]))],
+        ]);
+        if last > full {
+            self.include_run(row * cols + full, last - full + 1, &mut bbox);
+            self.include_run((row + 1) * cols + full, last - full + 1, &mut bbox);
+        }
+        bbox
+    }
     fn for_cells_rev(
         &self,
         _cols: usize,
@@ -277,7 +309,7 @@ impl DevicePoints for CompactAxisPoints<'_> {
 }
 
 /// Celdas por bloque base y abanico de la jerarquía lineal de bloques.
-const BLOCK_CELLS: usize = 32;
+const BLOCK_CELLS: usize = GROUP_CELLS;
 const BLOCK_FAN: usize = 8;
 /// Lado máximo de las teselas de pantalla y lado efectivo configurable.
 pub(super) const TILE_MAX: usize = 64;
@@ -290,6 +322,20 @@ pub(super) fn tile_side() -> usize {
             .filter(|v| (1..=TILE_MAX).contains(v))
             .unwrap_or(64)
     })
+}
+
+/// Celdas `start..end` del bloque base `idx`. Con filas de al menos un bloque,
+/// los bloques no cruzan filas; con filas más estrechas van seguidos.
+fn block_range(cells_x: usize, cells_y: usize, idx: usize) -> (usize, usize) {
+    if cells_x < BLOCK_CELLS {
+        let start = idx * BLOCK_CELLS;
+        return (start, (start + BLOCK_CELLS).min(cells_x * cells_y));
+    }
+    let per_row = cells_x.div_ceil(BLOCK_CELLS);
+    let (row, column) = (idx / per_row, idx % per_row);
+    let first = column * BLOCK_CELLS;
+    let start = row * cells_x + first;
+    (start, start + BLOCK_CELLS.min(cells_x - first))
 }
 
 /// Jerarquía sobre rangos contiguos de celdas en orden de índice: el hijo
@@ -306,20 +352,18 @@ impl MeshBlocks {
     pub(super) fn build<D: DevicePoints + ?Sized>(device: &D, cols: usize, rows: usize) -> Self {
         let cells_x = cols - 1;
         let cells_y = rows - 1;
-        let total = cells_x * cells_y;
-        let base_count = total.div_ceil(BLOCK_CELLS);
+        let base_count = if cells_x < BLOCK_CELLS {
+            (cells_x * cells_y).div_ceil(BLOCK_CELLS)
+        } else {
+            cells_x.div_ceil(BLOCK_CELLS) * cells_y
+        };
         let base = Mutex::new(vec![BBox::empty(); base_count]);
         let chunk = base_count.div_ceil(pool::thread_count() * 8).max(1);
         pool::parallel_chunks(base_count, chunk, |_worker, range| {
             let mut local = Vec::with_capacity(range.end - range.start);
             for bi in range.clone() {
-                local.push(block_cells_bbox(
-                    device,
-                    cols,
-                    cells_x,
-                    bi * BLOCK_CELLS,
-                    ((bi + 1) * BLOCK_CELLS).min(total),
-                ));
+                let (start, end) = block_range(cells_x, cells_y, bi);
+                local.push(device.block_bbox(cols, cells_x, start, end));
             }
             base.lock().unwrap()[range.start..range.end].copy_from_slice(&local);
         });
@@ -410,9 +454,7 @@ impl MeshBlocks {
                 continue;
             }
             if level == 0 {
-                let total = self.cells_x * self.cells_y;
-                let start = idx as usize * BLOCK_CELLS;
-                let end = (start + BLOCK_CELLS).min(total);
+                let (start, end) = block_range(self.cells_x, self.cells_y, idx as usize);
                 for t in start..end {
                     let cy = t / self.cells_x;
                     let cx = t % self.cells_x;
@@ -602,9 +644,7 @@ fn process_tile<D: DevicePoints + ?Sized>(
             continue;
         }
         if level == 0 {
-            let total = blocks.cells_x * blocks.cells_y;
-            let start = idx * BLOCK_CELLS;
-            let end = (start + BLOCK_CELLS).min(total);
+            let (start, end) = block_range(blocks.cells_x, blocks.cells_y, idx);
             for_cells_rev(blocks, device, start, end, |t, corners| {
                 process_cell(t, corners, &mut state, &mut remaining, &mut target);
                 remaining != 0
@@ -948,9 +988,7 @@ fn refine_traverse<D: DevicePoints + ?Sized>(
             continue;
         }
         if level == 0 {
-            let total = blocks.cells_x * blocks.cells_y;
-            let start = idx * BLOCK_CELLS;
-            let end = (start + BLOCK_CELLS).min(total);
+            let (start, end) = block_range(blocks.cells_x, blocks.cells_y, idx);
             for_cells_rev(blocks, device, start, end, |t, corners| {
                 refine_cell(t, corners, job);
                 job.active != 0

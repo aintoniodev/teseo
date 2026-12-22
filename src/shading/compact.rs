@@ -26,6 +26,12 @@ const INTERIOR: usize = SPAN - 1;
 const SPAN_BYTES: usize = (SPAN + 1) * PACKED_VERTEX_BYTES;
 /// Bytes en bruto de los vértices interiores de un tramo con desbordamiento.
 const RAW_INTERIOR_BYTES: usize = INTERIOR * PACKED_VERTEX_BYTES;
+/// Tramos de cada grupo con caja propia.
+const GROUP_SPANS: usize = 4;
+/// Celdas seguidas de una fila que cubre un grupo.
+pub const GROUP_CELLS: usize = GROUP_SPANS * SPAN;
+/// Caja cruda vacía: `[x mínima, y mínima, x máxima, y máxima]`.
+const NO_EXTENT: [u16; 4] = [u16::MAX, u16::MAX, 0, 0];
 /// Filas por losa (potencia de dos para indexar con desplazamiento y máscara).
 const SLAB_SHIFT: u32 = 6;
 const SLAB_ROWS: usize = 1 << SLAB_SHIFT;
@@ -36,6 +42,8 @@ struct Slab {
     residuals: Vec<u16>,
     overflow_bits: Vec<u64>,
     overflows: Vec<(u32, [u8; RAW_INTERIOR_BYTES])>,
+    /// Caja cruda de cada grupo de tramos, por filas.
+    extents: Vec<[u16; 4]>,
 }
 
 impl std::fmt::Debug for Slab {
@@ -56,6 +64,31 @@ impl Slab {
             residuals: vec![0u16; total_spans * INTERIOR],
             overflow_bits: vec![0u64; total_spans.div_ceil(64)],
             overflows: Vec::new(),
+            extents: vec![NO_EXTENT; SLAB_ROWS * spans_per_row.div_ceil(GROUP_SPANS)],
+        }
+    }
+
+    /// Guarda un tramo interior completo: residuos o bytes en bruto, y su
+    /// parte en la caja del grupo.
+    #[inline(always)]
+    fn store_span(&mut self, span_in_slab: usize, group_in_slab: usize, span_bytes: &[u8]) {
+        let [mut x0, mut y0, mut x1, mut y1] = self.extents[group_in_slab];
+        for v in span_bytes.chunks_exact(PACKED_VERTEX_BYTES) {
+            let x = u16::from_be_bytes([v[0], v[1]]);
+            let y = u16::from_be_bytes([v[2], v[3]]);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        self.extents[group_in_slab] = [x0, y0, x1, y1];
+        let mut res = [0u16; INTERIOR];
+        if try_encode_span(span_bytes, &mut res) {
+            self.residuals[span_in_slab * INTERIOR..span_in_slab * INTERIOR + INTERIOR]
+                .copy_from_slice(&res);
+        } else {
+            let raw: [u8; RAW_INTERIOR_BYTES] = span_bytes
+                [PACKED_VERTEX_BYTES..SPAN * PACKED_VERTEX_BYTES]
+                .try_into()
+                .expect("raw");
+            self.set_overflow(span_in_slab, raw);
         }
     }
 
@@ -239,6 +272,15 @@ impl CompactVertices {
         let x = x0 + ((ki * (x1 - x0)) >> SHIFT) + (i32::from(p & 0x1f) - 16);
         let y = y0 + ((ki * (y1 - y0)) >> SHIFT) + (i32::from((p >> 5) & 0x1f) - 16);
         (x as u16, y as u16)
+    }
+
+    /// Caja cruda de las celdas `group * GROUP_CELLS..` de una fila de
+    /// vértices, hasta `GROUP_CELLS` celdas o el último tramo completo.
+    #[inline]
+    pub fn group_extent(&self, row: usize, group: usize) -> [u16; 4] {
+        let slab = &self.inner.slabs[row >> SLAB_SHIFT];
+        let groups = self.inner.spans_per_row.div_ceil(GROUP_SPANS);
+        slab.extents[(row & SLAB_MASK) * groups + group]
     }
 
     /// Decodifica en `out` los `SPAN + 1` pares crudos `(x, y)` de un tramo
@@ -507,6 +549,7 @@ impl CompactVertices {
                     + s.residuals.len() * 2
                     + s.overflow_bits.len() * 8
                     + s.overflows.len() * (4 + RAW_INTERIOR_BYTES)
+                    + s.extents.len() * 8
             })
             .sum()
     }
@@ -547,6 +590,10 @@ impl CompactBuilder {
             slabs: Mutex::new(Vec::new()),
             boundaries: Mutex::new(Vec::new()),
         }
+    }
+
+    fn group_in_slab(&self, local_row: usize, span_in_row: usize) -> usize {
+        local_row * self.spans_per_row.div_ceil(GROUP_SPANS) + span_in_row / GROUP_SPANS
     }
 
     /// Recibe un trozo arbitrario del flujo inflado en cualquier orden.
@@ -640,17 +687,11 @@ impl CompactBuilder {
             slab.endpoints[ep1..ep1 + PACKED_VERTEX_BYTES]
                 .copy_from_slice(&span_bytes[SPAN * PACKED_VERTEX_BYTES..]);
             let span_in_slab = local_row * self.spans_per_row + span_in_row;
-            let mut res = [0u16; INTERIOR];
-            if try_encode_span(span_bytes, &mut res) {
-                slab.residuals[span_in_slab * INTERIOR..span_in_slab * INTERIOR + INTERIOR]
-                    .copy_from_slice(&res);
-            } else {
-                let raw: [u8; RAW_INTERIOR_BYTES] = span_bytes
-                    [PACKED_VERTEX_BYTES..SPAN * PACKED_VERTEX_BYTES]
-                    .try_into()
-                    .expect("raw");
-                slab.set_overflow(span_in_slab, raw);
-            }
+            slab.store_span(
+                span_in_slab,
+                self.group_in_slab(local_row, span_in_row),
+                span_bytes,
+            );
             col += SPAN;
         }
         let tail_start = col * PACKED_VERTEX_BYTES;
@@ -772,17 +813,7 @@ impl CompactBuilder {
             slab.endpoints[ep1..ep1 + PACKED_VERTEX_BYTES]
                 .copy_from_slice(&span_bytes[SPAN * PACKED_VERTEX_BYTES..]);
             let span_in_slab = local_row * self.spans_per_row + s;
-            let mut res = [0u16; INTERIOR];
-            if try_encode_span(span_bytes, &mut res) {
-                slab.residuals[span_in_slab * INTERIOR..span_in_slab * INTERIOR + INTERIOR]
-                    .copy_from_slice(&res);
-            } else {
-                let raw: [u8; RAW_INTERIOR_BYTES] = span_bytes
-                    [PACKED_VERTEX_BYTES..SPAN * PACKED_VERTEX_BYTES]
-                    .try_into()
-                    .expect("raw");
-                slab.set_overflow(span_in_slab, raw);
-            }
+            slab.store_span(span_in_slab, self.group_in_slab(local_row, s), span_bytes);
         }
         let full_end_col = self.spans_per_row * SPAN;
         for col in (full_end_col + 1)..self.cols {

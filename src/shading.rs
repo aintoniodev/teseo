@@ -30,7 +30,7 @@ mod compact;
 mod freeform;
 mod tessellate;
 mod vertices;
-pub use compact::{CompactVertices, SPAN};
+pub use compact::{CompactVertices, GROUP_CELLS, SPAN};
 pub use vertices::{
     CoordTable, MeshVertices, PACKED_VERTEX_BYTES, PackedVertices, VertexSource, VertexTables,
     coord_table, raw_xy,
