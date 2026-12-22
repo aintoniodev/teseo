@@ -155,15 +155,30 @@ impl<'a> Instance<'a> {
     /// Escribe en `out` los colores del bloque `[x0, x1) × [y0, y1)`, fila a
     /// fila.
     pub fn render_block(&self, block: &mut Block<'_>, x0: i32, y0: i32, x1: i32, y1: i32) {
+        let frame = self.common(x0, y0, (f64::from(x1 - x0), f64::from(y1 - y0)));
         for y in y0..y1 {
-            self.row(&self.root, block, y, (x0, x1));
+            self.row(&frame, block, y, (x0, x1));
         }
     }
 
-    /// Esquina del píxel `(x, y)` respecto al origen del patrón.
-    #[inline(always)]
-    fn corner(&self, x: i32, y: i32) -> (f64, f64) {
-        (f64::from(x) - self.origin.0, f64::from(y) - self.origin.1)
+    /// El nivel más hondo cuya celda hija contiene entero el rectángulo de
+    /// `w × h` píxeles con esquina en `(x, y)`: con mucho aumento se bajan así
+    /// decenas de niveles una sola vez.
+    fn common(&self, x: i32, y: i32, (w, h): (f64, f64)) -> Frame {
+        let mut frame = self.root;
+        loop {
+            let cell = &self.cells[frame.cell as usize];
+            match self.uniform(cell, &frame, self.corner(x, y), (w, h)) {
+                Some(Found {
+                    slot: Slot::Child(index),
+                    off,
+                    ..
+                }) if frame.area <= STOP_AREA * cell.area => {
+                    frame = frame.descend(&cell.children[index as usize], off);
+                }
+                _ => return frame,
+            }
+        }
     }
 
     /// Píxeles `[x0, x1)` de la fila `y`, todos dentro de la celda de `frame`.
@@ -178,7 +193,7 @@ impl<'a> Instance<'a> {
         let mut x = x0;
         while x < x1 {
             let at = self.corner(x, y);
-            let Some(found) = self.uniform(cell, frame, at) else {
+            let Some(found) = self.uniform(cell, frame, at, (1.0, 1.0)) else {
                 let color = self.straddling(frame, &mut out.kinds, at);
                 out.fill_row(y, (x, x + 1), to_bytes(color));
                 x += 1;
@@ -218,15 +233,23 @@ impl<'a> Instance<'a> {
         }))
     }
 
-    /// Casilla única que contiene la huella del píxel de esquina `(ux, uy)`.
+    /// Casilla única que contiene la huella del rectángulo de `w × h` píxeles
+    /// con esquina en `(ux, uy)`.
     #[inline(always)]
-    fn uniform(&self, cell: &Cell, frame: &Frame, (ux, uy): (f64, f64)) -> Option<Found> {
-        let (margin, side) = (HULL_MARGIN, 1.0 - 2.0 * HULL_MARGIN);
+    fn uniform(
+        &self,
+        cell: &Cell,
+        frame: &Frame,
+        (ux, uy): (f64, f64),
+        (w, h): (f64, f64),
+    ) -> Option<Found> {
+        let margin = HULL_MARGIN * w.min(h).min(1.0);
+        let (w, h) = (w - 2.0 * margin, h - 2.0 * margin);
         let (bx, by) = frame.point(ux + margin, uy + margin);
         // Las cuatro esquinas de la huella; basta su caja y la baldosa de sus
         // extremos, porque la baldosa crece con la coordenada.
-        let (min_x, max_x) = hull(bx, frame.a * side, frame.c * side);
-        let (min_y, max_y) = hull(by, frame.b * side, frame.d * side);
+        let (min_x, max_x) = hull(bx, frame.a * w, frame.c * h);
+        let (min_y, max_y) = hull(by, frame.b * w, frame.d * h);
         let (tx, ty) = (
             tile_of(min_x, cell.bbox.x0(), cell.inv_step_x),
             tile_of(min_y, cell.bbox.y0(), cell.inv_step_y),
@@ -267,7 +290,7 @@ impl<'a> Instance<'a> {
             if frame.area > STOP_AREA * cell.area {
                 return cell.mean.map(f64::from);
             }
-            match self.uniform(cell, &frame, at) {
+            match self.uniform(cell, &frame, at, (1.0, 1.0)) {
                 Some(Found {
                     slot: Slot::Solid(color),
                     ..
