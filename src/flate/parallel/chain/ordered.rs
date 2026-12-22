@@ -30,7 +30,7 @@ const AHEAD: usize = 8 << 20;
 /// Reserva por decodificación en curso.
 const DECODE_RESERVE: usize = 1536 << 10;
 /// Hilos que inflan mientras el consumidor interpreta.
-const WORKERS: usize = 4;
+const WORKERS: usize = 3;
 
 /// Un trozo resuelto: `head` son los bytes que hubo que traducir y `tail`,
 /// los que ya salieron como bytes.

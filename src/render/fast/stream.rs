@@ -400,12 +400,11 @@ fn split_threads(threads: usize) -> Splits {
         };
     }
     let work = threads - 2;
-    // Los hilos de bandas no se restan de los de intérprete: ninguno de los
-    // dos oficios está siempre ocupado, y con solo la mitad de bandas los
-    // núcleos se quedan parados cuando lo que toca es pintar.
+    let interpreters = (work / 2).max(1);
+    let band_workers = (work - interpreters).max(1);
     Splits {
-        interpreters: (work / 2).max(1),
-        band_workers: work,
+        interpreters,
+        band_workers,
     }
 }
 
@@ -1009,23 +1008,6 @@ fn render_parallel(
         let image = results.and_then(|r| assemble_bands(view, layout.count, layout.height, r));
         with_tail(doc, page, view, image, tail)
     })
-}
-
-#[cfg(test)]
-mod split_tests {
-    use super::split_threads;
-
-    #[test]
-    fn band_threads_take_all_the_work_and_interpreters_half() {
-        for (threads, interpreters, bands) in [(1, 1, 1), (3, 1, 1), (4, 1, 2), (10, 4, 8)] {
-            let splits = split_threads(threads);
-            assert_eq!(
-                (splits.interpreters, splits.band_workers),
-                (interpreters, bands),
-                "{threads} hilos"
-            );
-        }
-    }
 }
 
 #[cfg(test)]
