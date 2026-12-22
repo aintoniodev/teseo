@@ -30,20 +30,24 @@ unas 70 000. Con un hilo, sin LTO, en `outn5`/`outn6` (992/1008 px):
 La primera regla (b36d0b3) decidía con la curvatura de las sondas de 3 × 3 y se retiró: unas rayas a un tercio de píxel
 caen siempre en el mismo sitio de la sonda y las creía lisas (gris medio 63,8 donde el exacto es 89,25). Ahora decide una
 cota de la función (`function/bounds.rs`, `shade_smooth.rs`): el programa Tipo 4 se ejecuta sobre intervalos por bloques
-de 8 × 8 px y da un tope de la segunda derivada; con la regla del punto medio, `ceil(sqrt(cota / (12 · 4/255)))`
+de 8 × 8 px y da un tope de la segunda derivada; con la regla del punto medio, `ceil(sqrt(cota / (12 · 1/255)))`
 muestras por lado, entre 2 y 10. Sin cota (salto, quiebro o recorte que puede caer en el bloque, `atan`, `exp`, `ln`,
 tipo 0) quedan las muestras de antes. La hoja del fractal solo usa `mul`, `sin`, `cos`, `add`, `sub`, `div`, `exch`,
 `dup`, `copy` y `roll`, así que siempre tiene cota.
 
-Con LTO y la máquina cargada (CPU de la página, mediana de cinco, hilos por defecto):
+El tope es de un nivel por píxel (1/255), así que la media de la página no pasa de uno: con 4/255 una onda que la llenaba
+daba media 2,2 contra su integral; ahora 0,6 (la base, 0,27). La división calcula el rango con `a / b`, como el
+intérprete (`a · (1/b)` no redondea igual), y los valores de más de 1e9 renuncian a la cota.
 
-| | `teseo_fin1` | cb72a50 |
+Con `main` (8aac330) dentro, LTO y la máquina muy cargada (CPU de la página, mediana de cinco, hilos por defecto):
+
+| | `teseo_int4` | 434b39d |
 |---|---|---|
-| `outn5`, 992 px | 271 ms, 3,66 G instrucciones | 151 ms, 1,85 G |
-| `outn6`, 1008 px | 292 ms, 3,90 G | 143 ms, 1,83 G |
-| `out186`, 1000 px | 37 ms, 0,52 G | 35 ms, 0,49 G |
+| `outn5`, 992 px | 259 ms, 3,40 G instrucciones | 118 ms, 1,61 G |
+| `outn6`, 1008 px | 276 ms, 3,71 G | 125 ms, 1,81 G |
+| `out186`, 1000 px | 36 ms, 0,52 G | 36 ms, 0,49 G |
 
-La diferencia con la respuesta es 1,005/1,041 (`teseo_fin1`: 1,098/1,333).
+La diferencia con la respuesta es 1,002/1,037 (`teseo_int4`: 1,096/1,331).
 
 Reparto de la CPU antes (perfil con un hilo): sombreado Tipo 4 46 %, trazo y cobertura 23 %, pirámide 23 %. Con 4 × 4:
 34 %, 24 % y 19 %.
