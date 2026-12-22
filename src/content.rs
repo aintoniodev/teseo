@@ -11,6 +11,7 @@ mod images;
 mod inline;
 mod interp;
 mod lexer;
+pub(crate) mod meshes;
 mod operands;
 pub(crate) mod optional;
 pub(crate) mod parallel;

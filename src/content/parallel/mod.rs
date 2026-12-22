@@ -335,6 +335,7 @@ struct Session {
     /// Lo que `Builder` necesita de un trozo rehecho al siguiente.
     scale: Option<Matrix>,
     stencil_rects: usize,
+    meshes: crate::content::meshes::MeshBudget,
 }
 
 fn eq_bits(a: f64, b: f64) -> bool {
@@ -1048,6 +1049,7 @@ fn redo_chunk(
     builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
     builder.scale = session.scale;
     builder.stencil_rects = session.stencil_rects;
+    builder.meshes = std::mem::take(&mut session.meshes);
     let mut init = ExecStart {
         state: std::mem::take(&mut session.state),
         saved: std::mem::take(&mut session.saved),
@@ -1067,6 +1069,7 @@ fn redo_chunk(
         ));
     }
     let stencil_rects = builder.stencil_rects;
+    session.meshes = std::mem::take(&mut builder.meshes);
     let (mut scene, fonts, mut patterns) = builder.into_parts();
     for (i, pattern) in patterns.iter_mut().enumerate() {
         if let PatternInfo::Shading { shading, .. } = pattern {
@@ -1129,6 +1132,7 @@ fn phase_two(
     let mut session = Session {
         scale,
         stencil_rects: 0,
+        meshes: Default::default(),
         fonts: Vec::new(),
         patterns: Vec::new(),
         shadings: Vec::new(),
