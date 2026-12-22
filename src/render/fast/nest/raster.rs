@@ -113,7 +113,11 @@ impl Mip {
                 weight += height * (to - from);
             }
             row += 1.0;
-            index = if index + 1 == self.height { 0 } else { index + 1 };
+            index = if index + 1 == self.height {
+                0
+            } else {
+                index + 1
+            };
         }
         (weight > 0.0).then(|| std::array::from_fn(|k| f64::from(sum[k] / weight)))
     }
@@ -175,7 +179,11 @@ impl Raster {
             let to = at(point);
             span_y = (span_y.0.min(to.1), span_y.1.max(to.1));
             if from.1 != to.1 {
-                let (a, b) = if from.1 < to.1 { (from, to) } else { (to, from) };
+                let (a, b) = if from.1 < to.1 {
+                    (from, to)
+                } else {
+                    (to, from)
+                };
                 edges[count] = Edge {
                     low: a.1,
                     high: b.1,
@@ -206,10 +214,7 @@ fn halve(texels: &[[f32; 4]]) -> Vec<[f32; 4]> {
 
 /// Téxeles por unidad de la celda en cada eje.
 fn scale(cell: &Cell) -> (f64, f64) {
-    (
-        SIDE as f64 * cell.inv_step_x,
-        SIDE as f64 * cell.inv_step_y,
-    )
+    (SIDE as f64 * cell.inv_step_x, SIDE as f64 * cell.inv_step_y)
 }
 
 /// Pinta la pieza en los téxeles que toca, cada uno por el área que le cubre.
@@ -253,12 +258,7 @@ fn slot_color(cells: &[Cell], cell: &Cell, area: f64, slot: Slot, rect: [f64; 4]
     let [x0, y0, x1, y1] = rect;
     let inv = &child.inv;
     let mut polygon = Polygon::rectangle([x0, y0, x1, y1]);
-    polygon.map(|(x, y)| {
-        (
-            inv.a * x + inv.c * y + inv.e,
-            inv.b * x + inv.d * y + inv.f,
-        )
-    });
+    polygon.map(|(x, y)| (inv.a * x + inv.c * y + inv.e, inv.b * x + inv.d * y + inv.f));
     // Un téxel de la madre abarca varios del hijo: su textura basta.
     let below = &cells[child.cell as usize];
     let area = area * child.det_abs;

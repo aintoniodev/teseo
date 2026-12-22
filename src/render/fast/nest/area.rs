@@ -186,6 +186,14 @@ impl Polygon {
     }
 }
 
+/// Si la caja `a` cubre entera la `b`. Una franja degenerada (un vértice justo
+/// en el borde de una baldosa) no encierra nada, pero sus productos cruzados
+/// son todos cero y `contains` la daría por buena.
+#[inline(always)]
+fn covers(a: Box4, b: Box4) -> bool {
+    a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3]
+}
+
 #[inline(always)]
 fn overlaps(a: Box4, b: Box4) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
@@ -265,13 +273,8 @@ impl<'a> Coverage<'a> {
             let count = (tile(inner[2], lo_x, cell.inv_step_x) - first) as usize;
             for column in 0..=count {
                 let off_x = (first + column as f64) * cell.step_x;
-                let frame = [
-                    lo_x + off_x,
-                    band[1],
-                    lo_x + off_x + cell.step_x,
-                    band[3],
-                ];
-                if strip.contains(frame) {
+                let frame = [lo_x + off_x, band[1], lo_x + off_x + cell.step_x, band[3]];
+                if covers(inner, frame) && strip.contains(frame) {
                     self.add(cell.mean, weight * cell.area);
                     continue;
                 }
@@ -349,10 +352,7 @@ impl<'a> Coverage<'a> {
         let mut down = *part;
         down.map(|(x, y)| {
             let (x, y) = (x - off.0, y - off.1);
-            (
-                inv.a * x + inv.c * y + inv.e,
-                inv.b * x + inv.d * y + inv.f,
-            )
+            (inv.a * x + inv.c * y + inv.e, inv.b * x + inv.d * y + inv.f)
         });
         self.cell(
             child.cell,

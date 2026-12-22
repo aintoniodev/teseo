@@ -128,7 +128,10 @@ fn pieces(xs: &[f64], ys: &[f64], slots: &[Slot]) -> Vec<Piece> {
             let end = ix + row[ix..].iter().take_while(|s| **s == slot).count();
             let rect = [xs[ix], ys[iy], xs[end], ys[iy + 1]];
             let above = out.iter_mut().find(|p| {
-                p.slot == slot && p.rect[0] == rect[0] && p.rect[2] == rect[2] && p.rect[3] == rect[1]
+                p.slot == slot
+                    && p.rect[0] == rect[0]
+                    && p.rect[2] == rect[2]
+                    && p.rect[3] == rect[1]
             });
             match above {
                 Some(piece) => piece.rect[3] = rect[3],

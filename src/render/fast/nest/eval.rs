@@ -12,8 +12,8 @@
 //! (`leaf.rs`) si su huella mide al menos 1/16 de celda de ancho y, si es más
 //! estrecha, se recorta contra la celda (`area.rs`).
 
-use super::leaf::{self, MIN_WIDTH, Table};
 use super::area::{Coverage, Polygon, affordable, walkable};
+use super::leaf::{self, MIN_WIDTH, MIN_WIDTH_PERIODIC, Table};
 use super::model::{Cell, Model, STOP_AREA, Slot};
 use crate::geom::Matrix;
 use std::sync::Arc;
@@ -103,6 +103,8 @@ pub struct Instance<'a> {
     cells: &'a [Cell],
     root: Frame,
     origin: (f64, f64),
+    /// Ancho de huella, en celdas, desde el que se tabula.
+    tabulate_from: f64,
 }
 
 impl<'a> Instance<'a> {
@@ -110,7 +112,7 @@ impl<'a> Instance<'a> {
     pub fn new(model: &'a Model, root: u32, pattern_to_device: &Matrix) -> Option<Self> {
         let inv = pattern_to_device.invert()?;
         let area = inv.determinant().abs();
-        (area.is_finite() && area > 0.0).then_some(Self {
+        let mut instance = (area.is_finite() && area > 0.0).then_some(Self {
             model,
             cells: &model.cells,
             root: Frame {
@@ -124,7 +126,12 @@ impl<'a> Instance<'a> {
                 area,
             },
             origin: (pattern_to_device.e, pattern_to_device.f),
-        })
+            tabulate_from: MIN_WIDTH,
+        })?;
+        if instance.period(pattern_to_device).is_some() {
+            instance.tabulate_from = MIN_WIDTH_PERIODIC;
+        }
+        Some(instance)
     }
 
     /// Periodo en píxeles si es entero en los dos ejes y no hay giro: el color
@@ -226,7 +233,7 @@ impl<'a> Instance<'a> {
         }
         let footprint = [frame.a, frame.b, frame.c, frame.d];
         // Una huella muy estrecha la emborrona la rejilla.
-        if leaf::width_squared(cell, footprint) < MIN_WIDTH * MIN_WIDTH {
+        if leaf::width_squared(cell, footprint) < self.tabulate_from * self.tabulate_from {
             return Kind::Exact;
         }
         let key = leaf::key(frame.cell, cell, footprint);
@@ -266,7 +273,10 @@ impl<'a> Instance<'a> {
             return None;
         }
         let off = (offset(tx, cell.step_x), offset(ty, cell.step_y));
-        let (min, max) = ((min_x - off.0, min_y - off.1), (max_x - off.0, max_y - off.1));
+        let (min, max) = (
+            (min_x - off.0, min_y - off.1),
+            (max_x - off.0, max_y - off.1),
+        );
         let nx = cell.xs.len() - 1;
         let (ix0, ix1) = (cell.axis_x.index(min.0), cell.axis_x.index(max.0));
         let (iy0, iy1) = (cell.axis_y.index(min.1), cell.axis_y.index(max.1));
@@ -283,7 +293,10 @@ impl<'a> Instance<'a> {
             off,
             min,
             max,
-            room: ([cell.xs[ix0], cell.ys[iy0]], [cell.xs[ix1 + 1], cell.ys[iy1 + 1]]),
+            room: (
+                [cell.xs[ix0], cell.ys[iy0]],
+                [cell.xs[ix1 + 1], cell.ys[iy1 + 1]],
+            ),
         })
     }
 

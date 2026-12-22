@@ -11,12 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Nodos por lado del periodo: los que ponen `NODES_PER_SIDE` en un lado de la
 /// huella, entre estos límites.
 const MIN_GRID: usize = 64;
-const MAX_GRID: usize = 128;
-const NODES_PER_SIDE: f64 = 12.0;
+const MAX_GRID: usize = 192;
+const NODES_PER_SIDE: f64 = 24.0;
 /// Ancho mínimo de la huella, en celdas, que la rejilla resuelve: 1/16 de
 /// celda son cuatro pasos de rejilla como poco.
 pub(super) const MIN_WIDTH: f64 = 1.0 / 16.0;
-/// Tablas que guarda un modelo (128 KiB como mucho cada una).
+/// Con periodo entero en píxeles se evalúa un solo periodo: las huellas de
+/// menos de 1/8 de celda no dan para amortizar su rejilla.
+pub(super) const MIN_WIDTH_PERIODIC: f64 = 1.0 / 8.0;
+/// Tablas que guarda un modelo (288 KiB como mucho cada una).
 pub(super) const MAX_TABLES: usize = 256;
 /// Pasos por celda con que se cuantiza una huella.
 const QUANTA: f64 = 1e7;

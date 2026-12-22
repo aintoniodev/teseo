@@ -321,7 +321,7 @@ fn star_points(cx: f64, cy: f64, r: f64) -> Vec<Point> {
         .collect()
 }
 
-fn nest_case(root: Matrix) -> (Scene, TilingId) {
+pub(super) fn nest_case(root: Matrix) -> (Scene, TilingId) {
     let mut scene = Scene::new();
     let tiling = build_tiling(&mut scene, root, 3);
     (scene, tiling)

@@ -2,8 +2,8 @@
 //! la celda son dos franjas, una blanca y otra negra (un hijo), a medias.
 
 use super::Model;
-use super::eval::Instance;
 use super::area::affordable;
+use super::eval::Instance;
 use super::tests::{push_fill, rect_path};
 use crate::geom::{Matrix, Rect};
 use crate::scene::{FillRule, Node, NodeId, Paint, Scene, State, Tiling, TilingId};

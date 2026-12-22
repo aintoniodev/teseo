@@ -15,5 +15,7 @@ mod raster;
 mod tests;
 #[cfg(test)]
 mod tests_footprint;
+#[cfg(test)]
+mod tests_raster;
 
 pub use model::Model;
