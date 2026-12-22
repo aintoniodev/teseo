@@ -4,6 +4,7 @@ mod annotations;
 pub(crate) mod builder;
 pub mod compare;
 mod embedded_text;
+pub(crate) mod image_budget;
 pub(crate) mod image_mask;
 mod images;
 mod inline;

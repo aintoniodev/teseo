@@ -1,6 +1,7 @@
 //! Construcción de la `Scene`, deduplicación de nodos y estado, y caché de
 //! recursos.
 
+use crate::content::image_budget::ImageBudget;
 use crate::content::optional::{self, OptionalContent};
 use crate::content::resources::{
     ExtGStateDef, FontDef, FormDef, FormResources, PaintType, ParsedPattern, ResourceScopeId,
@@ -214,6 +215,10 @@ pub struct Builder<'d> {
     patterns: Vec<PatternInfo>,
     shading_refs: HashMap<ObjRef, ShadingId>,
     image_refs: HashMap<ObjRef, ImageId>,
+    /// Lo que las imágenes de la página llevan gastado.
+    pub(crate) image_budget: ImageBudget,
+    /// Rectángulos que las plantillas llevan sumados.
+    pub(crate) stencil_rects: usize,
     prefetched_streams: HashMap<ObjRef, Vec<u8>>,
     prefetched_headers: HashMap<ObjRef, crate::content::resources::PatternHeader>,
     /// Bytes de contenido descomprimido que se están ejecutando.
@@ -238,9 +243,13 @@ impl<'d> Builder<'d> {
         patterns: Vec<PatternInfo>,
         scene: Scene,
     ) -> Self {
+        let mut image_budget = ImageBudget::default();
+        scene.images.iter().for_each(|i| image_budget.charge(i));
         Self {
             doc,
             scene,
+            image_budget,
+            stencil_rects: 0,
             optional_content: None,
             resource_tables: HashMap::new(),
             node_cache: HashMap::new(),
@@ -612,7 +621,9 @@ impl<'d> Builder<'d> {
             .cloned()
             .map(Arc::new)
             .ok_or_else(|| Error::Invalid("XObject Image no es un flujo".into()))?;
-        let image: ImageSource = parse_image(self.doc, reference, stream)?;
+        let held = self.image_budget.held();
+        let image: ImageSource = parse_image(self.doc, reference, stream, held)?;
+        self.image_budget.charge(&image);
         let id = self.scene.add_image(image);
         self.image_refs.insert(reference, id);
         Ok(id)

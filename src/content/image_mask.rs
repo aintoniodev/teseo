@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::color::{MAX_COMPONENTS, Space};
+use crate::content::image_budget::{self, AreaReducer, MOST_SOURCE_PIXELS, Size};
 use crate::content::pixels;
 use crate::content::resources::{
     ImageInput, as_integer, get_optional, image_size, parse_interpolate, required,
@@ -13,7 +14,7 @@ use crate::content::resources::{
 use crate::content::stencil;
 use crate::document::Document;
 use crate::error::Error;
-use crate::scene::{ImageAlpha, ImageData};
+use crate::scene::ImageAlpha;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 
 /// Máscaras ya decodificadas de un documento, mientras alguna imagen las use:
@@ -64,8 +65,8 @@ pub(crate) fn parse(
     doc: &Document,
     dict: &Dict,
     input: &ImageInput<'_>,
-    size: (u32, u32),
-    bits: i64,
+    (size, bits): (Size, i64),
+    held: usize,
 ) -> Result<Option<ImageAlpha>, Error> {
     if let Some(soft) = get_optional(doc, dict, b"SMask")?
         && soft.as_name() != Some(b"None")
@@ -75,26 +76,28 @@ pub(crate) fn parse(
             .ok_or_else(|| Error::Invalid("Image /SMask no es un flujo".into()))?;
         let masks = &doc.image_masks;
         return masks
-            .get((stream, true), || soft_mask(doc, stream))
+            .get((stream, true), || soft_mask(doc, stream, held))
             .map(Some);
     }
     match get_optional(doc, dict, b"Mask")? {
         None => Ok(None),
-        Some(Obj::Array(ranges)) => color_key(doc, dict, input, &ranges, size, bits).map(Some),
+        Some(Obj::Array(ranges)) => {
+            color_key(doc, dict, input, &ranges, (size, bits, held)).map(Some)
+        }
         Some(mask) => {
             let stream = mask
                 .as_stream()
                 .ok_or_else(|| Error::Invalid("Image /Mask no válida".into()))?;
             let masks = &doc.image_masks;
             masks
-                .get((stream, false), || explicit_mask(doc, stream))
+                .get((stream, false), || explicit_mask(doc, stream, held))
                 .map(Some)
         }
     }
 }
 
 /// Una imagen `DeviceGray` cuyo valor, tras `/Decode`, es el alfa.
-fn soft_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
+fn soft_mask(doc: &Document, stream: &Stream, held: usize) -> Result<ImageAlpha, Error> {
     let dict = &stream.dict;
     // Deshacer el color de fondo pide las muestras antes de convertirlas.
     if get_optional(doc, dict, b"Matte")?.is_some() {
@@ -110,16 +113,15 @@ fn soft_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
     let bits = required(doc, dict, b"BitsPerComponent", "SMask /BitsPerComponent")?;
     let bits = as_integer(&bits, "BitsPerComponent")?;
     let input = ImageInput::Stream(stream);
-    let data = pixels::decode_image(doc, dict, &input, (width, height), bits)?;
-    let ImageData::Rgb(gray) = data else {
-        return Err(Error::Unsupported("Image /SMask sin muestras".into()));
-    };
+    let target = image_budget::target(held, (width, height), 1);
+    let data = pixels::decode_plane(doc, dict, &input, ((width, height), bits, target), 1)?;
+    let (width, height) = target.unwrap_or((width, height));
     Ok(ImageAlpha {
         width,
         height,
         interpolate: parse_interpolate(doc, dict)?,
         replaces_soft_mask: true,
-        data: gray.iter().step_by(3).copied().collect(),
+        data: Arc::from(data),
     })
 }
 
@@ -129,10 +131,11 @@ fn color_key(
     dict: &Dict,
     input: &ImageInput<'_>,
     ranges: &[Obj],
-    (width, height): (u32, u32),
-    bits: i64,
+    ((width, height), bits, held): (Size, i64, usize),
 ) -> Result<ImageAlpha, Error> {
-    if u64::from(width) * u64::from(height) > crate::jpeg::MAX_PIXELS {
+    let target = image_budget::target(held, (width, height), 1);
+    let most = target.map_or(crate::jpeg::MAX_PIXELS, |_| MOST_SOURCE_PIXELS);
+    if u64::from(width) * u64::from(height) > most {
         return Err(Error::Invalid("imagen demasiado grande".into()));
     }
     let space = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
@@ -150,29 +153,67 @@ fn color_key(
         pixels::checked_bits(bits)?
     };
     let size = (width as usize, height as usize);
-    let mut data = Vec::new();
-    pixels::sample_rows(doc, dict, input, (components, size, bits), &mut |row| {
-        data.extend(row.chunks_exact(components).map(|pixel| {
+    let mut plane = Plane::new((width, height), target);
+    let mut line = Vec::new();
+    let row = &mut |row: &[u16]| {
+        line.clear();
+        line.extend(row.chunks_exact(components).map(|pixel| {
             let keyed = pixel
                 .iter()
                 .zip(bounds.as_chunks::<2>().0)
                 .all(|(&v, &[low, high])| (low..=high).contains(&i64::from(v)));
             if keyed { 0 } else { 255 }
         }));
+        plane.push(&line);
         Ok(())
-    })?;
-    Ok(ImageAlpha {
-        width,
-        height,
-        interpolate: false,
-        replaces_soft_mask: false,
-        data: Arc::from(data),
-    })
+    };
+    let shape = (components, size, bits);
+    if target.is_some() {
+        pixels::reduced_rows(doc, dict, input, shape, row)?;
+    } else {
+        pixels::sample_rows(doc, dict, input, shape, row)?;
+    }
+    Ok(plane.alpha(false, false))
+}
+
+/// Un plano de alfa que se llena fila a fila, entero o reducido.
+struct Plane {
+    size: Size,
+    reducer: Option<AreaReducer>,
+    data: Vec<u8>,
+}
+
+impl Plane {
+    fn new(size: Size, target: Option<Size>) -> Self {
+        Self {
+            size: target.unwrap_or(size),
+            reducer: target.map(|target| AreaReducer::new(size, target, 1)),
+            data: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, row: &[u8]) {
+        match &mut self.reducer {
+            Some(reducer) => reducer.push(row),
+            None => self.data.extend_from_slice(row),
+        }
+    }
+
+    fn alpha(self, interpolate: bool, replaces_soft_mask: bool) -> ImageAlpha {
+        let data = self.reducer.map_or(self.data, AreaReducer::finish);
+        ImageAlpha {
+            width: self.size.0,
+            height: self.size.1,
+            interpolate,
+            replaces_soft_mask,
+            data: Arc::from(data),
+        }
+    }
 }
 
 /// Una plantilla de 1 bit: pinta donde ella pintaría. Las muestras que falten
 /// no pintan.
-fn explicit_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
+fn explicit_mask(doc: &Document, stream: &Stream, held: usize) -> Result<ImageAlpha, Error> {
     let dict = &stream.dict;
     if !stencil::is_mask(doc, dict)? {
         return Err(Error::Invalid("Image /Mask sin /ImageMask".into()));
@@ -181,22 +222,19 @@ fn explicit_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
     let painted = stencil::painted_bit(doc, dict)?;
     let samples = stencil::stream_samples(doc, stream)?;
     let row_bytes = width.div_ceil(8);
-    let mut data = vec![0u8; width * height];
-    for (y, row) in data.chunks_exact_mut(width).enumerate() {
-        for (x, alpha) in row.iter_mut().enumerate() {
+    let size = (width as u32, height as u32);
+    let target = image_budget::target(held, size, 1);
+    let mut plane = Plane::new(size, target);
+    let mut line = vec![0u8; width];
+    for y in 0..height {
+        for (x, alpha) in line.iter_mut().enumerate() {
             let byte = samples.get(y * row_bytes + x / 8);
-            if byte.is_some_and(|b| (b & (0x80 >> (x % 8)) != 0) == painted) {
-                *alpha = 255;
-            }
+            let paints = byte.is_some_and(|b| (b & (0x80 >> (x % 8)) != 0) == painted);
+            *alpha = if paints { 255 } else { 0 };
         }
+        plane.push(&line);
     }
-    Ok(ImageAlpha {
-        width: width as u32,
-        height: height as u32,
-        interpolate: parse_interpolate(doc, dict)?,
-        replaces_soft_mask: false,
-        data: Arc::from(data),
-    })
+    Ok(plane.alpha(parse_interpolate(doc, dict)?, false))
 }
 
 #[cfg(test)]

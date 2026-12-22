@@ -54,7 +54,9 @@ impl Builder<'_> {
             let decoded = stencil::inline_samples(self.doc, &dict, data)?;
             return self.paint_stencil(exec, &dict, &decoded);
         }
-        let image = parse_image_source(self.doc, &dict, ImageInput::Inline(data))?;
+        let held = self.image_budget.held();
+        let image = parse_image_source(self.doc, &dict, ImageInput::Inline(data), held)?;
+        self.image_budget.charge(&image);
         let image = self.scene.add_image(image);
         self.paint_image(exec, image);
         Ok(())
@@ -118,7 +120,8 @@ impl Builder<'_> {
         dict: &Dict,
         samples: &[u8],
     ) -> Result<(), Error> {
-        let builder = stencil::path(self.doc, dict, samples)?;
+        let (builder, rects) = stencil::path(self.doc, dict, samples, self.stencil_rects)?;
+        self.stencil_rects += rects;
         if builder.verbs.is_empty() {
             return Ok(());
         }

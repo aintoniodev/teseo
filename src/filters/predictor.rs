@@ -48,7 +48,26 @@ impl Predictor {
         }
     }
 
-    fn row_bytes(&self) -> usize {
+    pub(super) fn is_png(&self) -> bool {
+        self.png
+    }
+
+    /// Deshace el predictor de una fila suelta; `above` es la anterior.
+    pub(super) fn undo_row(
+        &self,
+        tag: u8,
+        row: &mut [u8],
+        above: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        if self.png {
+            let pixel = (self.colors * self.bits).div_ceil(8);
+            return unfilter(tag, row, above, pixel);
+        }
+        self.apply_tiff(row);
+        Ok(())
+    }
+
+    pub(super) fn row_bytes(&self) -> usize {
         (self.columns * self.colors * self.bits).div_ceil(8)
     }
 

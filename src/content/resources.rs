@@ -3,6 +3,7 @@
 
 use super::soft_mask::{TransferTables, parse_soft_mask};
 use crate::color::Space;
+use crate::content::image_budget;
 use crate::content::image_mask;
 use crate::content::pixels;
 use crate::content::state::{
@@ -724,11 +725,13 @@ fn masked_data(
     input: &ImageInput<'_>,
     size: (u32, u32),
     bits: i64,
-    alpha: ImageAlpha,
+    (alpha, target): (ImageAlpha, Option<(u32, u32)>),
 ) -> Result<ImageData, Error> {
     let data = match plain_components(doc, dict, bits)? {
-        Some(components) => load_image(doc, dict, input, size, components, bits)?,
-        None => pixels::decode_image(doc, dict, input, size, bits)?,
+        Some(components) if target.is_none() => {
+            load_image(doc, dict, input, size, components, bits)?
+        }
+        _ => pixels::decode_image(doc, dict, input, size, bits, target)?,
     };
     match data {
         ImageData::Rgb(rgb) => Ok(ImageData::Masked { rgb, alpha }),
@@ -740,14 +743,16 @@ pub fn parse_image(
     doc: &Document,
     _reference: ObjRef,
     stream: Arc<Stream>,
+    held: usize,
 ) -> Result<ImageSource, Error> {
-    parse_image_source(doc, &stream.dict, ImageInput::Stream(&stream))
+    parse_image_source(doc, &stream.dict, ImageInput::Stream(&stream), held)
 }
 
 pub(crate) fn parse_image_source(
     doc: &Document,
     dict: &Dict,
     input: ImageInput<'_>,
+    held: usize,
 ) -> Result<ImageSource, Error> {
     if crate::content::stencil::is_mask(doc, dict)? {
         return Err(Error::Unsupported("Image /ImageMask".into()));
@@ -759,19 +764,34 @@ pub(crate) fn parse_image_source(
     };
     let interpolate = parse_interpolate(doc, dict)?;
     let size = (width, height);
-    let data = match image_mask::parse(doc, dict, &input, size, bits)? {
-        Some(alpha) => masked_data(doc, dict, &input, size, bits, alpha)?,
+    let alpha = image_mask::parse(doc, dict, &input, (size, bits), held)?;
+    let held = held.saturating_add(alpha.as_ref().map_or(0, |a| a.data.len()));
+    // Un flujo que se descomprime al dibujar no guarda nada ahora.
+    let target = match plain_components(doc, dict, bits)? {
+        Some(3) if alpha.is_none() && is_lazy(doc, dict, &input)? => None,
+        _ => image_budget::target(held, size, 3),
+    };
+    let data = match alpha {
+        Some(alpha) => masked_data(doc, dict, &input, size, bits, (alpha, target))?,
         None => match plain_components(doc, dict, bits)? {
-            Some(components) => plain_data(doc, dict, &input, size, components, bits)?,
-            None => pixels::decode_image(doc, dict, &input, size, bits)?,
+            Some(components) if target.is_none() => {
+                plain_data(doc, dict, &input, size, components, bits)?
+            }
+            _ => pixels::decode_image(doc, dict, &input, size, bits, target)?,
         },
     };
+    let (width, height) = target.unwrap_or(size);
     Ok(ImageSource {
         width,
         height,
         interpolate,
         data,
     })
+}
+
+/// Un flujo de fichero que solo lleva Flate, sin predictor.
+fn is_lazy(doc: &Document, dict: &Dict, input: &ImageInput<'_>) -> Result<bool, Error> {
+    Ok(matches!(input, ImageInput::Stream(_)) && is_single_flate_without_predictor(doc, dict)?)
 }
 
 /// Gris o RGB sin conversión de color. Un flujo RGB que solo lleva Flate se
@@ -786,7 +806,7 @@ fn plain_data(
 ) -> Result<ImageData, Error> {
     let lazy = match input {
         ImageInput::Stream(stream) if components == 3 => {
-            is_single_flate_without_predictor(doc, dict)?.then_some(stream)
+            is_lazy(doc, dict, input)?.then_some(stream)
         }
         _ => None,
     };
