@@ -4,8 +4,9 @@
 use super::canvas::{Layer, intersect, pixel_box};
 use super::clip::{CLIP_NONE, ClipMask, ClipSource, ResolvedClip, append_state_clips};
 use super::coverage::{Coverage, Rasterizer};
+use super::coverage_cache;
 use super::draw::{ClipInput, DrawCtx};
-use super::flatten::{Line, Region};
+use super::flatten::{self, Line, Region};
 use super::glyphs::GlyphCache;
 use super::mask::{MaskData, MaskKey};
 use super::plan::{GroupPlan, MAX_DEPTH, MaskPlan, Plan, Step, op_state};
@@ -13,7 +14,7 @@ use crate::error::Error;
 use crate::geom::Matrix;
 use crate::image::Image;
 use crate::pool;
-use crate::scene::{Blend, FillRule, NodeId, Op, Scene};
+use crate::scene::{Blend, FillRule, NodeId, Op, PathRef, Scene};
 use crate::view::View;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -153,6 +154,23 @@ impl BandState {
             self.ink_sub[..pixels * 4].fill(0.0);
             self.base_ready = true;
         }
+    }
+}
+
+impl BandState {
+    /// Cobertura del relleno de `path` en `region`, en `self.coverage`.
+    pub(super) fn fill_coverage(
+        &mut self,
+        path: PathRef<'_>,
+        m: &Matrix,
+        rule: FillRule,
+        region: &Region,
+    ) {
+        let (lines, rasterizer) = (&mut self.lines, &mut self.rasterizer);
+        coverage_cache::coverage(path, m, rule, region, &mut self.coverage, |out| {
+            flatten::flatten(path, m, region, lines);
+            rasterizer.fill_shape(lines, rule, region, out);
+        });
     }
 }
 

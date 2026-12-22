@@ -609,10 +609,7 @@ impl<'a> BandWorker<'a> {
         let Some(data) = scene.paths.get(path) else {
             return Err(Error::Invalid("trazado inexistente".into()));
         };
-        super::flatten::flatten(data, &m, &region, &mut self.st.lines);
-        self.st
-            .rasterizer
-            .fill_shape(&self.st.lines, rule, &region, &mut self.st.coverage);
+        self.st.fill_coverage(data, &m, rule, &region);
         if self.st.coverage.is_empty() {
             return Ok(());
         }

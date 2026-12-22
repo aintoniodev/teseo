@@ -6,6 +6,7 @@
 mod accum;
 mod adaptive;
 pub mod coverage;
+mod coverage_cache;
 pub mod density;
 mod dots;
 pub mod flatten;
