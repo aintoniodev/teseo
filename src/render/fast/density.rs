@@ -21,6 +21,7 @@
 //! color y el descarte de lo que no encaja (README, «Procedencia»).
 
 mod check;
+mod line;
 mod zones;
 
 use crate::geom::{Matrix, Point};
@@ -32,9 +33,10 @@ use crate::scene::{
     VERB_MOVE,
 };
 use crate::view::View;
+use line::Line;
 use std::ops::Range;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard};
 
 /// Mínimo de agujas: con pocas, el modelo estadístico no tiene sentido.
 const MIN_NEEDLES: usize = 4096;
@@ -275,7 +277,7 @@ fn accumulate(path: &PathRef<'_>, matrix: &Matrix, grid: Grid) -> Option<Drawn> 
         if failed.load(Relaxed) {
             return;
         }
-        let Ok(mut slot) = slots[index % SLOTS].lock() else {
+        let Some(mut slot) = free_slot(&slots, index) else {
             failed.store(true, Relaxed);
             return;
         };
@@ -298,6 +300,15 @@ fn accumulate(path: &PathRef<'_>, matrix: &Matrix, grid: Grid) -> Option<Drawn> 
         .filter_map(|s| s.into_inner().ok()?)
         .collect();
     merge(workers)
+}
+
+/// La primera rejilla libre; si están todas cogidas, la que toca por turno.
+/// Las sumas no dependen de qué hilo use cada una.
+fn free_slot<T>(slots: &[Mutex<T>], worker: usize) -> Option<MutexGuard<'_, T>> {
+    let mine = worker % slots.len();
+    (0..slots.len())
+        .find_map(|i| slots[(mine + i) % slots.len()].try_lock().ok())
+        .or_else(|| slots[mine].lock().ok())
 }
 
 /// Exige un solo sentido y direcciones variadas.
@@ -539,66 +550,6 @@ impl Worker {
         line.partial(cells, u0, (first + 1) as f64, first, major, minor);
         line.run(cells, first + 1..last - 1, major, minor);
         line.partial(cells, (last - 1) as f64, u1, last - 1, major, minor);
-    }
-}
-
-/// Eje de una aguja: `v(u)` y el área por celda `weight − u·fall`.
-#[derive(Clone, Copy)]
-struct Line {
-    v: f64,
-    slope: f64,
-    weight: f64,
-    fall: f64,
-}
-
-impl Line {
-    /// Celda `column` cubierta solo en el tramo `[a, b]` del eje mayor.
-    fn partial(self, cells: &mut [u32], a: f64, b: f64, column: usize, major: usize, minor: usize) {
-        let mid = 0.5 * (a + b);
-        let row = ((self.v + mid * self.slope).max(0.0) as usize).min(minor - 1);
-        let amount = (self.weight - mid * self.fall) * (b - a);
-        let cell = &mut cells[row * major + column];
-        *cell = cell.saturating_add((amount + 0.5) as u32);
-    }
-
-    /// Celdas enteras de `columns`, en punto fijo.
-    fn run(self, cells: &mut [u32], columns: Range<usize>, major: usize, minor: usize) {
-        const FRAC: f64 = 4_294_967_296.0;
-        let start = columns.start as f64 + 0.5;
-        let mut v = ((self.v + start * self.slope) * FRAC) as i64;
-        let dv = (self.slope * FRAC) as i64;
-        let mut weight = (((self.weight - start * self.fall).max(0.0) + 0.5) * 65536.0) as i64;
-        let fall = (self.fall * 65536.0) as i64;
-        let top = minor - 1;
-        // La celda cubre `v ± dv/2`: si cruza un borde de fila, el área se
-        // reparte entre las dos filas en proporción al tramo de cada una.
-        let half = dv.abs() >> 1;
-        // `2^48 / (2 · half)`, para repartir sin dividir en cada celda.
-        let recip = (1u64 << 48) / (2 * half as u64).max(1);
-        let last = top as i64;
-        for column in columns {
-            let (low, high) = ((v - half) >> 32, (v + half) >> 32);
-            let amount = weight.max(0) >> 16;
-            let row = high.clamp(0, last) as usize;
-            if low == high || low < 0 && high <= 0 {
-                if let Some(cell) = cells.get_mut(row * major + column) {
-                    *cell = cell.saturating_add(amount as u32);
-                }
-            } else {
-                let edge = (v + half) & !0xffff_ffff;
-                let share = ((v + half - edge) as u64 * recip) >> 32;
-                let upper = (amount * share as i64) >> 16;
-                if let Some(cell) = cells.get_mut(row * major + column) {
-                    *cell = cell.saturating_add(upper as u32);
-                }
-                let below = low.clamp(0, last) as usize;
-                if let Some(cell) = cells.get_mut(below * major + column) {
-                    *cell = cell.saturating_add((amount - upper) as u32);
-                }
-            }
-            v += dv;
-            weight -= fall;
-        }
     }
 }
 

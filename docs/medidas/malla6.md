@@ -46,5 +46,5 @@ pero el reloj solo baja ~6 %.
 1. Solapar: lanzar el pase de visibilidad por losas según se inflan (el máximo
    atómico no depende del orden), con la matriz resuelta antes de inflar.
    Total esperado ≈ inflado + composición ≈ 90 ms.
-2. Dos flujos Huffman intercalados por hilo al inflar: es lo único que baja el suelo.
+2. Dos flujos Huffman intercalados por hilo al inflar: parecía lo único que baja el suelo; probado sin ganancia en `flate_doble.md`.
 3. `refine_cell` con NEON no se probó: la GPU lo sustituye.

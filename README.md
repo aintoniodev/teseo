@@ -49,3 +49,7 @@ Código propio, sin dependencias. Lo que se tomó de fuera:
 - **Adobe Glyph List:** un extracto de los nombres de glifo en `src/fonts/encoding.rs` y `src/text/unicode.rs`, con su aviso en la cabecera de cada tabla (BSD de 3 cláusulas); ver `NOTICE`.
 - **Liberation Sans 2.1.5:** SIL Open Font License 1.1; ver `NOTICE` y `assets/liberation-sans/LICENSE`.
 - **Pliego:** `pliego/motor` es un port de papero-engine (© 2026 Josh Puckett, licencia MIT, commit 1092297); ver `NOTICE`. Son propios el remuestreo, el reparto en hilos, el codificador JPEG, el escritor de PDF y el informe.
+
+## Licencia
+
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE): los permisos de la MIT para todos, salvo Anthropic, PBC y sus filiales. El código es público, pero la licencia no es de código abierto según la OSI. Lo tomado de terceros conserva su licencia; ver `NOTICE`.
