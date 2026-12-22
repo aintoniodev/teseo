@@ -63,6 +63,18 @@ pub(super) fn along(a: Point, b: Point, grid: Grid, mut f: impl FnMut(usize)) {
     }
 }
 
+/// ¿Pasa el segmento `a`–`b` ensanchado por la baldosa de centro `center`?
+/// Con los ejes separadores del cuadrado y de la recta, sin recorrerlo.
+pub(super) fn passes(a: Point, b: Point, center: Point) -> bool {
+    let reach = TILE as f64 / 2.0 + 2.0 * PAD;
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    a.x.min(b.x) <= center.x + reach
+        && a.x.max(b.x) >= center.x - reach
+        && a.y.min(b.y) <= center.y + reach
+        && a.y.max(b.y) >= center.y - reach
+        && (dx * (center.y - a.y) - dy * (center.x - a.x)).abs() <= reach * (dx.abs() + dy.abs())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +114,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Toda baldosa que sale en el recorrido la acepta también `passes`.
+    #[test]
+    fn the_quick_test_accepts_every_walked_tile() {
+        let ends = [
+            ((3.0, 5.0), (150.0, 40.0)),
+            ((150.0, 90.0), (10.0, 2.0)),
+            ((40.0, -50.0), (55.0, 200.0)),
+            ((-30.0, 50.0), (500.0, 50.0)),
+            ((17.0, 17.0), (17.0, 17.0)),
+            ((15.9, 0.0), (15.9, 95.0)),
+        ];
+        for (a, b) in ends {
+            let (p, q) = (Point::new(a.0, a.1), Point::new(b.0, b.1));
+            let center = |t: usize| {
+                let side = TILE as f64;
+                Point::new(
+                    ((t % 10) as f64 + 0.5) * side,
+                    ((t / 10) as f64 + 0.5) * side,
+                )
+            };
+            for tile in walked(a, b) {
+                assert!(passes(p, q, center(tile)), "{a:?} {b:?} {tile}");
+            }
+        }
+        let far = Point::new(8.0, 88.0);
+        assert!(!passes(Point::new(3.0, 5.0), Point::new(150.0, 40.0), far));
     }
 
     #[test]

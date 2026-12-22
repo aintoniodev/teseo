@@ -296,6 +296,7 @@ fn gather(loops: &[Loops], grid: Grid, slot: &[u32], chosen: usize) -> Vec<Vec<E
                 .map(move |from| (w as u16, from))
         })
         .collect();
+    let near = Near::new(grid, slot, chosen);
     pool::parallel_chunks(jobs.len(), 1, |_, range| {
         for &(worker, from) in &jobs[range] {
             let needles = &loops[usize::from(worker)].needles;
@@ -303,7 +304,7 @@ fn gather(loops: &[Loops], grid: Grid, slot: &[u32], chosen: usize) -> Vec<Vec<E
             for (i, n) in needles[from..to].iter().enumerate() {
                 let v = [[n[0], n[1]], [n[2], n[3]], [n[4], n[5]]];
                 // La mayoría no toca ninguna baldosa elegida: se ve con el eje.
-                if !near(&v, grid, slot) {
+                if !near.reaches(&v) {
                     continue;
                 }
                 let entry = Entry {
@@ -321,13 +322,50 @@ fn gather(loops: &[Loops], grid: Grid, slot: &[u32], chosen: usize) -> Vec<Vec<E
         .collect()
 }
 
-/// ¿Pasa la aguja cerca de alguna baldosa elegida?
-fn near(v: &[[f32; 2]; 3], grid: Grid, slot: &[u32]) -> bool {
-    let p = v.map(|q| Point::new(f64::from(q[0]), f64::from(q[1])));
-    let (tip, base) = ends(&p);
-    let mut found = false;
-    walk::along(base, tip, grid, |t| found |= slot[t] != u32::MAX);
-    found
+/// Baldosas elegidas hasta las que se prueba cada una; con más, sale antes
+/// recorrer el eje.
+const FEW: usize = 16;
+
+/// Con qué descartar las agujas que no llegan a ninguna baldosa elegida.
+struct Near<'a> {
+    grid: Grid,
+    slot: &'a [u32],
+    /// Centros de las baldosas elegidas, si son pocas.
+    centers: Option<Vec<Point>>,
+}
+
+impl<'a> Near<'a> {
+    fn new(grid: Grid, slot: &'a [u32], chosen: usize) -> Self {
+        let columns = tiles(grid).0;
+        let side = TILE as f64;
+        let center = |t: usize| {
+            let (column, row) = ((t % columns) as f64, (t / columns) as f64);
+            Point::new((column + 0.5) * side, (row + 0.5) * side)
+        };
+        let centers = (chosen <= FEW).then(|| {
+            (0..slot.len())
+                .filter(|&t| slot[t] != u32::MAX)
+                .map(center)
+                .collect()
+        });
+        Near {
+            grid,
+            slot,
+            centers,
+        }
+    }
+
+    /// ¿Pasa la aguja cerca de alguna baldosa elegida?
+    fn reaches(&self, v: &[[f32; 2]; 3]) -> bool {
+        let p = v.map(|q| Point::new(f64::from(q[0]), f64::from(q[1])));
+        let (tip, base) = ends(&p);
+        if let Some(centers) = &self.centers {
+            return centers.iter().any(|&c| walk::passes(base, tip, c));
+        }
+        let mut found = false;
+        walk::along(base, tip, self.grid, |t| found |= self.slot[t] != u32::MAX);
+        found
+    }
 }
 
 fn draw(
