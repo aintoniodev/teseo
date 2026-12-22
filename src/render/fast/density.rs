@@ -590,18 +590,21 @@ impl Line {
             let (low, high) = ((v - half) >> 32, (v + half) >> 32);
             let amount = weight.max(0) >> 16;
             let row = high.clamp(0, last) as usize;
-            // Sin salto: que cruce o no un borde no se puede predecir. Dentro
-            // de una fila la parte de arriba es cero y todo va a `below`.
-            let edge = (v + half) & !0xffff_ffff;
-            let share = ((v + half - edge) as u64).wrapping_mul(recip) >> 32;
-            let crosses = -i64::from(low != high);
-            let upper = (amount.wrapping_mul(share as i64) >> 16) & crosses;
-            let below = low.clamp(0, last) as usize;
-            if let Some(cell) = cells.get_mut(row * major + column) {
-                *cell = cell.saturating_add(upper as u32);
-            }
-            if let Some(cell) = cells.get_mut(below * major + column) {
-                *cell = cell.saturating_add((amount - upper) as u32);
+            if low == high || low < 0 && high <= 0 {
+                if let Some(cell) = cells.get_mut(row * major + column) {
+                    *cell = cell.saturating_add(amount as u32);
+                }
+            } else {
+                let edge = (v + half) & !0xffff_ffff;
+                let share = ((v + half - edge) as u64 * recip) >> 32;
+                let upper = (amount * share as i64) >> 16;
+                if let Some(cell) = cells.get_mut(row * major + column) {
+                    *cell = cell.saturating_add(upper as u32);
+                }
+                let below = low.clamp(0, last) as usize;
+                if let Some(cell) = cells.get_mut(below * major + column) {
+                    *cell = cell.saturating_add((amount - upper) as u32);
+                }
             }
             v += dv;
             weight -= fall;
