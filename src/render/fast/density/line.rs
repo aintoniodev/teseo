@@ -134,3 +134,55 @@ impl Span {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAJOR: usize = 40;
+    const MINOR: usize = 12;
+
+    /// Lo mismo que `run`, recortando las filas en todas las columnas.
+    fn clamped(line: Line, columns: Range<usize>) -> Vec<u32> {
+        const FRAC: f64 = 4_294_967_296.0;
+        let start = columns.start as f64 + 0.5;
+        let dv = (line.slope * FRAC) as i64;
+        let half = dv.abs() >> 1;
+        let span = Span {
+            dv,
+            half,
+            fall: (line.fall * 65536.0) as i64,
+            recip: (1u64 << 48) / (2 * half as u64).max(1),
+            last: MINOR as i64 - 1,
+            major: MAJOR,
+        };
+        let v = ((line.v + start * line.slope) * FRAC) as i64;
+        let weight = (((line.weight - start * line.fall).max(0.0) + 0.5) * 65536.0) as i64;
+        let mut cells = vec![0; MAJOR * MINOR];
+        span.walk::<true>(&mut cells, columns, v, weight);
+        cells
+    }
+
+    /// Rectas que entran y salen por arriba y por abajo, rozan un borde o no
+    /// tocan la rejilla.
+    #[test]
+    fn the_unclamped_interior_adds_the_same_cells() {
+        let heights = [-30.0, -0.5, -0.01, 0.0, 0.3, 5.5, 11.0, 11.7, 12.0, 40.0];
+        let slopes = [-1.0, -0.37, -0.001, 0.0, 0.001, 0.29, 1.0];
+        for v in heights {
+            for slope in slopes {
+                let line = Line {
+                    v,
+                    slope,
+                    weight: 900.0,
+                    fall: 17.0,
+                };
+                for columns in [0..MAJOR, 7..8, 3..29] {
+                    let mut cells = vec![0; MAJOR * MINOR];
+                    line.run(&mut cells, columns.clone(), MAJOR, MINOR);
+                    assert_eq!(cells, clamped(line, columns), "v={v} slope={slope}");
+                }
+            }
+        }
+    }
+}
