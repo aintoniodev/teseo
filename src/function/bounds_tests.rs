@@ -42,3 +42,15 @@ fn kinks_clips_and_unknown_operators_give_no_bound() {
     assert_eq!(bound(b"{ pop 5.5 div }", 5.0), None);
     assert_eq!(bound(b"{ pop 0 exch atan 360 div }", 5.0), None);
 }
+
+/// La cota recorre el programa en cada bloque: uno enorme de constantes no se
+/// interpreta.
+#[test]
+fn a_huge_program_is_not_interpreted() {
+    let ramp = |pushes: usize| {
+        let program = format!("{{ pop {} 100 div }}", "1 pop ".repeat(pushes));
+        bound(program.as_bytes(), 5.0)
+    };
+    assert_eq!(ramp(1000), Some(0.0));
+    assert_eq!(ramp(10_000), None);
+}

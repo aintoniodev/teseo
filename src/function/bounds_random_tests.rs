@@ -132,7 +132,7 @@ fn truth(random: &mut Random, depth: u32, height: usize) -> String {
 
 /// Las cotas de la salida de `program` sobre la caja `[x0, x0 + w] × [y0, …]`,
 /// por unidad de paso de cada eje.
-fn jet(function: &Function, origin: [f64; 2], side: f64) -> Option<Jet> {
+fn jet(function: &Function, origin: [f64; 2], side: f64) -> Option<(Jet, Vec<String>)> {
     let FunctionKind::Type4 { program, .. } = &function.kind else {
         return None;
     };
@@ -149,7 +149,7 @@ fn jet(function: &Function, origin: [f64; 2], side: f64) -> Option<Jet> {
         machine.run(program.segment(segment))?;
     }
     match machine.stack.last()? {
-        Abs::Num(v) => Some(*v),
+        Abs::Num(v) => Some((*v, machine.executed.clone())),
         Abs::Bool(_) => None,
     }
 }
@@ -185,6 +185,7 @@ fn check(function: &Function, origin: [f64; 2], side: f64, bound: Jet, text: &st
         }
     }
     let noise = 1e-9 * (1.0 + bound.lo.abs().max(bound.hi.abs()));
+    check_midpoint(function, origin, side, bound, noise, text);
     let along = |a: f64, b: f64, c: f64| {
         let first = (b - a).abs().max((c - b).abs()) / step;
         let second = (a - 2.0 * b + c).abs() / (step * step);
@@ -208,10 +209,47 @@ fn check(function: &Function, origin: [f64; 2], side: f64, bound: Jet, text: &st
     true
 }
 
+/// La media de la regla del punto medio con `n × n` muestras.
+fn midpoint(function: &Function, origin: [f64; 2], side: f64, n: usize) -> f64 {
+    let at = |k: usize, lo: f64| lo + (k as f64 + 0.5) * side / n as f64;
+    let mut sum = 0.0;
+    for k in 0..n * n {
+        let mut out = [0.0];
+        let point = [at(k % n, origin[0]), at(k / n, origin[1])];
+        function.eval(&point, &mut out).expect("dentro de la caja");
+        sum += out[0];
+    }
+    sum / (n * n) as f64
+}
+
+/// El error del punto medio no pasa de `M h² / 12`, con `M` el tope de las
+/// segundas derivadas y `h` el lado de la celda, haya o no derivada cruzada.
+fn check_midpoint(
+    function: &Function,
+    origin: [f64; 2],
+    side: f64,
+    bound: Jet,
+    noise: f64,
+    text: &str,
+) {
+    let fine = 48;
+    let reference = midpoint(function, origin, side, fine);
+    let slack = bound.d2 * (side / fine as f64).powi(2) / 12.0 + noise;
+    for grid in [1, 2] {
+        let error = (midpoint(function, origin, side, grid) - reference).abs();
+        let top = bound.d2 * (side / grid as f64).powi(2) / 12.0;
+        assert!(
+            error <= top + slack,
+            "{text} en {origin:?} + {side}, {grid} × {grid}: error {error} sobre {top}"
+        );
+    }
+}
+
 #[test]
 fn no_random_program_escapes_its_bound() {
     let mut random = Random(0x5EED);
     let mut accepted = 0;
+    let mut curved = 0;
     let mut covered = [false; OPERATORS.len()];
     for _ in 0..PROGRAMS {
         let text = format!("{{ {} }}", number(&mut random, 4, 0));
@@ -221,13 +259,13 @@ fn no_random_program_escapes_its_bound() {
         for _ in 0..4 {
             let origin = [random.below(12) as f64 - 2.0, random.below(12) as f64 - 2.0];
             let side = [0.25, 1.0, 1.0, 3.0][random.below(4) as usize];
-            let Some(bound) = jet(&function, origin, side) else {
+            let Some((bound, executed)) = jet(&function, origin, side) else {
                 continue;
             };
             if check(&function, origin, side, bound, &text) {
                 accepted += 1;
-                let words = text.split_whitespace();
-                for word in words {
+                curved += usize::from(bound.d2 > 0.0);
+                for word in &executed {
                     if let Some(at) = OPERATORS.iter().position(|&op| op == word) {
                         covered[at] = true;
                     }
@@ -235,7 +273,9 @@ fn no_random_program_escapes_its_bound() {
             }
         }
     }
+    println!("cajas con cota {accepted}, con curvatura {curved}");
     assert!(accepted > PROGRAMS / 4, "solo {accepted} cajas con cota");
+    assert!(curved > PROGRAMS / 3, "solo {curved} cajas con curvatura");
     for (op, seen) in OPERATORS.iter().zip(covered) {
         assert!(seen, "ninguna caja con cota usa {op}");
     }
