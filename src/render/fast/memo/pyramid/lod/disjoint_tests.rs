@@ -1,6 +1,7 @@
 //! Qué colocaciones se suman y por qué hace falta.
 
 use super::super::super::plan::{PyState, TemplateOp};
+use super::super::put;
 use super::super::texel::{EMPTY, over};
 use super::joins;
 use crate::geom::{Matrix, Rect};
@@ -90,4 +91,60 @@ fn over_of_two_halves_leaves_a_quarter_uncovered() {
     over(&mut pixel, half, Blend::Normal);
     over(&mut pixel, half, Blend::Normal);
     assert_eq!(pixel[3], 0.75);
+}
+
+/// Cuadrados de lado 1000 a escala `scale` con la esquina en cada punto.
+fn squares(scale: f64, corners: impl IntoIterator<Item = (f64, f64)>) -> Vec<bool> {
+    let list: Vec<_> = corners
+        .into_iter()
+        .map(|(x, y)| (x, y, scale, 0.0, 0.5))
+        .collect();
+    joins(&Rect::new(0.0, 0.0, 1000.0, 1000.0), &placed(&list))
+}
+
+/// La holgura del contacto va con el tamaño de las copias, no con el del padre:
+/// dos copias diminutas en el mismo sitio se pisan, no se tocan.
+#[test]
+fn tiny_copies_on_top_of_each_other_are_not_summed() {
+    for scale in [1.0, 0.1, 0.01, 0.001, 0.0008, 0.0001] {
+        let side = 1000.0 * scale;
+        let at = |x: f64| [(10.0, 10.0), (10.0 + x * side, 10.0)];
+        assert_eq!(squares(scale, at(0.0)), [false, false], "iguales, {scale}");
+        assert_eq!(squares(scale, at(0.9)), [false, false], "pisadas, {scale}");
+        assert_eq!(squares(scale, at(1.0)), [false, true], "pegadas, {scale}");
+    }
+}
+
+/// Una rejilla de `n × n` copias pegadas.
+fn grid(n: u32) -> Vec<bool> {
+    let side = 1000.0 / f64::from(n);
+    let corners = (0..n * n).map(|k| (f64::from(k % n) * side, f64::from(k / n) * side));
+    squares(1.0 / f64::from(n), corners)
+}
+
+#[test]
+fn a_hundred_thousand_copies_take_bounded_time() {
+    let start = std::time::Instant::now();
+    let many = grid(317);
+    assert!(start.elapsed().as_secs_f64() < 2.0, "{:?}", start.elapsed());
+    assert!(many.iter().all(|&joined| !joined), "pasan del tope");
+    // Por debajo del tope se juntan, también en el peor caso de tandas.
+    let start = std::time::Instant::now();
+    let square = grid(64);
+    assert!(start.elapsed().as_secs_f64() < 2.0, "{:?}", start.elapsed());
+    assert!(square.iter().skip(1).all(|&joined| joined));
+}
+
+/// Dos coberturas de 0,6 en negro sobre blanco opaco: la suma de diferencias
+/// se pasa y el color no puede quedar bajo cero.
+#[test]
+fn summed_colour_stays_between_zero_and_alpha() {
+    let white = [1.0; 4];
+    let black = [0.0, 0.0, 0.0, 0.6];
+    let mut pixel = white;
+    put::<true>(&mut pixel, &[white], 0, black, Blend::Normal);
+    put::<true>(&mut pixel, &[white], 0, black, Blend::Normal);
+    for channel in pixel {
+        assert!((0.0..=pixel[3]).contains(&channel), "{pixel:?}");
+    }
 }

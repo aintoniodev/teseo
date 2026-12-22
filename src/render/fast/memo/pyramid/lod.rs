@@ -16,7 +16,7 @@
 //! composición se puede hacer por capas sin cambiar la semántica; si no, se
 //! vuelve al estimador puntual.
 
-mod disjoint;
+pub(super) mod disjoint;
 mod texel;
 
 use super::super::types::Sample;
@@ -457,10 +457,15 @@ fn put<const SUM: bool>(texel: &mut Texel, backdrop: &[Texel], k: usize, top: Te
     for ((sum, with), without) in texel.iter_mut().zip(alone).zip(under) {
         *sum += with - without;
     }
-    // Dos rampas de distinto ancho pueden sumar algo más que el píxel entero.
+    // Dos rampas de distinto ancho pueden sumar algo más que el píxel entero,
+    // y las diferencias de dos capas sobre lo mismo, pasarse del color.
     if texel[3] > 1.0 {
         let inv = 1.0 / texel[3];
         *texel = texel.map(|c| c * inv);
+    }
+    let alpha = texel[3].max(0.0);
+    for channel in &mut texel[..3] {
+        *channel = channel.clamp(0.0, alpha);
     }
 }
 
@@ -696,9 +701,9 @@ fn template_placements<'a>(
 ) -> Vec<Placement<'a>> {
     plan.template
         .iter()
-        .zip(disjoint::joins(&plan.base_bbox, &plan.template))
+        .zip(&plan.joins)
         .filter(|(op, _)| op.state.alpha > 0.0)
-        .map(|(op, joins)| Placement {
+        .map(|(op, &joins)| Placement {
             texture,
             grid_to_texel: grid_to_node.then(op.inv).then(texture.to_texel),
             alpha: op.state.alpha.clamp(0.0, 1.0),
@@ -1046,10 +1051,10 @@ fn fused_page_rgb(
         .template
         .iter()
         .zip(&inner)
-        .zip(disjoint::joins(&plan.base_bbox, &plan.template))
+        .zip(&plan.joins)
         .filter(|((op, _), _)| op.state.alpha > 0.0)
         .map(
-            |((op, (grid_to_child, placements)), joins)| GroupPlacement {
+            |((op, (grid_to_child, placements)), &joins)| GroupPlacement {
                 pass: Pass {
                     width: view.width as usize * samples,
                     height: view.height as usize * samples,
@@ -1288,6 +1293,7 @@ mod sampling_tests {
             leaves: Vec::new(),
             masks: Vec::new(),
             template_count: 3,
+            joins: vec![false],
             root_before: Vec::new(),
             root_after: Vec::new(),
         }
