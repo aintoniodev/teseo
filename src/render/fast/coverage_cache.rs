@@ -12,7 +12,7 @@ use super::flatten::Region;
 use crate::geom::Matrix;
 use crate::scene::{FillRule, PathRef};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, TryLockError};
 
 /// Con menos puntos, rasterizar cuesta poco más que buscar.
 const MIN_POINTS: usize = 16;
@@ -39,6 +39,19 @@ struct Entry {
 }
 
 impl Entry {
+    fn new(at: Placement, path: PathRef<'_>, coverage: &Coverage) -> Self {
+        Self {
+            at,
+            verbs: path.verbs.to_vec(),
+            points: path
+                .points
+                .iter()
+                .map(|p| [p.x.to_bits(), p.y.to_bits()])
+                .collect(),
+            coverage: coverage.clone(),
+        }
+    }
+
     fn matches(&self, at: &Placement, path: PathRef<'_>) -> bool {
         self.at == *at
             && self.verbs == path.verbs
@@ -66,9 +79,10 @@ struct Store {
     bytes: usize,
 }
 
-/// Qué hacer con una figura que no está guardada.
+/// Qué hay de una figura.
 enum Lookup {
-    Hit(Arc<Entry>),
+    /// Guardada con la misma huella; falta comparar la clave entera.
+    Candidate(Arc<Entry>),
     /// Primera vez que se ve.
     Skip,
     /// Ya se había visto: se guarda lo que se rasterice.
@@ -76,11 +90,9 @@ enum Lookup {
 }
 
 impl Store {
-    fn lookup(&mut self, key: u64, at: &Placement, path: PathRef<'_>) -> Lookup {
-        if let Some(entry) = self.entries.get(&key)
-            && entry.matches(at, path)
-        {
-            return Lookup::Hit(entry.clone());
+    fn lookup(&mut self, key: u64) -> Lookup {
+        if let Some(entry) = self.entries.get(&key) {
+            return Lookup::Candidate(entry.clone());
         }
         if self.seen.len() >= MAX_SEEN {
             self.seen.clear();
@@ -110,8 +122,14 @@ impl Store {
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(Mutex::default);
 
-fn store() -> std::sync::MutexGuard<'static, Store> {
-    STORE.lock().unwrap_or_else(PoisonError::into_inner)
+/// El cerrojo si está libre. Ningún hilo de dibujo espera por la caché: si el
+/// sistema desaloja a quien lo tiene, los demás rasterizan y siguen.
+fn try_lock(store: &Mutex<Store>) -> Option<MutexGuard<'_, Store>> {
+    match store.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Huella de la clave: mezcla multiplicativa palabra a palabra.
@@ -135,6 +153,18 @@ pub(super) fn coverage(
     out: &mut Coverage,
     draw: impl FnOnce(&mut Coverage),
 ) {
+    coverage_in(&STORE, path, m, rule, region, out, draw);
+}
+
+fn coverage_in(
+    store: &Mutex<Store>,
+    path: PathRef<'_>,
+    m: &Matrix,
+    rule: FillRule,
+    region: &Region,
+    out: &mut Coverage,
+    draw: impl FnOnce(&mut Coverage),
+) {
     let points = path.points.len();
     if !(MIN_POINTS..=MAX_POINTS).contains(&points) {
         draw(out);
@@ -146,28 +176,22 @@ pub(super) fn coverage(
         rule,
     };
     let key = fingerprint(&at, path);
-    // El cerrojo se suelta antes de rasterizar o copiar.
-    let found = store().lookup(key, &at, path);
+    // El cerrojo se suelta antes de comparar, rasterizar o copiar.
+    let found = try_lock(store).map_or(Lookup::Skip, |mut s| s.lookup(key));
     match found {
-        Lookup::Hit(entry) => {
+        Lookup::Candidate(entry) if entry.matches(&at, path) => {
             out.clear();
             out.spans.extend_from_slice(&entry.coverage.spans);
             out.alphas.extend_from_slice(&entry.coverage.alphas);
         }
-        Lookup::Skip => draw(out),
+        // Otra figura con la misma huella: se dibuja y se queda la primera.
+        Lookup::Candidate(_) | Lookup::Skip => draw(out),
         Lookup::Keep => {
             draw(out);
-            let entry = Entry {
-                at,
-                verbs: path.verbs.to_vec(),
-                points: path
-                    .points
-                    .iter()
-                    .map(|p| [p.x.to_bits(), p.y.to_bits()])
-                    .collect(),
-                coverage: out.clone(),
-            };
-            store().insert(key, entry);
+            let entry = Entry::new(at, path, out);
+            if let Some(mut store) = try_lock(store) {
+                store.insert(key, entry);
+            }
         }
     }
 }
@@ -195,7 +219,12 @@ mod tests {
     }
 
     /// Cuántas veces se rasteriza al pedir la figura, y su cobertura.
-    fn ask(store: &PathStore, id: crate::scene::PathId, x1: i32) -> (u32, Coverage) {
+    fn ask(
+        cache: &Mutex<Store>,
+        store: &PathStore,
+        id: crate::scene::PathId,
+        x1: i32,
+    ) -> (u32, Coverage) {
         let region = Region {
             x0: 0,
             y0: 0,
@@ -204,7 +233,8 @@ mod tests {
         };
         let path = store.get(id).expect("trazado");
         let (mut draws, mut out) = (0, Coverage::new());
-        coverage(
+        coverage_in(
+            cache,
             path,
             &Matrix::scale(1.0, 1.0),
             FillRule::NonZero,
@@ -221,17 +251,18 @@ mod tests {
 
     #[test]
     fn repeated_shapes_are_drawn_twice_and_then_reused() {
+        let cache = Mutex::default();
         let mut store = PathStore::new();
         let id = polygon(&mut store, 40, 31.25);
-        let first = ask(&store, id, 97);
-        let second = ask(&store, id, 97);
-        let third = ask(&store, id, 97);
+        let first = ask(&cache, &store, id, 97);
+        let second = ask(&cache, &store, id, 97);
+        let third = ask(&cache, &store, id, 97);
         assert_eq!((first.0, second.0, third.0), (1, 1, 0));
         assert_eq!(third.1.spans(), first.1.spans());
         // Otra región u otro trazado no aciertan.
-        assert_eq!(ask(&store, id, 96).0, 1);
+        assert_eq!(ask(&cache, &store, id, 96).0, 1);
         let other = polygon(&mut store, 40, 31.5);
-        assert_eq!(ask(&store, other, 97).0, 1);
+        assert_eq!(ask(&cache, &store, other, 97).0, 1);
     }
 
     #[test]
