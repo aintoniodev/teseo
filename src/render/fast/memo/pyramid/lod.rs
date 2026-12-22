@@ -794,6 +794,9 @@ fn for_each_block<T: Send>(
 /// que van sobre o bajo la cadena: son formas nítidas (rótulos, trazos) y con
 /// una sola salían sin suavizar.
 const ROOT_SAMPLES: usize = 4;
+/// Casillas de la rejilla que se miran primero, una por fila y columna: si
+/// coinciden, el píxel no corta ningún borde y no hace falta el resto.
+const ROOT_PROBES: [(usize, usize); ROOT_SAMPLES] = [(1, 0), (3, 1), (0, 2), (2, 3)];
 
 /// Compone sobre el píxel la cadena (`chain`, premultiplicada) entre las
 /// operaciones de la raíz anteriores y posteriores; devuelve premultiplicado.
@@ -805,17 +808,27 @@ fn paint_roots(
     chain: Sample,
     worker: &mut RootWorker,
 ) -> Sample {
-    let mut sum = [0.0f32; 4];
     let step = 1.0 / ROOT_SAMPLES as f64;
+    let mut sample = |i: usize, j: usize| {
+        let at = (
+            col as f64 + (i as f64 + 0.5) * step,
+            row as f64 + (j as f64 + 0.5) * step,
+        );
+        paint_sample(ctx, before, after, (col, row), at, chain, worker)
+    };
+    let probes = ROOT_PROBES.map(|(i, j)| sample(i, j));
+    if probes.iter().all(|probe| *probe == probes[0]) {
+        return probes[0];
+    }
+    let mut sum = [0.0f32; 4];
     for j in 0..ROOT_SAMPLES {
         for i in 0..ROOT_SAMPLES {
-            let at = (
-                col as f64 + (i as f64 + 0.5) * step,
-                row as f64 + (j as f64 + 0.5) * step,
-            );
-            let sample = paint_sample(ctx, before, after, (col, row), at, chain, worker);
+            let value = ROOT_PROBES
+                .iter()
+                .position(|&at| at == (i, j))
+                .map_or_else(|| sample(i, j), |k| probes[k]);
             for ch in 0..4 {
-                sum[ch] += sample[ch];
+                sum[ch] += value[ch];
             }
         }
     }
