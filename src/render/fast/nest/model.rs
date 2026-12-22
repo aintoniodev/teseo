@@ -7,7 +7,7 @@
 //! fuera. Si algo no encaja (curvas, rotaciones, transparencia, huecos) se
 //! devuelve `None` y la página sigue por el camino general.
 
-use super::leaf::{Table, TableKey};
+use super::leaf::{MAX_TABLES, Table, TableKey};
 use super::raster::Rasters;
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{
@@ -226,6 +226,21 @@ impl Model {
             })
         });
         Arc::clone(entry)
+    }
+
+    /// La tabla de `key`. Las `MAX_TABLES` primeras claves se comparten; las
+    /// demás van en tablas de quien las pide. Dan los mismos valores, así que
+    /// el dibujo no depende de qué hilo llegó antes.
+    pub(super) fn table(&self, key: TableKey, make: impl FnOnce() -> Table) -> Arc<Table> {
+        let mut shared = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(table) = shared.get(&key) {
+            return Arc::clone(table);
+        }
+        let table = Arc::new(make());
+        if shared.len() < MAX_TABLES {
+            shared.insert(key, Arc::clone(&table));
+        }
+        table
     }
 
     /// Compila los mosaicos de la escena que son anidados y que sabemos

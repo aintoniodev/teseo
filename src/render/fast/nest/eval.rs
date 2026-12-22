@@ -12,7 +12,7 @@
 //! (`leaf.rs`) si su huella mide al menos 1/16 de celda de ancho y, si es más
 //! estrecha, se recorta contra la celda (`area.rs`).
 
-use super::leaf::{self, MAX_TABLES, MIN_WIDTH, Table, TableKey};
+use super::leaf::{self, MIN_WIDTH, Table};
 use super::area::{Coverage, Polygon, affordable, walkable};
 use super::model::{Cell, Model, STOP_AREA, Slot};
 use crate::geom::Matrix;
@@ -21,7 +21,7 @@ use std::sync::Arc;
 /// Margen del cuadrado, por cada lado, al probar si cae en una sola casilla:
 /// un borde que lo roce no lo parte.
 const HULL_MARGIN: f64 = 1.0 / 256.0;
-/// Tablas que un bloque tiene a mano.
+/// Huellas que un bloque tiene a mano.
 const BLOCK_TABLES: usize = 32;
 
 /// Mapa afín del dispositivo a una celda: `p = L * (d - origen) + t`.
@@ -148,8 +148,8 @@ impl<'a> Instance<'a> {
     /// Color del píxel `(x, y)`.
     #[cfg(test)]
     pub fn pixel(&self, x: i32, y: i32) -> [u8; 3] {
-        let mut tables = Tables::default();
-        to_bytes(self.cover(&self.root, &mut tables, self.corner(x, y)))
+        let mut kinds = Kinds::default();
+        to_bytes(self.cover(&self.root, &mut kinds, self.corner(x, y)))
     }
 
     /// Escribe en `out` los colores del bloque `[x0, x1) × [y0, y1)`, fila a
@@ -179,7 +179,7 @@ impl<'a> Instance<'a> {
         while x < x1 {
             let at = self.corner(x, y);
             let Some(found) = self.uniform(cell, frame, at) else {
-                let color = self.straddling(frame, &mut out.tables, at);
+                let color = self.straddling(frame, &mut out.kinds, at);
                 out.fill_row(y, (x, x + 1), to_bytes(color));
                 x += 1;
                 continue;
@@ -196,16 +196,20 @@ impl<'a> Instance<'a> {
         }
     }
 
-    /// Tabla de la celda de `frame` para un píxel, si la huella no es tan
-    /// estrecha que la rejilla la emborrone.
-    fn table(&self, frame: &Frame, tables: &mut Tables) -> Option<Arc<Table>> {
+    /// Cómo se cubre un píxel a caballo de casillas en la celda de `frame`:
+    /// solo depende de la celda y de la huella.
+    fn kind(&self, frame: &Frame) -> Kind {
         let cell = &self.cells[frame.cell as usize];
+        if !affordable(cell, (frame.a, frame.b), (frame.c, frame.d)) {
+            return Kind::Mean;
+        }
         let footprint = [frame.a, frame.b, frame.c, frame.d];
+        // Una huella muy estrecha la emborrona la rejilla.
         if leaf::width_squared(cell, footprint) < MIN_WIDTH * MIN_WIDTH {
-            return None;
+            return Kind::Exact;
         }
         let key = leaf::key(frame.cell, cell, footprint);
-        Some(tables.get(self.model, key, || {
+        Kind::Table(self.model.table(key, || {
             let footprint = leaf::footprint_of(key, cell);
             Table::new(
                 footprint,
@@ -256,7 +260,7 @@ impl<'a> Instance<'a> {
 
     /// Color del píxel de esquina `at`.
     #[cfg(test)]
-    fn cover(&self, frame: &Frame, tables: &mut Tables, at: (f64, f64)) -> [f64; 3] {
+    fn cover(&self, frame: &Frame, kinds: &mut Kinds, at: (f64, f64)) -> [f64; 3] {
         let mut frame = *frame;
         loop {
             let cell = &self.cells[frame.cell as usize];
@@ -273,25 +277,23 @@ impl<'a> Instance<'a> {
                     off,
                     ..
                 }) => frame = frame.descend(&cell.children[index as usize], off),
-                None => return self.straddling(&frame, tables, at),
+                None => return self.straddling(&frame, kinds, at),
             }
         }
     }
 
     /// Color de un píxel a caballo de varias casillas de la celda de `frame`.
-    fn straddling(&self, frame: &Frame, tables: &mut Tables, at: (f64, f64)) -> [f64; 3] {
+    fn straddling(&self, frame: &Frame, kinds: &mut Kinds, at: (f64, f64)) -> [f64; 3] {
         let cell = &self.cells[frame.cell as usize];
-        if !affordable(cell, (frame.a, frame.b), (frame.c, frame.d)) {
-            return cell.mean.map(f64::from);
-        }
-        let center = frame.point(at.0 + 0.5, at.1 + 0.5);
-        if let Some(table) = self.table(frame, tables) {
-            return self
-                .tabulated(&table, cell, frame.cell, center)
-                .map(f64::from);
-        }
         let footprint = [frame.a, frame.b, frame.c, frame.d];
-        self.integrate(frame.cell, frame.area, center, footprint)
+        let center = || frame.point(at.0 + 0.5, at.1 + 0.5);
+        match kinds.get(frame.cell, footprint, || self.kind(frame)) {
+            Kind::Mean => cell.mean.map(f64::from),
+            Kind::Table(table) => self
+                .tabulated(table, cell, frame.cell, center())
+                .map(f64::from),
+            Kind::Exact => self.integrate(frame.cell, frame.area, center(), footprint),
+        }
     }
 
     /// Media de la celda `index` sobre el paralelogramo de lados `(a, b)` y
@@ -321,34 +323,40 @@ impl<'a> Instance<'a> {
     }
 }
 
-/// Tablas ya pedidas por un bloque, para no volver al cerrojo del modelo.
-#[derive(Default)]
-struct Tables(Vec<(TableKey, Arc<Table>)>);
+/// Cómo se cubre un píxel a caballo de casillas.
+enum Kind {
+    Mean,
+    Exact,
+    Table(Arc<Table>),
+}
 
-impl Tables {
-    /// Las `MAX_TABLES` primeras claves se comparten en el modelo; las demás
-    /// van en tablas del bloque. Dan los mismos valores, así que el dibujo no
-    /// depende de qué hilo llegó antes.
-    fn get(&mut self, model: &Model, key: TableKey, make: impl FnOnce() -> Table) -> Arc<Table> {
-        if let Some((_, table)) = self.0.iter().find(|(seen, _)| *seen == key) {
-            return Arc::clone(table);
-        }
-        let mut shared = model.tables.lock().unwrap_or_else(|e| e.into_inner());
-        let table = match shared.get(&key) {
-            Some(table) => Arc::clone(table),
-            None => {
-                let table = Arc::new(make());
-                if shared.len() < MAX_TABLES {
-                    shared.insert(key, Arc::clone(&table));
+/// Celda y huella (en bits) de las que depende un `Kind`.
+type KindKey = (u32, [u64; 4]);
+
+/// Lo ya resuelto por un bloque, para no repetirlo en cada píxel.
+#[derive(Default)]
+struct Kinds {
+    seen: Vec<(KindKey, Kind)>,
+    last: usize,
+}
+
+impl Kinds {
+    #[inline(always)]
+    fn get(&mut self, cell: u32, footprint: [f64; 4], make: impl FnOnce() -> Kind) -> &Kind {
+        let key = (cell, footprint.map(f64::to_bits));
+        if !self.seen.get(self.last).is_some_and(|seen| seen.0 == key) {
+            self.last = match self.seen.iter().position(|seen| seen.0 == key) {
+                Some(found) => found,
+                None => {
+                    if self.seen.len() >= BLOCK_TABLES {
+                        self.seen.clear();
+                    }
+                    self.seen.push((key, make()));
+                    self.seen.len() - 1
                 }
-                table
-            }
-        };
-        if self.0.len() >= BLOCK_TABLES {
-            self.0.clear();
+            };
         }
-        self.0.push((key, Arc::clone(&table)));
-        table
+        &self.seen[self.last].1
     }
 }
 
@@ -358,7 +366,7 @@ pub struct Block<'a> {
     stride: usize,
     x_base: i32,
     y_base: i32,
-    tables: Tables,
+    kinds: Kinds,
 }
 
 impl<'a> Block<'a> {
@@ -369,7 +377,7 @@ impl<'a> Block<'a> {
             stride,
             x_base,
             y_base,
-            tables: Tables::default(),
+            kinds: Kinds::default(),
         }
     }
 
@@ -403,6 +411,9 @@ fn offset(tile: f64, step: f64) -> f64 {
     tile * step
 }
 
+#[inline(always)]
 fn to_bytes(color: [f64; 3]) -> [u8; 3] {
-    color.map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
+    // `as` satura en 0 y 255; el medio de más redondea.
+    let byte = |v: f64| (v * 255.0 + 0.5) as u8;
+    [byte(color[0]), byte(color[1]), byte(color[2])]
 }
