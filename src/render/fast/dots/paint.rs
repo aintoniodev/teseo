@@ -126,7 +126,7 @@ impl Layer {
         if x0 == x1 && y0 == y1 {
             let row = ((1u64 << (area.x1 - area.x0)) - 1) << (area.x0 % SAMPLES);
             let rows = u64::MAX >> (64 - (area.y1 - area.y0) * SAMPLES);
-            let mask = (row * 0x0101_0101_0101_0101 & rows) << (area.y0 % SAMPLES * SAMPLES);
+            let mask = ((row * 0x0101_0101_0101_0101) & rows) << (area.y0 % SAMPLES * SAMPLES);
             return self.coverage(x0 as usize, y0 as usize) & mask == mask;
         }
         for y in y0..=y1 {
@@ -169,7 +169,8 @@ impl Layer {
         match self.dust[y / TILE * self.across + x / TILE].get() {
             Some(Some(tile)) => {
                 let marks = tile[(y % TILE) * TILE + x % TILE].load(Ordering::Relaxed);
-                marks & marks.wrapping_neg()
+                // La más baja, o ninguna.
+                1u64.checked_shl(marks.trailing_zeros()).unwrap_or(0)
             }
             _ => 0,
         }
