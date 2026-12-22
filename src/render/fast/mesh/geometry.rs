@@ -813,6 +813,16 @@ impl BBox {
     }
 }
 
+/// Primer y último píxel de los `count` desde `first` cuyo cuadrado cerrado
+/// `[p, p + 1]` toca el intervalo `[min, max]`: la misma condición que
+/// `box_meets_pixel`, sin holgura. Vacío si el primero pasa del último.
+#[inline(always)]
+fn met_pixels(min: f32, max: f32, first: usize, count: usize) -> [i64; 2] {
+    let lo = (min.ceil() as i64).saturating_sub(1);
+    let hi = max.floor() as i64;
+    [lo.max(first as i64), hi.min((first + count - 1) as i64)]
+}
+
 /// Tesela de píxeles refinados: máscara de píxeles con muestras pendientes.
 struct PixelTile {
     tc0: usize,
@@ -842,10 +852,8 @@ impl PixelTile {
         {
             return false;
         }
-        let lo = ((min_x.floor() as i64) - 1).max(self.tc0 as i64);
-        let hi = (max_x.ceil() as i64).min((self.tc0 + self.tw - 1) as i64);
-        let rlo = ((min_y.floor() as i64) - 1).max(self.tr0 as i64);
-        let rhi = (max_y.ceil() as i64).min((self.tr0 + self.th - 1) as i64);
+        let [lo, hi] = met_pixels(min_x, max_x, self.tc0, self.tw);
+        let [rlo, rhi] = met_pixels(min_y, max_y, self.tr0, self.th);
         if lo > hi || rlo > rhi {
             return false;
         }
@@ -1025,10 +1033,8 @@ fn refine_cell(t: usize, corners: CellCorners, job: &mut RefineJob) {
     let cell_min_y = v00[1].min(v10[1]).min(v01[1]).min(v11[1]);
     let cell_max_y = v00[1].max(v10[1]).max(v01[1]).max(v11[1]);
     let state = &job.state;
-    let lo = ((cell_min_x.floor() as i64) - 1).max(state.tc0 as i64);
-    let hi = (cell_max_x.ceil() as i64).min((state.tc0 + state.tw - 1) as i64);
-    let rlo = ((cell_min_y.floor() as i64) - 1).max(state.tr0 as i64);
-    let rhi = (cell_max_y.ceil() as i64).min((state.tr0 + state.th - 1) as i64);
+    let [lo, hi] = met_pixels(cell_min_x, cell_max_x, state.tc0, state.tw);
+    let [rlo, rhi] = met_pixels(cell_min_y, cell_max_y, state.tr0, state.th);
     if lo > hi || rlo > rhi {
         return;
     }
