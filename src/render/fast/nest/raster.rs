@@ -16,13 +16,16 @@ use std::sync::OnceLock;
 const SIDE: usize = 128;
 const SMALLEST: usize = 16;
 /// Téxeles por lado de huella, como poco, del nivel que la resuelve.
-const TEXELS: f64 = 12.0;
+const TEXELS: f64 = 6.0;
 /// Huella, en fracción de celda (lado del cuadrado de igual área), desde la
 /// que la textura la resuelve: 16 téxeles.
 pub(super) const MIN_SPAN: f64 = 1.0 / 8.0;
 /// Celdas de un modelo por encima de las cuales no se hacen texturas: acota la
 /// memoria ante un fichero hostil.
 pub(super) const MAX_CELLS: usize = 256;
+/// Una textura deja de resolver sus hijos antes que un píxel suelto: como si
+/// este fuera `DETAIL` veces mayor. Lo que se pierde queda por debajo del téxel.
+const DETAIL: f64 = 9.0;
 /// Niveles de detalle: cada uno cubre áreas de píxel de una potencia de 4.
 const LEVELS: usize = 6;
 const LOWEST: i32 = -3;
@@ -39,7 +42,7 @@ impl Rasters {
         self.0[level as usize].get_or_init(|| {
             // El área que decide qué hijos se ven depende solo del nivel: la
             // textura es la misma la pida quien la pida.
-            let area = cell.area * 4f64.powi(level + LOWEST);
+            let area = cell.area * 4f64.powi(level + LOWEST) * DETAIL;
             Box::new(Raster::new(cells, cell, area))
         })
     }

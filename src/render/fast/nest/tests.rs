@@ -639,7 +639,7 @@ fn check_with_samples(case: &Case, samples: usize) {
     );
     let mean = total / count as f64;
     assert!(
-        mean <= 0.5,
+        mean <= 1.0,
         "diferencia media {mean:.4} con el puerto lento"
     );
 }

@@ -7,12 +7,15 @@
 //! pase del umbral; al pasar, pesan el color medio. Una baldosa entera dentro
 //! de la huella pesa la media de la celda.
 
-use super::model::{Cell, Piece, STOP_AREA, Slot};
+use super::model::{Cell, Piece, Slot};
 use super::raster::{MAX_CELLS, MIN_SPAN};
 
 /// Lado de huella, en celdas, a partir del cual se usa el color medio: acota
 /// las baldosas que toca un píxel.
 const MAX_SIDE: f64 = 64.0;
+/// Producto máximo de los cuadrados de los lados de una huella, en celdas: su
+/// raíz.
+const MAX_SKEW: f64 = 144.0;
 /// Celdas de distancia al origen a partir de las cuales las coordenadas ya no
 /// distinguen una baldosa de la siguiente.
 const MAX_TILES: f64 = 1e12;
@@ -30,14 +33,14 @@ pub(super) fn walkable(cell: &Cell, from: (f64, f64), side: (f64, f64)) -> bool 
 }
 
 /// Si los dos lados de una huella se pueden recorrer y su producto, en celdas,
-/// no pasa de cuatro veces el umbral: una huella muy sesgada tiene poca área y
+/// no pasa de `MAX_SKEW`: una huella muy sesgada tiene poca área y
 /// los dos lados largos, y cruzaría miles de baldosas por píxel.
 pub(super) fn affordable(cell: &Cell, one: (f64, f64), other: (f64, f64)) -> bool {
     let square = |(x, y): (f64, f64)| {
         let (w, h) = (x * cell.inv_step_x, y * cell.inv_step_y);
         w * w + h * h
     };
-    let limit = 4.0 * STOP_AREA;
+    let limit = MAX_SKEW;
     walkable(cell, (0.0, 0.0), one)
         && walkable(cell, (0.0, 0.0), other)
         && square(one) * square(other) <= limit * limit
