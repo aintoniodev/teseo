@@ -61,3 +61,40 @@ fn packed_extents_give_the_same_boxes_as_the_vertices() {
         assert_eq!(next, cells_x * (rows - 1));
     }
 }
+
+/// El rango de píxeles de una caja es exactamente el de los que acepta
+/// `box_meets_pixel`, también con bordes sobre enteros y fuera de la tesela.
+#[test]
+fn met_pixels_matches_the_closed_pixel_test() {
+    let edges = [
+        -3.0,
+        -1.0,
+        -0.5,
+        0.0,
+        0.25,
+        1.0,
+        1.0 + f32::EPSILON,
+        2.5,
+        4.0,
+        7.75,
+        8.0,
+        9.0,
+        20.0,
+    ];
+    for (first, count) in [(0usize, 8usize), (4, 4)] {
+        for min in edges {
+            for max in edges.into_iter().filter(|&max| max >= min) {
+                let met: Vec<i64> = (first..first + count)
+                    .filter(|&p| box_meets_pixel(&[min, max, 0.0, 0.0], p as f32, 0.0))
+                    .map(|p| p as i64)
+                    .collect();
+                let [lo, hi] = met_pixels(min, max, first, count);
+                assert_eq!(
+                    (lo..=hi).collect::<Vec<_>>(),
+                    met,
+                    "{min}..{max} en {first}+{count}"
+                );
+            }
+        }
+    }
+}

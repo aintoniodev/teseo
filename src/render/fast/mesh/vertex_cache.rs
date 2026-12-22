@@ -68,3 +68,34 @@ impl VertexCache {
         vertex
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vertex(n: usize) -> MeshVertex {
+        MeshVertex {
+            x: n as f32,
+            y: 0.0,
+            color: [n as u8; 3],
+        }
+    }
+
+    #[test]
+    fn colliding_slots_never_return_another_vertex() {
+        let mut cache = VertexCache::new(2);
+        // Columnas y filas que caen en el mismo hueco, en las dos mallas.
+        for round in 0..3 {
+            for geom in 0..2 {
+                for (row, col) in [(0, 0), (ROWS, 0), (0, COLS), (0, COLS - 1), (3, 40)] {
+                    let index = geom * 100_000 + row * 1000 + col + round % 2;
+                    let at = (row, col, index);
+                    let one = cache.one(geom, at, || vertex(index));
+                    assert_eq!(one, vertex(index), "suelto {row},{col}");
+                    let pair = cache.pair(geom, at, || (vertex(index), vertex(index + 1)));
+                    assert_eq!(pair, (vertex(index), vertex(index + 1)), "par {row},{col}");
+                }
+            }
+        }
+    }
+}
