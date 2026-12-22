@@ -6,7 +6,7 @@ use crate::geom::{Matrix, Rect};
 use crate::image::Image;
 use crate::render::{self, Mode, Options};
 use crate::scene::{
-    Blend, FillRule, Group, MatrixId, Node, NodeId, Op, Paint, PathBuilder, Scene, SoftMask, State,
+    Blend, FillRule, Group, Node, NodeId, Op, Paint, PathBuilder, Scene, SoftMask, State,
 };
 use crate::view::View;
 
@@ -248,14 +248,16 @@ fn textures_that_do_not_fit_leave_the_page_to_the_previous_path() {
     assert!(mean <= 2.1, "media {mean:.3}");
 }
 
-/// 100 000 `Do` en la raíz de un grupo de 100 000 hijos que no forma cadena:
-/// se mira una sola vez.
+/// 100 000 `Do` en la raíz de un grupo de 100 000 hijos que no forma cadena,
+/// y detrás la pirámide: se mira una sola vez. Sin recordarlo se agotarían los
+/// intentos antes de llegar a ella.
 #[test]
 fn a_rejected_form_is_examined_once() {
     const MANY: usize = 100_000;
-    let mut scene = Scene::new();
+    let mut scene = base();
+    let pyramid = root_ops(&mut scene)[0];
     let state = scene.add_state(State::default());
-    let to_node = MatrixId(0);
+    let to_node = scene.add_matrix(Matrix::identity());
     let child = |node: NodeId| Op::Child {
         node,
         to_node,
@@ -272,8 +274,28 @@ fn a_rejected_form_is_examined_once() {
     let mut ops = vec![child(below); MANY];
     ops.push(child(leaf));
     let wide = empty(&mut scene, isolated, ops);
-    *root_ops(&mut scene) = vec![child(wide); MANY];
+    let mut root = vec![child(wide); MANY];
+    root.push(pyramid);
+    *root_ops(&mut scene) = root;
     let start = std::time::Instant::now();
-    assert!(!layered_stack(&scene, &page_view(64)));
+    assert!(layered_stack(&scene, &page_view(64)));
     assert!(start.elapsed().as_secs() < 20);
+}
+
+/// Un `Do` con alfa no descarta la Form: el siguiente va por la pirámide.
+#[test]
+fn a_state_that_rules_out_one_placement_does_not_rule_out_the_form() {
+    let view = page_view(128);
+    let mut scene = base();
+    let mut faded = root_ops(&mut scene)[0];
+    let half = scene.add_state(State {
+        fill_alpha: 0.5,
+        ..State::default()
+    });
+    let Op::Child { state, .. } = &mut faded else {
+        panic!("la raíz coloca la cadena");
+    };
+    *state = half;
+    root_ops(&mut scene).insert(0, faded);
+    assert_matches_exact(&scene, &view);
 }

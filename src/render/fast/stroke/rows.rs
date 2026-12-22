@@ -22,6 +22,10 @@ pub(super) struct Rows<'a> {
 impl Rows<'_> {
     /// La envolvente de `points`, ensanchada, no llega a ninguna fila.
     fn misses(&self, points: [Point; 4]) -> bool {
+        // `min` y `max` ignoran los NaN: con uno, la curva se aplana entera.
+        if points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+            return false;
+        }
         let [first, rest @ ..] = points;
         let (mut low, mut high) = (first, first);
         for p in rest {
@@ -35,7 +39,7 @@ impl Rows<'_> {
             high.y + self.margin,
         )
         .transform_bbox(self.to_device);
-        // Con valores no finitos las comparaciones fallan y se aplana entera.
+        // Si la matriz da valores no finitos, las comparaciones fallan.
         device.y1() < self.region.y0 as f64 || device.y0() > self.region.y1 as f64
     }
 }
@@ -71,7 +75,12 @@ pub(super) fn cubic_points(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        BuiltPattern, Frame, STROKE_TOLERANCE, Subpath, build_subpaths, draw_subpaths,
+        matrix_max_scale, stroke,
+    };
     use super::*;
+    use crate::scene::{LineCap, LineJoin, PathBuilder, PathData, Scene, StrokeStyle};
 
     /// Puntos en que se aplana un cuarto de vuelta para las filas `y0..y1`.
     fn flattened(y0: i32, y1: i32) -> Vec<Point> {
@@ -114,5 +123,69 @@ mod tests {
         // Con la envolvente dentro, o a menos del margen, se aplana entera.
         assert!(flattened(40, 56).len() > 4);
         assert!(flattened(111, 127).len() > 4);
+    }
+
+    fn star() -> PathData {
+        let mut builder = PathBuilder::new();
+        builder.move_to(Point::new(40.0, 40.0));
+        for k in 0..7 {
+            let turn = f64::from(k) * std::f64::consts::TAU / 7.0;
+            let at = |r: f64, a: f64| Point::new(100.0 + r * a.cos(), 100.0 + r * a.sin());
+            builder.cubic_to(at(95.0, turn), at(20.0, turn + 1.3), at(70.0, turn + 0.9));
+        }
+        builder.close();
+        builder.finish()
+    }
+
+    /// Cada franja recibe los mismos tramos, bit a bit, con las curvas ajenas
+    /// en su cuerda que aplanando todas: la imagen no puede cambiar.
+    #[test]
+    fn a_stroke_in_bands_is_the_same_with_and_without_chords() {
+        let mut scene = Scene::new();
+        let id = scene.add_path(star());
+        let path = scene.paths.get(id).expect("trazado");
+        let to_device = Matrix::new(0.9, 0.2, -0.2, 0.9, 25.0, -5.0);
+        let max_scale = matrix_max_scale(&to_device);
+        let mut abbreviated = false;
+        for join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
+            let style = StrokeStyle {
+                width: 3.0,
+                cap: LineCap::Butt,
+                join,
+                miter_limit: 10.0,
+                dash: Vec::new(),
+                dash_phase: 0.0,
+            };
+            for y0 in (0..200).step_by(4) {
+                let region = Region {
+                    x0: -100,
+                    y0,
+                    x1: 300,
+                    y1: y0 + 4,
+                };
+                let (mut with, mut without) = (Vec::new(), Vec::new());
+                let tone = stroke(path, &style, &to_device, &region, &mut with).expect("trazo");
+                let margin = 15.0 + STROKE_TOLERANCE / max_scale + 1e-9;
+                let flat =
+                    |cull| build_subpaths(path, 1.5, max_scale, &to_device, &region, margin, cull);
+                let pieces = |subs: &[Subpath]| subs.iter().map(|s| s.pieces.len()).sum::<usize>();
+                let whole = flat(false);
+                abbreviated |= pieces(&flat(true)) < pieces(&whole);
+                let frame = Frame {
+                    style: &style,
+                    to_device: &to_device,
+                    region: &region,
+                    r: 1.5,
+                    max_scale,
+                    dash_scale: max_scale,
+                };
+                let flat_tone = draw_subpaths(&frame, &whole, &BuiltPattern::Solid, &mut without);
+                assert!(
+                    tone == flat_tone.expect("trazo") && with == without,
+                    "franja {y0}, unión {join:?}"
+                );
+            }
+        }
+        assert!(abbreviated);
     }
 }
