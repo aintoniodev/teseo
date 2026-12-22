@@ -194,12 +194,14 @@ pub fn render_timed(
     ))
 }
 
-/// Filas por banda de una página pequeña (medido: 64–256 rinden igual).
-const SMALL_PAGE_BAND_HEIGHT: usize = 128;
+/// Filas por banda de una página pequeña. Con 128 salían 8 bandas desiguales
+/// para 10 hilos; con 32 (31 bandas a 992 px) el reparto se equilibra y en un
+/// solo hilo cuesta un 4 % más de instrucciones. Vale también en serie: el
+/// dibujo no puede depender de quién lo haga.
+const SMALL_PAGE_BAND_HEIGHT: usize = 32;
 
-/// Alto de banda de una página pequeña que se dibuja en un solo hilo: con
-/// bandas altas cada trazado se aplana pocas veces, y el lienzo de la banda
-/// sigue cabiendo en la caché.
+/// Marca las páginas pequeñas, las que eligen entre uno o varios hilos, y les
+/// pone su alto de banda.
 fn tune_small_page(scene: &Scene, plan: &mut plan::Plan) {
     if band::is_small_page(scene, plan) {
         plan.small = true;
