@@ -4,8 +4,9 @@
 use crate::error::Error;
 use std::io::Read;
 
-/// Vértices de todas las retículas de una página antes de diezmar.
-pub(crate) const MAX_PAGE_VERTICES: usize = 1 << 24;
+/// Vértices de todas las retículas de una página antes de diezmar. La página
+/// válida más densa medida tiene 18 millones; esto son 235 MB.
+pub(crate) const MAX_PAGE_VERTICES: usize = 1 << 25;
 /// A lo que se diezma: unos dos por píxel de una página de 1000 px.
 const MOST_THINNED: usize = 1 << 21;
 /// Lo que conserva cada retícula aunque la página ya haya gastado los suyos.
