@@ -24,7 +24,7 @@ preparar 107, pintar 767; total 2011, o sea 251 ms entre 8.
 | Actual (3 inflan, 4 interpretan, 4 de bandas) | 407 ms | 448 ms |
 | 8 de bandas | 359 | 384 |
 | 4 inflan | 380 | 416 |
-| **8 de bandas y 4 inflan** (lo que se integra) | **331** | **351** |
+| 8 de bandas y 4 inflan (se probó y se retiró) | 331 | 351 |
 | Sin oficios, ventana de 8 bloques | 316 | 337 |
 
 El actual ocupa el 62 % de los 8 procesadores. Quitar los oficios del todo da
@@ -42,7 +42,11 @@ más memoria y no está medido.
 - Despertar lento (`wakecmp.py`, 5 turnos): igual con 0 µs; con 2000 y 5000 µs
   mejor en mínimo y mediana.
 - La ganancia de tiempo **no se ha visto** en esta máquina: solo la da la
-  simulación. La confirma o no la próxima medida de la arena.
+  simulación.
+- Medido después con LTO, 9 turnos alternos y carga alta: medianas de 959 a
+  732 ms (n5) y de 668 a 677 (n6); con despertar de 300 µs, de 965 a 946 y de
+  579 a 805. Sin ganancia clara, **se retiró** el reparto y quedan 4 de bandas
+  y 3 de inflado. Falta repetirlo con la máquina en reposo.
 
 ## Lo que queda
 
