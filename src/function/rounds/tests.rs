@@ -143,18 +143,22 @@ fn inputs_must_be_integers() {
 fn gpu_rounds_match_cpu_rounds() {
     let lanes = 8 * sys::ROUND_LANES;
     // Número de rondas suelto, para pasar por las que no llenan una vuelta.
-    for (rounds, moduli) in [
-        (101, [4093, 4093]),
-        (5003, [4095, 4095]),
-        (10_001, [64, 64]),
-        (77, [4093, 1009]),
+    // Con `squares`, todas las rondas son `y² + k`, que llevan núcleo propio.
+    for (rounds, moduli, squares) in [
+        (101, [4093, 4093], false),
+        (5003, [4095, 4095], false),
+        (10_001, [64, 64], false),
+        (77, [4093, 1009], false),
+        (101, [4093, 4093], true),
+        (5003, [4095, 4095], true),
+        (78, [4093, 1009], true),
     ] {
         let table: Vec<[i32; 4]> = (0..rounds)
             .map(|i| {
                 let m = moduli[i % 2];
                 let k = (key(i) % i64::from(m)) as i32 - m / 2;
                 // Cuadráticas y lineales mezcladas.
-                let linear = key(i / 2) % 2 == 0;
+                let linear = !squares && key(i / 2) % 2 == 0;
                 let c = if linear { (i as i32 * 37) % (m / 2) } else { 0 };
                 [k, c, i32::from(!linear), m]
             })
@@ -178,12 +182,12 @@ fn gpu_rounds_match_cpu_rounds() {
         assert_eq!(
             reduced(&a),
             reduced(&c),
-            "{rounds} rondas, módulos {moduli:?}"
+            "{rounds} rondas, módulos {moduli:?}, cuadrados: {squares}"
         );
         assert_eq!(
             reduced(&b),
             reduced(&d),
-            "{rounds} rondas, módulos {moduli:?}"
+            "{rounds} rondas, módulos {moduli:?}, cuadrados: {squares}"
         );
     }
 }

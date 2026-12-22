@@ -229,6 +229,12 @@ impl Rounds {
 /// Quita las constantes de unas rondas de un solo módulo moviéndolas al
 /// desplazamiento de cada valor. Deja `[0, c - 2 a d_y, a, m]` en cada ronda y
 /// devuelve el desplazamiento de los dos valores finales.
+///
+/// El `c` nuevo puede ser mayor que el que comprobó el reconocimiento, hasta
+/// `m/2`, pero solo cambia donde `a ≠ 0` y el valor ya es un resto (`≤ m - 1`).
+/// Ahí se exigió `|a| (m - 1)² < LIMIT`, así que toda la suma, con los restos
+/// centrados, sigue por debajo de `LIMIT`. Quien afloje esa condición tiene
+/// que rehacer esta cuenta.
 fn absorb_constants(table: &mut [[i32; 4]]) -> [i32; 2] {
     let (mut dx, mut dy) = (0i64, 0i64);
     for step in table {
