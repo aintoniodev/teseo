@@ -6,9 +6,9 @@
 //! `medir/referencia.py` de pdf-arena (`babel_medias`, corte 600), pero sin
 //! copiar su muestreo: sirve para cualquier referencia más fina.
 //!
-//! Un bloque de píxeles baja de golpe por los niveles mientras su cuadrado caiga
-//! entero en una casilla. Si es lisa, o ya pasó del umbral, el bloque tiene un
-//! solo color. Un píxel a caballo de varias casillas sale de una tabla por fase
+//! Cada fila baja por los niveles y avanza de golpe mientras la huella del píxel
+//! caiga entera en las mismas casillas. Si son lisas, o ya pasó del umbral, el
+//! tramo tiene un solo color. Un píxel a caballo de varias casillas sale de una tabla por fase
 //! (`leaf.rs`) si su huella mide al menos 1/16 de celda de ancho y, si es más
 //! estrecha, se recorta contra la celda (`area.rs`).
 
@@ -61,6 +61,39 @@ impl Frame {
             ty: inv.b * dx + inv.d * dy + inv.f,
             area: self.area * child.det_abs,
         }
+    }
+}
+
+/// Casillas de un mismo contenido que contienen la huella de un píxel.
+struct Found {
+    slot: Slot,
+    /// Desplazamiento de su baldosa.
+    off: (f64, f64),
+    /// Caja de la huella, relativa a la baldosa.
+    min: (f64, f64),
+    max: (f64, f64),
+    /// Esquinas de las casillas.
+    room: ([f64; 2], [f64; 2]),
+}
+
+impl Found {
+    /// Píxeles seguidos de la fila, contando este, cuya huella sigue dentro.
+    #[inline(always)]
+    fn run(&self, frame: &Frame) -> i32 {
+        let (low, high) = self.room;
+        let steps = |step: f64, min: f64, max: f64, low: f64, high: f64| {
+            if step > 0.0 {
+                (high - max) / step
+            } else if step < 0.0 {
+                (low - min) / step
+            } else {
+                f64::INFINITY
+            }
+        };
+        let more = steps(frame.a, self.min.0, self.max.0, low[0], high[0])
+            .min(steps(frame.b, self.min.1, self.max.1, low[1], high[1]));
+        // La conversión satura: un tramo enorme o un NaN no desbordan.
+        (more.max(0.0) as i32).saturating_add(1)
     }
 }
 
@@ -119,9 +152,12 @@ impl<'a> Instance<'a> {
         to_bytes(self.cover(&self.root, &mut tables, self.corner(x, y)))
     }
 
-    /// Escribe en `out` los colores del bloque `[x0, x1) × [y0, y1)`.
+    /// Escribe en `out` los colores del bloque `[x0, x1) × [y0, y1)`, fila a
+    /// fila.
     pub fn render_block(&self, block: &mut Block<'_>, x0: i32, y0: i32, x1: i32, y1: i32) {
-        self.block(&self.root, block, [x0, y0, x1, y1]);
+        for y in y0..y1 {
+            self.row(&self.root, block, y, (x0, x1));
+        }
     }
 
     /// Esquina del píxel `(x, y)` respecto al origen del patrón.
@@ -130,38 +166,33 @@ impl<'a> Instance<'a> {
         (f64::from(x) - self.origin.0, f64::from(y) - self.origin.1)
     }
 
-    fn block(&self, frame: &Frame, out: &mut Block<'_>, area: [i32; 4]) {
-        let [x0, y0, x1, y1] = area;
-        let mut frame = *frame;
-        let size = (f64::from(x1 - x0), f64::from(y1 - y0));
-        loop {
-            let cell = &self.cells[frame.cell as usize];
-            if frame.area > STOP_AREA * cell.area {
-                out.fill(area, to_bytes(cell.mean.map(f64::from)));
-                return;
-            }
-            match self.uniform(cell, &frame, self.corner(x0, y0), size) {
-                Some((Slot::Solid(color), _)) => {
-                    out.fill(area, to_bytes(color.map(f64::from)));
-                    return;
-                }
-                Some((Slot::Child(index), off)) => {
-                    frame = frame.descend(&cell.children[index as usize], off);
-                }
-                None => break,
-            }
+    /// Píxeles `[x0, x1)` de la fila `y`, todos dentro de la celda de `frame`.
+    /// Mientras la huella siga en las mismas casillas se avanza de golpe; solo
+    /// los píxeles a caballo de casillas distintas se cubren uno a uno.
+    fn row(&self, frame: &Frame, out: &mut Block<'_>, y: i32, (x0, x1): (i32, i32)) {
+        let cell = &self.cells[frame.cell as usize];
+        if frame.area > STOP_AREA * cell.area {
+            out.fill_row(y, (x0, x1), to_bytes(cell.mean.map(f64::from)));
+            return;
         }
-        if x1 - x0 == 1 && y1 - y0 == 1 {
-            let color = self.cover(&frame, &mut out.tables, self.corner(x0, y0));
-            out.fill(area, to_bytes(color));
-        } else if x1 - x0 >= y1 - y0 {
-            let mid = x0 + (x1 - x0) / 2;
-            self.block(&frame, out, [x0, y0, mid, y1]);
-            self.block(&frame, out, [mid, y0, x1, y1]);
-        } else {
-            let mid = y0 + (y1 - y0) / 2;
-            self.block(&frame, out, [x0, y0, x1, mid]);
-            self.block(&frame, out, [x0, mid, x1, y1]);
+        let mut x = x0;
+        while x < x1 {
+            let at = self.corner(x, y);
+            let Some(found) = self.uniform(cell, frame, at) else {
+                let color = self.straddling(frame, &mut out.tables, at);
+                out.fill_row(y, (x, x + 1), to_bytes(color));
+                x += 1;
+                continue;
+            };
+            let end = x1.min(x.saturating_add(found.run(frame)));
+            match found.slot {
+                Slot::Solid(color) => out.fill_row(y, (x, end), to_bytes(color.map(f64::from))),
+                Slot::Child(index) => {
+                    let child = frame.descend(&cell.children[index as usize], found.off);
+                    self.row(&child, out, y, (x, end));
+                }
+            }
+            x = end;
         }
     }
 
@@ -183,24 +214,15 @@ impl<'a> Instance<'a> {
         }))
     }
 
-    /// Casilla única que contiene el rectángulo de esquina `(ux, uy)`, con el
-    /// desplazamiento de su baldosa.
-    fn uniform(
-        &self,
-        cell: &Cell,
-        frame: &Frame,
-        (ux, uy): (f64, f64),
-        (w, h): (f64, f64),
-    ) -> Option<(Slot, (f64, f64))> {
-        let margin = HULL_MARGIN * w.min(h).min(1.0);
-        let (w, h) = (w - 2.0 * margin, h - 2.0 * margin);
+    /// Casilla única que contiene la huella del píxel de esquina `(ux, uy)`.
+    #[inline(always)]
+    fn uniform(&self, cell: &Cell, frame: &Frame, (ux, uy): (f64, f64)) -> Option<Found> {
+        let (margin, side) = (HULL_MARGIN, 1.0 - 2.0 * HULL_MARGIN);
         let (bx, by) = frame.point(ux + margin, uy + margin);
-        let (ex, ey) = (frame.a * w, frame.b * w);
-        let (fx, fy) = (frame.c * h, frame.d * h);
-        // Las cuatro esquinas de las muestras; basta su caja y la baldosa de
-        // sus extremos, porque la baldosa crece con la coordenada.
-        let (min_x, max_x) = hull(bx, ex, fx);
-        let (min_y, max_y) = hull(by, ey, fy);
+        // Las cuatro esquinas de la huella; basta su caja y la baldosa de sus
+        // extremos, porque la baldosa crece con la coordenada.
+        let (min_x, max_x) = hull(bx, frame.a * side, frame.c * side);
+        let (min_y, max_y) = hull(by, frame.b * side, frame.d * side);
         let (tx, ty) = (
             tile_of(min_x, cell.bbox.x0(), cell.inv_step_x),
             tile_of(min_y, cell.bbox.y0(), cell.inv_step_y),
@@ -210,49 +232,60 @@ impl<'a> Instance<'a> {
         {
             return None;
         }
-        let (off_x, off_y) = (offset(tx, cell.step_x), offset(ty, cell.step_y));
+        let off = (offset(tx, cell.step_x), offset(ty, cell.step_y));
+        let (min, max) = ((min_x - off.0, min_y - off.1), (max_x - off.0, max_y - off.1));
         let nx = cell.xs.len() - 1;
-        let (ix0, ix1) = (
-            cell.axis_x.index(min_x - off_x),
-            cell.axis_x.index(max_x - off_x),
-        );
-        let (iy0, iy1) = (
-            cell.axis_y.index(min_y - off_y),
-            cell.axis_y.index(max_y - off_y),
-        );
-        let first = cell.slots[iy0 * nx + ix0];
+        let (ix0, ix1) = (cell.axis_x.index(min.0), cell.axis_x.index(max.0));
+        let (iy0, iy1) = (cell.axis_y.index(min.1), cell.axis_y.index(max.1));
+        let slot = cell.slots[iy0 * nx + ix0];
         for iy in iy0..=iy1 {
             for ix in ix0..=ix1 {
-                if cell.slots[iy * nx + ix] != first {
+                if cell.slots[iy * nx + ix] != slot {
                     return None;
                 }
             }
         }
-        Some((first, (off_x, off_y)))
+        Some(Found {
+            slot,
+            off,
+            min,
+            max,
+            room: ([cell.xs[ix0], cell.ys[iy0]], [cell.xs[ix1 + 1], cell.ys[iy1 + 1]]),
+        })
     }
 
     /// Color del píxel de esquina `at`.
+    #[cfg(test)]
     fn cover(&self, frame: &Frame, tables: &mut Tables, at: (f64, f64)) -> [f64; 3] {
         let mut frame = *frame;
         loop {
             let cell = &self.cells[frame.cell as usize];
-            // El bloque de un píxel no recorre nada: los lados se miran aquí.
-            if frame.area > STOP_AREA * cell.area
-                || !affordable(cell, (frame.a, frame.b), (frame.c, frame.d))
-            {
+            if frame.area > STOP_AREA * cell.area {
                 return cell.mean.map(f64::from);
             }
-            match self.uniform(cell, &frame, at, (1.0, 1.0)) {
-                Some((Slot::Solid(color), _)) => return color.map(f64::from),
-                Some((Slot::Child(index), off)) => {
-                    frame = frame.descend(&cell.children[index as usize], off);
-                }
-                None => break,
+            match self.uniform(cell, &frame, at) {
+                Some(Found {
+                    slot: Slot::Solid(color),
+                    ..
+                }) => return color.map(f64::from),
+                Some(Found {
+                    slot: Slot::Child(index),
+                    off,
+                    ..
+                }) => frame = frame.descend(&cell.children[index as usize], off),
+                None => return self.straddling(&frame, tables, at),
             }
         }
+    }
+
+    /// Color de un píxel a caballo de varias casillas de la celda de `frame`.
+    fn straddling(&self, frame: &Frame, tables: &mut Tables, at: (f64, f64)) -> [f64; 3] {
+        let cell = &self.cells[frame.cell as usize];
+        if !affordable(cell, (frame.a, frame.b), (frame.c, frame.d)) {
+            return cell.mean.map(f64::from);
+        }
         let center = frame.point(at.0 + 0.5, at.1 + 0.5);
-        if let Some(table) = self.table(&frame, tables) {
-            let cell = &self.cells[frame.cell as usize];
+        if let Some(table) = self.table(frame, tables) {
             return self
                 .tabulated(&table, cell, frame.cell, center)
                 .map(f64::from);
@@ -340,15 +373,13 @@ impl<'a> Block<'a> {
         }
     }
 
-    fn fill(&mut self, area: [i32; 4], color: [u8; 3]) {
-        let [x0, y0, x1, y1] = area;
-        for y in y0..y1 {
-            let row = (y - self.y_base) as usize * self.stride;
-            let from = (row + (x0 - self.x_base) as usize) * 3;
-            let to = (row + (x1 - self.x_base) as usize) * 3;
-            for chunk in self.out[from..to].as_chunks_mut::<3>().0.iter_mut() {
-                chunk.copy_from_slice(&color);
-            }
+    #[inline(always)]
+    fn fill_row(&mut self, y: i32, (x0, x1): (i32, i32), color: [u8; 3]) {
+        let row = (y - self.y_base) as usize * self.stride;
+        let from = (row + (x0 - self.x_base) as usize) * 3;
+        let to = (row + (x1 - self.x_base) as usize) * 3;
+        for chunk in self.out[from..to].as_chunks_mut::<3>().0.iter_mut() {
+            chunk.copy_from_slice(&color);
         }
     }
 }
