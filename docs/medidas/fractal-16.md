@@ -27,9 +27,23 @@ unas 70 000. Con un hilo, sin LTO, en `outn5`/`outn6` (992/1008 px):
 | 2 | 211 / 201 | 1,0046 / 1,0414 |
 | 1 | 200 / 193 | 1,0105 / 1,0540 |
 
-Ahora deciden la curvatura y el rango de las sondas (`shade_probe.rs`): suave (curvatura ≤ 1/32 y rango ≤ 0,5; en
-`outn6` llegan a 0,028 y 0,47), 2 × 2; con saltos o bordes de dominio,
-10 × 10.
+La primera regla (b36d0b3) decidía con la curvatura de las sondas de 3 × 3 y se retiró: unas rayas a un tercio de píxel
+caen siempre en el mismo sitio de la sonda y las creía lisas (gris medio 63,8 donde el exacto es 89,25). Ahora decide una
+cota de la función (`function/bounds.rs`, `shade_smooth.rs`): el programa Tipo 4 se ejecuta sobre intervalos por bloques
+de 8 × 8 px y da un tope de la segunda derivada; con la regla del punto medio, `ceil(sqrt(cota / (12 · 4/255)))`
+muestras por lado, entre 2 y 10. Sin cota (salto, quiebro o recorte que puede caer en el bloque, `atan`, `exp`, `ln`,
+tipo 0) quedan las muestras de antes. La hoja del fractal solo usa `mul`, `sin`, `cos`, `add`, `sub`, `div`, `exch`,
+`dup`, `copy` y `roll`, así que siempre tiene cota.
+
+Con LTO y la máquina cargada (CPU de la página, mediana de cinco, hilos por defecto):
+
+| | `teseo_fin1` | cb72a50 |
+|---|---|---|
+| `outn5`, 992 px | 271 ms, 3,66 G instrucciones | 151 ms, 1,85 G |
+| `outn6`, 1008 px | 292 ms, 3,90 G | 143 ms, 1,83 G |
+| `out186`, 1000 px | 37 ms, 0,52 G | 35 ms, 0,49 G |
+
+La diferencia con la respuesta es 1,005/1,041 (`teseo_fin1`: 1,098/1,333).
 
 Reparto de la CPU antes (perfil con un hilo): sombreado Tipo 4 46 %, trazo y cobertura 23 %, pirámide 23 %. Con 4 × 4:
 34 %, 24 % y 19 %.
