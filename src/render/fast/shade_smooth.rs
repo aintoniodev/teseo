@@ -18,9 +18,9 @@ use std::sync::Arc;
 
 /// Lado del bloque en píxeles.
 const BLOCK: i32 = 8;
-/// Error de color que se admite por la regla del punto medio: 4 niveles de 8
-/// bits.
-const TOLERANCE: f64 = 4.0 / 255.0;
+/// Error de color que se admite en un píxel por la regla del punto medio: un
+/// nivel de 8 bits, así que la media de la página no pasa de uno.
+const TOLERANCE: f64 = 1.0 / 255.0;
 const LEAST_GRID: usize = 2;
 
 /// Lo que hace falta de un sombreado para decidir las muestras de un bloque.
