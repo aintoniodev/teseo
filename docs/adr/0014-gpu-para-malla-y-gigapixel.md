@@ -19,7 +19,7 @@ La GPU dibuja `malla` (cifras en `docs/medidas/malla6.md`): 137,5 ms frente a 14
 
 ## Opciones descartadas
 
-- Solo CPU. Las ideas que quedan (dos flujos Huffman intercalados por hilo, NEON en el refinado) se estiman en un 30 %, lejos de 10×.
+- Solo CPU. Las ideas que quedan (dos flujos Huffman intercalados por hilo, NEON en el refinado) se estiman en un 30 %, lejos de 10×. (Los flujos intercalados se probaron después en un banco y no ganan: `docs/medidas/flate_doble.md`.)
 
 ## Consecuencias
 

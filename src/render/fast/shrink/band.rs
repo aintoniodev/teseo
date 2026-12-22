@@ -125,7 +125,9 @@ impl Simple {
         let next_lo = &mut self.next_lo[range.clone()];
         let next_hi = &mut self.next_hi[range.clone()];
         for i in 0..lo.len() {
-            let dy = base + (range.start + i) as f32 * step;
+            // Por `u32` la conversión va en vectores de cuatro; desde `usize`
+            // va de una en una. Las subfilas caben de sobra.
+            let dy = base + (range.start + i) as u32 as f32 * step;
             let square = r2 - dy * dy;
             let half = square.max(0.0).sqrt();
             let a = lo[i].max(cx - half);
@@ -157,15 +159,23 @@ impl Simple {
     fn commit(&mut self, pixels: &mut Pixels) {
         let (mut left, mut right) = (f32::MAX, f32::MIN);
         let (mut first, mut end) = (self.end, self.first);
-        for i in self.first..self.end {
-            let (lo, hi) = (self.lo[i], self.hi[i]);
+        // En rebanadas del mismo tramo, sin comprobar el índice en cada subfila.
+        // Sin ninguna viva, `first` queda detrás de `end`.
+        let range = self.first..self.end.max(self.first);
+        let now = self.lo[range.clone()]
+            .iter_mut()
+            .zip(&mut self.hi[range.clone()]);
+        let next = self.next_lo[range.clone()]
+            .iter()
+            .zip(&self.next_hi[range.clone()]);
+        for (i, ((lo_now, hi_now), (&a, &b))) in range.zip(now.zip(next)) {
+            let (lo, hi) = (*lo_now, *hi_now);
             if lo >= hi {
                 continue;
             }
-            let (a, b) = (self.next_lo[i], self.next_hi[i]);
             if a >= b {
                 pixels.add(i, lo, hi, self.color);
-                (self.lo[i], self.hi[i]) = (0.0, 0.0);
+                (*lo_now, *hi_now) = (0.0, 0.0);
                 continue;
             }
             if a > lo {
@@ -174,7 +184,7 @@ impl Simple {
             if b < hi {
                 pixels.add(i, b, hi, self.color);
             }
-            (self.lo[i], self.hi[i]) = (a, b);
+            (*lo_now, *hi_now) = (a, b);
             left = left.min(a);
             right = right.max(b);
             first = first.min(i);

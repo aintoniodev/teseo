@@ -323,6 +323,8 @@ fn stream_accepted_with(
     };
     let work = &work;
     thread::scope(|scope| {
+        // Antes de lanzar: si falla la creación de un hilo, los demás acaban.
+        let _guard = pipeline.abort_on_panic();
         let preloaded_ref = preloaded.as_deref();
         scope.spawn(move || {
             if let Some(data) = preloaded_ref {
@@ -334,7 +336,6 @@ fn stream_accepted_with(
         for _ in 0..interpreters.max(1) {
             scope.spawn(move || pipeline_ref.serve(work));
         }
-        let _guard = pipeline.abort_on_panic();
         let mut session = new_session();
         let mut expected = 0usize;
         loop {

@@ -2,7 +2,7 @@
 name = "pliego-es"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license-file = "../../LICENSE"
 description = "Entrada y salida de Pliego: PDF, JPEG y PPM, con Teseo como lector"
 
 [dependencies]

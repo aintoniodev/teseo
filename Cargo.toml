@@ -7,7 +7,7 @@ resolver = "3"
 name = "teseo"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 description = "Lector de PDF en Rust sin dependencias para pdf-arena"
 
 [lib]
@@ -28,6 +28,9 @@ path = "src/bin/teseo-verify.rs"
 # Solo para medir: retrasa cada despertar de hilo lo que diga
 # `TESEO_WAKE_DELAY_US`. No se usa en la arena.
 slow-wake = []
+# Solo para probar: pausas al azar donde se cruzan los hilos, con la semilla
+# de `TESEO_PAUSES` (ver `src/pauses.rs`). Sin ella no queda código.
+pauses = []
 
 [lints.rust]
 unsafe_code = "deny"

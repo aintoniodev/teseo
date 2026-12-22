@@ -28,9 +28,12 @@ use std::sync::Arc;
 mod axial;
 mod compact;
 mod freeform;
+mod span_code;
 mod tessellate;
 mod vertices;
-pub use compact::{CompactVertices, SPAN};
+#[cfg(test)]
+pub(crate) use compact::CompactBuilder;
+pub use compact::{CompactVertices, GROUP_CELLS, SPAN};
 pub use vertices::{
     CoordTable, MeshVertices, PACKED_VERTEX_BYTES, PackedVertices, VertexSource, VertexTables,
     coord_table, raw_xy,
