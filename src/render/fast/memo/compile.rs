@@ -104,6 +104,15 @@ pub(super) fn compile(scene: &Scene, view: &View) -> Option<MemoPlan> {
     let pyramid = layout
         .as_ref()
         .and_then(|l| super::pyramid::compile(scene, view, l));
+    // Una cadena pequeña que mezcla o enmascara no se compone sobre medias. El
+    // muestreo punto a punto de abajo tardaría decenas de segundos en ella:
+    // se deja al camino general, que la dibuja en uno.
+    if pyramid
+        .as_ref()
+        .is_some_and(|plan| !plan.averaging_allowed())
+    {
+        return None;
+    }
     let stack = match pyramid {
         Some(_) => None,
         None => super::layered::compile(scene, view),

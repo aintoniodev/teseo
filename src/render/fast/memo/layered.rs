@@ -16,8 +16,6 @@ use std::collections::HashSet;
 
 /// Tope de tramos con pirámide: cada uno construye sus texturas.
 const MAX_PYRAMIDS: usize = 8;
-/// Hojas mínimas para que una Form cuente como enorme.
-const MIN_LEAVES: u64 = 256;
 /// Tope de Form compiladas como prueba: cada una puede costar tanto como el
 /// fichero.
 const MAX_ATTEMPTS: usize = 32;
@@ -61,7 +59,7 @@ impl Finder {
             return Found::GiveUp;
         }
         let plan = pyramid::compile_parts(scene, view, op, &[], &[]);
-        let Some(plan) = plan.filter(|plan| leaves(plan) >= MIN_LEAVES) else {
+        let Some(plan) = plan.filter(|plan| plan.leaf_count() >= pyramid::MIN_LEAVES) else {
             self.plain.insert(node.index());
             return Found::Plain;
         };
@@ -71,14 +69,6 @@ impl Finder {
             Found::GiveUp
         }
     }
-}
-
-/// Hojas que dibuja la cadena.
-fn leaves(plan: &pyramid::Plan) -> u64 {
-    let levels = u32::try_from(plan.template_count).unwrap_or(u32::MAX);
-    (plan.template.len() as u64)
-        .saturating_pow(levels)
-        .saturating_mul(plan.bottom.len() as u64)
 }
 
 /// Lo que pinta `op` sobre lo que ya hay usa siempre la mezcla Normal. Un grupo

@@ -210,8 +210,6 @@ impl Pass<'_> {
     fn compose(&self, y: f64, line: &mut [Texel], rows: &mut RowBuffers) -> Range<usize> {
         let span = self.span(y, line.len());
         line[span.clone()].fill(EMPTY);
-        // También lo de fuera: quien lee la fila no se limita al tramo, y sin
-        // esto quedarían restos de la anterior.
         for placement in self.placements {
             self.compose_texture(placement, y, span.clone(), line, &mut rows.mask);
         }
@@ -439,7 +437,7 @@ struct Sampling {
 }
 
 /// Fina si el nodo base se distingue en la página y sus texturas son
-/// moderadas; corriente si no.
+/// moderadas; corriente si no. La usan la comprobación y la construcción.
 fn sampling(plan: &Plan) -> Sampling {
     let coarse = Sampling {
         density: SUPERSAMPLE,
@@ -450,9 +448,12 @@ fn sampling(plan: &Plan) -> Sampling {
     };
     let side = plan.base_bbox.width().max(plan.base_bbox.height());
     let base = side * level_scale(plan, scales, 1);
-    // El nivel guardado más alto es el de textura mayor.
-    let top = side * level_scale(plan, scales, cached_levels(plan).max(1));
-    if base >= RESOLVED_BASE_PX && top * RESOLVED_SUPERSAMPLE <= RESOLVED_MAX_SIDE {
+    // La textura mayor es la del nivel más alto, o la del base si las
+    // colocaciones amplían.
+    let largest = (1..=cached_levels(plan).max(1))
+        .map(|level| side * level_scale(plan, scales, level))
+        .fold(0.0f64, f64::max);
+    if base >= RESOLVED_BASE_PX && largest * RESOLVED_SUPERSAMPLE <= RESOLVED_MAX_SIDE {
         Sampling {
             density: RESOLVED_SUPERSAMPLE,
             page: RESOLVED_PAGE_SAMPLES,
@@ -817,8 +818,8 @@ fn paint_roots(
         paint_sample(ctx, before, after, (col, row), at, chain, worker)
     };
     let probes = ROOT_PROBES.map(|(i, j)| sample(i, j));
-    if probes.iter().all(|probe| *probe == probes[0]) {
-        return probes[0];
+    if let Some(mean) = flat_mean(&probes) {
+        return mean;
     }
     let mut sum = [0.0f32; 4];
     for j in 0..ROOT_SAMPLES {
@@ -834,6 +835,24 @@ fn paint_roots(
     }
     let inv = 1.0 / (ROOT_SAMPLES * ROOT_SAMPLES) as f32;
     sum.map(|c| c * inv)
+}
+
+/// La media de las sondas si ningún canal difiere entre ellas 1/510 (medio
+/// nivel de 8 bits) o más: un degradado suave no necesita las demás muestras.
+fn flat_mean(probes: &[Sample; ROOT_SAMPLES]) -> Option<Sample> {
+    let mut mean = [0.0f32; 4];
+    for (ch, out) in mean.iter_mut().enumerate() {
+        let (mut low, mut high) = (probes[0][ch], probes[0][ch]);
+        for probe in probes {
+            low = low.min(probe[ch]);
+            high = high.max(probe[ch]);
+            *out += probe[ch] / ROOT_SAMPLES as f32;
+        }
+        if high - low >= 1.0 / 510.0 {
+            return None;
+        }
+    }
+    Some(mean)
 }
 
 /// Una muestra de [`paint_roots`] en el punto `at` del píxel `(col, row)`.
@@ -950,10 +969,11 @@ fn level_scale(plan: &Plan, (top, child): (f64, f64), level: usize) -> f64 {
 
 /// Indica si las texturas de todos los niveles guardados caben.
 fn levels_fit(plan: &Plan) -> bool {
+    let density = sampling(plan).density;
     projected_scales(plan).is_some_and(|scales| {
         (1..=cached_levels(plan)).all(|level| {
             let scale = level_scale(plan, scales, level);
-            texture_size(&plan.base_bbox, scale, SUPERSAMPLE).is_some()
+            texture_size(&plan.base_bbox, scale, density).is_some()
         })
     })
 }
@@ -1073,5 +1093,62 @@ mod row_tests {
         let mut rows = RowBuffers::new(0, 8);
         pass.compose_row(7.5, &mut line, &mut rows);
         assert!(line.iter().all(|texel| *texel == EMPTY));
+    }
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::super::plan::{PyState, TemplateOp};
+    use super::*;
+
+    /// Tres grupos de 28 unidades a 2 px por unidad, colocados al triple.
+    fn enlarging_plan() -> Plan {
+        let bbox = Rect::new(0.0, 0.0, 28.0, 28.0);
+        let halve = Matrix::new(0.5, 0.0, 0.0, 0.5, 0.0, 0.0);
+        let third = Matrix::new(1.0 / 3.0, 0.0, 0.0, 1.0 / 3.0, 0.0, 0.0);
+        let state = PyState {
+            clips: Vec::new(),
+            blend: Blend::Normal,
+            alpha: 1.0,
+            mask: None,
+        };
+        Plan {
+            top_inv: halve,
+            root_inv: Matrix::identity(),
+            device_to_root: Matrix::identity(),
+            base_bbox: bbox,
+            template: vec![TemplateOp {
+                inv: third,
+                placed: bbox,
+                state,
+            }],
+            bottom: Vec::new(),
+            leaves: Vec::new(),
+            masks: Vec::new(),
+            template_count: 3,
+            root_before: Vec::new(),
+            root_after: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_base_level_larger_than_the_top_one_still_fits() {
+        let plan = enlarging_plan();
+        assert!(cacheable(&plan));
+        let density = sampling(&plan).density;
+        let scales = projected_scales(&plan).expect("escalas");
+        for level in 1..=cached_levels(&plan) {
+            let scale = level_scale(&plan, scales, level);
+            let size = texture_size(&plan.base_bbox, scale, density);
+            assert!(size.is_some(), "nivel {level} con densidad {density}");
+        }
+    }
+
+    #[test]
+    fn probes_that_barely_differ_stand_for_the_pixel() {
+        let near = |step: f32| [0, 1, 2, 3].map(|k| [0.5 + step * k as f32, 0.2, 0.1, 1.0]);
+        let mean = flat_mean(&near(0.000_4)).expect("casi iguales");
+        assert!((mean[0] - 0.5006).abs() < 1e-6);
+        assert!(flat_mean(&near(1.0 / 255.0)).is_none());
     }
 }
