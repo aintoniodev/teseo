@@ -8,7 +8,10 @@
 //! que sigue a la última ronda se ejecuta con el intérprete, punto a punto.
 //!
 //! Al núcleo llegan `a`, `c` y `k` reducidos a `[-m/2, m/2]`: el resto es el
-//! mismo y las sumas no crecen.
+//! mismo y las sumas no crecen. Con un solo módulo y rondas mezcladas se
+//! guarda además cada valor desplazado, `u = t + d (mod m)`, con un `d` por
+//! ronda que se calcula una vez y que absorbe la constante: el núcleo hace
+//! `u = u_x + u_y (a u_y + c')` y al final se resta `d`.
 
 use super::{Function, FunctionKind, Instr, STACK_CAP, Value, finish_type4, run_code};
 use crate::sys;
@@ -40,6 +43,8 @@ pub(crate) struct Rounds {
     /// Con un solo módulo y coeficientes pequeños basta reducir a la mitad del
     /// rango y ajustar al final; si no, cada ronda deja el resto en `[0, m)`.
     exact_each_round: bool,
+    /// Desplazamiento `d` de cada uno de los dos valores finales.
+    shift: [i32; 2],
     /// Entradas que alimentan la primera ronda.
     start: [usize; 2],
     domain: [(f64, f64); 2],
@@ -107,13 +112,21 @@ impl Rounds {
         }
         let rounds = &machine.rounds[..count];
         let input_of = |atom: u32| machine.inputs.iter().position(|&a| a == Some(atom));
-        let table: Vec<[i32; 4]> = rounds.iter().map(Round::reduced).collect();
+        let mut table: Vec<[i32; 4]> = rounds.iter().map(Round::reduced).collect();
         let inverses = table
             .iter()
             .map(|&[.., m]| (((1i64 << 31) + i64::from(m) / 2) / i64::from(m)) as i32)
             .collect();
+        let exact_each_round = needs_exact(&table, domain);
+        // En las de `y² + k` el desplazamiento cambiaría una suma por otra.
+        let shift = if exact_each_round || sys::squares_only(&table) {
+            [0, 0]
+        } else {
+            absorb_constants(&mut table)
+        };
         Some(Self {
-            exact_each_round: needs_exact(&table, domain),
+            exact_each_round,
+            shift,
             table,
             inverses,
             start: [input_of(rounds[0].x)?, input_of(rounds[0].y)?],
@@ -171,14 +184,10 @@ impl Rounds {
                 &mut b[..used],
             );
         }
-        let [first, second] = self.moduli();
         let mut stack = [Value::Int(0); STACK_CAP];
         let mut colors = [None; POINTS];
         for (i, color) in colors.iter_mut().enumerate().take(cells) {
-            *color = self.finish(
-                (a[i].rem_euclid(first), b[i].rem_euclid(second)),
-                &mut stack,
-            );
+            *color = self.finish(self.residues(a[i], b[i]), &mut stack);
         }
         for (slot, &cell) in out.iter_mut().zip(&cell_of) {
             *slot = colors.get(cell).copied().flatten();
@@ -189,6 +198,15 @@ impl Rounds {
     /// que quedan.
     fn moduli(&self) -> [i32; 2] {
         [2, 1].map(|back| self.table[self.table.len() - back][3])
+    }
+
+    /// Los dos valores de la última ronda a partir de lo que deja el núcleo.
+    fn residues(&self, a: i32, b: i32) -> (i32, i32) {
+        let [first, second] = self.moduli();
+        (
+            (a - self.shift[0]).rem_euclid(first),
+            (b - self.shift[1]).rem_euclid(second),
+        )
     }
 
     /// Ejecuta el resto del programa sobre los dos valores finales.
@@ -206,6 +224,23 @@ impl Rounds {
         finish_type4(stack, sp, 3, &self.range, &mut output).ok()?;
         Some(output.map(|v| v as f32))
     }
+}
+
+/// Quita las constantes de unas rondas de un solo módulo moviéndolas al
+/// desplazamiento de cada valor. Deja `[0, c - 2 a d_y, a, m]` en cada ronda y
+/// devuelve el desplazamiento de los dos valores finales.
+fn absorb_constants(table: &mut [[i32; 4]]) -> [i32; 2] {
+    let (mut dx, mut dy) = (0i64, 0i64);
+    for step in table {
+        let [k, c, a, m] = step.map(i64::from);
+        // `f(u - d) = a u² + (c - 2 a d) u + (a d² - c d)`, y `dt = dx - (a d² - c d + k)`.
+        let linear = (c - 2 * a * dy).rem_euclid(m);
+        let constant = (a * dy % m * dy - c * dy + k) % m;
+        (dx, dy) = (dy, (dx - constant).rem_euclid(m));
+        step[0] = 0;
+        step[1] = (if linear > m / 2 { linear - m } else { linear }) as i32;
+    }
+    [dx as i32, dy as i32]
 }
 
 /// Si reducir solo a la mitad del rango dejaría alguna suma fuera de la cota o
