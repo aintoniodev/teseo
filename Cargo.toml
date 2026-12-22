@@ -29,8 +29,8 @@ path = "src/bin/teseo-verify.rs"
 # `TESEO_WAKE_DELAY_US`. No se usa en la arena.
 slow-wake = []
 # Solo para probar: pausas al azar donde se cruzan los hilos, con la semilla
-# de `TESEO_PAUSAS` (ver `src/pausas.rs`). Sin ella no queda código.
-pausas = []
+# de `TESEO_PAUSES` (ver `src/pauses.rs`). Sin ella no queda código.
+pauses = []
 
 [lints.rust]
 unsafe_code = "deny"

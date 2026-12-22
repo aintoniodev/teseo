@@ -3,7 +3,7 @@
 //! algunas máquinas y el trabajo suele llegar mucho antes. Ese coste se mide
 //! en el propio proceso; si es pequeño no se gira nada.
 
-use crate::pausas::{Point, pausa_en};
+use crate::pauses::{Point, pause_at};
 use crate::sys::threads;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -41,7 +41,7 @@ pub(crate) struct Signal {
 impl Signal {
     /// Avisa a todos: a los que giran, con la cuenta, y a los dormidos.
     pub(crate) fn notify(&self) {
-        pausa_en(Point::Publish);
+        pause_at(Point::Publish);
         // Release: quien gira lee la cuenta con Acquire y, al ver el cambio,
         // vuelve a tomar el cerrojo, que ya contiene el estado nuevo.
         self.epoch.fetch_add(1, Ordering::Release);
@@ -49,7 +49,7 @@ impl Signal {
         // que ya ordena este acceso con el de quien se duerme.
         if self.sleepers.load(Ordering::Relaxed) > 0 {
             self.woken_at.store(now_ns(), Ordering::Relaxed);
-            pausa_en(Point::Notify);
+            pause_at(Point::Notify);
             self.cond.notify_all();
         }
     }
@@ -57,11 +57,11 @@ impl Signal {
     /// Como `notify`, pero despierta como mucho a un hilo dormido: para un
     /// aviso que solo puede aprovechar uno (un bloque nuevo en la cola).
     pub(crate) fn notify_one(&self) {
-        pausa_en(Point::Publish);
+        pause_at(Point::Publish);
         self.epoch.fetch_add(1, Ordering::Release);
         if self.sleepers.load(Ordering::Relaxed) > 0 {
             self.woken_at.store(now_ns(), Ordering::Relaxed);
-            pausa_en(Point::Notify);
+            pause_at(Point::Notify);
             self.cond.notify_one();
         }
     }
@@ -105,7 +105,7 @@ impl Signal {
     ) -> (MutexGuard<'a, T>, bool) {
         let seen = self.epoch.load(Ordering::Acquire);
         drop(guard);
-        pausa_en(Point::Sleep);
+        pause_at(Point::Sleep);
         self.spin_until(seen, spin);
         let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
         // Se mira la cuenta ya con el cerrojo: un aviso llegado justo al
@@ -130,7 +130,7 @@ impl Signal {
         // Con el cerrojo tomado: todo aviso posterior es nuevo para este hilo.
         let seen = self.epoch.load(Ordering::Acquire);
         drop(guard);
-        pausa_en(Point::Sleep);
+        pause_at(Point::Sleep);
         // Con despertares baratos el presupuesto es cero: girar solo le quita
         // el núcleo a otro.
         let spin = spin.max(threads::spin_budget()).min(threads::MAX_SPIN);

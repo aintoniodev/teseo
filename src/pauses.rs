@@ -1,16 +1,17 @@
 //! Pausas al azar donde se cruzan los hilos, para que las carreras y los
-//! avisos perdidos salgan antes. Solo con la feature `pausas`; sin ella
-//! `pausa_en` es una función vacía y no queda código.
+//! avisos perdidos salgan antes. Solo con la feature `pauses`; sin ella
+//! `pause_at` es una función vacía y no queda código.
 //!
-//! La semilla va en `TESEO_PAUSAS` (un entero); sin ella no hay pausas. Cada
+//! La semilla va en `TESEO_PAUSES` (un entero); sin ella no hay pausas. Cada
 //! hilo lleva su generador, sembrado con la semilla y con su número de
 //! llegada al primer punto: la misma semilla da la misma secuencia al hilo
 //! que llega n-ésimo, pero qué hilo llega antes, y cómo se cruzan, lo decide
 //! el sistema. Un fallo se repite a menudo con su semilla, no siempre.
 //!
-//! Con `TESEO_PANICOS` (otra semilla) además entra en pánico, una sola vez,
-//! un hilo al azar al publicar, avisar o empezar una tarea: el programa tiene
-//! que acabar con error y no colgarse.
+//! Con `TESEO_PANICS` (otra semilla) además entra en pánico, una sola vez,
+//! un hilo al azar al publicar, avisar o empezar una tarea. El programa no
+//! puede colgarse: acaba con error o, si cae en un hilo de bandas, redibuja la
+//! página por el camino general (ver `join_band_workers`).
 
 /// Qué va a hacer el hilo que pasa por el punto.
 #[derive(Clone, Copy, Debug)]
@@ -29,14 +30,14 @@ pub(crate) enum Point {
     Pool,
 }
 
-#[cfg(not(feature = "pausas"))]
+#[cfg(not(feature = "pauses"))]
 #[inline(always)]
-pub(crate) fn pausa_en(_point: Point) {}
+pub(crate) fn pause_at(_point: Point) {}
 
-#[cfg(feature = "pausas")]
-pub(crate) use enabled::pausa_en;
+#[cfg(feature = "pauses")]
+pub(crate) use enabled::pause_at;
 
-#[cfg(feature = "pausas")]
+#[cfg(feature = "pauses")]
 mod enabled {
     use super::Point;
     use std::cell::Cell;
@@ -57,7 +58,7 @@ mod enabled {
     /// Semillas de las pausas y de los pánicos.
     fn seeds() -> (Option<u64>, Option<u64>) {
         static SEEDS: OnceLock<(Option<u64>, Option<u64>)> = OnceLock::new();
-        *SEEDS.get_or_init(|| (env_seed("TESEO_PAUSAS"), env_seed("TESEO_PANICOS")))
+        *SEEDS.get_or_init(|| (env_seed("TESEO_PAUSES"), env_seed("TESEO_PANICS")))
     }
 
     /// Entra en pánico si toca. Nunca dos veces ni durante otro pánico.
@@ -104,7 +105,7 @@ mod enabled {
 
     /// Sigue, gira un poco, cede el núcleo o duerme unos microsegundos.
     #[track_caller]
-    pub(crate) fn pausa_en(point: Point) {
+    pub(crate) fn pause_at(point: Point) {
         let (pauses, panics) = seeds();
         if let Some(seed) = panics {
             maybe_panic(seed, point);

@@ -1667,7 +1667,7 @@ pub(crate) mod metal {
 /// los que falten), así que las tareas de una región pueden esperarse entre sí
 /// y las regiones pueden anidarse sin bloquearse.
 pub(crate) mod threads {
-    use crate::pausas::{Point, pausa_en};
+    use crate::pauses::{Point, pause_at};
     use std::any::Any;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
@@ -1780,7 +1780,7 @@ pub(crate) mod threads {
         guard: MutexGuard<'a, T>,
     ) -> LockResult<MutexGuard<'a, T>> {
         let start = Instant::now();
-        pausa_en(Point::Sleep);
+        pause_at(Point::Sleep);
         let result = condvar.wait(guard);
         #[cfg(feature = "slow-wake")]
         let result = result.map(|guard| oversleep(condvar, guard));
@@ -2118,7 +2118,7 @@ pub(crate) mod threads {
                 // Release: quien gira y lo ve cierto ya ve los efectos de
                 // todas las tareas (las escrituras de cada una están
                 // ordenadas por el cerrojo de `state`).
-                pausa_en(Point::Pool);
+                pause_at(Point::Pool);
                 self.finished.store(true, Ordering::Release);
                 self.done.notify_one();
             }
@@ -2162,7 +2162,7 @@ pub(crate) mod threads {
                     state.rouse = false;
                     break;
                 }
-                pausa_en(Point::Pool);
+                pause_at(Point::Pool);
                 state.asleep = true;
                 state.notified_at = None;
                 slot.asleep_hint.store(true, Ordering::Relaxed);
@@ -2195,7 +2195,7 @@ pub(crate) mod threads {
             } = next_task(&slot);
             woke(born);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                pausa_en(Point::Start);
+                pause_at(Point::Start);
                 job(index)
             }));
             // Libre antes de avisar: la región siguiente ya lo encuentra.
@@ -2211,7 +2211,7 @@ pub(crate) mod threads {
     /// Da la tarea a un hilo. Si gira no hay ninguna llamada al sistema: solo
     /// se avisa al que duerme.
     fn deliver(slot: &Slot, task: Task) {
-        pausa_en(Point::Pool);
+        pause_at(Point::Pool);
         let notify = {
             let mut state = lock(&slot.state);
             state.task = Some(task);
@@ -2223,7 +2223,7 @@ pub(crate) mod threads {
             state.asleep
         };
         if notify {
-            pausa_en(Point::Pool);
+            pause_at(Point::Pool);
             slot.wake.notify_one();
         }
     }

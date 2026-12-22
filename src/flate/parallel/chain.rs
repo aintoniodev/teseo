@@ -7,7 +7,7 @@
 //! trozo si su ventana ya está lista; si no, toma otra tarea, y una entrega
 //! lista tiene prioridad sobre decodificar un trozo nuevo.
 
-use crate::pausas::{Point, pausa_en};
+use crate::pauses::{Point, pause_at};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1485,7 +1485,7 @@ fn store_decoded(
     plan: Plan,
     mut outcome: Outcome,
 ) {
-    pausa_en(Point::Publish);
+    pause_at(Point::Publish);
     let mut state = lock(shared);
     state.active_decodes = state.active_decodes.saturating_sub(1);
     if state.abort {
@@ -1519,7 +1519,7 @@ fn store_redo(
     plan_id: usize,
     result: Result<DecodedChunk, Error>,
 ) {
-    pausa_en(Point::Publish);
+    pause_at(Point::Publish);
     let mut state = lock(shared);
     let outcome = Outcome::Redone(result);
     if state.abort {
@@ -1651,7 +1651,7 @@ fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools:
             }
         };
         let Some(work) = work else { return };
-        pausa_en(Point::Start);
+        pause_at(Point::Start);
         match work {
             Work::Decode {
                 plan_id,

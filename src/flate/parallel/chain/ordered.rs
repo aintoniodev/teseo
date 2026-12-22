@@ -7,7 +7,7 @@
 //! fallo se sigue en serie, saltando lo ya entregado: la salida y el error
 //! son los de `Decoder`.
 
-use crate::pausas::{Point, pausa_en};
+use crate::pauses::{Point, pause_at};
 use std::io::Read;
 use std::sync::{Condvar, Mutex};
 
@@ -99,7 +99,7 @@ pub(super) fn deliver(
     let order = delivery.order;
     let mem_bytes = delivery.mem_bytes;
     let result = resolve(delivery, pools);
-    pausa_en(Point::Publish);
+    pause_at(Point::Publish);
     let mut state = lock(shared);
     if state.abort {
         return;
