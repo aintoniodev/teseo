@@ -277,3 +277,40 @@ fn a_rejected_form_is_examined_once() {
     assert!(!layered_stack(&scene, &page_view(64)));
     assert!(start.elapsed().as_secs() < 20);
 }
+
+/// Lo que la pirámide pinta ella misma sobre la cadena (aquí, con mezcla, que
+/// no se puede partir en tramos) sale suavizado: el píxel que corta un borde
+/// no es ni el de dentro ni el de fuera.
+#[test]
+fn a_root_fill_painted_by_the_pyramid_is_antialiased() {
+    let view = page_view(128);
+    let mut scene = base();
+    // El borde derecho cae en la columna 51, a tres cuartos de su ancho.
+    let square = rect_fill(
+        &mut scene,
+        Rect::new(0.0, 0.0, 404.296875, 1000.0),
+        [0.0; 3],
+        Blend::Multiply,
+    );
+    root_ops(&mut scene).push(square);
+    assert!(recognize(&scene, &view).is_some_and(|memo| memo.plan.stack.is_none()));
+    let exact = draw(
+        &scene,
+        &view,
+        Mode::Exact {
+            samples: 256,
+            seed: 7,
+        },
+    );
+    let fast = draw(&scene, &view, Mode::Fast);
+    let column = |image: &Image| {
+        let red = |y: usize| f64::from(image.rgb[(y * 128 + 51) * 3]);
+        (0..128).map(red).sum::<f64>() / 128.0
+    };
+    let (expected, got) = (column(&exact), column(&fast));
+    assert!(expected > 20.0, "el borde no pesa: {expected:.1}");
+    assert!(
+        (expected - got).abs() < 12.0,
+        "{expected:.1} frente a {got:.1}"
+    );
+}
