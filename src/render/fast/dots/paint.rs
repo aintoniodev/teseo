@@ -384,4 +384,47 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn a_box_is_held_only_when_every_sample_is_there() {
+        let area = SampleRect {
+            x0: 10,
+            y0: 17,
+            x1: 14,
+            y1: 23,
+        };
+        for missing in 0..=24 {
+            let canvas = Canvas::new(16, 16);
+            let layer = canvas.layer([0.0; 3]);
+            for k in (0..24).filter(|&k| k != missing) {
+                let (i, j) = (area.x0 + k % 4, area.y0 + k / 4);
+                let bit = 1u64 << (j % SAMPLES * SAMPLES + i % SAMPLES);
+                layer.or(&canvas, (i / SAMPLES) as usize, (j / SAMPLES) as usize, bit);
+            }
+            assert_eq!(layer.holds(area), missing == 24, "falta {missing}");
+        }
+    }
+
+    #[test]
+    fn piled_discs_cover_the_same_as_their_union() {
+        let canvas = Canvas::new(16, 16);
+        let layer = canvas.layer([0.0; 3]);
+        let clip = canvas.bounds();
+        // Paso menor que el radio: casi todos caen sobre muestras ya puestas.
+        let discs: Vec<([f64; 2], f64)> = (0..900)
+            .map(|k| {
+                let k = k as f64;
+                let center = [30.0 + (k * 7.31) % 41.7, 30.0 + (k * 3.77) % 37.9];
+                (center, 1.5 + (k * 0.37) % 4.0)
+            })
+            .collect();
+        for &(c, r) in &discs {
+            disc(&canvas, &layer, clip, c, r);
+        }
+        check(&layer, |x, y| {
+            discs
+                .iter()
+                .any(|&(c, r)| (x - c[0]).powi(2) + (y - c[1]).powi(2) <= r * r)
+        });
+    }
 }
