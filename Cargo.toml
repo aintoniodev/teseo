@@ -7,7 +7,7 @@ resolver = "3"
 name = "teseo"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 description = "Lector de PDF en Rust sin dependencias para pdf-arena"
 
 [lib]
