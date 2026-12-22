@@ -13,6 +13,7 @@ use crate::scene::{LineCap, LineJoin, PathRef, Segment, StrokeStyle};
 
 /// Tolerancia radial de los arcos redondos, en píxeles de dispositivo.
 mod overlap;
+mod rows;
 
 const ARC_TOLERANCE: f64 = 0.004;
 /// Error máximo de aplanado de una cúbica de trazo, en píxeles de dispositivo.
@@ -269,10 +270,10 @@ fn stroke_cubic_points(
         let e2 = Point::new(a3.x - a2.x, a3.y - a2.y);
         let flat = point_segment_distance_sq(a1, a0, a3) <= tol_sq
             && point_segment_distance_sq(a2, a0, a3) <= tol_sq;
-        let turn = direction_spread(e0, e1, e2);
-        let small_turn = turn <= max_turn;
+        // La apertura (tres `atan2`) solo decide cuando el tramo ya es plano.
+        let small_turn = flat && direction_spread(e0, e1, e2) <= max_turn;
         let can_split = depth < 48 && leaves.saturating_add(stack.len()) < MAX_CURVE_SEGMENTS;
-        if (flat && small_turn) || !can_split {
+        if small_turn || !can_split {
             leaves += 1;
             if a3 != last {
                 out.push(a3);
@@ -346,6 +347,7 @@ fn build_subpaths(
     to_device: &Matrix,
     region: &Region,
     margin: f64,
+    cull: bool,
 ) -> Vec<Subpath> {
     let mut out = Vec::new();
     let mut active: Option<ActiveSubpath> = None;
@@ -419,11 +421,13 @@ fn build_subpaths(
                 builder.drawn = true;
                 materialize_lines(builder, &mut line_buf);
                 let from = builder.current;
-                stroke_cubic_points(
-                    from,
-                    c1,
-                    c2,
-                    p,
+                rows::cubic_points(
+                    [from, c1, c2, p],
+                    cull.then_some(rows::Rows {
+                        to_device,
+                        region,
+                        margin,
+                    }),
                     half_width,
                     max_scale,
                     &mut cubic_points,
@@ -1405,7 +1409,9 @@ pub fn stroke(
     let local_margin = r * style.miter_limit.abs().max(2.0)
         + STROKE_TOLERANCE / max_scale.max(f64::MIN_POSITIVE)
         + 1e-9;
-    let subpaths = build_subpaths(path, r, max_scale, to_device, region, local_margin);
+    // Con guiones cuenta el largo exacto de cada curva: no se abrevia ninguna.
+    let cull = matches!(built, BuiltPattern::Solid);
+    let subpaths = build_subpaths(path, r, max_scale, to_device, region, local_margin, cull);
     let frame = Frame {
         style,
         to_device,
@@ -1469,7 +1475,8 @@ fn stroke_hairline(
         y1: region.y1.saturating_add(pad),
     };
     let margin = STROKE_TOLERANCE / max_scale + 1e-9;
-    let user = build_subpaths(path, 0.5 / max_scale, max_scale, to_device, &wide, margin);
+    let half = 0.5 / max_scale;
+    let user = build_subpaths(path, half, max_scale, to_device, &wide, margin, false);
     let device: Vec<Subpath> = user
         .iter()
         .map(|sub| Subpath {
