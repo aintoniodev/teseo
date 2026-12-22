@@ -1,12 +1,12 @@
 //! Cifras decimales leídas de ocho en ocho bytes dentro de un `u64`, para los
-//! lectores que pasan la mayor parte del tiempo en ellas: el índice de páginas
-//! y el intérprete directo del contenido.
+//! lectores que pasan la mayor parte del tiempo en ellas: el índice de páginas,
+//! el intérprete directo del contenido y los trazos sueltos.
 
 /// Lee de una vez los dígitos iniciales de 8 bytes. Devuelve el valor y
 /// cuántos dígitos hay (de 0 a 7), o `None` si los 8 son dígitos y el número
 /// puede seguir. El primer byte no dígito es el más bajo con el bit alto en
 /// `b - '0'` o en `b + 0x46`: los acarreos solo suben hacia bytes posteriores.
-#[inline]
+#[inline(always)]
 pub(crate) fn swar_digits(bytes: &[u8]) -> Option<(u64, usize)> {
     const HIGH: u64 = 0x8080_8080_8080_8080;
     let word = u64::from_le_bytes(bytes.try_into().ok()?);

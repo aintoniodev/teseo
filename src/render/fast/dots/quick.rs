@@ -4,6 +4,7 @@
 //! valores.
 
 use super::parse::is_white;
+use crate::digits::swar_digits;
 
 const POW10: [f64; 8] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7];
 
@@ -12,30 +13,6 @@ const POW10: [f64; 8] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7];
 fn word(data: &[u8], pos: usize) -> Option<u64> {
     let bytes = data.get(pos..pos + 8)?;
     Some(u64::from_le_bytes(bytes.try_into().ok()?))
-}
-
-/// Cifras seguidas al principio de la palabra y su valor. `None` con ocho,
-/// porque puede haber más.
-#[inline(always)]
-fn digits(w: u64) -> Option<(u64, usize)> {
-    const HIGH: u64 = 0xF0F0_F0F0_F0F0_F0F0;
-    const THREES: u64 = 0x3030_3030_3030_3030;
-    // Un byte es cifra si su nibble alto es 3, también tras sumarle 6. El
-    // acarreo solo lo dan bytes que no son cifra, y lo que sigue no cuenta.
-    let other = ((w & HIGH) ^ THREES) | ((w.wrapping_add(0x0606_0606_0606_0606) & HIGH) ^ THREES);
-    let count = (other.trailing_zeros() / 8) as usize;
-    if count == 8 {
-        return None;
-    }
-    if count == 0 {
-        return Some((0, 0));
-    }
-    // Alineadas arriba: los bytes bajos hacen de ceros a la izquierda.
-    let mut v = (w & 0x0F0F_0F0F_0F0F_0F0F) << (8 * (8 - count));
-    v = (v.wrapping_mul(10) + (v >> 8)) & 0x00FF_00FF_00FF_00FF;
-    v = (v.wrapping_mul(100) + (v >> 16)) & 0x0000_FFFF_0000_FFFF;
-    v = (v.wrapping_mul(10_000) + (v >> 32)) & 0xFFFF_FFFF;
-    Some((v, count))
 }
 
 /// Número leído y lo que hace falta para reconocerlo si se repite.
@@ -53,7 +30,7 @@ struct Number {
 fn number(data: &[u8], pos: usize) -> Option<(Number, usize)> {
     let sign = *data.get(pos)?;
     let mut i = pos + usize::from(sign == b'-' || sign == b'+');
-    let (mut mantissa, whole) = digits(word(data, i)?)?;
+    let (mut mantissa, whole) = swar_digits(data.get(i..i + 8)?)?;
     i += whole;
     let mut len = i - pos;
     let mut next = *data.get(i)?;
@@ -67,7 +44,7 @@ fn number(data: &[u8], pos: usize) -> Option<(Number, usize)> {
             i += 1;
             next = data[i];
         } else if !is_white(next) {
-            let (tail, count) = digits(word(data, i)?)?;
+            let (tail, count) = swar_digits(data.get(i..i + 8)?)?;
             fraction = count;
             mantissa = mantissa * POW10[count] as u64 + tail;
             i += count;
