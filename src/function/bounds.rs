@@ -9,6 +9,9 @@
 
 use super::{Function, FunctionKind, Instr, Op, Program, STACK_CAP, Value};
 
+/// Mayor magnitud de un valor intermedio para dar cota.
+const LARGEST: f64 = 1e9;
+
 /// Una entrada sobre la caja: su rango y cuánto cambia como mucho por cada
 /// unidad de paso (un píxel).
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +100,24 @@ impl Jet {
         })
     }
 
+    /// `self / other`, si el divisor no toca el cero. Las derivadas son las del
+    /// producto por el inverso, pero el rango sale de los cocientes: `a · (1/b)`
+    /// no redondea como `a / b` (`49 · (1/49) < 1`).
+    fn div(self, other: Self) -> Option<Self> {
+        let bound = self.mul(other.inverse()?);
+        let ends = [
+            self.lo / other.lo,
+            self.lo / other.hi,
+            self.hi / other.lo,
+            self.hi / other.hi,
+        ];
+        Some(Self {
+            lo: ends.iter().copied().fold(f64::INFINITY, f64::min),
+            hi: ends.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            ..bound
+        })
+    }
+
     fn sqrt(self) -> Option<Self> {
         if self.constant() == Some(0.0) {
             return Some(self);
@@ -166,8 +187,9 @@ impl Machine {
     }
 
     fn give(&mut self, v: Jet) -> Option<()> {
+        // Con magnitudes enormes el redondeo hace escalones que no se ven aquí.
         let finite = [v.lo, v.hi, v.d1, v.d2].iter().all(|x| x.is_finite());
-        finite.then_some(())?;
+        (finite && v.magnitude() <= LARGEST).then_some(())?;
         self.push(Abs::Num(v))
     }
 
@@ -226,7 +248,7 @@ impl Machine {
             Op::Add => self.num()?.add(last),
             Op::Sub => self.num()?.add(last.neg()),
             Op::Mul => self.num()?.mul(last),
-            Op::Div => self.num()?.mul(last.inverse()?),
+            Op::Div => self.num()?.div(last)?,
             Op::Idiv | Op::Mod => {
                 let (a, b) = (self.num()?.constant()?, last.constant()?);
                 (b != 0.0 && a.fract() == 0.0 && b.fract() == 0.0).then_some(())?;
@@ -361,6 +383,10 @@ impl Function {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "bounds_random_tests.rs"]
+mod random_tests;
 
 #[cfg(test)]
 #[path = "bounds_tests.rs"]
