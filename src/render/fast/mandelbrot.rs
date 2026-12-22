@@ -168,10 +168,11 @@ fn unwrap_forms<'a>(
         if child.group.is_some() || child.ops.len() != 1 {
             return None;
         }
-        if let Some(bbox) = child.bbox {
-            if !view.is_inside(bbox, &to_pixel) {
-                return None;
-            }
+        if child
+            .bbox
+            .is_some_and(|bbox| !view.is_inside(bbox, &to_pixel))
+        {
+            return None;
         }
         op = &child.ops[0];
     }

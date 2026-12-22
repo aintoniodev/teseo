@@ -74,3 +74,61 @@ fn lines_thinner_than_a_quarter_of_a_pixel_stay() {
 fn four_cycles_per_pixel_average_out() {
     check(b"{ pop 1440 mul cos 0.4 mul 0.5 add }");
 }
+
+/// Una función que cifra las coordenadas enteras, dibujada a una escala en la
+/// que ni las cuentas ni las celdas casan con los píxeles: cada píxel es la
+/// celda de su centro en toda la página, sea cual sea el reparto en franjas.
+#[test]
+fn ciphered_cells_take_the_pixel_center_in_every_band() {
+    const SIDE: u32 = 124;
+    const PAGE: f64 = 125.0;
+    let rounds: String = (0..80)
+        .map(|i| format!("dup dup mul 3 -1 roll add {} add 4093 mod ", 17 + i * 31))
+        .collect();
+    let program = format!("{{ cvi exch cvi exch {rounds} 4092 div exch 4092 div exch dup }}");
+    let function = Function::from_type4(
+        program.as_bytes(),
+        &[[0.0, PAGE], [0.0, PAGE]],
+        &[[0.0, 1.0]; 3],
+    )
+    .expect("programa válido");
+    assert!(function.batch().is_cell_cipher());
+    let mut scene = Scene::new();
+    let shading = scene.add_shading(Shading {
+        kind: ShadingKind::FunctionBased {
+            domain: [0.0, PAGE, 0.0, PAGE],
+            matrix: Matrix::identity(),
+            function: std::sync::Arc::new(function.clone()),
+        },
+        background: None,
+        bbox: None,
+    });
+    let state = scene.add_state(State::default());
+    let root = scene.root.index();
+    scene.nodes[root].ops.push(Op::Shade {
+        shading,
+        to_node: MatrixId(0),
+        state,
+    });
+    let scale = f64::from(SIDE) / PAGE;
+    let view = View {
+        width: SIDE,
+        height: SIDE,
+        page_to_pixel: Matrix::new(scale, 0.0, 0.0, scale, 0.0, 0.0),
+    };
+    for band in [4, 16, 128] {
+        let image = render_with_band_height(&scene, &view, band).expect("dibujo");
+        let mut rgb = [0.0; 3];
+        for (index, pixel) in image.rgb.chunks(3).enumerate() {
+            let center = |i: usize| (i as f64 + 0.5) / scale;
+            let (col, row) = (index % SIDE as usize, index / SIDE as usize);
+            function
+                .eval(&[center(col), center(row)], &mut rgb)
+                .expect("evaluación");
+            for (got, want) in pixel.iter().zip(rgb) {
+                let off = (f64::from(*got) - want * 255.0).abs();
+                assert!(off <= 1.0, "franjas de {band}, píxel ({col}, {row})");
+            }
+        }
+    }
+}

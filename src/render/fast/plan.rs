@@ -90,10 +90,23 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    /// Sombreados que se muestrean una vez por píxel.
-    pub(super) fn samples_once(&self, shading: crate::scene::ShadingId) -> bool {
-        let batch = self.batches.get(shading.index()).and_then(Option::as_ref);
-        batch.is_some_and(BatchFunction::is_escape_iteration)
+    /// Sombreados que se muestrean una vez por píxel, en su centro. La función
+    /// que cifra celdas enteras es una rejilla de colores sueltos: mientras un
+    /// píxel mida como mucho celda y media se toma la de su centro, como en una
+    /// imagen sin interpolar; más pequeña, se promedia. Se decide por la escala
+    /// y no sondeando, que daba una respuesta distinta en cada franja.
+    pub(super) fn samples_once(
+        &self,
+        shading: crate::scene::ShadingId,
+        to_domain: &Matrix,
+    ) -> bool {
+        const MAX_CELLS: f64 = 1.5;
+        let Some(batch) = self.batches.get(shading.index()).and_then(Option::as_ref) else {
+            return false;
+        };
+        let m = to_domain;
+        let cells = (m.a.abs() + m.c.abs()).max(m.b.abs() + m.d.abs());
+        batch.is_escape_iteration() || (batch.is_cell_cipher() && cells <= MAX_CELLS)
     }
 }
 

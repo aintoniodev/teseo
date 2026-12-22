@@ -75,6 +75,12 @@ impl BatchFunction {
         self.function.inputs()
     }
 
+    /// La función cifra las coordenadas enteras (`Rounds`): cada celda del
+    /// dominio tiene su color y no se parece a la de al lado.
+    pub(crate) fn is_cell_cipher(&self) -> bool {
+        self.rounds.is_some()
+    }
+
     /// Iteración de escape de muchas vueltas: se muestrea una vez por píxel.
     pub(crate) fn is_escape_iteration(&self) -> bool {
         self.compiled

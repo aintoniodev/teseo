@@ -28,8 +28,8 @@ fn fit(w: f64, h: f64, side: u32) -> (u32, u32) {
 
 /// Holgura, en píxeles, al decidir si algo cubre la ventana entera. Con casi
 /// ningún lado salen redondas las cuentas de la matriz: a 992 px, la esquina de
-/// una página de 14400 pt cae en 14400,000000000002. Lo que deja sin cubrir no
-/// llega a un cuarto de nivel de 255.
+/// una página de 14400 pt cae en 14400,000000000002. Lo que deja sin cubrir es
+/// alrededor de un cuarto de nivel de 255.
 const EDGE: f64 = 1e-3;
 
 /// Ventana de dibujo: tamaño en píxeles y transformación de la página a píxeles.

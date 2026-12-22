@@ -137,9 +137,10 @@ impl BandWorker<'_> {
         if bounds.is_empty() {
             return Ok(());
         }
+        let once = |m: &crate::geom::Matrix| self.plan.samples_once(shading_id, m);
         let grid: usize = if to_domain.is_none() {
             8
-        } else if self.plan.samples_once(shading_id) {
+        } else if to_domain.as_ref().is_some_and(once) {
             1
         } else {
             const THRESHOLD: f32 = 0.05;

@@ -204,7 +204,9 @@ fn rect_of_path(scene: &Scene, path_id: PathId) -> Option<Rect> {
     Some(Rect::new(min_x, min_y, max_x, max_y))
 }
 
-/// Rectángulo de dispositivo alineado con los ejes en píxeles enteros.
+/// Rectángulo de dispositivo alineado con los ejes en píxeles enteros. Admite
+/// el ruido de las cuentas, igual que `frac_rect_mask`: a 992 px el borde de la
+/// página puede caer en 992,0000000000001.
 fn integer_rect(rc: &ResolvedClip, scene: &Scene, width: u32, height: u32) -> Option<Region> {
     if !matrix_axis_aligned(&rc.to_device) {
         return None;
@@ -217,15 +219,17 @@ fn integer_rect(rc: &ResolvedClip, scene: &Scene, width: u32, height: u32) -> Op
     let coords = [dev.x0(), dev.y0(), dev.x1(), dev.y1()];
     if coords
         .iter()
-        .any(|v| !v.is_finite() || v.fract() != 0.0 || v.abs() > 1.0e9)
+        .any(|v| !v.is_finite() || (v - v.round()).abs() >= 1e-9 || v.abs() > 1.0e9)
     {
         return None;
     }
-    let x0 = dev.x0().clamp(0.0, width as f64) as i32;
-    let y0 = dev.y0().clamp(0.0, height as f64) as i32;
-    let x1 = dev.x1().clamp(0.0, width as f64) as i32;
-    let y1 = dev.y1().clamp(0.0, height as f64) as i32;
-    Some(Region { x0, y0, x1, y1 })
+    let [x0, y0, x1, y1] = coords.map(f64::round);
+    Some(Region {
+        x0: x0.clamp(0.0, width as f64) as i32,
+        y0: y0.clamp(0.0, height as f64) as i32,
+        x1: x1.clamp(0.0, width as f64) as i32,
+        y1: y1.clamp(0.0, height as f64) as i32,
+    })
 }
 
 /// Añade los recortes del estado a `out`; falso si la cadena queda vacía.
@@ -468,5 +472,32 @@ impl BandWorker<'_> {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// El recorte de página entera es de píxeles enteros con cualquier lado,
+    /// también cuando el borde cae en 992,0000000000001; uno que corta un
+    /// píxel, no.
+    #[test]
+    fn a_page_sized_clip_is_whole_pixels_at_any_side() {
+        let scene = Scene::new();
+        let region = |size: f64, side: u32| {
+            let k = f64::from(side) / 14400.0;
+            let clip = ResolvedClip {
+                source: ClipSource::Rect(Rect::new(0.0, 0.0, size, 14400.0)),
+                to_device: Matrix::new(k, 0.0, 0.0, -k, 0.0, k * 14400.0),
+                rule: FillRule::NonZero,
+            };
+            integer_rect(&clip, &scene, side, side).map(|r| [r.x0, r.y0, r.x1, r.y1])
+        };
+        for side in 900..1100 {
+            let whole = side as i32;
+            assert_eq!(region(14400.0, side), Some([0, 0, whole, whole]), "{side}");
+            assert_eq!(region(14399.0, side), None, "{side}");
+        }
     }
 }
