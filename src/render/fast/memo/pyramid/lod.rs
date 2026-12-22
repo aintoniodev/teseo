@@ -35,6 +35,10 @@ use texel::{EMPTY, Texel, over, premultiplied, scaled};
 
 /// Texeles por píxel proyectado en cada lado de una textura.
 const SUPERSAMPLE: f64 = 2.0;
+/// Lo mismo, si las texturas siguen siendo moderadas, cuando el nodo base no se
+/// distingue: con copias menores que un píxel cada remuestreo emborrona, el
+/// error se acumula nivel a nivel, y los niveles guardados son pequeños.
+const FINE_SUPERSAMPLE: f64 = 3.0;
 /// Lo mismo, y muestras de página por lado del píxel, cuando el nodo base se
 /// distingue en la página (mide `RESOLVED_BASE_PX` o más): ahí los bordes de
 /// las copias pesan en el píxel y una sola muestra por píxel los deforma. Con
@@ -44,6 +48,10 @@ const RESOLVED_PAGE_SAMPLES: usize = 2;
 const RESOLVED_BASE_PX: f64 = 4.0;
 /// Lado máximo de una textura con `RESOLVED_SUPERSAMPLE`, por la memoria.
 const RESOLVED_MAX_SIDE: f64 = 2048.0;
+/// Muestras por lado del píxel en las páginas tan pequeñas que el total no pasa
+/// de `SMALL_PAGE_BUDGET`.
+const SMALL_PAGE_SAMPLES: usize = 4;
+const SMALL_PAGE_BUDGET: usize = 1 << 18;
 /// Lado mínimo de una textura. Los niveles hondos se ven diminutos, pero cada
 /// texel se reutiliza en miles de copias: su error de muestreo se vuelve sesgo
 /// del color medio si la textura es demasiado basta.
@@ -52,7 +60,7 @@ const MIN_SIDE: usize = 32;
 const MAX_SIDE: f64 = 4096.0;
 /// Muestras por lado con que se integra el nodo base entero, repartidas entre
 /// sus texeles (entre 2 y 16 por texel y lado).
-const BASE_SAMPLES_PER_SIDE: f64 = 256.0;
+const BASE_SAMPLES_PER_SIDE: f64 = 128.0;
 /// Filas de la página que dibuja cada tarea, con las mismas filas de trabajo.
 const PAGE_BLOCK_ROWS: usize = 8;
 /// Filas de textura que dibuja cada tarea.
@@ -439,7 +447,7 @@ struct Sampling {
 /// Fina si el nodo base se distingue en la página y sus texturas son
 /// moderadas; corriente si no. La usan la comprobación y la construcción.
 fn sampling(plan: &Plan) -> Sampling {
-    let coarse = Sampling {
+    let mut coarse = Sampling {
         density: SUPERSAMPLE,
         page: 1,
     };
@@ -453,6 +461,9 @@ fn sampling(plan: &Plan) -> Sampling {
     let largest = (1..=cached_levels(plan).max(1))
         .map(|level| side * level_scale(plan, scales, level))
         .fold(0.0f64, f64::max);
+    if largest * FINE_SUPERSAMPLE <= RESOLVED_MAX_SIDE {
+        coarse.density = FINE_SUPERSAMPLE;
+    }
     if base >= RESOLVED_BASE_PX && largest * RESOLVED_SUPERSAMPLE <= RESOLVED_MAX_SIDE {
         Sampling {
             density: RESOLVED_SUPERSAMPLE,
@@ -957,6 +968,19 @@ pub(crate) fn cacheable(plan: &Plan) -> bool {
     unclipped && plan.template_count > 0 && levels_fit(plan)
 }
 
+/// Muestras por lado de cada píxel de una página de `width × height`: las de la
+/// cadena, o más si la página es tan pequeña que salen baratas.
+fn page_samples(chain: usize, (width, height): (u32, u32)) -> usize {
+    let total = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(SMALL_PAGE_SAMPLES * SMALL_PAGE_SAMPLES);
+    if total <= SMALL_PAGE_BUDGET {
+        SMALL_PAGE_SAMPLES
+    } else {
+        chain
+    }
+}
+
 /// Niveles que se guardan en textura: el más alto se compone en la página.
 fn cached_levels(plan: &Plan) -> usize {
     plan.template_count - usize::from(plan.template_count >= 2)
@@ -1044,6 +1068,7 @@ fn render_on(
     let fine = sampling(plan);
     let levels = cached_levels(plan);
     let top = build_levels(scene, plan, levels, fine.density, &mut timings)?;
+    let samples = page_samples(fine.page, (view.width, view.height));
     let page_start = Instant::now();
     let before = RootOps::new(view, plan, &plan.root_before);
     let after = RootOps::new(view, plan, &plan.root_after);
@@ -1060,12 +1085,12 @@ fn render_on(
         below,
     };
     let rgb = if fused {
-        fused_page_rgb(&ctx, view, &top, fine.page, roots)
+        fused_page_rgb(&ctx, view, &top, samples, roots)
     } else {
-        let placements = template_placements(plan, &top, page_grid(plan, fine.page));
+        let placements = template_placements(plan, &top, page_grid(plan, samples));
         page_rgb(
             &ctx,
-            &page_pass(view, plan, fine.page, &placements, &[]),
+            &page_pass(view, plan, samples, &placements, &[]),
             roots,
         )
     };
@@ -1142,6 +1167,25 @@ mod sampling_tests {
             let size = texture_size(&plan.base_bbox, scale, density);
             assert!(size.is_some(), "nivel {level} con densidad {density}");
         }
+    }
+
+    #[test]
+    fn faint_copies_get_finer_textures_only_while_they_stay_moderate() {
+        let mut plan = enlarging_plan();
+        plan.template[0].inv = Matrix::new(1000.0, 0.0, 0.0, 1000.0, 0.0, 0.0);
+        plan.base_bbox = Rect::new(0.0, 0.0, 1.0, 1.0);
+        assert_eq!(sampling(&plan).density, FINE_SUPERSAMPLE);
+        // Con la textura del nivel más alto guardada en 1500 px, 3 por píxel
+        // ya no caben en el tope.
+        plan.top_inv = Matrix::new(1.0 / 1.5e9, 0.0, 0.0, 1.0 / 1.5e9, 0.0, 0.0);
+        assert_eq!(sampling(&plan).density, SUPERSAMPLE);
+    }
+
+    #[test]
+    fn only_tiny_pages_get_more_samples() {
+        assert_eq!(page_samples(1, (90, 120)), SMALL_PAGE_SAMPLES);
+        assert_eq!(page_samples(2, (600, 800)), 2);
+        assert_eq!(page_samples(1, (u32::MAX, u32::MAX)), 1);
     }
 
     #[test]
