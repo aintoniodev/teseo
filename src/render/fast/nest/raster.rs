@@ -9,7 +9,8 @@
 //! Galgo y PDFinitivo (MIT).
 
 use super::area::{MAX_VERTICES, Polygon, TEXTURE_WORK};
-use super::model::{Cell, Piece, Slot};
+use super::model::{Cell, Slot};
+use super::pieces::Piece;
 use std::sync::OnceLock;
 
 /// Téxeles a lo ancho de la textura de una celda, filas del nivel más fino y
@@ -274,7 +275,9 @@ impl Raster {
 /// cuesta una resta, tenga los téxeles que tenga.
 fn halve(texels: &[[f32; 4]]) -> Vec<[f32; 4]> {
     texels
-        .chunks_exact(2 * SIDE)
+        .as_chunks::<{ 2 * SIDE }>()
+        .0
+        .iter()
         .flat_map(|pair| {
             let (top, bottom) = pair.split_at(SIDE);
             top.iter()

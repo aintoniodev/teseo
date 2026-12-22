@@ -58,14 +58,6 @@ impl Drawing {
         }
     }
 
-    /// Parte blanca.
-    fn share(self) -> f64 {
-        match self {
-            Drawing::Line(wide) => 1.0 - wide,
-            _ => 0.5,
-        }
-    }
-
     fn rects(self) -> Vec<(Rect, Paint)> {
         let whole = Rect::new(0.0, 0.0, SIDE, SIDE);
         let mut out = vec![(whole, Paint::Rgb([1.0; 3]))];
@@ -120,10 +112,6 @@ fn both(
     let polygon = Polygon::parallelogram((cx * SIDE, cy * SIDE), footprint);
     let raster = cell.rasters.get(&model.cells, cell, edge * edge)?;
     let fast = raster.color(cell, &polygon, side)?[0] * 255.0;
-    // Como el modelo de la arena: pasado de 36 celdas del hijo, su media.
-    if side * side > 36.0 * period * period {
-        return Some((fast, 127.5));
-    }
     let mut white = 0;
     for j in 0..SAMPLES {
         for i in 0..SAMPLES {
@@ -154,18 +142,13 @@ fn texture_keeps_stripes_wider_than_its_smallest_pixel_resolves() {
     assert!(high - low > 60.0, "{low} {high}");
 }
 
-/// Un hijo de 4.096 casillas agota el trabajo de una textura: la madre se
-/// queda sin ella y el píxel sale del recorte, sin aplanar.
+/// Un hijo de 4.096 casillas, en píxeles de su madre: ni se aplana ni se
+/// emborrona.
 #[test]
-fn a_child_with_thousands_of_pieces_is_drawn_by_clipping() {
+fn a_child_with_thousands_of_pieces_is_not_flattened() {
     let (drawing, period) = (Drawing::Board(64), 8.0);
     let (model, root) = compiled(drawing, period);
-    let cell = &model.cells[root as usize];
     let side = 0.13;
-    let area = (side * SIDE) * (side * SIDE);
-    for share in [area, 0.5 * cell.area] {
-        assert!(cell.rasters.get(&model.cells, cell, share).is_none());
-    }
     for k in 0..8 {
         let (cx, cy) = (0.19 + 0.03 * f64::from(k), 0.31);
         let footprint = [side * SIDE, 0.0, 0.0, side * SIDE];
@@ -235,10 +218,9 @@ fn flattened_footprints_do_not_blur_stripes() {
     }
 }
 
-/// Un damero de 255 × 255 casillas: 65.025 piezas. El trabajo contado de una
-/// baldosa las refleja, así que un píxel no recorre más de una.
-#[test]
-fn work_counts_every_piece_of_a_huge_cell() {
+/// Damero de 255 × 255 casillas (65.025 piezas), en tiras pares-impares, como
+/// hijo de una celda de lado `SIDE`.
+fn huge_board() -> (Model, u32) {
     let mut scene = Scene::new();
     let whole = Rect::new(0.0, 0.0, 255.0, 255.0);
     let mut path = PathBuilder::new();
@@ -277,13 +259,83 @@ fn work_counts_every_piece_of_a_huge_cell() {
     let model = Model::build(&scene);
     let root = model.root(root).expect("raíz compilada");
     let child = model.cells[root as usize].children[0].cell;
+    assert_eq!(model.cells[child as usize].pieces.len(), 255 * 255);
+    (model, child)
+}
+
+/// El trabajo contado refleja las piezas que se miran: todas si la huella cubre
+/// la celda, unas pocas si toca unas casillas.
+#[test]
+fn work_counts_the_pieces_it_looks_at() {
+    let (model, child) = huge_board();
+    // La primera es demasiado baja para la textura y ancha para buscar.
+    let cases = [(254.0, 20.0, 65_025 / 16, PIXEL_WORK), (6.0, 6.0, 1, 64)];
+    for (wide, tall, least, most) in cases {
+        let footprint = [wide, 0.0, 0.0, tall];
+        let polygon = Polygon::parallelogram((127.5, 127.5), footprint);
+        let mut work = PIXEL_WORK;
+        Coverage::mean(&model.cells, child, wide * tall, &polygon, &mut work);
+        let spent = PIXEL_WORK - work;
+        assert!(
+            (least..=most).contains(&spent),
+            "{wide}×{tall}: contado {spent}"
+        );
+    }
+}
+
+/// Píxeles que caen en varias baldosas o ya han consultado texturas siguen
+/// viendo las casillas: cada baldosa solo cobra las piezas que mira.
+#[test]
+fn a_huge_cell_is_drawn_right_across_tiles() {
+    let (model, child) = huge_board();
+    for (cx, cy) in [
+        (0.0, 0.0),
+        (0.0, 7.5),
+        (7.5, 255.0),
+        (3.5, 3.5),
+        (12.5, 9.5),
+    ] {
+        let polygon = Polygon::parallelogram((cx, cy), [0.6, 0.0, 0.0, 0.6]);
+        let mut work = PIXEL_WORK;
+        let fast = Coverage::mean(&model.cells, child, 0.36, &polygon, &mut work)[0];
+        // Negra donde es impar una coordenada y no la otra; 254 no tiene tira.
+        let odd = |v: f64| {
+            let k = v.rem_euclid(255.0).floor();
+            k % 2.0 == 1.0 && k < 254.0
+        };
+        let mut white = 0;
+        for j in 0..96 {
+            for i in 0..96 {
+                let at = |k: i32| (f64::from(k) + 0.5) / 96.0 * 0.6 - 0.3;
+                white += u32::from(odd(cx + at(i)) == odd(cy + at(j)));
+            }
+        }
+        let slow = f64::from(white) / (96.0 * 96.0);
+        assert!((fast - slow).abs() <= 0.02, "({cx}, {cy}): {fast} {slow}");
+    }
+}
+
+/// `near` da las mismas piezas que mirar todas, en el mismo orden.
+#[test]
+fn near_pieces_are_the_ones_a_scan_finds() {
+    let (model, child) = huge_board();
     let cell = &model.cells[child as usize];
-    assert_eq!(cell.pieces.len(), 255 * 255);
-    let polygon = Polygon::parallelogram((10.0, 10.0), [6.0, 0.0, 0.0, 6.0]);
-    let mut work = PIXEL_WORK;
-    Coverage::mean(&model.cells, child, 36.0, &polygon, &mut work);
-    let spent = PIXEL_WORK - work;
-    assert!(spent as usize >= cell.pieces.len() / 16, "contado {spent}");
+    let mut rng = Lcg(5);
+    for _ in 0..200 {
+        let (x, y) = (rng.unit() * 256.0 - 1.0, rng.unit() * 256.0 - 1.0);
+        let (w, h) = (rng.unit() * 20.0, rng.unit() * 20.0);
+        let query = [x, y, x + w, y + h];
+        let hit = |k: &u32| {
+            let r = cell.pieces[*k as usize].rect;
+            query[0] < r[2] && r[0] < query[2] && query[1] < r[3] && r[1] < query[3]
+        };
+        let mut near = vec![u32::MAX];
+        assert!(cell.near(query, &mut near));
+        assert!(near[1..].is_sorted_by(|a, b| a < b));
+        let found: Vec<u32> = near[1..].iter().copied().filter(hit).collect();
+        let all: Vec<u32> = (0..cell.pieces.len() as u32).filter(hit).collect();
+        assert_eq!(found, all, "{query:?}");
+    }
 }
 
 struct Lcg(u64);
@@ -320,7 +372,11 @@ impl Random {
         // una de cada tres además inclinada.
         let mut matrix = |lo: f64| {
             let scale = lo * (1.0 / lo).powf(rng.unit());
-            let turn = if n % 3 == 0 { 0.0 } else { rng.unit() * 3.2 };
+            let turn = if n.is_multiple_of(3) {
+                0.0
+            } else {
+                rng.unit() * 3.2
+            };
             let skew = if n % 3 == 2 { rng.unit() - 0.5 } else { 0.0 };
             let (sin, cos) = turn.sin_cos();
             let [a, b, c, d] = [cos, sin, skew * cos - sin, skew * sin + cos];
@@ -356,38 +412,28 @@ impl Random {
         (model, cell)
     }
 
-    /// Gris, de 0 a 1, del punto `(x, y)` en celdas de la madre para un píxel
-    /// de `area` celdas: pasado de 36 celdas de un hijo, su media.
-    fn gray(self, (x, y): (f64, f64), area: f64) -> f64 {
+    /// Gris, de 0 a 1, del punto `(x, y)` en celdas de la madre.
+    fn gray(self, (x, y): (f64, f64)) -> f64 {
         let down = |(x, y): (f64, f64), [a, b, c, d]: [f64; 4]| {
             let det = a * d - b * c;
             let (u, v) = ((d * x - c * y) / det, (a * y - b * x) / det);
-            ((u.rem_euclid(1.0), v.rem_euclid(1.0)), det.abs())
+            (u.rem_euclid(1.0), v.rem_euclid(1.0))
         };
-        let ((u, v), det) = down((x.rem_euclid(1.0), y.rem_euclid(1.0)), self.matrix);
-        let white = self.drawing.share();
-        let inner_mean = self.grandchild.map_or(0.0, |(drawing, _)| drawing.share());
-        if area > 36.0 * det {
-            return white + (1.0 - white) * inner_mean;
-        }
+        let (u, v) = down((x.rem_euclid(1.0), y.rem_euclid(1.0)), self.matrix);
         if self.drawing.white(u, v) {
             return 1.0;
         }
         let Some((drawing, matrix)) = self.grandchild else {
             return 0.0;
         };
-        let ((s, t), below) = down((u, v), matrix);
-        if area / det > 36.0 * below {
-            return drawing.share();
-        }
+        let (s, t) = down((u, v), matrix);
         f64::from(u8::from(drawing.white(s, t)))
     }
 }
 
-/// Media y p99 de la diferencia, en niveles, entre lo dibujado y el modelo
-/// lento sobre los hijos al azar de la semilla `seed`. Con `rule`, el modelo
-/// aplana como el de la arena; sin ella, es la media exacta por área.
-fn random_errors(seed: u64, rule: bool) -> (f64, f64) {
+/// Media y p99 de la diferencia, en niveles, entre lo dibujado y la media
+/// exacta del área sobre los hijos al azar de la semilla `seed`.
+fn random_errors(seed: u64) -> (f64, f64) {
     let mut rng = Lcg(seed);
     let mut errors = Vec::new();
     for n in 0..60 {
@@ -406,8 +452,7 @@ fn random_errors(seed: u64, rule: bool) -> (f64, f64) {
             let (w, h) = (side * SIDE * long.sqrt(), side * SIDE / long.sqrt());
             let footprint = [w * cos, w * sin, -h * sin, h * cos];
             let fast = drawn(&model, root, center, footprint);
-            let area = if rule { side * side } else { 0.0 };
-            let slow = mean_over(|x, y| random.gray((x, y), area), center, footprint);
+            let slow = mean_over(|x, y| random.gray((x, y)), center, footprint);
             errors.push((fast - slow).abs());
         }
     }
@@ -415,32 +460,20 @@ fn random_errors(seed: u64, rule: bool) -> (f64, f64) {
     let mean = errors.iter().sum::<f64>() / errors.len() as f64;
     let p99 = errors[errors.len() * 99 / 100];
     let max = errors[errors.len() - 1];
-    eprintln!("semilla {seed}, regla {rule}: media {mean:.2}, p99 {p99:.1}, máximo {max:.1}");
+    eprintln!("semilla {seed}: media {mean:.2}, p99 {p99:.1}, máximo {max:.1}");
     (mean, p99)
 }
 
-/// Lo dibujado contra el modelo lento al azar: hijos de 0,05 a 1 celda,
+/// Lo dibujado contra la media exacta al azar: hijos de 0,05 a 1 celda,
 /// girados, inclinados, de rayas finas y con nietos; huellas de 0,126 a 0,7
 /// celdas de lado medio, alargadas hasta 40 a 1.
 #[test]
-fn texture_matches_slow_model_on_random_children() {
-    for (seed, rule) in [
-        (2026, true),
-        (991, true),
-        (2026, false),
-        (7, false),
-        (991, false),
-    ] {
-        let (mean, p99) = random_errors(seed, rule);
-        assert!(mean <= 1.0 && p99 <= 8.0, "semilla {seed}, regla {rule}");
+fn texture_matches_the_exact_area_on_random_children() {
+    for seed in [2026, 7, 991] {
+        let (mean, p99) = random_errors(seed);
+        assert!(
+            mean <= 1.0 && p99 <= 8.0,
+            "semilla {seed}: {mean:.2} {p99:.1}"
+        );
     }
-}
-
-/// Fuera de límite contra la regla: el dibujo resuelve nietos que ella da por
-/// su media, y contra la media exacta cumple.
-#[test]
-#[ignore = "semilla 7 contra la regla de parada: p99 16,0; pendiente de decidir"]
-fn texture_matches_the_stop_rule_on_seed_seven() {
-    let (mean, p99) = random_errors(7, true);
-    assert!(mean <= 1.0 && p99 <= 8.0, "media {mean:.2} p99 {p99:.1}");
 }

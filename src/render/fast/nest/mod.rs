@@ -10,6 +10,7 @@ mod eval;
 mod leaf;
 mod model;
 mod paint;
+mod pieces;
 mod raster;
 #[cfg(test)]
 mod tests;

@@ -8,6 +8,7 @@
 //! devuelve `None` y la página sigue por el camino general.
 
 use super::leaf::{MAX_TABLES, Table, TableKey};
+use super::pieces::{Piece, pieces};
 use super::raster::{Rasters, TEXTURED_CELLS};
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{
@@ -110,39 +111,6 @@ impl Axis {
     }
 }
 
-/// Rectángulo `[x0, y0, x1, y1]` de una celda con un solo contenido.
-#[derive(Clone, Copy)]
-pub(super) struct Piece {
-    pub rect: [f64; 4],
-    pub slot: Slot,
-}
-
-/// Junta las casillas iguales en filas seguidas y las filas seguidas iguales.
-fn pieces(xs: &[f64], ys: &[f64], slots: &[Slot]) -> Vec<Piece> {
-    let nx = xs.len() - 1;
-    let mut out: Vec<Piece> = Vec::new();
-    for (iy, row) in slots.chunks(nx).enumerate() {
-        let mut ix = 0;
-        while ix < nx {
-            let slot = row[ix];
-            let end = ix + row[ix..].iter().take_while(|s| **s == slot).count();
-            let rect = [xs[ix], ys[iy], xs[end], ys[iy + 1]];
-            let above = out.iter_mut().find(|p| {
-                p.slot == slot
-                    && p.rect[0] == rect[0]
-                    && p.rect[2] == rect[2]
-                    && p.rect[3] == rect[1]
-            });
-            match above {
-                Some(piece) => piece.rect[3] = rect[3],
-                None => out.push(Piece { rect, slot }),
-            }
-            ix = end;
-        }
-    }
-    out
-}
-
 /// Celda compilada de un mosaico periódico.
 pub(super) struct Cell {
     pub bbox: Rect,
@@ -157,6 +125,8 @@ pub(super) struct Cell {
     pub slots: Vec<Slot>,
     /// La misma cuadrícula en rectángulos lo más grandes posible.
     pub pieces: Vec<Piece>,
+    /// Por casilla, la pieza que la cubre.
+    pub owner: Vec<u32>,
     /// Texturas ya pedidas de la celda.
     pub rasters: Rasters,
     pub children: Vec<Child>,
@@ -466,6 +436,7 @@ impl Builder<'_> {
         let area = bbox.width() * bbox.height();
         let step_x = bbox.width();
         let step_y = bbox.height();
+        let (pieces, owner) = pieces(&xs, &ys, &slots);
         Some(Cell {
             bbox,
             step_x,
@@ -474,7 +445,8 @@ impl Builder<'_> {
             inv_step_y: 1.0 / step_y,
             axis_x: Axis::new(&xs),
             axis_y: Axis::new(&ys),
-            pieces: pieces(&xs, &ys, &slots),
+            pieces,
+            owner,
             rasters: Rasters::default(),
             xs,
             ys,

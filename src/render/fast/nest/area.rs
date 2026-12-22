@@ -7,7 +7,8 @@
 //! pase del umbral; al pasar, pesan el color medio. Una baldosa entera dentro
 //! de la huella pesa la media de la celda.
 
-use super::model::{Cell, Piece, Slot};
+use super::model::{Cell, Slot};
+use super::pieces::Piece;
 use super::raster::MIN_SPAN;
 
 /// Lado de huella, en celdas, a partir del cual se usa el color medio: acota
@@ -17,7 +18,7 @@ const MAX_SIDE: f64 = 64.0;
 /// raíz.
 const MAX_SKEW: f64 = 144.0;
 /// Trabajo de un recorte, en unidades: una baldosa (más una por cada 16 piezas
-/// de la celda), una bajada a un hijo o, `RASTER_WORK` de golpe, una consulta a
+/// que se miran en ella), una bajada a un hijo o, `RASTER_WORK` de golpe, una consulta a
 /// una textura. Gastado, lo que queda pesa su color medio. Sin este tope, hijos
 /// desplazados que parten cada trozo en cuatro dan `4^niveles` trozos. El
 /// recorrido es siempre el mismo, así que el color no depende de los hilos.
@@ -222,6 +223,8 @@ pub(super) struct Coverage<'a> {
     sum: [f64; 3],
     /// Trabajo que queda.
     left: u32,
+    /// Piezas por mirar de cada baldosa abierta, la más honda al final.
+    near: Vec<u32>,
 }
 
 impl<'a> Coverage<'a> {
@@ -240,6 +243,7 @@ impl<'a> Coverage<'a> {
             cells,
             sum: [0.0; 3],
             left: *work,
+            near: Vec::new(),
         };
         if total > 0.0 && total.is_finite() {
             coverage.cell(index, area, polygon, 1.0 / total);
@@ -340,18 +344,32 @@ impl<'a> Coverage<'a> {
         off: (f64, f64),
         weight: f64,
     ) {
-        // A lo sumo 1 + 65.025 / 16: una baldosa de la mayor celda cabe en un píxel.
-        if !self.spend(1 + (cell.pieces.len() / 16) as u32) {
-            let size = 0.5 * polygon.twice_area().abs();
-            return self.add(cell.mean, weight * size);
-        }
         let local = [
             bounds[0] - off.0,
             bounds[1] - off.1,
             bounds[2] - off.0,
             bounds[3] - off.1,
         ];
-        for &Piece { rect, slot } in &cell.pieces {
+        // Se cobran las piezas que se miran: a lo sumo 1 + 65.025 / 16.
+        let start = self.near.len();
+        let listed = self.left > 0 && cell.near(local, &mut self.near);
+        let count = if listed {
+            self.near.len() - start
+        } else {
+            cell.pieces.len()
+        };
+        if !self.spend(1 + (count / 16) as u32) {
+            self.near.truncate(start);
+            let size = 0.5 * polygon.twice_area().abs();
+            return self.add(cell.mean, weight * size);
+        }
+        for k in 0..count {
+            let index = if listed {
+                self.near[start + k] as usize
+            } else {
+                k
+            };
+            let Piece { rect, slot } = cell.pieces[index];
             if !overlaps(local, rect) {
                 continue;
             }
@@ -377,6 +395,7 @@ impl<'a> Coverage<'a> {
                 break;
             }
         }
+        self.near.truncate(start);
     }
 
     fn piece(
