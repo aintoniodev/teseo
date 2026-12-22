@@ -198,8 +198,16 @@ impl Raster {
     }
 
     /// Color medio de la huella `polygon`, en coordenadas de la celda, que
-    /// mide `span` celdas de lado.
+    /// mide `span` celdas de lado. `None` si la textura no la resuelve, también
+    /// si está tan aplastada en un eje que no llega a `TEXELS` filas o columnas
+    /// (menos, si la huella cuadrada de su área tampoco llegaría).
     pub fn color(&self, cell: &Cell, polygon: &Polygon, span: f64) -> Option<[f64; 3]> {
+        self.sample(cell, polygon, span, TEXELS)
+    }
+
+    /// Como `color`, pidiendo `texels` en cada eje. Los téxeles de una textura
+    /// madre piden cero: su error se reparte entre los de la huella.
+    fn sample(&self, cell: &Cell, polygon: &Polygon, span: f64, texels: f64) -> Option<[f64; 3]> {
         // El nivel más reducido que aún reparte `TEXELS` en la huella.
         let mip = self
             .mips
@@ -253,6 +261,10 @@ impl Raster {
         if tall > MAX_ROWS {
             // Con tantos periodos la altura se promedia sola.
             return Some(self.profile.across(span_x));
+        }
+        let least = |total: usize| texels.min(span * total as f64) as f32;
+        if wide < least(SIDE) || tall < least(mip.height) {
+            return None;
         }
         mip.mean(&edges[..count], span_y)
     }
@@ -342,13 +354,15 @@ fn slot_color(
     let texel = ((x1 - x0) * (y1 - y0) * child.det_abs / below.area).sqrt();
     // La textura del hijo solo sirve si el píxel cae cerca de aquel para el que
     // se dibuja: por debajo aplanaría de más, y muy por encima resolvería nietos
-    // que este píxel no ve, y así en cadena por todos los niveles. Recortando,
-    // el umbral los aplana enseguida.
+    // que este píxel no ve, y así en cadena por todos los niveles. No la corta
+    // siempre: con un hijo de entre 1/576 y 1/128 del área de su madre, el
+    // recorte vuelve a pedir la textura del nieto, y así hasta el fondo, con
+    // los topes de 128 niveles y `TEXTURED_CELLS` celdas.
     let pixel = area / below.area;
     if texel * SIDE as f64 > 2.0
         && (SMALLEST_PIXEL[0]..=4.0 * SMALLEST_PIXEL[1]).contains(&pixel)
         && let Some(raster) = below.rasters.get(cells, below, area)
-        && let Some(color) = raster.color(below, &polygon, texel)
+        && let Some(color) = raster.sample(below, &polygon, texel, 0.0)
     {
         return color;
     }

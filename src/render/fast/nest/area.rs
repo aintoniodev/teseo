@@ -17,7 +17,7 @@ const MAX_SIDE: f64 = 64.0;
 /// raíz.
 const MAX_SKEW: f64 = 144.0;
 /// Trabajo de un recorte, en unidades: una baldosa (más una por cada 16 piezas
-/// de la celda, hasta 256), una bajada a un hijo o, `RASTER_WORK` de golpe, una consulta a
+/// de la celda), una bajada a un hijo o, `RASTER_WORK` de golpe, una consulta a
 /// una textura. Gastado, lo que queda pesa su color medio. Sin este tope, hijos
 /// desplazados que parten cada trozo en cuatro dan `4^niveles` trozos. El
 /// recorrido es siempre el mismo, así que el color no depende de los hilos.
@@ -263,7 +263,9 @@ impl<'a> Coverage<'a> {
     fn cell(&mut self, index: u32, area: f64, polygon: &Polygon, weight: f64) {
         let cells = self.cells;
         let cell = &cells[index as usize];
-        // Una huella que la textura resuelve no recorre piezas.
+        // Una huella que la textura resuelve no recorre piezas. Pedirla puede
+        // pedir la del nieto y así hasta el fondo (`raster.rs`, `slot_color`):
+        // los topes son 128 niveles y 384 texturas.
         let size = 0.5 * polygon.twice_area().abs();
         if size > MIN_SPAN * MIN_SPAN * cell.area
             && self.spend(RASTER_WORK)
@@ -338,7 +340,8 @@ impl<'a> Coverage<'a> {
         off: (f64, f64),
         weight: f64,
     ) {
-        if !self.spend((1 + cell.pieces.len() / 16).min(256) as u32) {
+        // A lo sumo 1 + 65.025 / 16: una baldosa de la mayor celda cabe en un píxel.
+        if !self.spend(1 + (cell.pieces.len() / 16) as u32) {
             let size = 0.5 * polygon.twice_area().abs();
             return self.add(cell.mean, weight * size);
         }
