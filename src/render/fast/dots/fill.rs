@@ -103,7 +103,7 @@ pub(super) fn rect(
     if area.x0 >= area.x1 || area.y0 >= area.y1 {
         return true;
     }
-    if !canvas.charge(area) {
+    if !canvas.charge_area(area) {
         return false;
     }
     if !layer.holds(area) {
@@ -199,7 +199,7 @@ pub(super) fn cover(
     if !edges_fit(canvas, clip, points, long) {
         return false;
     }
-    if within.x0 < within.x1 && within.y0 < within.y1 && !canvas.charge(within) {
+    if within.x0 < within.x1 && within.y0 < within.y1 && !canvas.charge_area(within) {
         return false;
     }
     let mut writer = Writer::new(canvas, layer);

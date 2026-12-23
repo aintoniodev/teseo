@@ -388,16 +388,24 @@ pub(super) fn parse_up_to(data: &[u8], max_items: usize) -> Result<(Parsed, usiz
     let mut args = Operands::default();
     let mut runs = Runs::default();
     let mut pos = skip_white(data, 0);
-    let mut used = pos;
-    while pos < data.len() && out.items.len() < max_items {
+    // Principio de la frase con operandos aún sin operador. La vía corta de
+    // las figuras no lo toca: es el bucle caliente.
+    let mut phrase = pos;
+    while pos < data.len() {
         if args.is_empty()
             && let Some(end) = figures(data, pos, &mut out, &mut runs, max_items)
         {
             pos = end;
-            used = pos;
+            // Las rachas de figuras también cuentan, haya o no operador.
+            if out.items.len() >= max_items {
+                break;
+            }
             continue;
         }
         let start = pos;
+        if args.is_empty() {
+            phrase = pos;
+        }
         match data[pos] {
             b'0'..=b'9' | b'+' | b'-' | b'.' => {
                 let (value, end) = number(data, pos).ok_or(Unsupported)?;
@@ -432,17 +440,19 @@ pub(super) fn parse_up_to(data: &[u8], max_items: usize) -> Result<(Parsed, usiz
                 if let Some(op) = operator(&data[start..pos], &args)? {
                     runs.close(&mut out);
                     out.items.push(Item::Op(op));
+                    if out.items.len() >= max_items {
+                        args = Operands::default();
+                        pos = skip_white(data, pos);
+                        break;
+                    }
                 }
                 args = Operands::default();
             }
         }
         pos = skip_white(data, pos);
-        if args.is_empty() {
-            used = pos;
-        }
     }
     runs.close(&mut out);
-    Ok((out, used))
+    Ok((out, if args.is_empty() { pos } else { phrase }))
 }
 
 /// Posiciones justo después del primer y del último operador que pinta (`S`,

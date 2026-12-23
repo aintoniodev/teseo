@@ -2050,7 +2050,9 @@ impl<'d> Builder<'d> {
                     state,
                 });
             }
-            b"Image" if self.is_stencil(stream)? => self.stencil_xobject(exec, stream)?,
+            b"Image" if self.is_stencil(stream)? => {
+                self.stencil_xobject(exec, reference, stream)?;
+            }
             b"Image" => {
                 let reference = reference
                     .ok_or_else(|| Error::Invalid("Image sin referencia indirecta".into()))?;
