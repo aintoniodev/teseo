@@ -265,3 +265,42 @@ fn covered_images_cost_nothing() {
     assert_eq!(sizes[..2], [1, 1]);
     assert!(sizes[2] >= 2000);
 }
+
+/// La `/SMask` de la imagen sustituye a la del estado también en una
+/// anotación, que la lee al momento (ISO 32000-1, tabla 89).
+#[test]
+fn an_image_soft_mask_replaces_the_state_one_in_annotations() {
+    let annot = b"<< /Type /Annot /Subtype /Stamp /Rect [0 0 80 80] /AP << /N 6 0 R >> >>";
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 80 80] /Resources << \
+         /XObject << /I 7 0 R >> /ExtGState << /G << /SMask << /S /Luminosity /G 9 0 R >> >> >> >>",
+        b"/G gs q 80 0 0 80 0 0 cm /I Do Q",
+    );
+    let soft = image(2, 2, "/BitsPerComponent 8 /ColorSpace /DeviceGray", &[255; 4]);
+    let red = image(
+        2,
+        2,
+        "/BitsPerComponent 8 /ColorSpace /DeviceRGB /SMask 8 0 R",
+        &[255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0],
+    );
+    let black = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 80 80] \
+         /Group << /S /Transparency /CS /DeviceGray >>",
+        b"0 g 0 0 80 80 re f",
+    );
+    let extras = [annot.to_vec(), form, red, soft, black];
+    let doc = Document::from_bytes(file("", b"", "<< >> /Annots [5 0 R]", &extras)).unwrap();
+    let scene = scene(&doc);
+    let masked: Vec<bool> = scene
+        .nodes
+        .iter()
+        .flat_map(|node| &node.ops)
+        .filter_map(|op| match *op {
+            crate::scene::Op::Image { state, .. } => {
+                Some(scene.states[state.index()].soft_mask.is_some())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(masked, [false]);
+}

@@ -66,9 +66,12 @@ impl Builder<'_> {
     /// la máscara del estado (ISO 32000-1, tabla 89).
     pub(crate) fn paint_image(&mut self, exec: &mut Exec<'_>, image: ImageId) {
         let mut state = exec.graphics().scene_state();
-        if let ImageData::Pending(pending) = &self.scene.images[image.index()].data
-            && pending.soft
-        {
+        let own = match &self.scene.images[image.index()].data {
+            ImageData::Pending(pending) => pending.soft,
+            ImageData::Masked { alpha, .. } => alpha.replaces_soft_mask,
+            _ => false,
+        };
+        if own {
             state.soft_mask = None;
         }
         let state = self.intern_state(state);
