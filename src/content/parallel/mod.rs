@@ -1128,10 +1128,10 @@ fn phase_two(
     chunks: &[Vec<u8>],
     ranges: &[ExecRange],
     mut tries: Vec<SpecTry>,
-    total: u64,
     predicted: Predicted,
     skips: Skips,
 ) -> Result<Session, Error> {
+    let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
     let mut session = Session {
         skips,
         meshes: Default::default(),
@@ -1272,7 +1272,7 @@ pub(crate) fn build_scene_parallel_stats(
     let tries = run_tasks(options.threads, ranges.len(), |i| {
         run_spec_chunk(doc, page, &chunks, &ranges[i], &predicted)
     });
-    let mut session = phase_two(doc, page, &chunks, &ranges, tries, total, predicted, skips)?;
+    let mut session = phase_two(doc, page, &chunks, &ranges, tries, predicted, skips)?;
     let skips = std::mem::take(&mut session.skips);
     let counts = session.counts;
     let outputs = session.outputs;

@@ -473,9 +473,7 @@ impl<'d> Builder<'d> {
                     Ok((start, len, flawed)) => {
                         let (start, len) = (start as u32, len as u32);
                         exec.operands.push(Operand::Array { start, len });
-                        if flawed {
-                            self.forgive(flawed_array(tok.offset))?;
-                        }
+                        self.forgive_array(flawed, false, tok.offset)?;
                     }
                     Err(e) => self.skip_token(&mut exec, &mut lex, e)?,
                 },
@@ -612,13 +610,7 @@ impl<'d> Builder<'d> {
                     Ok((start, len, flawed)) => {
                         let (start, len) = (start as u32, len as u32);
                         exec.operands.push(Operand::Array { start, len });
-                        if flawed {
-                            let error = flawed_array(tok.offset);
-                            if SPEC {
-                                return Err(error);
-                            }
-                            self.forgive(error)?;
-                        }
+                        self.forgive_array(flawed, SPEC, tok.offset)?;
                     }
                     Err(e) => {
                         if lex.boundary_bad() {
@@ -2378,25 +2370,13 @@ impl<'d> Builder<'d> {
             if path.broken {
                 id = self.scene.add_path_slice(&[], &[]);
             }
-            if path.pending_nonzero {
-                let clip = if SPEC {
-                    let clip = self.intern_spec_clip(exec, id, stored_ctm, dual, FillRule::NonZero);
-                    Self::spec(exec).flags &= !INH_CLIP;
-                    clip
-                } else {
-                    self.intern_clip(exec.state.clip, id, path.path_ctm, FillRule::NonZero)
-                };
-                exec.state.clip = Some(clip);
-            }
-            if path.pending_evenodd {
-                let clip = if SPEC {
-                    let clip = self.intern_spec_clip(exec, id, stored_ctm, dual, FillRule::EvenOdd);
-                    Self::spec(exec).flags &= !INH_CLIP;
-                    clip
-                } else {
-                    self.intern_clip(exec.state.clip, id, path.path_ctm, FillRule::EvenOdd)
-                };
-                exec.state.clip = Some(clip);
+            for (pending, rule) in [
+                (path.pending_nonzero, FillRule::NonZero),
+                (path.pending_evenodd, FillRule::EvenOdd),
+            ] {
+                if pending {
+                    self.pending_clip::<SPEC>(exec, id, (stored_ctm, path.path_ctm), dual, rule);
+                }
             }
         }
         if SPEC {
@@ -2533,6 +2513,38 @@ impl<'d> Builder<'d> {
         Ok(())
     }
 
+    /// El recorte que dejó un `W` o `W*`; en un trozo especulativo se guarda
+    /// con la matriz local.
+    fn pending_clip<const SPEC: bool>(
+        &mut self,
+        exec: &mut Exec<'_>,
+        id: PathId,
+        (stored_ctm, path_ctm): (Matrix, Matrix),
+        dual: bool,
+        rule: FillRule,
+    ) {
+        let clip = if SPEC {
+            let clip = self.intern_spec_clip(exec, id, stored_ctm, dual, rule);
+            Self::spec(exec).flags &= !INH_CLIP;
+            clip
+        } else {
+            self.intern_clip(exec.state.clip, id, path_ctm, rule)
+        };
+        exec.state.clip = Some(clip);
+    }
+
+    /// Un array sin `]` o con basura: se avisa, y en un trozo especulativo
+    /// se rehace en serie.
+    fn forgive_array(&mut self, flawed: bool, spec: bool, offset: u64) -> Result<(), Error> {
+        if !flawed {
+            return Ok(());
+        }
+        if spec {
+            return Err(flawed_array(offset));
+        }
+        self.forgive(flawed_array(offset))
+    }
+
     fn finish_no_paint<const SPEC: bool>(&mut self, exec: &mut Exec<'_>) -> Result<(), Error> {
         let path = std::mem::replace(&mut exec.path, PathState::new());
         let mut builder = path.builder;
@@ -2583,25 +2595,13 @@ impl<'d> Builder<'d> {
             if path.broken {
                 id = self.scene.add_path_slice(&[], &[]);
             }
-            if path.pending_nonzero {
-                let clip = if SPEC {
-                    let clip = self.intern_spec_clip(exec, id, stored_ctm, dual, FillRule::NonZero);
-                    Self::spec(exec).flags &= !INH_CLIP;
-                    clip
-                } else {
-                    self.intern_clip(exec.state.clip, id, path.path_ctm, FillRule::NonZero)
-                };
-                exec.state.clip = Some(clip);
-            }
-            if path.pending_evenodd {
-                let clip = if SPEC {
-                    let clip = self.intern_spec_clip(exec, id, stored_ctm, dual, FillRule::EvenOdd);
-                    Self::spec(exec).flags &= !INH_CLIP;
-                    clip
-                } else {
-                    self.intern_clip(exec.state.clip, id, path.path_ctm, FillRule::EvenOdd)
-                };
-                exec.state.clip = Some(clip);
+            for (pending, rule) in [
+                (path.pending_nonzero, FillRule::NonZero),
+                (path.pending_evenodd, FillRule::EvenOdd),
+            ] {
+                if pending {
+                    self.pending_clip::<SPEC>(exec, id, (stored_ctm, path.path_ctm), dual, rule);
+                }
             }
         }
         if SPEC {
