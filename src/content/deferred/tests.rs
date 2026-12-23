@@ -365,3 +365,21 @@ fn repeated_stencils_count_once() {
     assert!(scene.images.is_empty());
     assert_eq!(scene.paths.len(), 1);
 }
+
+/// La matriz del patrón cuenta para lo que se dibuja dentro de su celda.
+#[test]
+fn a_pattern_cell_is_measured_with_its_matrix() {
+    let cell = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] \
+         /XStep 1 /YStep 1 /Matrix [80 0 0 80 0 0] /Resources << /XObject << /I 6 0 R >> >>",
+        b"/I Do",
+    );
+    let extras = [cell, bilevel(8)];
+    let resources = "<< /Pattern << /P 5 0 R >> >>";
+    let content = b"/Pattern cs /P scn 0 0 80 80 re f";
+    let doc = Document::from_bytes(file("", content, resources, &extras)).unwrap();
+    let page = PageTree::open(&doc).unwrap().page(&doc, 1).unwrap();
+    let scene = build_scene(&doc, &page).unwrap();
+    let drawn = super::drawn_sizes(&scene, &View::new(&page, 1000), &|_| false);
+    assert_eq!(drawn, [(800.0, 800.0)]);
+}
