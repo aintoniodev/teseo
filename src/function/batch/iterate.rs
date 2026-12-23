@@ -426,26 +426,22 @@ struct Lanes {
     active: usize,
 }
 
+// Índices a pelo y no adaptadores: así el bucle se vectoriza también sin LTO.
 #[inline(always)]
 fn map(out: &mut Lane, a: &Lane, width: usize, f: impl Fn(f64) -> f64) {
-    let (out, _) = out[..width].as_chunks_mut::<GROUP>();
-    let (a, _) = a[..width].as_chunks::<GROUP>();
-    for (o, a) in out.iter_mut().zip(a) {
-        for k in 0..GROUP {
-            o[k] = f(a[k]);
-        }
+    let mut k = 0;
+    while k < width.min(WIDTH) {
+        out[k] = f(a[k]);
+        k += 1;
     }
 }
 
 #[inline(always)]
 fn zip(out: &mut Lane, a: &Lane, b: &Lane, width: usize, f: impl Fn(f64, f64) -> f64) {
-    let (out, _) = out[..width].as_chunks_mut::<GROUP>();
-    let (a, _) = a[..width].as_chunks::<GROUP>();
-    let (b, _) = b[..width].as_chunks::<GROUP>();
-    for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
-        for k in 0..GROUP {
-            o[k] = f(a[k], b[k]);
-        }
+    let mut k = 0;
+    while k < width.min(WIDTH) {
+        out[k] = f(a[k], b[k]);
+        k += 1;
     }
 }
 
@@ -489,9 +485,11 @@ fn apply(inst: &Inst, regs: &mut [Box<Lane>], width: usize) {
 }
 
 fn select(out: &mut Lane, cond: &Lane, then_v: &Lane, else_v: &Lane, width: usize) {
-    for k in 0..width {
+    let mut k = 0;
+    while k < width.min(WIDTH) {
         let m = cond[k].to_bits();
         out[k] = f64::from_bits((then_v[k].to_bits() & m) | (else_v[k].to_bits() & !m));
+        k += 1;
     }
 }
 
@@ -523,14 +521,18 @@ fn flag(
     let failed = |v: f64| u64::from(!ok(v)).wrapping_neg();
     match inst.guard {
         None => {
-            for k in 0..width {
+            let mut k = 0;
+            while k < width.min(WIDTH) {
                 bad[k] |= failed(out[k]);
+                k += 1;
             }
         }
         Some(g) => {
             let guard = &*regs[g];
-            for k in 0..width {
+            let mut k = 0;
+            while k < width.min(WIDTH) {
                 bad[k] |= failed(out[k]) & guard[k].to_bits();
+                k += 1;
             }
         }
     }
