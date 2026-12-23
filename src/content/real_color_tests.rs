@@ -100,12 +100,12 @@ fn masked_image(mask_dict: &str, mask: &[u8]) -> Scene {
 }
 
 #[test]
-fn a_one_bit_mask_without_image_mask_is_a_stencil() {
+fn a_one_bit_mask_without_image_mask_is_alpha() {
     let scene = masked_image("/ColorSpace /DeviceGray /BitsPerComponent 1", &[0x40]);
     let ImageData::Masked { alpha, .. } = &scene.images[0].data else {
         panic!("sin máscara");
     };
-    assert_eq!(&alpha.data[..], [255, 0]);
+    assert_eq!(&alpha.data[..], [0, 255]);
 }
 
 #[test]

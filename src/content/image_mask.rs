@@ -124,8 +124,9 @@ pub(crate) fn parse(
                 .as_stream()
                 .ok_or_else(|| Error::Invalid("Image /Mask no válida".into()))?;
             // Sin `/ImageMask`, solo un flujo de 1 bit y una componente se
-            // puede leer como plantilla. Con otro no se sabe qué tapa y la
-            // imagen se omite: pintarla opaca destaparía lo de debajo.
+            // puede leer como máscara (ver `stencil::painted_bit`). Con otro no
+            // se sabe qué tapa y la imagen se omite: pintarla opaca destaparía
+            // lo de debajo.
             if !stencil::is_mask(doc, &stream.dict)? && !is_one_bit_gray(doc, &stream.dict)? {
                 return Err(Error::Invalid("Image /Mask que no es plantilla".into()));
             }

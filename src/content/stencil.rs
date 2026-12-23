@@ -52,15 +52,18 @@ pub(crate) fn inline_samples(doc: &Document, dict: &Dict, data: &[u8]) -> Result
 }
 
 /// Con `/Decode [0 1]`, el valor por omisión, pinta el 0; con `[1 0]`, el 1.
+/// Una `/Mask` sin `/ImageMask` es al revés: los lectores maduros la toman por
+/// alfa, y como plantilla destaparía justo lo que oculta.
 pub(crate) fn painted_bit(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+    let alpha = !is_mask(doc, dict)?;
     let Some(decode) = get_optional(doc, dict, b"Decode")? else {
-        return Ok(false);
+        return Ok(alpha);
     };
     let first = decode
         .as_array()
         .and_then(<[Obj]>::first)
         .ok_or_else(|| Error::Invalid("Image /Decode de plantilla no válido".into()))?;
-    Ok(as_number(&doc.deref(first)?, "Image /Decode")? > 0.5)
+    Ok((as_number(&doc.deref(first)?, "Image /Decode")? > 0.5) != alpha)
 }
 
 /// Tramos `[desde, hasta)` de píxeles que pintan en una fila.

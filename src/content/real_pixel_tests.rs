@@ -107,9 +107,10 @@ fn masked(mask_dict: &str, mask: &[u8]) -> Image {
 
 #[test]
 fn a_mask_without_image_mask_never_uncovers() {
-    let stencil = masked("/ColorSpace /DeviceGray /BitsPerComponent 1", &[0x40]);
-    assert_eq!(at(&stencil, 25, 50), BLACK);
-    assert_eq!(at(&stencil, 75, 50), RED);
+    // Bits 0 y 1: transparente y opaco, como en MuPDF, PDFium y Poppler.
+    let one_bit = masked("/ColorSpace /DeviceGray /BitsPerComponent 1", &[0x40]);
+    assert_eq!(at(&one_bit, 25, 50), RED);
+    assert_eq!(at(&one_bit, 75, 50), BLACK);
     let other = masked("/ColorSpace /DeviceGray /BitsPerComponent 8", &[0, 255]);
     assert_eq!(at(&other, 25, 50), RED);
     assert_eq!(at(&other, 75, 50), RED);
