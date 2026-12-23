@@ -18,15 +18,15 @@ mod tests;
 
 use crate::geom::Matrix;
 use crate::image::Image;
+use crate::pauses::{Point, pause_at};
 use crate::view::View;
 use paint::{Canvas, Layer, SAMPLES};
-use parse::{Parsed, Unsupported};
+use parse::{MAX_ITEMS, Parsed, Unsupported};
 use state::{Spec, State};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Contenido del principio que se lee antes de decidir.
 const PREFIX: usize = 64 << 10;
@@ -34,14 +34,14 @@ const PREFIX: usize = 64 << 10;
 const MIN_PREFIX_SEGMENTS: usize = 200;
 /// Bytes inflados en vuelo.
 const IN_FLIGHT: usize = 48 << 20;
-/// Tope de una frase partida entre trozos.
+/// Texto sin aplicar entre trozos a partir del cual se lee lo que tenga
+/// entero, y tope de la frase que quede.
 const MAX_CARRY: usize = 1 << 20;
 /// Texto de un trozo: acota también lo que ocupa una vez leído.
 const MAX_CHUNK: usize = 16 << 20;
-/// Texto leído en espera de turno a partir del cual se frena al descompresor.
-const MAX_PENDING: usize = 128 << 20;
-/// Lo que se espera sin que avance el turno antes de renunciar.
-const STALL: Duration = Duration::from_secs(10);
+/// Cuánto texto por delante del turno entrega el descompresor: acota lo que
+/// espera leído.
+const MAX_AHEAD: u64 = 128 << 20;
 /// Lado máximo de la imagen.
 const MAX_SIDE: usize = 1 << 14;
 
@@ -53,10 +53,17 @@ struct Job {
     end: usize,
 }
 
+/// Cuerpo de un trozo. Uno con demasiados operadores ocuparía muchas veces
+/// su texto una vez leído: se guarda sin leer y se lee por partes en su turno.
+enum Body {
+    Read(Parsed),
+    Text(Vec<u8>),
+}
+
 /// Trozo leído en espera de su turno: la cabeza y la cola son medias frases.
 struct Chunk {
     head: Vec<u8>,
-    body: Option<Parsed>,
+    body: Option<Body>,
     tail: Vec<u8>,
     len: u64,
 }
@@ -65,7 +72,6 @@ struct Ordered {
     state: State,
     next: u64,
     pending: BTreeMap<u64, Chunk>,
-    pending_bytes: usize,
     /// Final de la frase que sigue en el trozo siguiente.
     carry: Vec<u8>,
     jobs: VecDeque<Job>,
@@ -74,10 +80,7 @@ struct Ordered {
 struct Run<'c> {
     canvas: &'c Canvas,
     ordered: Mutex<Ordered>,
-    /// Avisa a quien está frenado de que el turno avanzó o de la renuncia.
-    advanced: Condvar,
-    max_pending: usize,
-    stall: Duration,
+    max_ahead: u64,
 }
 
 impl Ordered {
@@ -96,25 +99,72 @@ impl Ordered {
         Ok(())
     }
 
-    /// Lee y aplica la frase guardada entre dos trozos.
+    /// Lee, aplica y pinta `text` por partes, sin guardar más que una.
+    /// Devuelve hasta dónde llegan sus operadores completos.
+    fn apply_text(&mut self, canvas: &Canvas, text: &[u8]) -> Result<usize, Unsupported> {
+        let mut at = 0;
+        loop {
+            let (parsed, used) = parse::parse_up_to(&text[at..], MAX_ITEMS)?;
+            if used == 0 {
+                return Ok(at);
+            }
+            let mut jobs = Vec::new();
+            self.state.run(canvas, &parsed, &mut jobs)?;
+            for (spec, start, end) in jobs {
+                if !spec.paint(canvas, &parsed.segments[start..end]) {
+                    return Err(Unsupported);
+                }
+            }
+            at += used;
+        }
+    }
+
+    /// Como `apply_text`, para un texto que no puede dejar nada a medias.
+    fn apply_whole(&mut self, canvas: &Canvas, text: &[u8]) -> Result<(), Unsupported> {
+        let used = self.apply_text(canvas, text)?;
+        (used == text.len()).then_some(()).ok_or(Unsupported)
+    }
+
+    /// Aplica la frase guardada entre dos trozos.
     fn flush_carry(&mut self, canvas: &Canvas) -> Result<(), Unsupported> {
-        let parsed = parse::parse(&self.carry)?;
-        self.carry.clear();
-        self.apply(canvas, parsed)
+        let mut carry = std::mem::take(&mut self.carry);
+        self.apply_whole(canvas, &carry)?;
+        carry.clear();
+        self.carry = carry;
+        Ok(())
+    }
+
+    /// Un tramo largo sin ningún `S` no se deja crecer: se aplica hasta el
+    /// último blanco. Lo que quede es una frase, y si aun con los blancos
+    /// juntos pasa del tope no es nada que esta ruta sepa leer. Así no importa
+    /// por dónde se haya partido el texto.
+    fn trim_carry(&mut self, canvas: &Canvas) -> Result<(), Unsupported> {
+        let mut carry = std::mem::take(&mut self.carry);
+        let cut = carry.iter().rposition(|&b| parse::is_white(b));
+        let used = self.apply_text(canvas, &carry[..cut.map_or(0, |i| i + 1)])?;
+        carry.drain(..used);
+        if carry.len() > MAX_CARRY {
+            carry.dedup_by(|a, b| parse::is_white(*a) && parse::is_white(*b));
+        }
+        let fits = carry.len() <= MAX_CARRY;
+        self.carry = carry;
+        fits.then_some(()).ok_or(Unsupported)
     }
 
     fn drain(&mut self, canvas: &Canvas) -> Result<(), Unsupported> {
         while let Some(chunk) = self.pending.remove(&self.next) {
             self.next += chunk.len;
-            self.pending_bytes -= chunk.len as usize;
             self.carry.extend_from_slice(&chunk.head);
             if let Some(body) = chunk.body {
                 self.flush_carry(canvas)?;
-                self.apply(canvas, body)?;
+                match body {
+                    Body::Read(parsed) => self.apply(canvas, parsed)?,
+                    Body::Text(text) => self.apply_whole(canvas, &text)?,
+                }
                 self.carry = chunk.tail;
             }
             if self.carry.len() > MAX_CARRY {
-                return Err(Unsupported);
+                self.trim_carry(canvas)?;
             }
         }
         Ok(())
@@ -125,7 +175,6 @@ impl Run<'_> {
     fn fail(&self) {
         // Relaxed: solo avisa de que el trabajo que quede sobra.
         self.canvas.failed.store(true, Ordering::Relaxed);
-        self.advanced.notify_all();
     }
 
     fn failed(&self) -> bool {
@@ -137,7 +186,8 @@ impl Run<'_> {
     }
 
     /// Trozo recién inflado, en el byte `at` del contenido y desde el hilo
-    /// que sea: se lee aquí y se pinta lo que ya tenga estado.
+    /// que sea: se lee aquí y se pinta lo que ya tenga estado. No espera
+    /// nunca: el hilo que llama puede tener en la mano el trozo que falta.
     fn chunk(&self, at: u64, data: &[u8]) {
         if self.failed() {
             return;
@@ -146,34 +196,14 @@ impl Run<'_> {
             return self.fail();
         };
         {
+            pause_at(Point::Publish);
             let mut ordered = self.lock();
-            ordered.pending_bytes += data.len();
             ordered.pending.insert(at, chunk);
             if ordered.drain(self.canvas).is_err() {
                 return self.fail();
             }
         }
-        self.advanced.notify_all();
         self.work();
-        self.brake();
-    }
-
-    /// Con demasiado leído fuera de turno, este hilo espera al trozo que
-    /// falta en vez de seguir inflando. Si nadie lo trae, se renuncia.
-    fn brake(&self) {
-        let mut ordered = self.lock();
-        while ordered.pending_bytes > self.max_pending && !self.failed() {
-            let before = ordered.next;
-            let (guard, wait) = self
-                .advanced
-                .wait_timeout(ordered, self.stall)
-                .unwrap_or_else(PoisonError::into_inner);
-            ordered = guard;
-            if wait.timed_out() && ordered.next == before {
-                drop(ordered);
-                return self.fail();
-            }
-        }
     }
 
     fn work(&self) {
@@ -181,12 +211,22 @@ impl Run<'_> {
             let Some(job) = self.lock().jobs.pop_front() else {
                 return;
             };
+            pause_at(Point::Start);
             let segments = &job.parsed.segments[job.start..job.end];
             if !job.spec.paint(self.canvas, segments) {
                 self.fail();
             }
         }
     }
+}
+
+fn read_body(text: &[u8]) -> Result<Body, Unsupported> {
+    let (parsed, used) = parse::parse_up_to(text, MAX_ITEMS)?;
+    Ok(if used == text.len() {
+        Body::Read(parsed)
+    } else {
+        Body::Text(text.to_vec())
+    })
 }
 
 /// Lee lo que se puede de un trozo sin saber lo que hay antes.
@@ -205,7 +245,7 @@ fn read_chunk(data: &[u8]) -> Result<Chunk, Unsupported> {
     };
     Ok(Chunk {
         head: data[..first].to_vec(),
-        body: Some(parse::parse(&data[first..last])?),
+        body: Some(read_body(&data[first..last])?),
         tail: data[last..].to_vec(),
         len,
     })
@@ -243,9 +283,10 @@ fn read_all(run: &Run<'_>, raws: &[&[u8]]) -> bool {
     let mut base = 0u64;
     for raw in raws {
         let hint = raw.len().saturating_mul(6);
-        let total = crate::flate::inflate_chunks_bounded(raw, Some(hint), IN_FLIGHT, |at, data| {
-            run.chunk(base + at, data);
-        });
+        let feed = |at, data: &[u8]| run.chunk(base + at, data);
+        let hint = Some(hint);
+        let total =
+            crate::flate::inflate_chunks_windowed(raw, hint, IN_FLIGHT, run.max_ahead, feed);
         let Ok(total) = total else {
             return false;
         };
@@ -298,13 +339,10 @@ impl<'c> Run<'c> {
                 state: State::new(canvas, page_to_pixel),
                 next: 0,
                 pending: BTreeMap::new(),
-                pending_bytes: 0,
                 carry: Vec::new(),
                 jobs: VecDeque::new(),
             }),
-            advanced: Condvar::new(),
-            max_pending: MAX_PENDING,
-            stall: STALL,
+            max_ahead: MAX_AHEAD,
         }
     }
 

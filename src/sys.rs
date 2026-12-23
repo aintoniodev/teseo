@@ -129,6 +129,23 @@ fn raw_usage() -> Option<[i64; 18]> {
     (status == 0).then_some(usage)
 }
 
+/// La memoria residente máxima que ha usado el proceso.
+#[cfg(target_os = "macos")]
+pub fn peak_resident_bytes() -> Option<u64> {
+    // `ru_maxrss` va tras los dos tiempos, en bytes.
+    raw_usage().map(|usage| usage[4].max(0) as u64)
+}
+
+/// Ver la versión de macOS. En Linux, `ru_maxrss` conserva tras `exec` el
+/// máximo del proceso que lanzó a este; `VmHWM` es solo el suyo.
+#[cfg(target_os = "linux")]
+pub fn peak_resident_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+    let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
+    Some(kib * 1024)
+}
+
 /// Tiempo de CPU del proceso (usuario más sistema), para los bancos de medida.
 /// Devuelve cero si el sistema no lo da.
 pub fn process_cpu_time() -> std::time::Duration {
@@ -1260,6 +1277,207 @@ fn rounds_block<const CANONICAL: bool, const FACTOR: bool, const CONSTANT: bool>
     }
 }
 
+/// Ronda con máscara de 16 bits: `[k, c, a, sum, mask, _, _, _]`, que aplica
+/// `(x, y) → (y, t & mask)` con `s = k + y (a y + c)` y `t` la suma `x + s` si
+/// `sum` es `0xFFFF` o `x ^ s` si es cero. Todas las de una tabla comparten
+/// `mask`, así que solo se recorta al final: los bits de arriba no cambian los
+/// de abajo.
+pub type MaskRound = [u16; 8];
+
+/// Ronda general: `[k, c, a, w, m, inv, mask, _]`, con `s` como en
+/// [`MaskRound`], la mezcla `t = (x ^ s) + w (x & s)` sin truncar y el
+/// resultado `(t mod m) & mask`, con `inv = round(2^31 / m)`.
+pub type GeneralRound = [i32; 8];
+
+fn assert_blocks(x: &[i32], y: &[i32]) {
+    assert_eq!(x.len(), y.len(), "un segundo valor por cada primero");
+    assert!(x.len().is_multiple_of(ROUND_LANES), "bloques incompletos");
+}
+
+/// Rondas con máscara sobre cada par, de 16 en 16 bits: solo cuentan los bits
+/// bajos. Los dos valores salen recortados.
+///
+/// Las longitudes son iguales y múltiplos de [`ROUND_LANES`].
+pub fn mask_rounds(table: &[MaskRound], x: &mut [i32], y: &mut [i32]) {
+    assert_blocks(x, y);
+    // Dos bloques a la vez: con uno la latencia de la ronda deja huecos.
+    let (x_pairs, x_rest) = x.as_chunks_mut::<{ 2 * ROUND_LANES }>();
+    let (y_pairs, y_rest) = y.as_chunks_mut::<{ 2 * ROUND_LANES }>();
+    for (x, y) in x_pairs.iter_mut().zip(y_pairs) {
+        mask_block::<{ 2 * ROUND_LANES }, { ROUND_LANES / 4 }>(table, x, y);
+    }
+    let x_rest = x_rest.as_chunks_mut::<ROUND_LANES>().0;
+    let y_rest = y_rest.as_chunks_mut::<ROUND_LANES>().0;
+    for (x, y) in x_rest.iter_mut().zip(y_rest) {
+        mask_block::<ROUND_LANES, { ROUND_LANES / 8 }>(table, x, y);
+    }
+}
+
+/// `LANES == 8 * VECTORS`.
+#[cfg(target_arch = "aarch64")]
+fn mask_block<const LANES: usize, const VECTORS: usize>(
+    table: &[MaskRound],
+    a: &mut [i32; LANES],
+    b: &mut [i32; LANES],
+) {
+    use std::arch::aarch64::*;
+    const { assert!(LANES == 8 * VECTORS) };
+
+    #[inline(always)]
+    fn step<const VECTORS: usize>(
+        entry: &MaskRound,
+        target: &mut [uint16x8_t; VECTORS],
+        source: &[uint16x8_t; VECTORS],
+    ) {
+        // SAFETY: NEON forma parte de la base de aarch64 y la entrada tiene
+        // los ocho valores que lee la carga.
+        unsafe {
+            let e = vld1q_u16(entry.as_ptr());
+            let k = vdupq_laneq_u16::<0>(e);
+            let c = vdupq_laneq_u16::<1>(e);
+            let sum = vdupq_laneq_u16::<3>(e);
+            for (t, &s) in target.iter_mut().zip(source) {
+                let value = vmlaq_u16(k, s, vmlaq_laneq_u16::<2>(c, s, e));
+                *t = vbslq_u16(sum, vaddq_u16(*t, value), veorq_u16(*t, value));
+            }
+        }
+    }
+
+    // SAFETY: cada carga y cada escritura cae dentro de los `LANES` valores.
+    let load = |v: &[i32; LANES]| -> [uint16x8_t; VECTORS] {
+        std::array::from_fn(|i| unsafe {
+            let low = vld1q_s32(v.as_ptr().add(8 * i));
+            let high = vld1q_s32(v.as_ptr().add(8 * i + 4));
+            vreinterpretq_u16_s16(vmovn_high_s32(vmovn_s32(low), high))
+        })
+    };
+    let mut x = load(a);
+    let mut y = load(b);
+    let (pairs, odd) = table.as_chunks::<2>();
+    for [first, second] in pairs {
+        step(first, &mut x, &y);
+        step(second, &mut y, &x);
+    }
+    if let [last] = odd {
+        step(last, &mut x, &y);
+        std::mem::swap(&mut x, &mut y);
+    }
+    let mask = table.first().map_or(u16::MAX, |r| r[4]);
+    for (values, lanes) in [(a, x), (b, y)] {
+        for (i, v) in lanes.into_iter().enumerate() {
+            // SAFETY: como en la carga.
+            unsafe {
+                let v = vandq_u16(v, vdupq_n_u16(mask));
+                let at = values.as_mut_ptr().add(8 * i).cast::<u32>();
+                vst1q_u32(at, vmovl_u16(vget_low_u16(v)));
+                vst1q_u32(at.add(4), vmovl_high_u16(v));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn mask_block<const LANES: usize, const VECTORS: usize>(
+    table: &[MaskRound],
+    a: &mut [i32; LANES],
+    b: &mut [i32; LANES],
+) {
+    for &[k, c, square, sum, ..] in table {
+        for (a, b) in a.iter_mut().zip(b.iter_mut()) {
+            let (x, y) = (*a as u16, *b as u16);
+            let s = y.wrapping_mul(y.wrapping_mul(square).wrapping_add(c));
+            let s = s.wrapping_add(k);
+            let mixed = if sum != 0 { x.wrapping_add(s) } else { x ^ s };
+            (*a, *b) = (*b, i32::from(mixed));
+        }
+    }
+    let mask = table.first().map_or(u16::MAX, |r| r[4]);
+    for v in a.iter_mut().chain(b) {
+        *v &= i32::from(mask);
+    }
+}
+
+/// Rondas generales sobre cada par. Quien llama garantiza que los valores y las
+/// mezclas quedan en `[0, 2^24)`.
+///
+/// Las longitudes son iguales y múltiplos de [`ROUND_LANES`].
+pub fn general_rounds(table: &[GeneralRound], x: &mut [i32], y: &mut [i32]) {
+    assert_blocks(x, y);
+    let x = x.as_chunks_mut::<ROUND_LANES>().0;
+    let y = y.as_chunks_mut::<ROUND_LANES>().0;
+    for (x, y) in x.iter_mut().zip(y) {
+        general_block(table, x, y);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn general_block(table: &[GeneralRound], a: &mut [i32; ROUND_LANES], b: &mut [i32; ROUND_LANES]) {
+    use std::arch::aarch64::*;
+    const VECTORS: usize = ROUND_LANES / 4;
+
+    #[inline(always)]
+    fn step(
+        entry: &GeneralRound,
+        target: &mut [int32x4_t; VECTORS],
+        source: &[int32x4_t; VECTORS],
+    ) {
+        // SAFETY: NEON forma parte de la base de aarch64 y la entrada tiene
+        // los ocho valores que leen las dos cargas.
+        unsafe {
+            let e = vld1q_s32(entry.as_ptr());
+            let f = vld1q_s32(entry.as_ptr().add(4));
+            let k = vdupq_laneq_s32::<0>(e);
+            let c = vdupq_laneq_s32::<1>(e);
+            let m = vdupq_laneq_s32::<0>(f);
+            let inverse = vdupq_laneq_s32::<1>(f);
+            let mask = vdupq_laneq_s32::<2>(f);
+            for (t, &s) in target.iter_mut().zip(source) {
+                let value = vmlaq_s32(k, s, vmlaq_laneq_s32::<2>(c, s, e));
+                let carried = vandq_s32(*t, value);
+                let mixed = vmlaq_laneq_s32::<3>(veorq_s32(*t, value), carried, e);
+                let q = vqrdmulhq_s32(mixed, inverse);
+                let r = vmlsq_s32(mixed, q, m);
+                let negative = vshrq_n_s32::<31>(r);
+                *t = vandq_s32(vaddq_s32(r, vandq_s32(negative, m)), mask);
+            }
+        }
+    }
+
+    // SAFETY: cada carga y cada escritura cae dentro de los `ROUND_LANES` valores.
+    let load = |v: &[i32; ROUND_LANES]| -> [int32x4_t; VECTORS] {
+        std::array::from_fn(|i| unsafe { vld1q_s32(v.as_ptr().add(4 * i)) })
+    };
+    let mut x = load(a);
+    let mut y = load(b);
+    let (pairs, odd) = table.as_chunks::<2>();
+    for [first, second] in pairs {
+        step(first, &mut x, &y);
+        step(second, &mut y, &x);
+    }
+    if let [last] = odd {
+        step(last, &mut x, &y);
+        std::mem::swap(&mut x, &mut y);
+    }
+    for i in 0..VECTORS {
+        // SAFETY: como en la carga.
+        unsafe {
+            vst1q_s32(a.as_mut_ptr().add(4 * i), x[i]);
+            vst1q_s32(b.as_mut_ptr().add(4 * i), y[i]);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn general_block(table: &[GeneralRound], a: &mut [i32; ROUND_LANES], b: &mut [i32; ROUND_LANES]) {
+    for &[k, c, square, weight, m, _, mask, _] in table {
+        for (a, b) in a.iter_mut().zip(b.iter_mut()) {
+            let s = *b * (square * *b + c) + k;
+            let mixed = (*a ^ s) + (*a & s) * weight;
+            (*a, *b) = (*b, (mixed % m) & mask);
+        }
+    }
+}
+
 /// Las rondas de [`modular_rounds`] en la GPU, con Metal cargado al vuelo: el
 /// resto de documentos no paga ni el enlace ni el arranque.
 #[cfg(target_os = "macos")]
@@ -1339,6 +1557,60 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
     *pa = int4(x);
     *pb = int4(y);
 }
+
+// Rondas con máscara: solo cuentan los 16 bits bajos.
+#define MASKED(to, from, r) { ushort4 e = table[2 * (r)]; \
+    ushort4 s = from * (from * e.z + e.y) + e.x; \
+    to = select(to ^ s, to + s, bool4(e.w != 0)); }
+
+kernel void mask_rounds(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device ushort4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    device int4 *pa = (device int4 *)a + i, *pb = (device int4 *)b + i;
+    ushort4 x = ushort4(*pa), y = ushort4(*pb);
+    uint r = 0;
+    for (; r + 7 < count; r += 8) {
+        MASKED(x, y, r) MASKED(y, x, r + 1) MASKED(x, y, r + 2) MASKED(y, x, r + 3)
+        MASKED(x, y, r + 4) MASKED(y, x, r + 5) MASKED(x, y, r + 6) MASKED(y, x, r + 7)
+    }
+    for (; r < count; r++) {
+        MASKED(x, y, r)
+        ushort4 last = x;
+        x = y;
+        y = last;
+    }
+    ushort mask = table[1].x;
+    *pa = int4(x & mask);
+    *pb = int4(y & mask);
+}
+
+kernel void general_rounds(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device int4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    device int4 *pa = (device int4 *)a + i, *pb = (device int4 *)b + i;
+    int4 x = *pa, y = *pb;
+    for (uint r = 0; r < count; r++) {
+        int4 e = table[2 * r], f = table[2 * r + 1];
+        int4 s = y * (y * e.z + e.y) + e.x;
+        int4 rest = (((x ^ s) + (x & s) * e.w) % f.x) & f.z;
+        x = y;
+        y = rest;
+    }
+    *pa = x;
+    *pb = y;
+}
+
+// Deja exactos los valores de un tramo modular antes de pasar al siguiente:
+// `table` es `(da, db, ma, mb)`.
+kernel void settle(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
+    const device int4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    device int4 *pa = (device int4 *)a + i, *pb = (device int4 *)b + i;
+    int4 e = table[0];
+    int4 x = (*pa - e.x) % e.z, y = (*pb - e.y) % e.w;
+    *pa = select(x, x + e.z, x < 0);
+    *pb = select(y, y + e.w, y < 0);
+}
 ";
 
     #[repr(C)]
@@ -1413,29 +1685,73 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
         }
     }
 
-    /// GPU preparada para una tabla de rondas concreta.
+    /// Un tramo de rondas para la GPU.
+    pub(crate) struct GpuStage {
+        pub(crate) kernel: GpuKernel,
+        /// La tabla del kernel, en palabras de 16 bytes.
+        pub(crate) table: Vec<[u32; 4]>,
+        pub(crate) rounds: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum GpuKernel {
+        /// `fixed`: un solo módulo en todo el tramo.
+        Modular {
+            fixed: bool,
+            squares: bool,
+        },
+        Mask,
+        General,
+        /// Una sola «ronda»: `(da, db, ma, mb)`.
+        Settle,
+    }
+
+    impl GpuKernel {
+        fn name(self) -> &'static CStr {
+            match self {
+                Self::Modular { fixed: false, .. } => c"mixed_modulus",
+                Self::Modular { squares: true, .. } => c"square_modulus",
+                Self::Modular { .. } => c"fixed_modulus",
+                Self::Mask => c"mask_rounds",
+                Self::General => c"general_rounds",
+                Self::Settle => c"settle",
+            }
+        }
+    }
+
+    /// Un tramo ya cargado en la GPU.
+    struct Loaded {
+        pipeline: Id,
+        table: Id,
+        rounds: usize,
+        /// Bytes de la tabla por ronda.
+        stride: usize,
+    }
+
+    /// Por qué no hay GPU.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum OpenError {
+        /// No hay Metal o no hay ningún dispositivo.
+        NoDevice,
+        /// Hay GPU, pero la biblioteca no compila o no se puede preparar.
+        Build,
+    }
+
+    /// GPU preparada para unas rondas concretas.
     pub(crate) struct Gpu {
         api: Api,
         device: Id,
         queue: Id,
-        pipeline: Id,
-        table: Id,
+        stages: Vec<Loaded>,
         a: Id,
         b: Id,
-        rounds: usize,
         capacity: usize,
     }
 
     impl Drop for Gpu {
         fn drop(&mut self) {
-            let owned = [
-                self.a,
-                self.b,
-                self.table,
-                self.pipeline,
-                self.queue,
-                self.device,
-            ];
+            let stages = self.stages.iter().flat_map(|s| [s.table, s.pipeline]);
+            let owned = stages.chain([self.a, self.b, self.queue, self.device]);
             // SAFETY: cada objeto se creó con `new…` o `Create…`, así que es
             // nuestro, y ningún envío sigue en marcha: `run` los espera.
             unsafe {
@@ -1452,56 +1768,64 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
     unsafe impl Send for Gpu {}
 
     impl Gpu {
-        /// `table` lleva por ronda `[k, c, a, m]`; `capacity` es el máximo
-        /// de carriles de un `run`. `None` si no hay GPU o no compila.
-        pub(crate) fn open(table: &[[f32; 4]], mixed: bool, capacity: usize) -> Option<Self> {
-            let api = Api::load()?;
-            let squares = table.iter().all(|&[_, c, a, _]| a == 1.0 && c == 0.0);
-            let kernel = match (mixed, squares) {
-                (true, _) => c"mixed_modulus",
-                (false, true) => c"square_modulus",
-                (false, false) => c"fixed_modulus",
-            };
+        /// `capacity` es el máximo de carriles de un `run`.
+        pub(crate) fn open(stages: &[GpuStage], capacity: usize) -> Result<Self, OpenError> {
+            let api = Api::load().ok_or(OpenError::NoDevice)?;
             // SAFETY: los selectores y sus firmas son los de `Metal.h`; los
             // búferes se crean con el tamaño que luego se copia en ellos.
             unsafe {
                 let pool = (api.pool_push)();
-                let gpu = Self::build(api, table, kernel, capacity);
+                let device = Self::first_device(&api);
+                let gpu = device
+                    .ok_or(OpenError::NoDevice)
+                    .and_then(|d| Self::build(api, d, stages, capacity).ok_or(OpenError::Build));
                 (api.pool_pop)(pool);
                 gpu
             }
         }
 
         /// # Safety
-        /// Necesita un `autoreleasepool` abierto.
+        /// Necesita un `autoreleasepool` abierto y un `device` propio.
         unsafe fn build(
             api: Api,
-            table: &[[f32; 4]],
-            kernel_name: &CStr,
+            device: Id,
+            stages: &[GpuStage],
             capacity: usize,
         ) -> Option<Self> {
             // SAFETY: ver `open`.
             unsafe {
-                let device = Self::first_device(&api)?;
-                let pipeline = Self::compile(&api, device, kernel_name)?;
+                let library = Self::compile(&api, device)?;
                 let buffer = |bytes: usize| {
                     let made = send!(api, device, c"newBufferWithLength:options:",
                         bytes => usize, 0 => usize; Id);
                     NonNull::new(made).map(NonNull::as_ptr)
                 };
-                let gpu = Self {
+                let mut gpu = Self {
                     api,
                     device,
                     queue: NonNull::new(send!(api, device, c"newCommandQueue"; Id))?.as_ptr(),
-                    pipeline,
-                    table: buffer(std::mem::size_of_val(table))?,
+                    stages: Vec::with_capacity(stages.len()),
                     a: buffer(capacity * 4)?,
                     b: buffer(capacity * 4)?,
-                    rounds: table.len(),
                     capacity,
                 };
-                let contents = send!(api, gpu.table, c"contents"; *mut [f32; 4]);
-                std::ptr::copy_nonoverlapping(table.as_ptr(), contents, table.len());
+                for stage in stages {
+                    let bytes = std::mem::size_of_val(&stage.table[..]);
+                    let loaded = Loaded {
+                        pipeline: Self::pipeline(&api, device, library, stage.kernel.name())?,
+                        table: buffer(bytes)?,
+                        rounds: stage.rounds,
+                        stride: bytes / stage.rounds,
+                    };
+                    let contents = send!(api, loaded.table, c"contents"; *mut [u32; 4]);
+                    std::ptr::copy_nonoverlapping(
+                        stage.table.as_ptr(),
+                        contents,
+                        stage.table.len(),
+                    );
+                    gpu.stages.push(loaded);
+                }
+                send!(api, library, c"release"; ());
                 Some(gpu)
             }
         }
@@ -1529,40 +1853,39 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
         }
 
         /// # Safety
-        /// `device` es un `MTLDevice` y hay un `autoreleasepool` abierto.
-        unsafe fn compile(api: &Api, device: Id, kernel_name: &CStr) -> Option<Id> {
+        /// Como `build`.
+        unsafe fn string(api: &Api, text: &CStr) -> Id {
             // SAFETY: ver `open`.
             unsafe {
-                let string = |text: &CStr| {
-                    let class = (api.class)(c"NSString".as_ptr());
-                    send!(api, class, c"stringWithUTF8String:", text.as_ptr() => *const c_char; Id)
-                };
+                let class = (api.class)(c"NSString".as_ptr());
+                send!(api, class, c"stringWithUTF8String:", text.as_ptr() => *const c_char; Id)
+            }
+        }
+
+        /// La biblioteca con todos los kernels, propiedad de quien llama.
+        ///
+        /// # Safety
+        /// `device` es un `MTLDevice` y hay un `autoreleasepool` abierto.
+        unsafe fn compile(api: &Api, device: Id) -> Option<Id> {
+            // SAFETY: ver `open`.
+            unsafe {
                 let class = (api.class)(c"MTLCompileOptions".as_ptr());
                 let options = send!(api, send!(api, class, c"alloc"; Id), c"init"; Id);
                 send!(api, options, c"setFastMathEnabled:", false => bool; ());
                 let library = send!(api, device, c"newLibraryWithSource:options:error:",
-                    string(SOURCE) => Id, options => Id, null_mut() => *mut Id; Id);
+                    Self::string(api, SOURCE) => Id, options => Id, null_mut() => *mut Id; Id);
                 send!(api, options, c"release"; ());
-                let library = NonNull::new(library)?.as_ptr();
-                let pipeline = Self::pipeline(api, device, library, kernel_name, &string);
-                send!(api, library, c"release"; ());
-                pipeline
+                Some(NonNull::new(library)?.as_ptr())
             }
         }
 
         /// # Safety
         /// Como `compile`, con `library` recién compilada en `device`.
-        unsafe fn pipeline(
-            api: &Api,
-            device: Id,
-            library: Id,
-            kernel_name: &CStr,
-            string: &dyn Fn(&CStr) -> Id,
-        ) -> Option<Id> {
+        unsafe fn pipeline(api: &Api, device: Id, library: Id, kernel_name: &CStr) -> Option<Id> {
             // SAFETY: ver `open`.
             unsafe {
-                let kernel =
-                    send!(api, library, c"newFunctionWithName:", string(kernel_name) => Id; Id);
+                let kernel = send!(api, library, c"newFunctionWithName:",
+                    Self::string(api, kernel_name) => Id; Id);
                 let kernel = NonNull::new(kernel)?.as_ptr();
                 let pipeline = send!(api, device, c"newComputePipelineStateWithFunction:error:",
                     kernel => Id, null_mut() => *mut Id; Id);
@@ -1608,16 +1931,36 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
                 if commands.is_null() {
                     return false;
                 }
-                let width = send!(api, self.pipeline, c"maxTotalThreadsPerThreadgroup"; usize);
-                for first in (0..self.rounds).step_by(DISPATCH_ROUNDS) {
-                    let count = (self.rounds - first).min(DISPATCH_ROUNDS) as u32;
+                for stage in &self.stages {
+                    if !self.encode(commands, stage, threads) {
+                        return false;
+                    }
+                }
+                send!(api, commands, c"commit"; ());
+                send!(api, commands, c"waitUntilCompleted"; ());
+                send!(api, commands, c"status"; usize) == COMPLETED
+            }
+        }
+
+        /// Añade a `commands` los despachos de un tramo.
+        ///
+        /// # Safety
+        /// Como `submit`, con `commands` sin confirmar.
+        unsafe fn encode(&self, commands: Id, stage: &Loaded, threads: usize) -> bool {
+            // SAFETY: ver `open`.
+            unsafe {
+                let api = self.api;
+                let width = send!(api, stage.pipeline, c"maxTotalThreadsPerThreadgroup"; usize);
+                for first in (0..stage.rounds).step_by(DISPATCH_ROUNDS) {
+                    let count = (stage.rounds - first).min(DISPATCH_ROUNDS) as u32;
                     let encoder = send!(api, commands, c"computeCommandEncoder"; Id);
                     if encoder.is_null() {
                         return false;
                     }
-                    send!(api, encoder, c"setComputePipelineState:", self.pipeline => Id; ());
+                    send!(api, encoder, c"setComputePipelineState:", stage.pipeline => Id; ());
+                    let offset = first * stage.stride;
                     for (index, buffer, offset) in
-                        [(0, self.a, 0), (1, self.b, 0), (2, self.table, first * 16)]
+                        [(0, self.a, 0), (1, self.b, 0), (2, stage.table, offset)]
                     {
                         send!(api, encoder, c"setBuffer:offset:atIndex:",
                             buffer => Id, offset => usize, index => usize; ());
@@ -1638,9 +1981,7 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
                         grid => Size, group => Size; ());
                     send!(api, encoder, c"endEncoding"; ());
                 }
-                send!(api, commands, c"commit"; ());
-                send!(api, commands, c"waitUntilCompleted"; ());
-                send!(api, commands, c"status"; usize) == COMPLETED
+                true
             }
         }
     }
@@ -1648,12 +1989,34 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
 
 /// Sin Metal no hay GPU: todo va por la CPU.
 #[cfg(not(target_os = "macos"))]
+// Sin Metal los tramos se construyen igual, pero nadie los lee.
+#[allow(dead_code)]
 pub(crate) mod metal {
+    pub(crate) struct GpuStage {
+        pub(crate) kernel: GpuKernel,
+        pub(crate) table: Vec<[u32; 4]>,
+        pub(crate) rounds: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum GpuKernel {
+        Modular { fixed: bool, squares: bool },
+        Mask,
+        General,
+        Settle,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum OpenError {
+        NoDevice,
+        Build,
+    }
+
     pub(crate) struct Gpu;
 
     impl Gpu {
-        pub(crate) fn open(_: &[[f32; 4]], _: bool, _: usize) -> Option<Self> {
-            None
+        pub(crate) fn open(_: &[GpuStage], _: usize) -> Result<Self, OpenError> {
+            Err(OpenError::NoDevice)
         }
 
         pub(crate) fn run(&mut self, _: &mut [i32], _: &mut [i32]) -> bool {
@@ -1667,6 +2030,7 @@ pub(crate) mod metal {
 /// los que falten), así que las tareas de una región pueden esperarse entre sí
 /// y las regiones pueden anidarse sin bloquearse.
 pub(crate) mod threads {
+    use crate::pauses::{Point, pause_at};
     use std::any::Any;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
@@ -1779,6 +2143,7 @@ pub(crate) mod threads {
         guard: MutexGuard<'a, T>,
     ) -> LockResult<MutexGuard<'a, T>> {
         let start = Instant::now();
+        pause_at(Point::Sleep);
         let result = condvar.wait(guard);
         #[cfg(feature = "slow-wake")]
         let result = result.map(|guard| oversleep(condvar, guard));
@@ -2116,6 +2481,7 @@ pub(crate) mod threads {
                 // Release: quien gira y lo ve cierto ya ve los efectos de
                 // todas las tareas (las escrituras de cada una están
                 // ordenadas por el cerrojo de `state`).
+                pause_at(Point::Pool);
                 self.finished.store(true, Ordering::Release);
                 self.done.notify_one();
             }
@@ -2159,6 +2525,7 @@ pub(crate) mod threads {
                     state.rouse = false;
                     break;
                 }
+                pause_at(Point::Pool);
                 state.asleep = true;
                 state.notified_at = None;
                 slot.asleep_hint.store(true, Ordering::Relaxed);
@@ -2190,7 +2557,10 @@ pub(crate) mod threads {
                 born,
             } = next_task(&slot);
             woke(born);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(index)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pause_at(Point::Start);
+                job(index)
+            }));
             // Libre antes de avisar: la región siguiente ya lo encuentra.
             lock(&IDLE).push(Arc::clone(&slot));
             let mut state = lock(&region.state);
@@ -2204,6 +2574,7 @@ pub(crate) mod threads {
     /// Da la tarea a un hilo. Si gira no hay ninguna llamada al sistema: solo
     /// se avisa al que duerme.
     fn deliver(slot: &Slot, task: Task) {
+        pause_at(Point::Pool);
         let notify = {
             let mut state = lock(&slot.state);
             state.task = Some(task);
@@ -2215,6 +2586,7 @@ pub(crate) mod threads {
             state.asleep
         };
         if notify {
+            pause_at(Point::Pool);
             slot.wake.notify_one();
         }
     }

@@ -9,11 +9,14 @@ pub mod cff;
 pub mod cmap;
 mod dingbats;
 pub mod encoding;
+mod fallback;
 pub mod load;
 mod metrics;
 mod pen;
+mod predefined;
 pub mod standard;
 mod synthetic;
+mod system;
 pub mod truetype;
 pub mod type1;
 pub mod type1_cs;
@@ -26,7 +29,7 @@ use crate::content::resources::FormResources;
 use crate::error::Error;
 use crate::geom::Matrix;
 use crate::scene::PathData;
-use crate::syntax::ObjRef;
+use crate::syntax::{Dict, Obj, ObjRef};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +44,8 @@ pub enum Program {
     Type1(type1::Type1Font),
     /// La fuente incluida en lugar de una sin incrustar.
     Substitute(standard::Substitute),
+    /// CIDFont sin programa: se dibuja por carácter.
+    Fallback(fallback::Fallback),
 }
 
 impl Program {
@@ -50,6 +55,7 @@ impl Program {
             Self::Cff(f, _) => Ok(type2::run(f, gid, f.font_matrix(gid))?.path),
             Self::Type1(f) => Ok(type1_cs::run(f, gid, f.matrix)?.path),
             Self::Substitute(f) => f.outline(gid),
+            Self::Fallback(f) => f.outline(gid),
         }
     }
 
@@ -64,6 +70,7 @@ impl Program {
             }
             Self::Type1(f) => type1_cs::run(f, gid, f.matrix)?.width * f.matrix.a,
             Self::Substitute(f) => f.advance(gid),
+            Self::Fallback(f) => f.advance(gid),
         })
     }
 }
@@ -97,6 +104,8 @@ pub struct Composite {
     /// `DW2`: posición `y` del vector y avance.
     pub default_vertical: (f64, f64),
     pub vertical: CidMetrics<Vertical>,
+    /// Para elegir glifo por carácter en vez de por CID.
+    pub characters: Option<Box<fallback::Characters>>,
 }
 
 impl Composite {
@@ -116,6 +125,34 @@ impl Composite {
         }
     }
 
+    /// El glifo de un código: por su carácter o por su CID.
+    fn glyph(
+        &self,
+        program: &Program,
+        bytes: &[u8],
+        code: u32,
+        cid: u32,
+        width: f64,
+    ) -> Option<u32> {
+        let Some(characters) = &self.characters else {
+            return self.gid(program, cid);
+        };
+        let predefined = self.cmap.predefined_unicode(bytes);
+        if let Program::Fallback(fallback) = program {
+            return fallback.glyph(characters.text(code, cid, predefined)?, width);
+        }
+        if characters.by_cid && cid != u32::MAX {
+            return self.gid(program, cid);
+        }
+        let unicode = characters.embedded(code, predefined)?;
+        let cmaps = match program {
+            Program::TrueType(f) => &f.cmaps,
+            Program::Cff(_, cmaps) => cmaps,
+            _ => return None,
+        };
+        cmaps.unicode.as_ref()?.get(&unicode).map(|&g| g.into())
+    }
+
     fn vertical_metrics(&self, cid: u32, width: f64) -> Vertical {
         let (position, advance) = self.default_vertical;
         self.vertical.get(cid).unwrap_or(Vertical {
@@ -128,7 +165,7 @@ impl Composite {
 pub enum Mapping {
     /// Un byte por código: glifo y avance en em de cada uno.
     Simple(Box<[(Option<u32>, f64); 256]>),
-    Composite(Composite),
+    Composite(Box<Composite>),
 }
 
 /// Fuente con contornos.
@@ -166,6 +203,8 @@ pub struct Shown {
 
 pub struct PdfFont {
     pub kind: Kind,
+    /// `BaseFont`, para nombrarla en los avisos.
+    pub name: Arc<[u8]>,
     cache: Mutex<(HashMap<u32, Arc<PathData>>, usize)>,
 }
 
@@ -183,8 +222,17 @@ impl PdfFont {
     pub fn new(kind: Kind) -> Self {
         Self {
             kind,
+            name: Arc::default(),
             cache: Mutex::default(),
         }
+    }
+
+    /// La fuente, con el `BaseFont` de su diccionario.
+    pub fn named(mut self, dict: &Dict) -> Self {
+        if let Some(Obj::Name(name)) = dict.get(b"BaseFont") {
+            self.name = name.clone();
+        }
+        self
     }
 
     pub fn is_vertical(&self) -> bool {
@@ -220,13 +268,30 @@ impl PdfFont {
                     Shown {
                         len,
                         word_space: len == 1 && code == 32,
-                        glyph: composite.gid(&font.program, cid),
+                        glyph: composite.glyph(&font.program, &bytes[..len], code, cid, width),
                         width,
                         vertical: vertical.then(|| composite.vertical_metrics(cid, width)),
                     }
                 }
             },
         }
+    }
+
+    /// Si lo pedido es texto que no se va a ver por no haber con qué dibujarlo.
+    pub fn lost(&self, glyph: Option<u32>) -> bool {
+        let Kind::Outline(font) = &self.kind else {
+            return false;
+        };
+        let visible = match (&font.program, glyph) {
+            (Program::Fallback(f), Some(gid)) => f.is_visible(gid as usize),
+            (Program::Substitute(f), Some(code)) => f.is_missing(code as usize),
+            // Un código de una CIDFont del que no se sabe el carácter.
+            (_, None) => {
+                return matches!(&font.mapping, Mapping::Composite(c) if c.characters.is_some());
+            }
+            _ => false,
+        };
+        visible && glyph.is_some_and(|g| matches!(self.outline(g), Ok(Some(p)) if p.is_empty()))
     }
 
     /// Contorno de un glifo, de la caché o recién interpretado. `None` si el
@@ -240,6 +305,7 @@ impl PdfFont {
             Program::Cff(f, _) => f.glyph_count(),
             Program::Type1(_) => usize::MAX,
             Program::Substitute(_) => 256,
+            Program::Fallback(_) => usize::MAX,
         };
         if gid as usize >= count {
             return Ok(None);
@@ -248,7 +314,12 @@ impl PdfFont {
         if let Some(path) = self.cache.lock().map_err(|_| poisoned())?.0.get(&gid) {
             return Ok(Some(path.clone()));
         }
-        let path = Arc::new(font.program.outline(gid as usize)?);
+        let path = match font.program.outline(gid as usize) {
+            // Un glifo dañado se salta; el resto de la página se dibuja.
+            Err(Error::Invalid(_)) => PathData::default(),
+            other => other?,
+        };
+        let path = Arc::new(path);
         if !path
             .points
             .iter()

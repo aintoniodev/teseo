@@ -7,6 +7,7 @@
 //! trozo si su ventana ya está lista; si no, toma otra tarea, y una entrega
 //! lista tiene prioridad sobre decodificar un trozo nuevo.
 
+use crate::pauses::{Point, pause_at};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -781,6 +782,12 @@ struct Shared<'a> {
     order_lens: Vec<u64>,
     delivery_adlers: Vec<Option<u32>>,
     deliveries_pending: usize,
+    /// Cuántos bytes por delante del principio aún sin entregar puede
+    /// empezar una entrega; `u64::MAX`, sin tope.
+    ahead_limit: u64,
+    /// Entregas acabadas seguidas desde la primera, y sus bytes.
+    done_order: usize,
+    done_bytes: u64,
     active_decodes: usize,
     in_flight_bytes: usize,
     decode_reserve: usize,
@@ -1220,18 +1227,49 @@ impl<'a> Shared<'a> {
         }
     }
 
-    fn select_work(&mut self, preferred: Option<usize>) -> Option<Work<'a>> {
-        if let Some(plan_id) = preferred
-            && let Some(pos) = self
-                .deliveries
+    /// La entrega del plan `preferred` o, si no, la más vieja de la cola,
+    /// siempre que no empiece más allá del tope por delante. Quien recibe la
+    /// salida no tiene que frenar a ningún hilo: no se le da más de la cuenta.
+    fn take_delivery(&mut self, preferred: Option<usize>) -> Option<Delivery<'a>> {
+        let horizon = self.done_bytes.saturating_add(self.ahead_limit);
+        let own = preferred.and_then(|plan_id| {
+            self.deliveries
                 .iter()
-                .position(|delivery| delivery.plan_id == plan_id)
-        {
-            let delivery = self.deliveries.remove(pos)?;
+                .position(|d| d.plan_id == plan_id && d.offset <= horizon)
+        });
+        let pos = own.or_else(|| (self.deliveries.front()?.offset <= horizon).then_some(0))?;
+        self.deliveries.remove(pos)
+    }
+
+    /// Apunta la entrega `order` y avanza el principio aún sin entregar.
+    fn delivered(&mut self, order: usize, adler: u32) {
+        self.delivery_adlers[order] = Some(adler);
+        self.deliveries_pending -= 1;
+        while let Some(Some(_)) = self.delivery_adlers.get(self.done_order) {
+            self.done_bytes += self.order_lens[self.done_order];
+            self.done_order += 1;
+        }
+    }
+
+    /// Lo que puede hacer ahora un hilo libre; `None` si tiene que esperar.
+    ///
+    /// Nadie duerme aquí con algo de otro en la mano, y si todos esperan no
+    /// hay ninguna entrega a medias: la más vieja de la cola empieza entonces
+    /// justo en el principio sin entregar, así que cabe en el tope y alguien
+    /// la toma.
+    fn select_work(&mut self, preferred: Option<usize>) -> Option<Work<'a>> {
+        if let Some(delivery) = self.take_delivery(preferred) {
             return Some(Work::Deliver(delivery, self.callback));
         }
-        if let Some(delivery) = self.deliveries.pop_front() {
-            return Some(Work::Deliver(delivery, self.callback));
+        let projected = self
+            .in_flight_bytes
+            .saturating_add(self.active_decodes.saturating_mul(self.decode_reserve));
+        let fits = projected.saturating_add(self.decode_reserve) <= self.in_flight_limit;
+        // Con entregas en la cola que no se pueden tomar, la más vieja sin
+        // acabar la tiene un hilo que avanza: no hay que saltarse el tope de
+        // memoria por nadie.
+        if !self.deliveries.is_empty() && !fits {
+            return None;
         }
         if let Some(req) = self.pending_redo.take() {
             return Some(Work::Redo(req));
@@ -1243,10 +1281,6 @@ impl<'a> Shared<'a> {
         // y su sucesora: recorrer la cola entera con el cerrojo tomado costaba
         // más que la propia elección. El plan se queda en la cola y el bucle de
         // abajo lo salta por estar ya emitido.
-        let projected = self
-            .in_flight_bytes
-            .saturating_add(self.active_decodes.saturating_mul(self.decode_reserve));
-        let fits = projected.saturating_add(self.decode_reserve) <= self.in_flight_limit;
         // Con consumidor en orden la cadena no espera a las entregas: solo se
         // salta el tope si él no tiene nada que leer ni en camino.
         let starved = !self.ordered || (self.ready.is_empty() && self.deliveries_pending == 0);
@@ -1484,6 +1518,7 @@ fn store_decoded(
     plan: Plan,
     mut outcome: Outcome,
 ) {
+    pause_at(Point::Publish);
     let mut state = lock(shared);
     state.active_decodes = state.active_decodes.saturating_sub(1);
     if state.abort {
@@ -1517,6 +1552,7 @@ fn store_redo(
     plan_id: usize,
     result: Result<DecodedChunk, Error>,
 ) {
+    pause_at(Point::Publish);
     let mut state = lock(shared);
     let outcome = Outcome::Redone(result);
     if state.abort {
@@ -1648,6 +1684,7 @@ fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools:
             }
         };
         let Some(work) = work else { return };
+        pause_at(Point::Start);
         match work {
             Work::Decode {
                 plan_id,
@@ -1685,14 +1722,14 @@ fn worker_loop(feed: &Feed<'_>, shared: &Mutex<Shared<'_>>, cv: &Condvar, pools:
                 let order = delivery.order;
                 let mem_bytes = delivery.mem_bytes;
                 let result = perform_delivery(delivery, callback, pools);
+                pause_at(Point::Publish);
                 let mut state = lock(shared);
                 if state.abort {
                     return;
                 }
                 match result {
                     Ok(adler) => {
-                        state.delivery_adlers[order] = Some(adler);
-                        state.deliveries_pending -= 1;
+                        state.delivered(order, adler);
                         state.drop_in_flight(mem_bytes);
                     }
                     Err(e) => state.fail(e),
@@ -1782,6 +1819,9 @@ fn build_shared<'a>(
         order_lens: Vec::new(),
         delivery_adlers: Vec::new(),
         deliveries_pending: 0,
+        ahead_limit: u64::MAX,
+        done_order: 0,
+        done_bytes: 0,
         active_decodes: 0,
         in_flight_bytes: 0,
         decode_reserve: if cfg.in_flight_limit.is_some() {
@@ -1812,10 +1852,13 @@ fn build_shared<'a>(
 fn run_pipeline<'a>(
     payload: &'a [u8],
     cfg: Config,
+    ahead: u64,
     callback: Option<Callback<'a>>,
     storage: Option<&'a mut [u8]>,
 ) -> Result<RunOutcome, Error> {
-    let shared = Mutex::new(build_shared(payload, cfg, callback, storage));
+    let mut state = build_shared(payload, cfg, callback, storage);
+    state.ahead_limit = ahead;
+    let shared = Mutex::new(state);
     let cv = Condvar::new();
     let pools = super::global_pools();
     let feed = Feed::new(payload);
@@ -1905,11 +1948,20 @@ pub(super) fn inflate_chunks_with_config_stats(
     cfg: Config,
     f: &(dyn Fn(u64, &[u8]) + Sync),
 ) -> Result<(u64, Stats), Error> {
+    inflate_chunks_ahead(input, cfg, u64::MAX, f)
+}
+
+pub(super) fn inflate_chunks_ahead(
+    input: &[u8],
+    cfg: Config,
+    ahead: u64,
+    f: &(dyn Fn(u64, &[u8]) + Sync),
+) -> Result<(u64, Stats), Error> {
     if cfg.threads.max(1) == 1 {
         return inflate_chunks_serial(input, f);
     }
     let payload = parse_zlib_header(input)?;
-    match run_pipeline(payload, cfg, Some(f), None)? {
+    match run_pipeline(payload, cfg, ahead, Some(f), None)? {
         RunOutcome::Done(total, stats) => Ok((total, stats)),
         RunOutcome::Overflow => Err(invalid("flate: memoria de salida insuficiente")),
     }
@@ -1952,7 +2004,7 @@ fn inflate_capped_with_config(
         .min(ceiling);
     loop {
         let mut storage = vec![0u8; capacity];
-        match run_pipeline(payload, cfg, None, Some(&mut storage))? {
+        match run_pipeline(payload, cfg, u64::MAX, None, Some(&mut storage))? {
             RunOutcome::Done(total, _) => {
                 if total as usize > capacity {
                     return Err(invalid("flate: longitud inesperada"));
@@ -2003,6 +2055,20 @@ pub fn inflate_chunks_bounded(
     in_flight_limit: usize,
     f: impl Fn(u64, &[u8]) + Sync,
 ) -> Result<u64, Error> {
+    inflate_chunks_windowed(input, size_hint, in_flight_limit, u64::MAX, f)
+}
+
+/// Como `inflate_chunks_bounded`, para quien tiene que aplicar la salida en
+/// orden: no se llama a `f` con un trozo que empiece mucho más de `ahead`
+/// bytes por delante de lo ya entregado entero (como mucho, una entrega más),
+/// así que lo que guarde fuera de turno está acotado sin que `f` espere nunca.
+pub fn inflate_chunks_windowed(
+    input: &[u8],
+    size_hint: Option<usize>,
+    in_flight_limit: usize,
+    ahead: u64,
+    f: impl Fn(u64, &[u8]) + Sync,
+) -> Result<u64, Error> {
     let payload = parse_zlib_header(input)?;
     if payload.len() < SERIAL_THRESHOLD {
         let out = crate::flate::inflate(input, size_hint)?;
@@ -2014,7 +2080,7 @@ pub fn inflate_chunks_bounded(
     let mut cfg = default_config(payload.len()).for_fixed_output(payload.len(), size_hint);
     cfg.max_output = cfg.max_output.min(512 << 10);
     cfg.in_flight_limit = Some(in_flight_limit);
-    let (total, _) = inflate_chunks_with_config_stats(input, cfg, &f)?;
+    let (total, _) = inflate_chunks_ahead(input, cfg, ahead, &f)?;
     Ok(total)
 }
 
