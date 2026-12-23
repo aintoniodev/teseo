@@ -1018,7 +1018,7 @@ fn images_rgb_gray_and_flate_range() {
     let flate_img = &s.images[flate_id.index()];
     assert!(flate_img.interpolate);
     match &flate_img.data {
-        ImageData::Flate { source, range } => {
+        ImageData::Flate { source, range, .. } => {
             assert_eq!(&source[range.clone()], &compressed);
         }
         _ => panic!(),
