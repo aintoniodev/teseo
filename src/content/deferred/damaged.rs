@@ -51,6 +51,7 @@ impl Failures {
         if self.ids.is_empty() {
             return Ok(());
         }
+        scene.skipped = scene.skipped.saturating_add(self.ids.len() as u32);
         self.blank_masks(scene);
         self.keep_hidden(scene);
         let mut ops = scene.nodes.iter().flat_map(|node| &node.ops);

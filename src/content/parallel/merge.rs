@@ -341,6 +341,7 @@ pub(crate) fn merge_outputs(
         runs,
         glyphs,
         lost_text,
+        skipped: 0,
     }
 }
 

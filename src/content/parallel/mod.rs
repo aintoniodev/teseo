@@ -1281,7 +1281,7 @@ pub(crate) fn build_scene_parallel_stats(
         scene.nodes.push(Node::default());
     }
     scene.nodes[0].group = page.group;
-    skips.check_something_drawn(&scene)?;
+    skips.check_something_drawn(&mut scene)?;
     scene.validate()?;
     Ok((scene, stats))
 }

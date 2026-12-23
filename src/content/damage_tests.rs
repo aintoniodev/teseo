@@ -304,3 +304,20 @@ fn a_damaged_image_uncovers_nothing() {
     assert_eq!(at(&shown, 50, 75), WHITE);
     assert_eq!(at(&shown, 50, 25), WHITE);
 }
+
+#[test]
+fn skipped_pieces_are_reported() {
+    let warnings = |content: &str| {
+        let bytes = pdf(content, "", &[]);
+        let serial = scene(&bytes, None).unwrap().warnings();
+        let options = ParallelOptions {
+            chunk_bytes: 8,
+            threads: 3,
+        };
+        assert_eq!(scene(&bytes, Some(options)).unwrap().warnings(), serial);
+        serial
+    };
+    assert!(warnings(RED_PAGE).is_empty());
+    let text = warnings(&format!("] /Nada Do {RED_PAGE}"));
+    assert_eq!(text, ["contenido dañado: 2 piezas sin dibujar"]);
+}

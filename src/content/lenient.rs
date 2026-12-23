@@ -32,7 +32,8 @@ pub(crate) struct Skips {
 impl Skips {
     /// El error queda para cuando no hay nada que dibujar: entonces se
     /// devuelve el primero que se perdonó.
-    pub(crate) fn check_something_drawn(&self, scene: &Scene) -> Result<(), Error> {
+    pub(crate) fn check_something_drawn(&self, scene: &mut Scene) -> Result<(), Error> {
+        scene.skipped = self.count;
         let mut ops = scene.nodes.iter().flat_map(|node| &node.ops);
         match &self.first {
             Some(first) if ops.all(|op| matches!(op, Op::Child { .. })) => Err(first.copy()),

@@ -904,7 +904,7 @@ impl<'d> Builder<'d> {
             }
         }
         if chunks.is_empty() {
-            self.skips.check_something_drawn(&self.scene)?;
+            self.skips.check_something_drawn(&mut self.scene)?;
         }
         Ok(chunks)
     }
@@ -1048,7 +1048,7 @@ impl<'d> Builder<'d> {
         let initial = GraphicsState::default();
         let ops = self.execute_content(&chunks, ResourceScopeId::Page, Box::new(initial), 0)?;
         self.scene.nodes[0].ops = ops;
-        self.skips.check_something_drawn(&self.scene)?;
+        self.skips.check_something_drawn(&mut self.scene)?;
         self.scene.validate()?;
         Ok(self.scene)
     }
