@@ -32,7 +32,7 @@ use std::sync::{Mutex, MutexGuard};
 const MIN_NEEDLES: usize = 4096;
 /// Tamaño de página a partir del que las rejillas ocupan demasiado.
 const MAX_PIXELS: usize = 1 << 22;
-/// Base máxima de una aguja en píxeles: con más, dos líneas por píxel no
+/// Base máxima de una aguja en píxeles: con más, tres líneas por píxel no
 /// bastan para sus bordes.
 const MAX_BASE: f64 = 0.5;
 /// Lado en píxeles bajo el que un triángulo no se dibuja.
@@ -287,12 +287,7 @@ fn merge(workers: Vec<Worker>) -> Option<Vec<zones::Loops>> {
 impl Worker {
     /// Descompone los subtrazados de `verbs` y deposita sus triángulos. `None`
     /// si queda algo que no sea un lazo convexo o una ida y vuelta.
-    fn decompose(
-        &mut self,
-        verbs: &[u8],
-        points: &[Point],
-        matrix: &Matrix,
-    ) -> Option<()> {
+    fn decompose(&mut self, verbs: &[u8], points: &[Point], matrix: &Matrix) -> Option<()> {
         let mut next = 0;
         let mut start = *points.first()?;
         self.stack.clear();

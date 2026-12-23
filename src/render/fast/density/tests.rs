@@ -1,5 +1,4 @@
 use super::*;
-use crate::render::{self, Mode, Options};
 use crate::scene::{MatrixId, PathBuilder, State};
 
 const SIDE: u32 = 400;
@@ -60,30 +59,68 @@ fn spread(i: usize) -> f64 {
     i as f64 * 2.399_963
 }
 
-fn mean_red(image: &Image) -> f64 {
-    let sum: u64 = image
-        .rgb
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|p| u64::from(p[0]))
-        .sum();
-    sum as f64 / (image.rgb.len() / 3) as f64
-}
-
 #[test]
 fn dense_needles_stay_close_to_the_exact_drawing() {
-    let scene = scene(&needles(6000, spread), FillRule::NonZero, false);
+    assert_exact(&needles(6000, spread), "bola", 1.0);
+}
+
+/// Dibuja las agujas por las dos rutas y compara la diferencia media.
+fn assert_exact(triangles: &[[Point; 3]], name: &str, tolerance: f64) {
+    let scene = scene(triangles, FillRule::NonZero, false);
     let drawn = recognize(&scene, &view()).unwrap().render();
-    let options = Options {
-        mode: Mode::Exact {
-            samples: 16,
-            seed: 1,
-        },
-    };
-    let exact = render::render(&scene, &view(), &options).unwrap();
-    let (drawn, exact) = (mean_red(&drawn), mean_red(&exact));
-    assert!((drawn - exact).abs() < 4.0, "{drawn} frente a {exact}");
+    let exact = union_oracle(triangles, [0.1, 0.1, 0.35]);
+    let error = mean_error(&drawn.rgb, &exact);
+    assert!(error <= tolerance, "{name}: {error}");
+}
+
+/// La unión de los triángulos calculada sin atajos, como la referencia de la
+/// arena (`cobertura_agujas` en `medir/referencia.py`): en 16 líneas por fila,
+/// los intervalos de todos, ordenados y fundidos, con su longitud exacta.
+fn union_oracle(triangles: &[[Point; 3]], tint: [f32; 3]) -> Vec<u8> {
+    const LINES: usize = 16;
+    let side = SIDE as usize;
+    let mut coverage = vec![0.0f64; side * side];
+    for line in 0..side * LINES {
+        let y = (line as f64 + 0.5) / LINES as f64;
+        let mut spans: Vec<(f64, f64)> = triangles
+            .iter()
+            .filter_map(|t| {
+                let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    if (a.y <= y) != (b.y <= y) {
+                        let x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y);
+                        (left, right) = (left.min(x), right.max(x));
+                    }
+                }
+                (left < right).then_some((left.max(0.0), right.min(side as f64)))
+            })
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let row = &mut coverage[line / LINES * side..][..side];
+        let mut done = 0.0f64;
+        for (left, right) in spans {
+            let mut x = left.max(done);
+            done = done.max(right);
+            while x < right {
+                let end = right.min(x.floor() + 1.0);
+                row[x as usize] += (end - x) / LINES as f64;
+                x = end;
+            }
+        }
+    }
+    coverage
+        .iter()
+        .flat_map(|&c| tint.map(|t| ((1.0 + c * (f64::from(t) - 1.0)) * 255.0 + 0.5) as u8))
+        .collect()
+}
+
+fn mean_error(a: &[u8], b: &[u8]) -> f64 {
+    let total: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| u64::from(x.abs_diff(*y)))
+        .sum();
+    total as f64 / a.len() as f64
 }
 
 #[test]
@@ -104,9 +141,6 @@ fn other_shapes_keep_the_previous_path() {
     let rejected = |scene: Scene| recognize(&scene, &view()).is_none();
     assert!(rejected(scene(&good, FillRule::EvenOdd, false)));
     assert!(rejected(scene(&good[..1000], FillRule::NonZero, false)));
-    // Un haz paralelo no se solapa al azar.
-    let parallel = needles(5000, |_| 0.2);
-    assert!(rejected(scene(&parallel, FillRule::NonZero, false)));
     let mut mixed = good.clone();
     mixed[2500].swap(0, 2);
     assert!(rejected(scene(&mixed, FillRule::NonZero, false)));
@@ -227,7 +261,7 @@ fn what_does_not_split_into_needles_keeps_the_general_path() {
         p.cubic_to(d, b, b);
         p.line_to(c);
     })));
-    // Los puentes cancelan también con par-impar, pero el modelo no vale.
+    // Los puentes cancelan también con par-impar, pero la unión no vale.
     let mut odd = bridged(&good, 500, |_| 0, false);
     if let Op::Fill { rule, .. } = &mut odd.nodes[0].ops[0] {
         *rule = FillRule::EvenOdd;
@@ -243,93 +277,87 @@ fn what_does_not_split_into_needles_keeps_the_general_path() {
     })));
 }
 
-fn measure(triangles: &[[Point; 3]]) -> Vec<check::Statistic> {
-    let scene = scene(triangles, FillRule::NonZero, false);
-    let (path_ref, matrix, _) =
-        single_fill(&scene, &scene.nodes[scene.root.index()].ops, None, &view()).unwrap();
-    let grid = Grid {
-        width: SIDE as usize,
-        height: SIDE as usize,
-    };
-    match accumulate(&path_ref, &matrix, grid) {
-        Some(drawn) => check::compare_by(&drawn.samples, &drawn.sheets, grid, &[64, 128, 256, 512]),
-        None => Vec::new(),
-    }
-}
-
-fn comb(count: usize, base: f64, height: f64, x0: f64, y0: f64) -> Vec<[Point; 3]> {
+fn comb(count: usize, step: f64, x0: f64, y0: f64) -> Vec<[Point; 3]> {
     (0..count)
         .map(|i| {
-            let x = x0 + i as f64 * base;
+            let x = x0 + i as f64 * step;
             [
                 Point::new(x, y0),
-                Point::new(x + 0.5 * base, y0 + height),
-                Point::new(x + base, y0),
+                Point::new(x + 0.2, y0 + 150.0),
+                Point::new(x + 0.4, y0),
             ]
         })
         .collect()
 }
 
-fn fan(count: usize, radius: f64) -> Vec<[Point; 3]> {
-    (0..count)
-        .map(|i| {
-            let a = |k: f64| (k / count as f64 * std::f64::consts::TAU).sin_cos();
-            let (s0, c0) = a(i as f64);
-            let (s1, c1) = a(i as f64 + 1.0);
-            [
-                Point::new(200.0 + radius * c0, 200.0 + radius * s0),
-                Point::new(200.0 + radius * c1, 200.0 + radius * s1),
-                Point::new(200.0, 200.0),
-            ]
-        })
-        .collect()
-}
-
-fn ordered(name: &str, triangles: &[[Point; 3]], expected_by_check: bool) {
-    let view = view();
-    let drawn = recognize(&scene(triangles, FillRule::NonZero, false), &view);
-    assert!(drawn.is_none(), "{name}: debe ceder al camino general");
-    if expected_by_check {
-        let statistic = measure(triangles)
-            .into_iter()
-            .nth(3)
-            .unwrap_or_else(|| panic!("{name}: lo debe descartar la comprobación"));
-        assert!(!statistic.passes(), "{name}: {statistic:?}");
-    }
+/// Copia `n` de la aguja, con otro vértice de partida y el redondeo de quien
+/// vuelve a escribir los números.
+fn rewritten(t: [Point; 3], n: usize) -> [Point; 3] {
+    let nudge = (n % 3) as f64 * 1e-5;
+    std::array::from_fn(|k| {
+        let p = t[(n + k) % 3];
+        Point::new(p.x + nudge, p.y - nudge)
+    })
 }
 
 #[test]
-fn ordered_needles_give_way_to_the_general_path() {
-    // Peine, copias, peines cruzados y tira: los descartan las condiciones de
-    // dirección y de tamaño; el abanico y la bola con peine, la comprobación.
-    ordered("peine", &comb(2000, 0.2, 10.0, 2.0, 100.0), false);
-    ordered("peine grande", &comb(4400, 0.09, 20.0, 2.0, 100.0), false);
-    ordered("copias", &vec![needles(1, spread)[0]; 500], false);
-    ordered("copias grande", &vec![needles(1, spread)[0]; 5000], false);
-    let mut crossed = comb(4400, 0.09, 20.0, 2.0, 100.0);
-    crossed.extend(
-        comb(4400, 0.09, 20.0, 2.0, 100.0)
-            .into_iter()
-            .map(|t| t.map(|p| Point::new(p.y + 100.0, p.x))),
-    );
-    ordered("peines cruzados", &crossed, false);
-    // Una tira de 1000×10 px cortada en astillas de 0,5 px de base.
-    let strip: Vec<[Point; 3]> = (0..2000)
-        .map(|i| {
-            let x = 100.0 + i as f64 * 0.5;
-            [
-                Point::new(x, 100.0),
-                Point::new(x + 0.5, 100.0),
-                Point::new(x + 0.25, 110.0),
-            ]
-        })
+fn repeated_needles_paint_once() {
+    let once = needles(6000, spread);
+    let mut many = once.clone();
+    for copy in 1..6 {
+        many.extend(once[..1500].iter().map(|&t| rewritten(t, copy)));
+    }
+    many.reverse();
+    let plain = draw(&scene(&once, FillRule::NonZero, false));
+    let repeated = draw(&scene(&many, FillRule::NonZero, false));
+    assert!(mean_error(&plain, &repeated) < 0.05);
+    assert_exact(&many, "repetidas", 1.0);
+}
+
+#[test]
+fn copies_with_the_opposite_sense_keep_the_general_path() {
+    let mut triangles = needles(5000, spread);
+    let back: Vec<[Point; 3]> = triangles[..700]
+        .iter()
+        .map(|&[a, b, c]| [a, c, b])
         .collect();
-    ordered("tira", &strip, false);
-    ordered("abanico 2000", &fan(2000, 100.0), false);
-    ordered("abanico 5000", &fan(5000, 100.0), true);
-    let mut ball = needles(6000, spread);
-    ball.extend(comb(2200, 0.09, 200.0, 100.0, 100.0));
-    ordered("bola con peine", &ball, true);
+    triangles.extend(back);
+    assert!(recognize(&scene(&triangles, FillRule::NonZero, false), &view()).is_none());
+}
+
+#[test]
+fn nearly_repeated_needles_match_the_exact_drawing() {
+    let once = needles(3000, spread);
+    let mut many = once.clone();
+    for shift in [0.02, 0.3, 0.6] {
+        many.extend(
+            once.iter()
+                .map(|t| t.map(|p| Point::new(p.x + shift, p.y + 0.5 * shift))),
+        );
+    }
+    // Y otras más cortas, contenidas en las primeras.
+    many.extend(once.iter().map(|&[a, b, c]| {
+        let toward = |p: Point| Point::new(b.x + 0.5 * (p.x - b.x), b.y + 0.5 * (p.y - b.y));
+        [toward(a), b, toward(c)]
+    }));
+    assert_exact(&many, "casi repetidas", 1.0);
+}
+
+#[test]
+fn ordered_needles_match_the_exact_drawing() {
+    let mut combs = comb(2100, 0.1, 40.0, 40.0);
+    assert_exact(&comb(4400, 0.06, 40.0, 40.0), "peine solapado", 1.0);
+    combs.extend(
+        comb(2100, 0.1, 40.0, 40.0)
+            .into_iter()
+            .map(|t| t.map(|p| Point::new(p.y, p.x)).map(|p| p))
+            .map(|[a, b, c]| [a, c, b]),
+    );
+    assert_exact(&combs, "peines cruzados", 3.0);
+    for directions in [3, 5] {
+        let turn = |i: usize| (i % directions) as f64 * std::f64::consts::PI / directions as f64;
+        assert_exact(&needles(6000, turn), "pocas direcciones", 1.0);
+    }
 }
 
 #[test]
@@ -347,64 +375,6 @@ fn thick_rays_are_not_needles() {
         })
         .collect();
     assert!(recognize(&scene(&rays, FillRule::NonZero, false), &view()).is_none());
-}
-
-#[test]
-fn a_random_ball_of_needles_passes_the_check() {
-    let ball = needles(6000, spread);
-    let statistic = measure(&ball).into_iter().nth(3).unwrap();
-    assert!(statistic.passes(), "{statistic:?}");
-    assert!(recognize(&scene(&ball, FillRule::NonZero, false), &view()).is_some());
-}
-
-/// Porte directo de `ref_ovillo` (`medir/referencia.py`): el área de cada
-/// aguja se reparte en 2500 muestras a lo largo de su eje con peso `1 − s`.
-fn reference_model(triangles: &[[Point; 3]], tint: [f32; 3]) -> Vec<u8> {
-    const SAMPLES: usize = 2500;
-    let side = SIDE as usize;
-    let mut area = vec![0.0f64; side * side];
-    for v in triangles {
-        // La base es el lado más corto; la punta, el vértice opuesto.
-        let d = |a: Point, b: Point| (b.x - a.x).hypot(b.y - a.y);
-        let sides = [d(v[1], v[2]), d(v[2], v[0]), d(v[0], v[1])];
-        let apex = (0..3)
-            .min_by(|&i, &j| sides[i].total_cmp(&sides[j]))
-            .unwrap();
-        let (a, b) = (v[(apex + 1) % 3], v[(apex + 2) % 3]);
-        let base = Point::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
-        let (width, length) = (d(a, b), d(base, v[apex]));
-        for k in 0..SAMPLES {
-            let s = (k as f64 + 0.5) / SAMPLES as f64;
-            let x = base.x + (v[apex].x - base.x) * s;
-            let y = base.y + (v[apex].y - base.y) * s;
-            if (0.0..side as f64).contains(&x) && (0.0..side as f64).contains(&y) {
-                area[y as usize * side + x as usize] += length / SAMPLES as f64 * width * (1.0 - s);
-            }
-        }
-    }
-    area.iter()
-        .flat_map(|a| {
-            let coverage = 1.0 - (-a).exp();
-            tint.map(|t| ((1.0 + coverage * (f64::from(t) - 1.0)) * 255.0 + 0.5) as u8)
-        })
-        .collect()
-}
-
-#[test]
-fn follows_the_arena_reference_model() {
-    let ball = needles(6000, spread);
-    let image = recognize(&scene(&ball, FillRule::NonZero, false), &view())
-        .unwrap()
-        .render();
-    let reference = reference_model(&ball, [0.1, 0.1, 0.35]);
-    let total: u64 = image
-        .rgb
-        .iter()
-        .zip(&reference)
-        .map(|(x, y)| u64::from(x.abs_diff(*y)))
-        .sum();
-    let mean = total as f64 / reference.len() as f64;
-    assert!(mean < 0.5, "{mean}");
 }
 
 /// Tiras de un píxel: una columna de cada `step`, unidas por puentes.
@@ -428,7 +398,7 @@ fn strips(builder: &mut PathBuilder, x0: f64, step: usize) {
 }
 
 #[test]
-fn strips_beside_the_needles_are_computed_not_estimated() {
+fn strips_beside_the_needles_are_computed_by_tiles() {
     // Las agujas de la bola quedan en el centro; las tiras, arriba.
     let ball = needles(5000, spread);
     let scene = fill_scene(FillRule::NonZero, |builder| {
@@ -466,75 +436,5 @@ fn strips_beside_the_needles_are_computed_not_estimated() {
             if x % 2 == 0 { ink } else { 255 },
             "rayado, columna {x}"
         );
-    }
-}
-
-/// Rayas verticales de 1 px cada 2 px en un parche de 32 × 48 px, hechas de dos
-/// agujas de 0,48 px; cada aguja se repite `copies` veces.
-fn stripes(copies: usize) -> Vec<[Point; 3]> {
-    let mut out = Vec::new();
-    for i in 0..32 {
-        let x = 32.0 + f64::from(i / 2 * 2) + f64::from(i % 2) * 0.5;
-        let needle = [
-            Point::new(x, 24.0),
-            Point::new(x + 0.48, 24.0),
-            Point::new(x + 0.24, 72.0),
-        ];
-        out.extend(std::iter::repeat_n(needle, copies));
-    }
-    out
-}
-
-/// Error medio del rojo en `32..64` frente a la unión de las rayas: en cada
-/// fila, las columnas pares tapan dos veces el ancho de una aguja.
-fn stripes_error(rgb: &[u8]) -> f64 {
-    let mut total = 0.0;
-    for y in 32..64u8 {
-        let width = 0.48 * (1.0 - (f64::from(y) + 0.5 - 24.0) / 48.0);
-        for x in 32..64usize {
-            let coverage = if x % 2 == 0 { 2.0 * width } else { 0.0 };
-            let expected = 255.0 * (1.0 - coverage * 0.9);
-            let red = rgb[(usize::from(y) * SIDE as usize + x) * 3];
-            total += (f64::from(red) - expected).abs();
-        }
-    }
-    total / (32.0 * 32.0)
-}
-
-#[test]
-fn an_ordered_patch_inside_random_needles_is_computed() {
-    for copies in [4, 5] {
-        // Las agujas al azar giran al revés que las rayas: se les da la vuelta.
-        let mut triangles = needles(6000, spread);
-        triangles.iter_mut().for_each(|t| t.swap(1, 2));
-        triangles.extend(stripes(copies));
-        let scene = scene(&triangles, FillRule::NonZero, false);
-        let drawn = recognize(&scene, &view()).unwrap().render();
-        let error = stripes_error(&drawn.rgb);
-        assert!(error < 15.0, "copias {copies}: {error}");
-    }
-}
-
-#[test]
-fn a_tile_with_few_needles_is_computed() {
-    // La bola, en el centro; aparte, 20 agujas sueltas de 0,5 px, una por
-    // columna: el modelo daría 0,39 donde la unión exacta llega a 0,5.
-    let mut triangles = needles(5000, spread);
-    triangles.iter_mut().for_each(|t| t.swap(1, 2));
-    triangles.extend((0..20).map(|i| {
-        let x = 300.0 + f64::from(i);
-        [
-            Point::new(x, 20.0),
-            Point::new(x + 0.5, 20.0),
-            Point::new(x + 0.25, 50.0),
-        ]
-    }));
-    let density = recognize(&scene(&triangles, FillRule::NonZero, false), &view()).unwrap();
-    let image = density.render();
-    // Fila cerca de la base: cada aguja cubre media columna.
-    let half = 255.0 * (1.0 - 0.5 * 0.9);
-    for i in 0..20 {
-        let red = image.rgb[(22 * SIDE as usize + 300 + i) * 3];
-        assert!((f64::from(red) - half).abs() < 12.0, "columna {i}: {red}");
     }
 }

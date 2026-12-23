@@ -1,6 +1,6 @@
 //! Zonas en las que la cobertura se calcula en vez de estimarse.
 //!
-//! La unión de las agujas se hace con dos líneas por píxel (`union`), que no
+//! La unión de las agujas se hace con tres líneas por píxel (`union`), que no
 //! bastan para los bordes de otros lazos (tiras, cuadros). Las baldosas de
 //! `TILE` píxeles que tocan alguno se calculan aquí, con sus agujas incluidas:
 //! la unión exacta (regla no nula) de 8×8 muestras por píxel. Todos los lazos

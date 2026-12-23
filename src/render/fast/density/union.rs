@@ -13,34 +13,27 @@ use super::Grid;
 use crate::pool;
 use std::sync::Mutex;
 
-/// Líneas de muestra por píxel.
-const LINES: usize = 1;
-/// Palabras de 64 muestras por píxel y línea.
-const WORDS: usize = 16;
-/// Muestras por píxel a lo largo de una línea.
+/// Líneas de muestra por píxel. Con una o dos, pocas direcciones repartidas
+/// se alejan más de 1 de media en vertical.
+const LINES: usize = 3;
+/// Muestras de cada píxel a lo largo de cada línea, en palabras de 64.
+const WORDS: usize = 6;
 const SCALE: usize = 64 * WORDS;
 /// Nivel de cobertura plena de un píxel.
 pub(super) const FULL: u32 = (LINES * SCALE) as u32;
 /// Filas de píxeles de una banda.
-const BAND: usize = 8;
-/// Líneas cuyos cortes se calculan juntos.
-const RUN: usize = 8;
-
-/// Un triángulo en píxeles, ya orientado para su pasada.
-type Triangle = [[f32; 2]; 3];
+const BAND: usize = 32;
 
 /// Cobertura de cada píxel, de 0 a `FULL`.
-pub(super) fn cover<'a>(
-    needles: impl Iterator<Item = &'a [f32; 6]>,
-    grid: Grid,
-) -> Vec<u16> {
+pub(super) fn cover<'a>(needles: impl Iterator<Item = &'a [f32; 6]>, grid: Grid) -> Vec<u16> {
     let (mut steep, mut flat) = (Vec::new(), Vec::new());
     for n in needles {
         let v = [[n[0], n[1]], [n[2], n[3]], [n[4], n[5]]];
         if is_steep(&v) {
-            steep.push(v);
+            steep.extend(Slanted::new(v, grid.height * LINES));
         } else {
-            flat.push(v.map(|p| [p[1], p[0]]));
+            let turned = [[n[1], n[0]], [n[3], n[2]], [n[5], n[4]]];
+            flat.extend(Slanted::new(turned, grid.width * LINES));
         }
     }
     let mut levels = pass(&steep, grid.width, grid.height);
@@ -55,7 +48,7 @@ pub(super) fn cover<'a>(
 }
 
 /// El lado largo va más en vertical que en horizontal.
-fn is_steep(v: &Triangle) -> bool {
+fn is_steep(v: &[[f32; 2]; 3]) -> bool {
     let mut best = (0.0f32, false);
     for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -67,8 +60,63 @@ fn is_steep(v: &Triangle) -> bool {
     best.1
 }
 
+/// Un triángulo listo para cortarlo con las líneas `k`, de centro en
+/// `y = k` (en líneas), con `x` en muestras: los dos vértices de los que parten sus lados,
+/// las pendientes y las líneas `[from, middle)` y `[middle, to)`.
+struct Slanted {
+    a: [f32; 2],
+    b: [f32; 2],
+    long: f32,
+    upper: f32,
+    lower: f32,
+    from: u32,
+    middle: u32,
+    to: u32,
+}
+
+impl Slanted {
+    /// `None` si no toca ninguna de las `lines` líneas.
+    fn new(v: [[f32; 2]; 3], lines: usize) -> Option<Self> {
+        // Media muestra menos: la muestra `i` está en `[x0, x1)` si
+        // `ceil(x0) <= i < ceil(x1)`.
+        let mut p = v.map(|q| [q[0] * SCALE as f32 - 0.5, q[1] * LINES as f32 - 0.5]);
+        if p[1][1] < p[0][1] {
+            p.swap(0, 1);
+        }
+        if p[2][1] < p[1][1] {
+            p.swap(1, 2);
+        }
+        if p[1][1] < p[0][1] {
+            p.swap(0, 1);
+        }
+        let [a, b, c] = p;
+        let first = |y: f32| y.ceil().clamp(0.0, lines as f32) as u32;
+        let (from, to) = (first(a[1]), first(c[1]));
+        if from >= to {
+            return None;
+        }
+        let slope = |s: [f32; 2], e: [f32; 2]| {
+            if e[1] > s[1] {
+                (e[0] - s[0]) / (e[1] - s[1])
+            } else {
+                0.0
+            }
+        };
+        Some(Slanted {
+            a,
+            b,
+            long: slope(a, c),
+            upper: slope(a, b),
+            lower: slope(b, c),
+            from,
+            middle: first(b[1]).clamp(from, to),
+            to,
+        })
+    }
+}
+
 /// Unión de los triángulos con líneas horizontales sobre `width` × `height`.
-fn pass(triangles: &[Triangle], width: usize, height: usize) -> Vec<u16> {
+fn pass(triangles: &[Slanted], width: usize, height: usize) -> Vec<u16> {
     let mut out = vec![0u16; width * height];
     if triangles.is_empty() {
         return out;
@@ -76,14 +124,9 @@ fn pass(triangles: &[Triangle], width: usize, height: usize) -> Vec<u16> {
     let bands: Vec<Mutex<&mut [u16]>> = out.chunks_mut(width * BAND).map(Mutex::new).collect();
     // Los triángulos de cada banda, por índice.
     let mut lists = vec![Vec::new(); bands.len()];
-    for (i, v) in triangles.iter().enumerate() {
-        let low = v[0][1].min(v[1][1]).min(v[2][1]);
-        let high = v[0][1].max(v[1][1]).max(v[2][1]);
-        if high <= 0.0 || low >= height as f32 {
-            continue;
-        }
-        let last = (high as usize / BAND).min(bands.len() - 1);
-        for list in &mut lists[low.max(0.0) as usize / BAND..=last] {
+    for (i, t) in triangles.iter().enumerate() {
+        let band = BAND * LINES;
+        for list in &mut lists[t.from as usize / band..=(t.to as usize - 1) / band] {
             list.push(i as u32);
         }
     }
@@ -92,94 +135,58 @@ fn pass(triangles: &[Triangle], width: usize, height: usize) -> Vec<u16> {
             let Ok(mut pixels) = bands[band].lock() else {
                 continue;
             };
-            let mut mask = Mask::new(width, pixels.len() / width, band * BAND);
+            let stride = width * WORDS;
+            let mut bits = vec![0u64; pixels.len() / width * LINES * stride];
             for &i in &lists[band] {
-                mask.triangle(triangles[i as usize]);
+                mark_triangle(
+                    &mut bits,
+                    stride,
+                    band * BAND * LINES,
+                    &triangles[i as usize],
+                );
             }
-            mask.count(&mut pixels);
+            count(&bits, &mut pixels, width);
         }
     });
     drop(bands);
     out
 }
 
-/// Las líneas de muestra de una banda.
-struct Mask {
-    bits: Vec<u64>,
-    /// Palabras de una línea.
-    stride: usize,
-    top: f32,
+/// Cuenta las muestras marcadas de cada píxel en sus `LINES` líneas.
+fn count(bits: &[u64], pixels: &mut [u16], width: usize) {
+    let rows = bits.chunks_exact(LINES * width * WORDS);
+    for (row, lines) in pixels.chunks_exact_mut(width).zip(rows) {
+        row.fill(0);
+        for line in lines.chunks_exact(width * WORDS) {
+            for (level, words) in row.iter_mut().zip(line.as_chunks::<WORDS>().0) {
+                *level += words.iter().map(|w| w.count_ones()).sum::<u32>() as u16;
+            }
+        }
+    }
 }
 
-impl Mask {
-    fn new(width: usize, rows: usize, top: usize) -> Self {
-        Mask {
-            bits: vec![0; rows * LINES * width * WORDS],
-            stride: width * WORDS,
-            top: top as f32,
-        }
-    }
-
-    /// Marca las muestras de cada línea que caen dentro del triángulo.
-    fn triangle(&mut self, v: Triangle) {
-        let mut p = v.map(|q| [q[0] * SCALE as f32, (q[1] - self.top) * LINES as f32]);
-        p.sort_unstable_by(|a, b| a[1].total_cmp(&b[1]));
-        let [a, b, c] = p;
-        let count = self.bits.len() / self.stride;
-        let limit = (self.stride * 64) as f32;
-        // Primera línea con centro en `[y, …)`.
-        let first = |y: f32| (y - 0.5).ceil().clamp(0.0, count as f32) as usize;
-        let (from, to) = (first(a[1]), first(c[1]));
+/// Marca las muestras de las líneas de la banda que empieza en `top` que caen
+/// dentro del triángulo.
+fn mark_triangle(bits: &mut [u64], stride: usize, top: usize, t: &Slanted) {
+    let limit = (stride * 64) as f32;
+    let end = top + bits.len() / stride;
+    for (from, to, anchor, short) in [
+        (t.from, t.middle, t.a, t.upper),
+        (t.middle, t.to, t.b, t.lower),
+    ] {
+        let (from, to) = ((from as usize).max(top), (to as usize).min(end));
         if from >= to {
-            return;
+            continue;
         }
-        let middle = first(b[1]).clamp(from, to);
-        let long = (c[0] - a[0]) / (c[1] - a[1]);
-        for (from, to, s, e) in [(from, middle, a, b), (middle, to, b, c)] {
-            if from >= to {
-                continue;
-            }
-            let short = (e[0] - s[0]) / (e[1] - s[1]);
-            // Los cortes de cada línea, en `x = base + línea · paso`.
-            let (long_base, short_base) = (
-                a[0] + (0.5 - a[1]) * long - 0.5,
-                s[0] + (0.5 - s[1]) * short - 0.5,
-            );
-            let mut row = from;
-            let lines = &mut self.bits[from * self.stride..to * self.stride];
-            for block in lines.chunks_mut(RUN * self.stride) {
-                // Los extremos de `RUN` líneas a la vez, que el compilador
-                // vectoriza; las marcas, después.
-                let (mut left, mut right) = ([0u32; RUN], [0u32; RUN]);
-                for k in 0..RUN {
-                    let y = (row + k) as f32;
-                    let x0 = long_base + y * long;
-                    let x1 = short_base + y * short;
-                    left[k] = x0.min(x1).min(limit).ceil() as u32;
-                    right[k] = x0.max(x1).min(limit).ceil() as u32;
-                }
-                for (bits, (&l, &r)) in block.chunks_exact_mut(self.stride).zip(left.iter().zip(&right)) {
-                    if l < r {
-                        mark(bits, l as usize, r as usize);
-                    }
-                }
-                row += RUN;
-            }
-        }
-    }
-
-    /// Cuenta las muestras marcadas de cada píxel.
-    fn count(&self, pixels: &mut [u16]) {
-        let width = self.stride / WORDS;
-        for (row, line) in pixels.chunks_exact_mut(width).enumerate() {
-            let rows = &self.bits[row * LINES * self.stride..][..LINES * self.stride];
-            for (x, level) in line.iter_mut().enumerate() {
-                let total: u32 = rows
-                    .chunks_exact(self.stride)
-                    .flat_map(|l| &l[x * WORDS..][..WORDS])
-                    .map(|w| w.count_ones())
-                    .sum();
-                *level = total as u16;
+        let lines = bits[(from - top) * stride..(to - top) * stride].chunks_exact_mut(stride);
+        for (k, line) in (from..to).zip(lines) {
+            let x0 = t.a[0] + (k as f32 - t.a[1]) * t.long;
+            let x1 = anchor[0] + (k as f32 - anchor[1]) * short;
+            // La conversión satura: lo que queda a la izquierda es 0.
+            let left = x0.min(x1).min(limit).ceil() as u32;
+            let right = x0.max(x1).min(limit).ceil() as u32;
+            if left < right {
+                mark(line, left as usize, right as usize);
             }
         }
     }
