@@ -21,7 +21,7 @@ use crate::image::Image;
 use crate::pauses::{Point, pause_at};
 use crate::view::View;
 use paint::{Canvas, Layer, SAMPLES};
-use parse::{Parsed, Unsupported};
+use parse::{MAX_ITEMS, Parsed, Unsupported};
 use state::{Spec, State};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
@@ -34,7 +34,8 @@ const PREFIX: usize = 64 << 10;
 const MIN_PREFIX_SEGMENTS: usize = 200;
 /// Bytes inflados en vuelo.
 const IN_FLIGHT: usize = 48 << 20;
-/// Tope de una frase partida entre trozos.
+/// Texto sin aplicar entre trozos a partir del cual se lee lo que tenga
+/// entero, y tope de la frase que quede.
 const MAX_CARRY: usize = 1 << 20;
 /// Texto de un trozo: acota también lo que ocupa una vez leído.
 const MAX_CHUNK: usize = 16 << 20;
@@ -52,10 +53,17 @@ struct Job {
     end: usize,
 }
 
+/// Cuerpo de un trozo. Uno con demasiados operadores ocuparía muchas veces
+/// su texto una vez leído: se guarda sin leer y se lee por partes en su turno.
+enum Body {
+    Read(Parsed),
+    Text(Vec<u8>),
+}
+
 /// Trozo leído en espera de su turno: la cabeza y la cola son medias frases.
 struct Chunk {
     head: Vec<u8>,
-    body: Option<Parsed>,
+    body: Option<Body>,
     tail: Vec<u8>,
     len: u64,
 }
@@ -91,11 +99,56 @@ impl Ordered {
         Ok(())
     }
 
-    /// Lee y aplica la frase guardada entre dos trozos.
+    /// Lee, aplica y pinta `text` por partes, sin guardar más que una.
+    /// Devuelve hasta dónde llegan sus operadores completos.
+    fn apply_text(&mut self, canvas: &Canvas, text: &[u8]) -> Result<usize, Unsupported> {
+        let mut at = 0;
+        loop {
+            let (parsed, used) = parse::parse_up_to(&text[at..], MAX_ITEMS)?;
+            if used == 0 {
+                return Ok(at);
+            }
+            let mut jobs = Vec::new();
+            self.state.run(canvas, &parsed, &mut jobs)?;
+            for (spec, start, end) in jobs {
+                if !spec.paint(canvas, &parsed.segments[start..end]) {
+                    return Err(Unsupported);
+                }
+            }
+            at += used;
+        }
+    }
+
+    /// Como `apply_text`, para un texto que no puede dejar nada a medias.
+    fn apply_whole(&mut self, canvas: &Canvas, text: &[u8]) -> Result<(), Unsupported> {
+        let used = self.apply_text(canvas, text)?;
+        (used == text.len()).then_some(()).ok_or(Unsupported)
+    }
+
+    /// Aplica la frase guardada entre dos trozos.
     fn flush_carry(&mut self, canvas: &Canvas) -> Result<(), Unsupported> {
-        let parsed = parse::parse(&self.carry)?;
-        self.carry.clear();
-        self.apply(canvas, parsed)
+        let mut carry = std::mem::take(&mut self.carry);
+        self.apply_whole(canvas, &carry)?;
+        carry.clear();
+        self.carry = carry;
+        Ok(())
+    }
+
+    /// Un tramo largo sin ningún `S` no se deja crecer: se aplica hasta el
+    /// último blanco. Lo que quede es una frase, y si aun con los blancos
+    /// juntos pasa del tope no es nada que esta ruta sepa leer. Así no importa
+    /// por dónde se haya partido el texto.
+    fn trim_carry(&mut self, canvas: &Canvas) -> Result<(), Unsupported> {
+        let mut carry = std::mem::take(&mut self.carry);
+        let cut = carry.iter().rposition(|&b| parse::is_white(b));
+        let used = self.apply_text(canvas, &carry[..cut.map_or(0, |i| i + 1)])?;
+        carry.drain(..used);
+        if carry.len() > MAX_CARRY {
+            carry.dedup_by(|a, b| parse::is_white(*a) && parse::is_white(*b));
+        }
+        let fits = carry.len() <= MAX_CARRY;
+        self.carry = carry;
+        fits.then_some(()).ok_or(Unsupported)
     }
 
     fn drain(&mut self, canvas: &Canvas) -> Result<(), Unsupported> {
@@ -104,11 +157,14 @@ impl Ordered {
             self.carry.extend_from_slice(&chunk.head);
             if let Some(body) = chunk.body {
                 self.flush_carry(canvas)?;
-                self.apply(canvas, body)?;
+                match body {
+                    Body::Read(parsed) => self.apply(canvas, parsed)?,
+                    Body::Text(text) => self.apply_whole(canvas, &text)?,
+                }
                 self.carry = chunk.tail;
             }
             if self.carry.len() > MAX_CARRY {
-                return Err(Unsupported);
+                self.trim_carry(canvas)?;
             }
         }
         Ok(())
@@ -164,6 +220,15 @@ impl Run<'_> {
     }
 }
 
+fn read_body(text: &[u8]) -> Result<Body, Unsupported> {
+    let (parsed, used) = parse::parse_up_to(text, MAX_ITEMS)?;
+    Ok(if used == text.len() {
+        Body::Read(parsed)
+    } else {
+        Body::Text(text.to_vec())
+    })
+}
+
 /// Lee lo que se puede de un trozo sin saber lo que hay antes.
 fn read_chunk(data: &[u8]) -> Result<Chunk, Unsupported> {
     if data.len() > MAX_CHUNK {
@@ -180,7 +245,7 @@ fn read_chunk(data: &[u8]) -> Result<Chunk, Unsupported> {
     };
     Ok(Chunk {
         head: data[..first].to_vec(),
-        body: Some(parse::parse(&data[first..last])?),
+        body: Some(read_body(&data[first..last])?),
         tail: data[last..].to_vec(),
         len,
     })

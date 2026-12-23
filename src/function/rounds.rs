@@ -1,23 +1,24 @@
-//! Rondas modulares con enteros: `(x, y) → (y, (x + a·y² + c·y + k) mod m)`.
+//! Rondas enteras: `(x, y) → (y, resto(mezcla(x, a·y² + c·y + k)))`, con
+//! `add`, `xor` u `or` de mezcla y `mod` o `and` de resto, cada ronda con los
+//! suyos.
 //!
 //! Se reconocen ejecutando el programa en simbólico, así que no importa cómo
 //! estén escritas (`exch add` o `add`, `k sub` o `-k add`, `0 index` o
 //! `dup`): solo cuenta el valor que queda en la pila. Las entradas tienen que
 //! pasar por `cvi` y todos los valores intermedios quedan por debajo de 2^24,
-//! así que la aritmética entera del núcleo vectorial es la del programa. Lo
-//! que sigue a la última ronda se ejecuta con el intérprete, punto a punto.
-//!
-//! Al núcleo llegan `a`, `c` y `k` reducidos a `[-m/2, m/2]`: el resto es el
-//! mismo y las sumas no crecen. Con un solo módulo y rondas mezcladas se
-//! guarda además cada valor desplazado, `u = t + d (mod m)`, con un `d` por
-//! ronda que se calcula una vez y que absorbe la constante: el núcleo hace
-//! `u = u_x + u_y (a u_y + c')` y al final se resta `d`.
+//! así que la aritmética entera de los núcleos vectoriales es la del programa.
+//! Lo que sigue a la última ronda se ejecuta con el intérprete, punto a punto.
+//! Cómo se hacen las rondas está en [`stages`].
 
 use super::{Function, FunctionKind, Instr, STACK_CAP, Value, finish_type4, run_code};
 use crate::sys;
+use stages::Stage;
 use std::sync::{Arc, OnceLock};
-use symbolic::{Exit, Machine, Round};
+use symbolic::{Exit, Machine};
 
+#[cfg(test)]
+mod mixed_tests;
+mod stages;
 mod symbolic;
 mod table;
 #[cfg(test)]
@@ -34,17 +35,12 @@ const LOOKBACK: usize = 8;
 /// Celda de un punto sin color.
 const NOWHERE: usize = usize::MAX;
 
-/// Función reconocida como rondas modulares seguidas de un resto corto.
+/// Función reconocida como rondas enteras seguidas de un resto corto.
 pub(crate) struct Rounds {
-    /// Por ronda: `[k, c, a, m]`.
-    table: Vec<[i32; 4]>,
-    /// Por ronda: `round(2^31 / m)`.
-    inverses: Vec<i32>,
-    /// Con un solo módulo y coeficientes pequeños basta reducir a la mitad del
-    /// rango y ajustar al final; si no, cada ronda deja el resto en `[0, m)`.
-    exact_each_round: bool,
-    /// Desplazamiento `d` de cada uno de los dos valores finales.
-    shift: [i32; 2],
+    /// Las rondas, en tramos de un mismo núcleo.
+    stages: Vec<Stage>,
+    /// Número de rondas.
+    count: usize,
     /// Entradas que alimentan la primera ronda.
     start: [usize; 2],
     domain: [(f64, f64); 2],
@@ -112,23 +108,10 @@ impl Rounds {
         }
         let rounds = &machine.rounds[..count];
         let input_of = |atom: u32| machine.inputs.iter().position(|&a| a == Some(atom));
-        let mut table: Vec<[i32; 4]> = rounds.iter().map(Round::reduced).collect();
-        let inverses = table
-            .iter()
-            .map(|&[.., m]| (((1i64 << 31) + i64::from(m) / 2) / i64::from(m)) as i32)
-            .collect();
-        let exact_each_round = needs_exact(&table, domain);
-        // En las de `y² + k` el desplazamiento cambiaría una suma por otra.
-        let shift = if exact_each_round || sys::squares_only(&table) {
-            [0, 0]
-        } else {
-            absorb_constants(&mut table)
-        };
+        let top = domain[0].1.max(domain[1].1) as i64;
         Some(Self {
-            exact_each_round,
-            shift,
-            table,
-            inverses,
+            stages: stages::build(rounds, top),
+            count,
             start: [input_of(rounds[0].x)?, input_of(rounds[0].y)?],
             domain,
             exit,
@@ -176,13 +159,7 @@ impl Rounds {
             }
         } else {
             let used = cells.div_ceil(sys::ROUND_LANES) * sys::ROUND_LANES;
-            sys::modular_rounds(
-                &self.table,
-                &self.inverses,
-                self.exact_each_round,
-                &mut a[..used],
-                &mut b[..used],
-            );
+            self.apply(&mut a[..used], &mut b[..used]);
         }
         let mut stack = [Value::Int(0); STACK_CAP];
         let mut colors = [None; POINTS];
@@ -194,19 +171,23 @@ impl Rounds {
         }
     }
 
-    /// Módulos de las dos últimas rondas: el de cada uno de los dos valores
-    /// que quedan.
-    fn moduli(&self) -> [i32; 2] {
-        [2, 1].map(|back| self.table[self.table.len() - back][3])
+    /// Hace todas las rondas sobre cada par `(a[i], b[i])`. El último tramo
+    /// queda como lo deja su núcleo: ver [`Self::residues`].
+    fn apply(&self, a: &mut [i32], b: &mut [i32]) {
+        for (i, stage) in self.stages.iter().enumerate() {
+            stage.run(a, b);
+            if i + 1 < self.stages.len() {
+                stage.settle_all(a, b);
+            }
+        }
     }
 
-    /// Los dos valores de la última ronda a partir de lo que deja el núcleo.
+    /// Los dos valores de la última ronda a partir de lo que dejan los núcleos.
     fn residues(&self, a: i32, b: i32) -> (i32, i32) {
-        let [first, second] = self.moduli();
-        (
-            (a - self.shift[0]).rem_euclid(first),
-            (b - self.shift[1]).rem_euclid(second),
-        )
+        match self.stages.last() {
+            Some(stage) => stage.settle(a, b),
+            None => (a, b),
+        }
     }
 
     /// Ejecuta el resto del programa sobre los dos valores finales.
@@ -224,40 +205,4 @@ impl Rounds {
         finish_type4(stack, sp, 3, &self.range, &mut output).ok()?;
         Some(output.map(|v| v as f32))
     }
-}
-
-/// Quita las constantes de unas rondas de un solo módulo moviéndolas al
-/// desplazamiento de cada valor. Deja `[0, c - 2 a d_y, a, m]` en cada ronda y
-/// devuelve el desplazamiento de los dos valores finales.
-///
-/// El `c` nuevo puede ser mayor que el que comprobó el reconocimiento, hasta
-/// `m/2`, pero solo cambia donde `a ≠ 0` y el valor ya es un resto (`≤ m - 1`).
-/// Ahí se exigió `|a| (m - 1)² < LIMIT`, así que toda la suma, con los restos
-/// centrados, sigue por debajo de `LIMIT`. Quien afloje esa condición tiene
-/// que rehacer esta cuenta.
-fn absorb_constants(table: &mut [[i32; 4]]) -> [i32; 2] {
-    let (mut dx, mut dy) = (0i64, 0i64);
-    for step in table {
-        let [k, c, a, m] = step.map(i64::from);
-        // `f(u - d) = a u² + (c - 2 a d) u + (a d² - c d)`, y `dt = dx - (a d² - c d + k)`.
-        let linear = (c - 2 * a * dy).rem_euclid(m);
-        let constant = (a * dy % m * dy - c * dy + k) % m;
-        (dx, dy) = (dy, (dx - constant).rem_euclid(m));
-        step[0] = 0;
-        step[1] = (if linear > m / 2 { linear - m } else { linear }) as i32;
-    }
-    [dx as i32, dy as i32]
-}
-
-/// Si reducir solo a la mitad del rango dejaría alguna suma fuera de la cota o
-/// restos de un módulo como entrada de otro.
-fn needs_exact(table: &[[i32; 4]], domain: [(f64, f64); 2]) -> bool {
-    let m = table[0][3];
-    // Los restos sin ajustar no pasan de 0,6 m.
-    let top = (domain[0].1.max(domain[1].1) as i64).max(i64::from(m) * 3 / 5 + 1);
-    table.iter().any(|&[k, c, a, modulus]| {
-        let [k, c, a] = [k, c, a].map(|v| i64::from(v.unsigned_abs()));
-        let square = a.saturating_mul(top).saturating_mul(top);
-        modulus != m || square.saturating_add(c * top + k + top) >= LIMIT
-    })
 }

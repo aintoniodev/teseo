@@ -12,11 +12,12 @@
 //! número de hilos.
 
 use super::lanes::{Lanes, Outcome, Point, Prepass};
+use super::steps::Steps;
 use super::{RenderParams, color_from_count_into, in_main_components};
 use crate::pool;
 use crate::render::fast::layers::Paper;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Barrier, Mutex};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Pasos de las rejillas, de la más gruesa a la más fina (la última, 1).
 /// Con más niveles (16, 4, 1 o 32, 8, 2, 1) el cálculo total no baja de forma
@@ -180,13 +181,15 @@ impl Grid<'_> {
             && (y0 + 1..y1).all(|y| self.get(x0, y) == BLACK && self.get(x1, y) == BLACK)
     }
 
-    /// Recorre todos los niveles. Entre nivel y nivel, todos los
-    /// trabajadores esperan en `barrier`.
-    fn work(&self, counters: &[AtomicUsize], barrier: &Barrier) {
+    /// Recorre todos los niveles. Entre nivel y nivel se espera a que estén
+    /// hechos todos los trabajos; `false` si otro hilo murió con alguno.
+    fn work(&self, steps: &Steps<{ LEVELS.len() }>) -> bool {
+        let _guard = steps.abort_on_panic();
         let mut lanes = Lanes::new(self.params.threshold);
         let mut queue: Vec<Point> = Vec::new();
-        for (level, counter) in counters.iter().enumerate() {
+        for level in 0..LEVELS.len() {
             let items = self.items(level);
+            let mut claimed = 0usize;
             let mut head = 0usize;
             queue.clear();
             let next = || {
@@ -195,10 +198,11 @@ impl Grid<'_> {
                         head += 1;
                         return Some(point);
                     }
-                    let item = counter.fetch_add(1, Ordering::Relaxed);
+                    let item = steps.claim(level);
                     if item >= items {
                         return None;
                     }
+                    claimed += 1;
                     queue.clear();
                     head = 0;
                     self.generate(level, item, &mut queue);
@@ -206,8 +210,11 @@ impl Grid<'_> {
             };
             let done = |tag: u32, outcome: Outcome| self.store(tag, outcome);
             lanes.run(next, done);
-            barrier.wait();
+            if !steps.finish(level, claimed, items) {
+                return false;
+            }
         }
+        true
     }
 
     fn color_rows(&self, first_row: usize, out: &mut [u8], table: &[[u8; 3]], paper: Paper<'_>) {
@@ -279,13 +286,15 @@ pub(super) fn render_with_threads(
             c
         })
         .collect();
-    let counters: Vec<AtomicUsize> = LEVELS.iter().map(|_| AtomicUsize::new(0)).collect();
+    let steps = Steps::default();
     let threads = threads.clamp(1, height.max(1));
-    let barrier = Barrier::new(threads);
     let row_bytes = width * 3;
     let chunks = Mutex::new(rgb.chunks_mut(row_bytes * COLOR_ROWS).enumerate());
     let worker = || {
-        grid.work(&counters, &barrier);
+        if !grid.work(&steps) {
+            // El pánico del otro hilo sale de `scoped`.
+            return;
+        }
         loop {
             let next = chunks.lock().map(|mut it| it.next());
             let Ok(Some((index, out))) = next else {
@@ -298,7 +307,8 @@ pub(super) fn render_with_threads(
         worker();
         return;
     }
-    // Con barrera, todos los hilos tienen que llegar a correr.
+    // Nadie espera a un hilo que no ha empezado, pero el que empieza tarde
+    // puede encontrar filas por colorear.
     let late = pool::Latecomers::Run;
     pool::scoped(threads - 1, late, &|_| worker(), worker);
 }
