@@ -9,6 +9,9 @@ use crate::source::Source;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod cut;
+pub use cut::Cut;
+
 macro_rules! id_type {
     ($name:ident) => {
         /// Identificador dentro de su vector en `Scene`.
@@ -599,6 +602,8 @@ pub enum ImageData {
         range: Range<usize>,
         /// El predictor que hay que deshacer tras inflar.
         predictor: Option<Predictor>,
+        /// Puesta si al dibujarla no llega entera.
+        cut: Cut,
     },
     /// Todavía sin leer: la construcción de la escena la sustituye al acabar.
     Pending(Arc<crate::content::deferred::PendingImage>),
@@ -763,10 +768,16 @@ impl Scene {
     /// Lo que la página no ha podido dibujar tal cual, para quien la muestre.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.skipped > 0 {
+        // Con lo que se ha cortado al dibujar, si ya se ha dibujado.
+        let cut = self
+            .images
+            .iter()
+            .filter(|image| matches!(&image.data, ImageData::Flate { cut, .. } if cut.is_set()));
+        let skipped = self.skipped.saturating_add(cut.count() as u32);
+        if skipped > 0 {
             out.push(format!(
                 "contenido dañado: {} sin dibujar",
-                match self.skipped {
+                match skipped {
                     1 => "1 pieza".into(),
                     n => format!("{n} piezas"),
                 }

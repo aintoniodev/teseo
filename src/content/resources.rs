@@ -13,7 +13,7 @@ use crate::filters::{self, Cap, Predictor};
 use crate::fonts::PdfFont;
 use crate::geom::{Matrix, Rect};
 use crate::pages::parse_group_value;
-use crate::scene::{Blend, Group, ImageAlpha, ImageData, ImageSource, LineCap, LineJoin};
+use crate::scene::{Blend, Cut, Group, ImageAlpha, ImageData, ImageSource, LineCap, LineJoin};
 use crate::soft_mask::MaskParams;
 use crate::source::Source;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
@@ -767,7 +767,12 @@ pub(crate) fn lazy_rgb(
 
 /// Un flujo de fichero que solo lleva Flate, sin predictor.
 fn is_lazy(doc: &Document, dict: &Dict, input: &ImageInput<'_>) -> Result<bool, Error> {
-    Ok(matches!(input, ImageInput::Stream(_)) && is_single_flate_without_predictor(doc, dict)?)
+    let ImageInput::Stream(stream) = input else {
+        return Ok(false);
+    };
+    // Con la cabecera rota se lee ya, para omitirla a tiempo.
+    Ok(is_single_flate_without_predictor(doc, dict)?
+        && crate::flate::starts_well(doc.raw_stream(stream)?))
 }
 
 /// Gris o RGB sin conversión de color. Un flujo RGB que solo lleva Flate se
@@ -810,6 +815,7 @@ pub(crate) fn flate_range(
             range: 0..plain.len(),
             source: Source::from(plain),
             predictor,
+            cut: Cut::default(),
         });
     }
     let bad = |_| Error::Invalid("rango de imagen no válido".into());
@@ -819,6 +825,7 @@ pub(crate) fn flate_range(
         source: doc.source().clone(),
         range: start..end,
         predictor,
+        cut: Cut::default(),
     })
 }
 

@@ -7,7 +7,7 @@ use super::{Document, XrefEntry, XrefStorage, XrefTable, merge_missing, stream_e
 use crate::crypt::Decryption;
 use crate::error::Error;
 use crate::source::Source;
-use crate::syntax::{Dict, Lexer, Obj, ObjRef, Token};
+use crate::syntax::{Dict, Lexer, Obj, ObjRef};
 
 /// Bytes que se leen como mucho para un diccionario suelto (`trailer`, xref).
 const DICT_WINDOW: usize = 1 << 16;
@@ -140,10 +140,34 @@ fn next_mark(data: &[u8], from: usize) -> Option<usize> {
         } else if rest.starts_with(b"obj") {
             let found = object_header(data, at)?;
             matches!(data.get(found.offset.wrapping_sub(1)), Some(b'\r' | b'\n'))
-                .then_some(found.offset)
+                .then(|| closing(data, at).unwrap_or(found.offset))
         } else {
             None
         }
+    })
+}
+
+/// Tras el `endstream` que venga antes que el siguiente `stream`: entonces lo
+/// que hay desde `from` sigue siendo dato del flujo.
+fn closing(data: &[u8], from: usize) -> Option<usize> {
+    let at = from + data[from..].windows(6).position(|w| w == b"stream")?;
+    data[..at].ends_with(b"end").then_some(at + 6)
+}
+
+/// Fin de un PDF adjunto que empieza en `from`: tras el `%%EOF` después del que
+/// se cierra su flujo. `None` si no queda ninguno en el fichero; `Some(None)`
+/// si antes empieza otro PDF, que ya no se salta a ciegas.
+fn attached_end(data: &[u8], from: usize) -> Option<Option<usize>> {
+    let rest = data.get(from..)?;
+    rest.windows(5).enumerate().skip(1).find_map(|(at, w)| {
+        if w == b"%PDF-" {
+            return Some(None);
+        }
+        let end = from + at + 5;
+        (w == b"%%EOF" && ends_stream(data, end)).then(|| {
+            let gap = data[end..].iter().take_while(|&&b| is_white(b)).count();
+            Some(end + gap + 9)
+        })
     })
 }
 
@@ -152,6 +176,7 @@ fn scan(data: &[u8]) -> Scan {
     let mut at = 0;
     // Tras una búsqueda fallida ya no se vuelve a buscar.
     let mut marks = true;
+    let mut attached = true;
     // Tras una cadena sin cerrar, no se buscan más en lo ya mirado.
     let mut strings_from = 0;
     // Dónde empieza el diccionario del objeto abierto.
@@ -186,6 +211,17 @@ fn scan(data: &[u8]) -> Scan {
                     if let Some(end) = declared {
                         at = end;
                         continue;
+                    }
+                    let start = stream_eol(data, at + 6);
+                    if attached && data.get(start..).is_some_and(|d| d.starts_with(b"%PDF")) {
+                        match attached_end(data, start) {
+                            Some(Some(end)) => {
+                                at = end;
+                                continue;
+                            }
+                            Some(None) => {}
+                            None => attached = false,
+                        }
                     }
                     if marks {
                         match next_mark(data, at + 6) {
@@ -304,12 +340,22 @@ fn is_catalog(obj: &Obj) -> bool {
 
 /// Un catálogo entre los objetos sueltos (el último) o los comprimidos.
 fn find_catalog(doc: &Document, scan: &Scan, definitions: &[Definition]) -> Option<ObjRef> {
-    let direct = scan.catalogs.iter().rev().map(|&i| {
+    // Cada candidato se lee solo hasta el objeto siguiente: leerlos hasta el
+    // final, con cadenas sin cerrar, sería cuadrático.
+    let data: &[u8] = &doc.source;
+    let direct = scan.catalogs.iter().rev().filter_map(|&i| {
         let found = scan.objects[i];
-        ObjRef {
+        let end = scan
+            .objects
+            .get(i + 1)
+            .map_or(data.len(), |next| next.offset);
+        let mut lex = Lexer::new(&data[..end.max(found.offset)], found.offset);
+        let header = (0..3).all(|_| lex.next().is_ok());
+        let catalog = header && lex.parse_object().is_ok_and(|obj| is_catalog(&obj));
+        catalog.then_some(ObjRef {
             num: found.num,
             r#gen: found.generation,
-        }
+        })
     });
     let packed = definitions
         .iter()
@@ -380,10 +426,16 @@ pub(super) fn stream_end_at(data: &[u8], marks: &[usize], start: usize) -> usize
     start + body.len()
 }
 
+/// Blancos que se saltan como mucho hasta `endstream`: una `/Length` que caiga
+/// al principio de megas de blancos no los recorre cada vez.
+const MAX_GAP: usize = 64;
+
 /// Si tras `end` viene `endstream`.
 pub(super) fn ends_stream(data: &[u8], end: usize) -> bool {
-    let mut lex = Lexer::new(data, end);
-    matches!(lex.next(), Ok(Token::Keyword(word)) if word.as_ref() == b"endstream")
+    let rest = data.get(end..).unwrap_or_default();
+    let gap = rest.iter().take(MAX_GAP).take_while(|&&b| is_white(b));
+    let after = &rest[gap.count()..];
+    after.starts_with(b"endstream") && after.get(9).is_none_or(|&b| is_break(b))
 }
 
 #[cfg(test)]

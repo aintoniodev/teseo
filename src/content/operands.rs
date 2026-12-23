@@ -142,8 +142,14 @@ pub fn parse_array<'a, const B: bool>(
     let mut cut = None;
     loop {
         let tok = match lex.next_common() {
-            Ok(Some(tok)) if !matches!(tok.kind, TokenKind::ArrayStart) || cut.is_none() => tok,
-            // Otro `[` o el final sin haber visto el `]`: faltaba.
+            Ok(Some(tok))
+                if cut.is_none()
+                    || !matches!(tok.kind, TokenKind::ArrayStart | TokenKind::Keyword(b"BI")) =>
+            {
+                tok
+            }
+            // Otro `[`, una imagen en línea o el final sin haber visto el `]`:
+            // faltaba. Los datos de la imagen pueden traer uno suelto.
             other => {
                 if !lex.at_limit()
                     && let Some((position, len)) = cut
@@ -172,8 +178,11 @@ pub fn parse_array<'a, const B: bool>(
             TokenKind::Keyword(word) if cut.is_none() && is_known_operator(word) => {
                 lex.unread(word.len());
                 cut = Some((lex.position(), arena.len()));
-                lex.advance(word.len());
                 flawed = true;
+                if word == b"BI" {
+                    break;
+                }
+                lex.advance(word.len());
             }
             kind => flawed |= !push_item(lex, arena, kind)?,
         }

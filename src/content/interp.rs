@@ -354,6 +354,7 @@ fn flawed_array(offset: u64) -> Error {
 }
 
 /// Un camino por pintar, ya guardado en la escena.
+#[derive(Clone, Copy)]
 struct PaintedPath {
     mode: PaintMode,
     rule: FillRule,
@@ -439,7 +440,7 @@ pub(crate) enum ResolvedPaint {
     Shading(PatternDefId),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum PaintMode {
     Fill,
     Stroke,
@@ -2373,15 +2374,10 @@ impl<'d> Builder<'d> {
                 dual,
                 spec_local_ctm,
             };
-            self.push_paint::<SPEC>(exec, at)
+            self.paint_or_mark::<SPEC>(exec, at)
         } else {
             Ok(())
         };
-        if let Some(id) = path_id
-            && painted.as_ref().is_err_and(is_damage)
-        {
-            self.mark_paint(exec, mode, id, path.path_ctm, rule);
-        }
         if (path.pending_nonzero || path.pending_evenodd)
             && let Some(mut id) = path_id
         {
@@ -2403,6 +2399,36 @@ impl<'d> Builder<'d> {
         builder.verbs.clear();
         builder.points.clear();
         exec.path.builder = builder;
+        painted
+    }
+
+    /// Pinta, y si el daño lo impide deja la marca de lo que faltó. En `B`
+    /// cada lado va por su cuenta: el sano se pinta.
+    fn paint_or_mark<const SPEC: bool>(
+        &mut self,
+        exec: &mut Exec<'_>,
+        at: PaintedPath,
+    ) -> Result<(), Error> {
+        let apart = !SPEC && at.mode == PaintMode::Both && !fill_stroke::needs_group(&exec.state);
+        if !apart {
+            return self.paint_side::<SPEC>(exec, at);
+        }
+        let mode = PaintMode::Fill;
+        let fill = self.paint_side::<SPEC>(exec, PaintedPath { mode, ..at });
+        let mode = PaintMode::Stroke;
+        let stroke = self.paint_side::<SPEC>(exec, PaintedPath { mode, ..at });
+        fill.and(stroke)
+    }
+
+    fn paint_side<const SPEC: bool>(
+        &mut self,
+        exec: &mut Exec<'_>,
+        at: PaintedPath,
+    ) -> Result<(), Error> {
+        let painted = self.push_paint::<SPEC>(exec, at);
+        if painted.as_ref().is_err_and(is_damage) {
+            self.mark_paint(exec, at.mode, at.path_id, at.path_ctm, at.rule);
+        }
         painted
     }
 

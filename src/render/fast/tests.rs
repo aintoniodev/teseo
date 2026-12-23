@@ -749,6 +749,7 @@ fn image_rejects_invalid_flate_and_paints_enlarged_interpolated() {
             source: Source::from(Vec::new()),
             range: 0..0,
             predictor: None,
+            cut: Default::default(),
         },
     });
     let state = scene.add_state(State::default());

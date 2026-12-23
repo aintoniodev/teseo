@@ -186,6 +186,7 @@ fn many_lazy_photos_keep_their_pixels() {
                 source: source.clone(),
                 range: 0..data.len(),
                 predictor: None,
+                cut: Default::default(),
             },
         });
         scene.nodes[0].ops.push(crate::scene::Op::Image {
@@ -581,3 +582,71 @@ fn the_state_mask_stays_without_an_opacity_channel() {
 
 /// Plantillas y máscaras compartidas vistas de lejos.
 mod distant;
+
+/// Una escena cuya máscara pinta la imagen Flate que se le da.
+fn masked_by(width: u32, height: u32, data: Vec<u8>, predictor: bool) -> Scene {
+    use crate::scene::{ImageSource, Node, Op, SoftMask, State};
+    let mut scene = Scene::new();
+    let dict = crate::syntax::Lexer::new(b"<< /Predictor 12 /Colors 3 /Columns 2 >>", 0)
+        .parse_object()
+        .unwrap();
+    let crate::syntax::Obj::Dict(parms) = dict else {
+        panic!("no es un diccionario");
+    };
+    let image = scene.add_image(ImageSource {
+        width,
+        height,
+        interpolate: false,
+        data: ImageData::Flate {
+            range: 0..data.len(),
+            source: crate::source::Source::from(data),
+            predictor: predictor
+                .then(|| crate::filters::Predictor::parse(&parms).unwrap().unwrap()),
+            cut: Default::default(),
+        },
+    });
+    let state = scene.add_state(State::default());
+    let to_node = scene.add_matrix(crate::geom::Matrix::identity());
+    let group = scene.add_node(Node {
+        bbox: None,
+        group: None,
+        ops: vec![Op::Image {
+            image,
+            to_node,
+            state,
+        }],
+    });
+    scene.add_state(State {
+        soft_mask: Some(SoftMask {
+            node: group,
+            to_node: crate::geom::Matrix::identity(),
+            params: None,
+        }),
+        ..State::default()
+    });
+    scene
+}
+
+fn blanked(mut scene: Scene) -> bool {
+    super::damaged::Failures::default()
+        .settle(&mut scene)
+        .unwrap();
+    // Comprobarla no la descomprime en la escena.
+    assert!(matches!(scene.images[0].data, ImageData::Flate { .. }));
+    let mask = scene.states[1].soft_mask.as_ref().unwrap();
+    mask.to_node == crate::geom::Matrix::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+}
+
+#[test]
+fn a_torn_image_blanks_its_mask_without_being_kept() {
+    let cut = |data: Vec<u8>| data[..data.len() / 2].to_vec();
+    // Entera, con y sin predictor: la máscara se queda.
+    assert!(!blanked(masked_by(2, 2, zlib(&[0; 12]), false)));
+    assert!(!blanked(masked_by(2, 2, zlib(&[0; 14]), true)));
+    // Cortada con predictor, o con una fila de tipo desconocido.
+    assert!(blanked(masked_by(2, 2, cut(zlib(&[0; 14])), true)));
+    assert!(blanked(masked_by(2, 2, zlib(&[9; 14]), true)));
+    // Cortada y de 270 MB.
+    let big = cut(zlib(&[0; 1000]));
+    assert!(blanked(masked_by(10000, 9000, big, false)));
+}

@@ -442,3 +442,12 @@ fn streaming_paths_give_way() {
         assert_eq!(at(&image, 50, 50), expected, "{entries}");
     }
 }
+
+#[test]
+fn skipped_pieces_of_an_appearance_are_reported() {
+    let appearance = form("/BBox [0 0 10 10]", "/Nada sh 1 0 0 rg 0 0 10 10 re f");
+    let page = format!("/Annots [{}]", annot("10 10 90 90", 4, ""));
+    let doc = document("", &page, vec![appearance]);
+    let scene = crate::content::build_scene(&doc, &page_info(&doc)).unwrap();
+    assert!(scene.skipped > 0);
+}

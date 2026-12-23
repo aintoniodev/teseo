@@ -8,7 +8,7 @@ use crate::geom::Matrix;
 use crate::image::Image;
 use crate::pages::PageTree;
 use crate::render::{self, Mode, Options};
-use crate::scene::Scene;
+use crate::scene::{Op, Paint, Scene};
 use crate::syntax::ObjRef;
 use crate::view::View;
 
@@ -323,4 +323,210 @@ fn k_the_mark_stays_on_the_broken_image() {
     assert!(is_gray(at(&image, 75, 25)), "{:?}", at(&image, 75, 25));
     assert_eq!(at(&image, 25, 75), [0, 255, 0]);
     assert_eq!(at(&image, 75, 75), WHITE);
+}
+
+#[test]
+fn l_a_broken_side_of_fill_and_stroke_leaves_the_other() {
+    let after = "0 g 90 90 5 5 re f";
+    let stroke = "q 1 0 0 rg /Pattern CS /Nada SCN 0 0 50 100 re B Q";
+    let image = draw(&format!("{stroke} {after}"), "", &[]);
+    assert_eq!(at(&image, 25, 50), RED);
+    let fill = "q /Pattern cs /Nada scn 1 0 0 RG 10 w 20 20 50 50 re B Q";
+    let image = draw(&format!("{fill} {after}"), "", &[]);
+    assert_eq!(at(&image, 20, 45), RED);
+}
+
+#[test]
+fn m_a_form_of_unknown_shape_marks_the_clip() {
+    // No se descomprime, y no dice su caja.
+    let unboxed = stream(
+        "/Type /XObject /Subtype /Form /Filter /FlateDecode",
+        "no es flate",
+    );
+    let resources = "/XObject << /X 5 0 R >>";
+    assert_marked("q 0 0 50 100 re W n /X Do Q", resources, &[unboxed]);
+}
+
+#[test]
+fn n_a_mark_inside_a_form_of_a_cell_is_kept() {
+    let cell = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 100 \
+         /YStep 100 /Resources << /XObject << /F 6 0 R >> >>",
+        "/F Do",
+    );
+    let inner = form("", "q 0 0 50 100 re W n /Nada sh Q");
+    let image = draw(
+        &format!("{RED_LOW} /Pattern cs /P scn 0 0 100 100 re f"),
+        "/Pattern << /P 5 0 R >>",
+        &[cell, inner],
+    );
+    assert!(is_gray(at(&image, 25, 25)), "{:?}", at(&image, 25, 25));
+}
+
+/// Si la escena de `content` acaba con alguna marca pintada.
+fn has_gray(content: &str, resources: &str, extras: &[String]) -> bool {
+    let scene = scene(&pdf(content, resources, extras), None).unwrap();
+    let gray = Paint::Rgb([0.75; 3]);
+    scene.nodes[0]
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Fill { paint, .. } if scene.paints[paint.index()] == gray))
+}
+
+#[test]
+fn o_marks_stay_when_there_is_too_much_to_look_at() {
+    // Sola en un rincón, la marca desaparece; si no da para mirarlo todo, no.
+    let piece = "q 0 0 5 5 re W n /Nada sh Q";
+    let cell = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 \
+         /Resources << >>",
+        &"0 0 1 1 re f ".repeat(1000),
+    );
+    let fills = "50 50 1 1 re f ".repeat(2500);
+    let tiled = format!("{piece} /Pattern cs /P scn {fills}");
+    assert!(has_gray(&tiled, "/Pattern << /P 5 0 R >>", &[cell]));
+    let font = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let line = format!("BT /F 1 Tf 50 50 Td ({}) Tj ET ", "x".repeat(1000));
+    assert!(has_gray(
+        &format!("{piece} {}", line.repeat(2100)),
+        font,
+        &[]
+    ));
+}
+
+#[test]
+fn p_a_bracket_in_later_inline_data_does_not_close_the_array() {
+    use crate::content::lexer::Lexer;
+    use crate::content::operands::parse_array;
+    let chunks = [b"(a) 0 Tc BI /W 1 ID ] EI".to_vec()];
+    let mut lex = Lexer::new(&chunks);
+    let (_, len, flawed) = parse_array(&mut lex, &mut Vec::new(), 0).unwrap();
+    assert!(flawed);
+    assert_eq!((len, lex.rest()), (2, &b"Tc BI /W 1 ID ] EI"[..]));
+}
+
+/// Como `pdf`, con `bytes` en el sitio del relleno de `@` de su misma longitud.
+fn with_bytes(content: &str, resources: &str, extras: &[String], bytes: &[u8]) -> Vec<u8> {
+    let mut out = pdf(content, resources, extras);
+    let hole = "@".repeat(bytes.len());
+    let at = out
+        .windows(bytes.len())
+        .position(|w| w == hole.as_bytes())
+        .unwrap();
+    out[at..at + bytes.len()].copy_from_slice(bytes);
+    out
+}
+
+/// Zlib con la primera fila verde de una imagen de 2×2 y después basura.
+const TORN_ZLIB: &[u8] = &[
+    0x78, 0x01, 0, 6, 0, 0xf9, 0xff, 0, 255, 0, 0, 255, 0, 7, 0, 0,
+];
+
+/// Imagen RGB de 2×2 en Flate, con `extra` en el diccionario.
+fn flate_image(extra: &str) -> String {
+    let dict = format!(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /Filter /FlateDecode {extra}"
+    );
+    stream(&dict, &"@".repeat(TORN_ZLIB.len()))
+}
+
+fn draw_bytes(bytes: &[u8]) -> Image {
+    paint(&scene(bytes, None).unwrap())
+}
+
+#[test]
+fn q_a_flate_image_that_cannot_be_opened_is_left_out() {
+    let resources = "/XObject << /X 5 0 R >>";
+    let image = stream(
+        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /Filter /FlateDecode",
+        "no es Flate",
+    );
+    let extras = [image];
+    assert_marked("q 50 0 0 100 0 0 cm /X Do Q", resources, &extras);
+    let alone = draw("q 50 0 0 100 0 0 cm /X Do Q", resources, &extras);
+    assert_eq!(at(&alone, 25, 25), WHITE);
+}
+
+#[test]
+fn r_a_torn_flate_image_draws_what_it_can() {
+    let resources = "/XObject << /X 5 0 R >>";
+    let content = format!("{RED_PAGE} q 100 0 0 100 0 0 cm /X Do Q");
+    // La mitad de arriba llega en un bloque; el siguiente es de un tipo que no
+    // existe.
+    let mut torn = vec![0x78, 0x01, 0];
+    torn.extend_from_slice(&6000u16.to_le_bytes());
+    torn.extend_from_slice(&(!6000u16).to_le_bytes());
+    torn.extend_from_slice(&[0, 255, 0].repeat(2000));
+    torn.push(7);
+    let tall = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2000 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /Filter /FlateDecode",
+        &"@".repeat(torn.len()),
+    );
+    let image = draw_bytes(&with_bytes(&content, resources, &[tall], &torn));
+    assert_eq!(at(&image, 50, 75), [0, 255, 0]);
+    assert!(is_gray(at(&image, 50, 25)), "{:?}", at(&image, 50, 25));
+    // Con predictor se lee al construir: rota, se omite entera.
+    let parms = "/DecodeParms << /Predictor 12 /Colors 3 /Columns 2 >>";
+    // Fondo en dos partes: de una sola sería el papel y no habría marca.
+    let content = format!("{RED_LOW} 0 50 100 50 re f q 100 0 0 100 0 0 cm /X Do Q");
+    let image = draw_bytes(&with_bytes(
+        &content,
+        resources,
+        &[flate_image(parms)],
+        TORN_ZLIB,
+    ));
+    assert!(is_gray(at(&image, 50, 75)), "{:?}", at(&image, 50, 75));
+}
+
+#[test]
+fn s_a_torn_flate_image_in_a_mask_blanks_it() {
+    let group = form(
+        "/Group << /S /Transparency /CS /DeviceGray >> \
+         /Resources << /XObject << /X 6 0 R >> >>",
+        "1 g 0 0 100 100 re f q 100 0 0 100 0 0 cm /X Do Q",
+    );
+    let states = "/ExtGState << /G << /SMask << /S /Luminosity /G 5 0 R >> >> >>";
+    let extras = [group, flate_image("")];
+    let bytes = with_bytes(&format!("/G gs {RED_PAGE}"), states, &extras, TORN_ZLIB);
+    let image = draw_bytes(&bytes);
+    assert!(image.rgb.iter().all(|&v| v == 255));
+    // La máscara suave de una imagen, igual de rota: la imagen no se ve.
+    let soft = stream(
+        "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray \
+         /BitsPerComponent 8 /Filter /FlateDecode",
+        &"@".repeat(TORN_ZLIB.len()),
+    );
+    let green = stream(
+        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /SMask 6 0 R /Filter /ASCIIHexDecode",
+        "00ff00>",
+    );
+    let content = format!("{RED_PAGE} q 100 0 0 100 0 0 cm /X Do Q");
+    let resources = "/XObject << /X 5 0 R >>";
+    let image = draw_bytes(&with_bytes(&content, resources, &[green, soft], TORN_ZLIB));
+    assert_ne!(at(&image, 50, 50), [0, 255, 0]);
+}
+
+#[test]
+fn t_a_cut_found_while_drawing_is_reported() {
+    // Dos filas que llegan y el resto no.
+    let mut torn = vec![0x78, 0x01, 0];
+    torn.extend_from_slice(&600u16.to_le_bytes());
+    torn.extend_from_slice(&(!600u16).to_le_bytes());
+    torn.extend_from_slice(&[0, 255, 0].repeat(200));
+    torn.push(7);
+    let image = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 200 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /Filter /FlateDecode",
+        &"@".repeat(torn.len()),
+    );
+    let content = "q 100 0 0 100 0 0 cm /X Do Q";
+    let bytes = with_bytes(content, "/XObject << /X 5 0 R >>", &[image], &torn);
+    let scene = scene(&bytes, None).unwrap();
+    assert!(scene.warnings().is_empty());
+    paint(&scene);
+    assert_eq!(scene.warnings(), ["contenido dañado: 1 pieza sin dibujar"]);
 }

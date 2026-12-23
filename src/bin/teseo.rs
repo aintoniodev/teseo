@@ -222,14 +222,16 @@ fn draw_page(
             Some(image) => image,
             None => {
                 let scene = build_scene_for(doc, &page, &view)?;
+                let image = render::render(&scene, &view, options)?;
                 warnings = scene.warnings();
-                render::render(&scene, &view, options)?
+                image
             }
         }
     } else {
         let scene = build_scene(doc, &page)?;
+        let image = render::render(&scene, &view, options)?;
         warnings = scene.warnings();
-        render::render(&scene, &view, options)?
+        image
     };
     let s = start.elapsed().as_secs_f64();
     let diag = probe.finish();

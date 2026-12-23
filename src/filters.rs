@@ -253,6 +253,27 @@ fn flate(input: &[u8], parms: &Dict, cap: Cap) -> Result<Vec<u8>, Error> {
     unpredict(data, predictor, cap)
 }
 
+/// Lo que se pueda leer, hasta `expected` bytes, de un Flate que ha fallado;
+/// `None` si no es Flate.
+pub(crate) fn salvage_predicted(
+    input: &[u8],
+    predictor: Option<Predictor>,
+    expected: usize,
+) -> Option<Vec<u8>> {
+    // Sin cabecera zlib no hay imagen dañada, sino algo que no es Flate.
+    crate::flate::parse_zlib_header(input).ok()?;
+    let limit = predictor.map_or(expected, |p| p.encoded_limit(expected));
+    let (mut data, _) = crate::flate::salvage(input, limit);
+    data.truncate(limit);
+    if let Some(predictor) = predictor
+        && predictor.apply(&mut data).is_err()
+    {
+        data.clear();
+    }
+    data.truncate(expected);
+    Some(data)
+}
+
 fn brotli(input: &[u8], parms: &Dict, cap: Cap) -> Result<Vec<u8>, Error> {
     let predictor = predictor::Predictor::parse(parms)?;
     let limit = predictor.map_or(cap.bytes, |p| p.encoded_limit(cap.bytes));

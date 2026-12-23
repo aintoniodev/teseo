@@ -329,6 +329,8 @@ fn paint<'d>(
     found: &[Appearance],
 ) -> Result<(Scene, Vec<Op>), Error> {
     let mut ops = Vec::with_capacity(found.len());
+    // Lo omitido por los constructores que se deshacen.
+    let mut skipped = 0u32;
     // El nodo de cada Form no depende de dónde se ponga.
     let mut nodes = HashMap::new();
     for appearance in found {
@@ -336,8 +338,10 @@ fn paint<'d>(
             Some(known) => *known,
             None => {
                 let mark = Mark::of(&builder.scene);
+                let before = builder.skips.count();
                 let node = lenient(form_node(&mut builder, appearance))?.flatten();
                 if node.is_none() {
+                    skipped = skipped.saturating_add(before);
                     let builder_doc = builder.doc;
                     let (mut scene, _, _) = builder.into_parts();
                     mark.rewind(&mut scene);
@@ -351,7 +355,9 @@ fn paint<'d>(
             ops.push(child(&mut builder, node, appearance));
         }
     }
-    let (scene, _, _) = builder.into_parts();
+    let skipped = skipped.saturating_add(builder.skips.count());
+    let (mut scene, _, _) = builder.into_parts();
+    scene.skipped = scene.skipped.saturating_add(skipped);
     Ok((scene, ops))
 }
 

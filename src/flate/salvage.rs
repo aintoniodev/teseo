@@ -30,6 +30,20 @@ fn decode(payload: &[u8], careful: usize, limit: usize) -> (Vec<u8>, bool) {
     }
 }
 
+/// Si `input` tiene cabecera zlib y su primer bloque se puede empezar. No
+/// descomprime nada.
+pub(crate) fn starts_well(input: &[u8]) -> bool {
+    let Ok(payload) = parse_zlib_header(input) else {
+        return false;
+    };
+    match payload {
+        [] => false,
+        // Bloque almacenado: la longitud y su complemento.
+        [head, a, b, c, d, ..] if head & 6 == 0 => [!*a, !*b] == [*c, *d],
+        [head, ..] => head & 6 != 6,
+    }
+}
+
 /// Lo que se entiende de `input`, hasta un byte más de `limit`. Vacío si no se
 /// saca nada. El segundo valor dice si está entero: a veces solo falta o
 /// falla la suma de comprobación.

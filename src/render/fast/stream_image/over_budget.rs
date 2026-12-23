@@ -71,6 +71,7 @@ pub(super) fn load(image: &ImageSource, shrink: Shrink) -> Result<ImageSource, E
         source,
         range,
         predictor: None,
+        ..
     } = &image.data
     else {
         return Ok(image.clone());

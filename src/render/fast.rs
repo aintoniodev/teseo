@@ -228,7 +228,9 @@ pub(crate) fn render_over(scene: &Scene, view: &View, base: &Image) -> Option<Im
     let scene = materialized.as_ref().unwrap_or(scene);
     let under = backdrop(&base.rgb);
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT).ok()?;
-    band::render_bands(scene, &plan, view, Some(&under)).ok()
+    let image = band::render_bands(scene, &plan, view, Some(&under)).ok()?;
+    // Con una imagen cortada dibuja la escena entera, que lo avisa.
+    stream_image::whole(scene).then_some(image)
 }
 
 /// Píxeles que convierte cada tarea de `backdrop`.
