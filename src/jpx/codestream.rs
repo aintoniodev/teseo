@@ -99,7 +99,9 @@ impl<'a> Codestream<'a> {
 }
 
 /// Índice de tesela, cabecera, datos y resto del flujo.
-fn tile_part(data: &[u8]) -> Option<(usize, &[u8], &[u8], &[u8])> {
+type TilePart<'a> = (usize, &'a [u8], &'a [u8], &'a [u8]);
+
+fn tile_part(data: &[u8]) -> Option<TilePart<'_>> {
     let mut r = Reader::new(data);
     if r.u16().ok()? != markers::SOT {
         return None;
