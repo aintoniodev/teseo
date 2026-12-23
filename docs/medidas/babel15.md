@@ -42,6 +42,10 @@ El `babel` anterior (`outn5`, `outn6`, a 700, 992, 1000 y 1008 px) da los mismos
 bytes con entre un 1 y un 4,5 % más de instrucciones que la base (`434108f`).
 Una página de lunares sin anidar cuesta lo mismo: 0,357 G contra 0,358 G.
 
+Tras la segunda revisión, las mismas sesiones dan los mismos bytes con 0,48 a
+0,52 G en la página 1 y 3,55 y 3,94 G en la 2 (un 7 % más que antes de ella;
+cerca de la mitad, por los bloques de 64 px).
+
 ## Qué pesa
 
 La página 2 gasta casi todo en integrar píxeles de borde de celdas grandes:
@@ -50,12 +54,15 @@ recortar polígonos contra los trapecios y sus hijos. Engrosar la cuadrícula de
 
 ## Límites
 
-- 4096 bordes y 256 capas por celda; 2^14 trapecios por celda y 2^19 en el
-  modelo; 2^24 operaciones de descomposición. Pasado un tope, camino general.
+- 4096 bordes y 256 capas por celda; 2^14 trapecios por celda; 128 MiB de
+  formas en el modelo, contando la caché y sus claves; 2^24 operaciones de
+  descomposición. Pasado un tope, camino general.
 - Una curva que pediría más de 768 trozos se rechaza. Se aplana con 256 como
   mucho; en el peor caso aceptado el error medido es 0,05 px.
-- Un píxel de una celda con figuras gasta hasta ocho veces `PIXEL_WORK`, y la
-  textura de esa celda, cuatro veces `TEXTURE_WORK`.
+- Un píxel de una celda con figuras en ella o en sus descendientes gasta hasta
+  ocho veces `PIXEL_WORK`, y su textura, cuatro veces `TEXTURE_WORK`.
+- Además comparte con su tramo de 64 píxeles de fila una parte de `PAGE_WORK`
+  (ver abajo).
 - Un mosaico reescalado por un XObject que no se vea desde sus `Do` usa la
   escala mínima de aplanado que le toque.
 
@@ -72,7 +79,27 @@ y p99 25 en celdas de 31 px. Medido, eran dos causas:
 Ni el tope de vértices ni `STOP_AREA` intervenían. Ahora: un nivel, media hasta
 0,4 y p99 hasta 2,0; dos, hasta 0,7 y 3,4.
 
-## Hostiles (992 px)
+## Peor página (992 px)
+
+Tres niveles de 12 a 30 discos y una huella larga y estrecha, que se recorta
+píxel a píxel. Sin tope de página, tres de cuatro pasaban de 100 s de reloj y
+160 s de CPU sin terminar. Con `PAGE_WORK` (2^26 · 3, repartido entre los
+píxeles; el tramo no baja de 16.384 ni pasa de 786.432):
+
+| Hostil | CPU | instr. |
+| --- | --- | --- |
+| 12 discos, 40×0,05 celdas | 18 s | 222 G |
+| 30 discos, 40×0,05 celdas | 29 a 31 s | 315 G |
+| 12 discos, 0,3×0,003 celdas | 17 a 18 s | 207 G |
+| 12 discos, 3×0,5 celdas (tablas) | 0,2 s | 1 G |
+
+Misma huella con 1 hilo y con todos. `babel` gasta como mucho 7.840 unidades
+por tramo. **Una página densa y legítima de figuras anidadas también se
+recorta**: las vistas de la prueba piden hasta 700.000 por tramo y solo lo
+tienen en páginas pequeñas; a página entera pesarían su color medio en parte
+de cada tramo. Los nodos de las tablas no gastan del tramo.
+
+## Hostiles de la primera entrega (992 px)
 
 Treinta agujas cruzadas o cuarenta círculos por celda en 120 niveles no se
 compilan y fallan en menos de 0,2 s, como en la base. Sin los topes, el primero
