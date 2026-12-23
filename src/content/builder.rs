@@ -229,6 +229,8 @@ pub struct Builder<'d> {
     pub(crate) damage: damage::Damage,
     /// Las plantillas pendientes ya puestas en la escena, por objeto y color.
     pub(crate) stencil_refs: HashMap<(ObjRef, [u32; 3]), ImageId>,
+    /// El trazado de cada plantilla con patrón o degradado; `None` si no pinta.
+    pub(crate) stencil_paths: HashMap<ObjRef, Option<PathId>>,
     /// Si lo de ahora son anotaciones, los bytes de imagen que han leído.
     pub(crate) annotation_bytes: Option<usize>,
     prefetched_streams: HashMap<ObjRef, Vec<u8>>,
@@ -261,6 +263,7 @@ impl<'d> Builder<'d> {
             doc,
             scene,
             stencil_refs: HashMap::new(),
+            stencil_paths: HashMap::new(),
             annotation_bytes: None,
             optional_content: None,
             resource_tables: HashMap::new(),

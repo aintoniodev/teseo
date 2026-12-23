@@ -3,7 +3,6 @@
 //! hilos la hayan construido.
 
 use crate::color::cmyk;
-use crate::content::damage;
 use crate::content::image_budget::Shrink;
 use crate::content::jpx_image;
 use crate::content::resources::{
@@ -23,8 +22,9 @@ const EAGER: usize = 64 << 20;
 
 mod budget;
 mod footprint;
+mod reading;
 mod stencils;
-pub(crate) use footprint::drawn_sizes;
+pub(crate) use footprint::{drawn_sizes, scaled_sizes};
 
 /// Lo que hace falta para leer una imagen más tarde.
 pub struct PendingImage {
@@ -171,58 +171,76 @@ struct Group {
 
 /// Lee las imágenes pendientes de `scene`. Sin `view`, todas enteras.
 pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) -> Result<(), Error> {
-    stencils::vectorize(doc, scene, view.is_some())?;
+    let is_stencil = |image: &ImageSource| match &image.data {
+        ImageData::Pending(pending) => pending.stencil.is_some(),
+        _ => false,
+    };
+    if scene.images.iter().any(is_stencil) {
+        // El reparto entre rectángulos y máscaras no puede cambiar de un
+        // azulejo a otro: miraría la escala y no lo que cae dentro.
+        let drawn = view.map(|view| scaled_sizes(scene, view));
+        stencils::vectorize(doc, scene, drawn.as_deref())?;
+    }
     let pending = |image: &ImageSource| matches!(image.data, ImageData::Pending(_));
     if !scene.images.iter().any(pending) {
         return Ok(());
     }
-    let drawn = view.map(|view| {
-        let opaque = |image: usize| match &scene.images[image].data {
-            ImageData::Pending(pending) => pending.opaque,
-            _ => false,
-        };
-        drawn_sizes(scene, view, &opaque)
-    });
+    // Las plantillas a máscara se reducen por la escala de la página, no por lo
+    // que cae en la vista: así todos los azulejos las leen igual.
+    let scaled = view.map(|view| scaled_sizes(scene, view));
+    let drawn = view.map(|view| sizes(scene, view));
     let mut groups = group(scene, drawn.as_deref());
+    let viewed = drawn.is_some();
     let plan = match drawn {
         Some(_) => budget::plan(doc, &mut groups)?,
         None => budget::Plan::default(),
     };
-    for group in groups {
-        let shrink = view.map(|_| Shrink {
-            shared: group.shared,
-            coarse: plan.coarse,
-            ..plan.factor.map_or_else(
-                || Shrink::unbudgeted(group.drawn),
-                |factor| Shrink::new(group.drawn, factor),
-            )
-        });
+    let groups: Vec<(Group, Option<Shrink>)> = groups
+        .into_iter()
+        .map(|group| {
+            let shrink = viewed.then(|| match plan.factor {
+                Some(factor) => Shrink {
+                    shared: group.shared,
+                    coarse: plan.coarse,
+                    ..Shrink::new(group.drawn, factor)
+                },
+                None => budget::bilevel(doc, &group).unwrap_or_else(|| Shrink {
+                    shared: group.shared,
+                    coarse: plan.coarse,
+                    ..Shrink::unbudgeted(group.drawn)
+                }),
+            });
+            (group, shrink)
+        })
+        .collect();
+    // Las plantillas van antes: sus máscaras no esperan a nadie.
+    for (group, _) in &groups {
         if group.pending.stencil.is_some() {
-            stencils::masks(doc, scene, &group, shrink)?;
-            continue;
+            let shrink = scaled
+                .as_deref()
+                .map(|scaled| stencils::shrink(scaled, &group.ids, plan.factor));
+            stencils::masks(doc, scene, group, shrink)?;
         }
-        let (dict, input) = group.pending.input.parts();
-        let _formula = cmyk::use_device_formula(group.pending.device_formula);
-        let image = match parse_image_source(doc, dict, input, shrink) {
-            Ok(image) => image,
-            Err(_) if group.pending.optional => unseen(),
-            // Un XObject roto se omite; dentro de una máscara no, que al
-            // faltar podría aclararla.
-            Err(error)
-                if group.pending.reference.is_some()
-                    && damage::skippable(&error)
-                    && !damage::in_mask(scene, &group.ids) =>
-            {
-                unseen()
-            }
-            Err(error) => return Err(error),
+    }
+    let images = reading::read(doc, scene, &groups, plan.factor.is_some())?;
+    for ((group, _), image) in groups.into_iter().zip(images) {
+        let Some(image) = image else {
+            continue;
         };
         for id in group.ids {
             scene.images[id] = image.clone();
         }
     }
-    doc.image_masks.forget_weights();
     Ok(())
+}
+
+/// A cuántos píxeles se dibuja cada imagen de la escena.
+fn sizes(scene: &Scene, view: &View) -> Vec<(f64, f64)> {
+    let opaque = |image: usize| match &scene.images[image].data {
+        ImageData::Pending(pending) => pending.opaque,
+        _ => false,
+    };
+    drawn_sizes(scene, view, &opaque)
 }
 
 fn group(scene: &Scene, drawn: Option<&[(f64, f64)]>) -> Vec<Group> {
@@ -272,6 +290,7 @@ fn unseen() -> ImageSource {
                 interpolate: false,
                 replaces_soft_mask: false,
                 data: Arc::from([0u8]),
+                levels: Default::default(),
             },
         },
     }

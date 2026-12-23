@@ -525,6 +525,7 @@ fn finished(
     samples: Samples8,
     (size, interpolate): (Size, bool),
     shrink: Option<Shrink>,
+    last: &image_mask::LastWeights,
 ) -> Result<ImageSource, Error> {
     let target = shrink.and_then(|shrink| shrink.target(size));
     let (width, height) = target.unwrap_or(size);
@@ -548,6 +549,7 @@ fn finished(
                 height,
                 interpolate: interpolate && replaces_soft_mask,
                 replaces_soft_mask,
+                levels: Default::default(),
                 data: match target {
                     Some(target) => reduced(&data, (size, target), 1, None),
                     None => Arc::from(data),
@@ -557,7 +559,7 @@ fn finished(
         None => {
             let alpha = image_mask::parse(doc, dict, input, (size, 8), shrink)?;
             if target.is_some() && alpha.is_some() {
-                weights = image_mask::weights(doc, dict, input, (size, 8))?;
+                weights = image_mask::weights(doc, dict, input, (size, 8), last)?;
             }
             alpha
         }
@@ -585,6 +587,7 @@ pub(crate) fn image(
     input: &ImageInput<'_>,
     interpolate: bool,
     shrink: Option<Shrink>,
+    last: &image_mask::LastWeights,
 ) -> Result<ImageSource, Error> {
     let mask_in_data = mask_in_data(doc, dict)?;
     let (data, _) = pixels::coded_data(doc, dict, input, Cap::strict(STREAM_LIMIT))?;
@@ -594,7 +597,14 @@ pub(crate) fn image(
     let samples = convert(doc, dict, &picture, (mask_in_data, key.as_deref()))?;
     let size = (picture.image.width as u32, picture.image.height as u32);
     drop(picture);
-    finished(doc, (dict, input), samples, (size, interpolate), shrink)
+    finished(
+        doc,
+        (dict, input),
+        samples,
+        (size, interpolate),
+        shrink,
+        last,
+    )
 }
 
 /// Una `/SMask` comprimida con JPXDecode: tamaño y plano de alfa. Con

@@ -618,7 +618,12 @@ pub struct ImageAlpha {
     pub replaces_soft_mask: bool,
     /// `width * height` bytes, de arriba abajo.
     pub data: Arc<[u8]>,
+    /// El mismo plano promediado a menos tamaño, cuando alguien lo pide.
+    pub levels: AlphaLevels,
 }
+
+/// Los niveles de un `ImageAlpha`, compartidos entre sus copias.
+pub type AlphaLevels = Arc<std::sync::OnceLock<Vec<ImageAlpha>>>;
 
 impl ImageAlpha {
     /// Muestra más cercana al punto `(x, y)` del cuadrado unidad.

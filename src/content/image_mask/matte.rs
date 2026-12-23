@@ -89,6 +89,8 @@ pub(crate) fn shrunk(image: ImageSource, wanted: Option<Shrink>) -> ImageSource 
             width: target.0,
             height: target.1,
             data: shrink(&alpha.data, 1, None),
+            // Los de la grande no valen.
+            levels: Default::default(),
             ..alpha.clone()
         },
     };
@@ -169,6 +171,7 @@ mod tests {
                     height: 1,
                     interpolate: false,
                     replaces_soft_mask: true,
+                    levels: Default::default(),
                     data: Arc::from(alpha),
                 },
             },
