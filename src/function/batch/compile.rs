@@ -1218,6 +1218,23 @@ fn trap_body(template: &Template, options: Options) -> Option<Trap> {
         .flatten()
 }
 
+/// El paso para el núcleo general de iteración, si el bucle no es ya el de
+/// Mandelbrot y da vueltas suficientes. `template` va sin fundir.
+fn general_kernel(
+    template: &Template,
+    count: u32,
+    mandelbrot: bool,
+    options: Options,
+    zero_unseen: bool,
+) -> Option<Arc<Kernel>> {
+    let general = options.cycles && options.fixed_point && !mandelbrot && count >= KERNEL_LAPS;
+    let t = template;
+    general
+        .then(|| Kernel::build(&t.input_types, &t.outputs, &t.nodes, zero_unseen))
+        .flatten()
+        .map(Arc::new)
+}
+
 fn make_loop_body(
     count: u32,
     mut template: Template,
@@ -1231,14 +1248,7 @@ fn make_loop_body(
             false
         };
     let trap = trap_body(&template, options);
-    let general = options.cycles && options.fixed_point && !mandelbrot && count >= KERNEL_LAPS;
-    let kernel = general
-        .then(|| {
-            let t = &template;
-            Kernel::build(&t.input_types, &t.outputs, &t.nodes, zero_unseen)
-        })
-        .flatten()
-        .map(Arc::new);
+    let kernel = general_kernel(&template, count, mandelbrot, options, zero_unseen);
     if options.fuse {
         fuse_template(&mut template);
     }
