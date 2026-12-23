@@ -61,8 +61,12 @@ fn a_fill_built_by_operators_matches_the_loose_one() {
 
 #[test]
 fn mixed_figures_do_not_depend_on_the_chunks() {
-    let mut text = String::from("1 J 1.5 w 1 0 0 RG 0 0 1 rg\n");
+    let mut text = String::from("1 J 1.5 w 1 0 0 RG 1 0 0 rg\n");
     for i in 0..300 {
+        // A mitad, el azul tapa: el orden entre colores también cuenta.
+        if i == 150 {
+            text.push_str("0 0 1 RG 0 0 1 rg\n");
+        }
         let (x, y) = (i % 37, i % 31);
         text.push_str(&match i % 3 {
             0 => format!("{x} {y} m {x} {y} l S\n"),
