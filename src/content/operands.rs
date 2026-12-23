@@ -1,7 +1,7 @@
 //! Pila fija de operandos y análisis de arrays y diccionarios de contenido.
 
 use crate::content::interp::is_known_operator;
-use crate::content::lexer::{Lexer, StringKind, Token, TokenKind};
+use crate::content::lexer::{Lexer, StringKind, TokenKind};
 use crate::error::Error;
 
 const CAP: usize = 64;
