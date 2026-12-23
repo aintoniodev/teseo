@@ -119,8 +119,7 @@ impl Builder<'_> {
             return Ok(());
         }
         let ColorValue::Rgb(color) = exec.state.fill_color else {
-            let samples = stencil::stream_samples(self.doc, stream)?;
-            return self.fill_stencil(exec, &stream.dict, &samples);
+            return self.fill_shared_stencil(exec, reference, stream);
         };
         let key = reference.map(|r| (r, color.map(f32::to_bits)));
         let image = match key.and_then(|k| self.stencil_refs.get(&k)) {
@@ -137,6 +136,35 @@ impl Builder<'_> {
         };
         self.paint_image(exec, image);
         Ok(())
+    }
+
+    /// Con patrón o degradado: el trazado de cada objeto se hace una vez, y
+    /// pintarlo mil veces no suma rectángulos.
+    fn fill_shared_stencil(
+        &mut self,
+        exec: &mut Exec<'_>,
+        reference: Option<ObjRef>,
+        stream: &Stream,
+    ) -> Result<(), Error> {
+        let known = reference.and_then(|r| self.stencil_paths.get(&r).copied());
+        let path = match known {
+            Some(path) => path,
+            None => {
+                let samples = stencil::stream_samples(self.doc, stream)?;
+                let builder = stencil::path(self.doc, &stream.dict, &samples)?;
+                let empty = builder.verbs.is_empty();
+                let path = (!empty)
+                    .then(|| self.scene.add_path_slice(&builder.verbs, &builder.points));
+                self.stencil_paths.extend(reference.map(|r| (r, path)));
+                path
+            }
+        };
+        let Some(path) = path else {
+            return Ok(());
+        };
+        let resolved = self.resolve_paint(exec.state.fill_color, exec.depth)?;
+        let ctm = exec.graphics().ctm;
+        self.push_fill(exec, path, ctm, FillRule::NonZero, resolved)
     }
 
     fn inline_stencil(

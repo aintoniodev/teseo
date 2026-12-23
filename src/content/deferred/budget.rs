@@ -54,6 +54,30 @@ pub(super) fn plan(doc: &Document, groups: &mut [Group]) -> Result<Option<f64>, 
     Ok((full > BUDGET).then(|| image_budget::factor(least)))
 }
 
+/// Píxeles de una imagen de 1 bit a partir de los que se reduce aunque la
+/// página quepa: es un escaneado, y expandirlo y muestrearlo cuesta más.
+const SCAN_PIXELS: u64 = 1 << 22;
+
+/// La imagen gris de 1 bit, sin máscara, que se dibuja a menos de un tercio de
+/// sus píxeles por lado se lee al doble de lo dibujado, contando bits.
+pub(super) fn bilevel(doc: &Document, group: &Group) -> Option<Shrink> {
+    let pending = &group.pending;
+    if pending.stencil.is_some() || !pending.opaque {
+        return None;
+    }
+    let (dict, _) = pending.input.parts();
+    let ((width, height), bits) = image_header(doc, dict).ok()?;
+    let pixels = u64::from(width) * u64::from(height);
+    let space = get_optional(doc, dict, b"ColorSpace").ok()??;
+    let gray = space.as_name() == Some(b"DeviceGray");
+    if bits != 1 || !gray || pixels < SCAN_PIXELS || crate::content::pixels::is_dct(doc, dict).ok()? {
+        return None;
+    }
+    let shrink = Shrink::new(group.drawn, 1.0);
+    let (w, h) = shrink.target((width, height))?;
+    (u64::from(w) * u64::from(h) * 2 <= pixels).then_some(shrink)
+}
+
 /// Los planos que la imagen dejará en memoria. Lo que no se pueda saber aquí se
 /// cuenta al leerla.
 fn planes(doc: &Document, pending: &PendingImage) -> Result<Vec<Plane>, Error> {

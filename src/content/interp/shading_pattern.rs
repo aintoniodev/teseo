@@ -23,7 +23,7 @@ enum Target {
 }
 
 impl Builder<'_> {
-    pub(super) fn push_fill(
+    pub(crate) fn push_fill(
         &mut self,
         exec: &mut Exec<'_>,
         path: PathId,

@@ -3,8 +3,9 @@
 //! hilos la hayan construido.
 
 use crate::content::image_budget::Shrink;
+use crate::content::image_mask::LastWeights;
 use crate::content::resources::{
-    ImageInput, get_optional, image_header, parse_image_source, parse_interpolate,
+    ImageInput, get_optional, image_header, parse_image_sharing, parse_image_source, parse_interpolate,
 };
 use crate::content::stencil;
 use crate::document::Document;
@@ -21,7 +22,7 @@ const EAGER: usize = 64 << 20;
 mod budget;
 mod footprint;
 mod stencils;
-pub(crate) use footprint::drawn_sizes;
+pub(crate) use footprint::{drawn_sizes, scaled_sizes};
 
 /// Lo que hace falta para leer una imagen más tarde.
 pub struct PendingImage {
@@ -154,34 +155,42 @@ struct Group {
 
 /// Lee las imágenes pendientes de `scene`. Sin `view`, todas enteras.
 pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) -> Result<(), Error> {
-    stencils::vectorize(doc, scene, view.is_some())?;
+    let is_stencil = |image: &ImageSource| match &image.data {
+        ImageData::Pending(pending) => pending.stencil.is_some(),
+        _ => false,
+    };
+    if scene.images.iter().any(is_stencil) {
+        // El reparto entre rectángulos y máscaras no puede cambiar de un
+        // azulejo a otro: miraría la escala y no lo que cae dentro.
+        let drawn = view.map(|view| scaled_sizes(scene, view));
+        stencils::vectorize(doc, scene, drawn.as_deref())?;
+    }
     let pending = |image: &ImageSource| matches!(image.data, ImageData::Pending(_));
     if !scene.images.iter().any(pending) {
         return Ok(());
     }
-    let drawn = view.map(|view| {
-        let opaque = |image: usize| match &scene.images[image].data {
-            ImageData::Pending(pending) => pending.opaque,
-            _ => false,
-        };
-        drawn_sizes(scene, view, &opaque)
-    });
+    let drawn = view.map(|view| sizes(scene, view));
     let mut groups = group(scene, drawn.as_deref());
+    let viewed = drawn.is_some();
+    // Los pesos de máscara solo viven mientras se lee la página.
+    let weights = LastWeights::default();
     let factor = match drawn {
         Some(_) => budget::plan(doc, &mut groups)?,
         None => None,
     };
     for group in groups {
-        let shrink = factor.map(|factor| Shrink {
-            shared: group.shared,
-            ..Shrink::new(group.drawn, factor)
-        });
+        let shrink = factor
+            .map(|factor| Shrink {
+                shared: group.shared,
+                ..Shrink::new(group.drawn, factor)
+            })
+            .or_else(|| budget::bilevel(doc, &group).filter(|_| viewed));
         if group.pending.stencil.is_some() {
             stencils::masks(doc, scene, &group, shrink)?;
             continue;
         }
         let (dict, input) = group.pending.input.parts();
-        let image = match parse_image_source(doc, dict, input, shrink) {
+        let image = match parse_image_sharing(doc, dict, input, shrink, &weights) {
             Ok(image) => image,
             Err(_) if group.pending.optional => unseen(),
             Err(error) => return Err(error),
@@ -190,8 +199,16 @@ pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) ->
             scene.images[id] = image.clone();
         }
     }
-    doc.image_masks.forget_weights();
     Ok(())
+}
+
+/// A cuántos píxeles se dibuja cada imagen de la escena.
+fn sizes(scene: &Scene, view: &View) -> Vec<(f64, f64)> {
+    let opaque = |image: usize| match &scene.images[image].data {
+        ImageData::Pending(pending) => pending.opaque,
+        _ => false,
+    };
+    drawn_sizes(scene, view, &opaque)
 }
 
 fn group(scene: &Scene, drawn: Option<&[(f64, f64)]>) -> Vec<Group> {

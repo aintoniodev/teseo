@@ -371,10 +371,37 @@ fn stencils_over_budget_keep_twice_the_drawn_size() {
 #[test]
 fn repeated_stencils_count_once() {
     let content = draw(0, 40, 0) + &draw(0, 40, 40) + &draw(0, 40, 20);
-    let doc = pdf(&content, 1, &[checker_stencil(0)]);
+    let doc = pdf(&content, 1, &[bars_stencil()]);
     let scene = scene(&doc);
     assert!(scene.images.is_empty());
     assert_eq!(scene.paths.len(), 1);
+}
+
+/// Franjas verticales: 200 rectángulos anchos en 1600 columnas.
+fn bars_stencil() -> Vec<u8> {
+    image(1600, 1600, "/ImageMask true", &[0x0fu8; 200 * 1600])
+}
+
+/// Con más de un rectángulo por píxel dibujado va como máscara; la dispersa,
+/// en rectángulos.
+#[test]
+fn dense_stencils_become_masks_and_sparse_ones_do_not() {
+    let content = draw(0, 40, 0) + &draw(1, 40, 40);
+    let doc = pdf(&content, 2, &[checker_stencil(0), bars_stencil()]);
+    let scene = scene(&doc);
+    assert_eq!(scene.images.len(), 1);
+    let (_, alpha) = masked(&scene, 0);
+    assert!(alpha.len() >= 800 * 800);
+    assert_eq!(scene.paths.len(), 1);
+}
+
+/// Un escaneado gris de 1 bit se lee al doble de lo dibujado aunque quepa.
+#[test]
+fn a_bilevel_scan_is_read_at_twice_the_drawn_size() {
+    let doc = pdf(&draw(0, 100, 0), 1, &[bilevel(4000)]);
+    assert_eq!(sizes(&scene(&doc)), [2000]);
+    let small = pdf(&draw(0, 100, 0), 1, &[bilevel(2500)]);
+    assert_eq!(sizes(&scene(&small)), [2500]);
 }
 
 /// La matriz del patrón cuenta para lo que se dibuja dentro de su celda.
@@ -435,4 +462,54 @@ fn images_out_of_view_cost_nothing() {
     let sizes = sizes(&scene(&pdf(&content, 3, &extras)));
     assert_eq!(sizes[1], 1, "{sizes:?}");
     assert!(sizes[0] >= 2000 && sizes[2] >= 2000, "{sizes:?}");
+}
+
+/// Con un patrón no hay máscara, pero el trazado se comparte.
+#[test]
+fn a_patterned_stencil_is_traced_once() {
+    let cell = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] \
+         /XStep 5 /YStep 5 /Resources << >>",
+        b"0 g 0 0 2 2 re f",
+    );
+    let extras = [cell, bars_stencil()];
+    let resources = "<< /Pattern << /P 5 0 R >> /XObject << /I 6 0 R >> >>";
+    let content = b"/Pattern cs /P scn q 40 0 0 40 0 0 cm /I Do Q q 40 0 0 40 50 0 cm /I Do Q";
+    let doc = Document::from_bytes(file("", content, resources, &extras)).unwrap();
+    let scene = scene(&doc);
+    let paths: Vec<_> = scene.nodes[scene.root.index()]
+        .ops
+        .iter()
+        .filter_map(|op| match *op {
+            crate::scene::Op::Fill { path, .. } => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths.len(), 2);
+    assert_eq!(paths[0], paths[1]);
+}
+
+/// Dos azulejos de la misma escala reparten igual rectángulos y máscaras.
+#[test]
+fn tiles_of_a_scale_choose_the_same_stencils() {
+    let rows: Vec<u8> = (0..256)
+        .flat_map(|y: usize| [if y.is_multiple_of(2) { 0x55u8 } else { 0xaa }; 32])
+        .collect();
+    let checker = image(256, 256, "/ImageMask true", &rows);
+    let extras: Vec<_> = (0..5).map(|_| checker.clone()).collect();
+    // Cuatro grandes a la izquierda, dispersas, y una pequeña densa a la derecha.
+    let mut content: String = (0..4).map(|i| draw(i, 40, 0)).collect();
+    content += &draw(4, 2, 95);
+    let doc = pdf(&content, 5, &extras);
+    let page = PageTree::open(&doc).unwrap().page(&doc, 1).unwrap();
+    let kept = |shift: f64| {
+        let view = View {
+            width: 100,
+            height: 1000,
+            page_to_pixel: crate::geom::Matrix::new(10.0, 0.0, 0.0, -10.0, -shift, 1000.0),
+        };
+        let scene = build_scene_for(&doc, &page, &view).unwrap();
+        (scene.images.len(), scene.paths.len())
+    };
+    assert_eq!(kept(0.0), kept(900.0));
 }

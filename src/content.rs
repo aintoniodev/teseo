@@ -1,6 +1,7 @@
 //! Conversión de operadores de contenido PDF a `Scene`.
 
 mod annotations;
+mod bits;
 pub(crate) mod builder;
 pub mod compare;
 pub mod deferred;

@@ -745,6 +745,17 @@ pub(crate) fn parse_image_source(
     input: ImageInput<'_>,
     shrink: Option<Shrink>,
 ) -> Result<ImageSource, Error> {
+    parse_image_sharing(doc, dict, input, shrink, &Default::default())
+}
+
+/// Como `parse_image_source`, reutilizando los pesos de máscara de `last`.
+pub(crate) fn parse_image_sharing(
+    doc: &Document,
+    dict: &Dict,
+    input: ImageInput<'_>,
+    shrink: Option<Shrink>,
+    last: &image_mask::LastWeights,
+) -> Result<ImageSource, Error> {
     let (size, bits) = image_header(doc, dict)?;
     let (width, height) = size;
     let interpolate = parse_interpolate(doc, dict)?;
@@ -757,7 +768,7 @@ pub(crate) fn parse_image_source(
     let data = match alpha {
         Some(alpha) => {
             let weights = match target {
-                Some(_) => image_mask::weights(doc, dict, &input, (size, bits))?,
+                Some(_) => image_mask::weights(doc, dict, &input, (size, bits), last)?,
                 None => None,
             };
             let shape = (size, bits, target);
