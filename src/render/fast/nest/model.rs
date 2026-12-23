@@ -140,6 +140,8 @@ pub(super) struct Cell {
     /// Trapecios de las casillas mixtas, y los de cada una.
     pub trapezoids: Vec<Trapezoid>,
     pub ranges: Vec<(u32, u32)>,
+    /// Si ella o alguna descendiente tiene figuras: su recorte cuesta más.
+    pub figures: bool,
     /// Color medio exacto de la celda.
     pub mean: [f32; 3],
     pub area: f64,
@@ -199,17 +201,18 @@ fn geometry(
 /// Lo que ya pesa una celda, para parar en cuanto una con figuras pase de sus
 /// topes. Las de solo rectángulos no tienen estos.
 #[derive(Default)]
-struct Load {
+pub(super) struct Load {
     layers: usize,
     edges: usize,
     figures: bool,
 }
 
 impl Load {
-    fn add(&mut self, layer: &Layer) -> Option<()> {
+    /// Cuenta una capa de `rects` rectángulos y contornos de `points` puntos.
+    pub(super) fn add(&mut self, rects: usize, points: usize) -> Option<()> {
         self.layers += 1;
-        self.edges += 2 * layer.rects.len() + layer.contours.iter().map(Vec::len).sum::<usize>();
-        self.figures |= !layer.contours.is_empty();
+        self.edges += 2 * rects + points;
+        self.figures |= points > 0;
         let heavy = self.layers > shapes::MAX_LAYERS || self.edges > shapes::MAX_EDGES;
         (!(self.figures && heavy)).then_some(())
     }
@@ -391,7 +394,9 @@ impl Builder<'_> {
         if height > MAX_DEPTH {
             return None;
         }
-        let cell = self.finish_cell(bbox, layers, children)?;
+        let mut cell = self.finish_cell(bbox, layers, children)?;
+        let below = |c: &Child| self.cells[c.cell as usize].figures;
+        cell.figures = !cell.ranges.is_empty() || cell.children.iter().any(below);
         let index = self.cells.len() as u32;
         self.cells.push(cell);
         self.heights.push(height);
@@ -433,6 +438,10 @@ impl Builder<'_> {
                 } => {
                     plain_state(scene, state)?;
                     let (rects, contours) = geometry(scene, path, to_node, tolerance)?;
+                    // Sin presupuesto para más figuras no se aplana ni una más.
+                    if !contours.is_empty() && self.layouts.exhausted() {
+                        return None;
+                    }
                     let paint = match scene.paints.get(paint.index())? {
                         Paint::Rgb(color) => LayerPaint::Solid(clamp_color(color)?),
                         Paint::Tiling(tiling) => {
@@ -470,7 +479,9 @@ impl Builder<'_> {
                 _ => return None,
             }
             // Antes de aplanar y copiar la capa siguiente.
-            load.add(layers.last()?)?;
+            let layer = layers.last()?;
+            let points = layer.contours.iter().map(Vec::len).sum();
+            load.add(layer.rects.len(), points)?;
         }
         Some((layers, children))
     }
@@ -584,6 +595,7 @@ fn cell(
         children,
         trapezoids,
         ranges,
+        figures: false,
         mean,
         area: bbox.width() * bbox.height(),
     }

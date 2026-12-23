@@ -21,10 +21,15 @@ const MAX_EXCESS: f64 = 3.0;
 /// Bordes y capas de una celda, como mucho.
 pub(super) const MAX_EDGES: usize = 4096;
 pub(super) const MAX_LAYERS: usize = 256;
-/// Trapecios de una celda, como mucho, y de todas las del modelo: cada nivel
-/// guarda los suyos (unos 60 MiB en total como mucho).
+/// Trapecios de una celda, como mucho.
 const MAX_TRAPEZOIDS: usize = 1 << 14;
-const MODEL_TRAPEZOIDS: usize = 1 << 19;
+/// Bytes que ocupan como mucho las formas de un modelo: las de la caché, con
+/// sus claves, y la copia de cada celda.
+const MODEL_BYTES: usize = 1 << 27;
+/// Lo que pesa una celda aparte de sus casillas (tablas de sus ejes).
+const CELL_BYTES: usize = 4096;
+/// Casilla, con su pieza y su dueña.
+const SLOT_BYTES: usize = 64;
 /// Partes en que se divide cada eje donde hay bordes inclinados. Más fina
 /// (32, 64) gasta más en tramos cortos y en casillas que mirar.
 const SPLIT: usize = 16;
@@ -77,6 +82,7 @@ impl Cell {
         (ix0, ix1): (usize, usize),
         (iy0, iy1): (usize, usize),
         [x0, y0, x1, y1]: [f64; 4],
+        work: &mut u32,
     ) -> Option<(Slot, ([f64; 2], [f64; 2]))> {
         let nx = self.xs.len() - 1;
         let mut found = None;
@@ -92,7 +98,11 @@ impl Cell {
                             x1.min(self.xs[ix + 1]),
                             y1.min(self.ys[iy + 1]),
                         ];
-                        self.shapes(k).iter().find(|t| t.holds(part))?.slot
+                        let shapes = self.shapes(k);
+                        let at = shapes.iter().position(|t| t.holds(part));
+                        let looked = at.map_or(shapes.len(), |at| at + 1);
+                        *work = work.saturating_sub(1 + (looked / 4) as u32);
+                        shapes[at?].slot
                     }
                     slot => slot,
                 };
@@ -119,6 +129,10 @@ impl Cell {
     }
 }
 
+#[cfg(test)]
+#[path = "tests_layouts.rs"]
+mod tests;
+
 /// Una capa: sus contornos ya en coordenadas de la celda.
 pub(super) struct Outline {
     pub contours: Vec<Vec<Point>>,
@@ -138,11 +152,27 @@ struct Layout {
     shares: Vec<f64>,
 }
 
+impl Layout {
+    fn bytes(&self) -> usize {
+        CELL_BYTES
+            + self.slots.len() * SLOT_BYTES
+            + std::mem::size_of_val(self.trapezoids.as_slice())
+            + std::mem::size_of_val(self.ranges.as_slice())
+    }
+}
+
+/// Resta `units` de `left`; si no llegan, lo agota.
+fn spend(left: &mut usize, units: usize) -> Option<()> {
+    let rest = left.checked_sub(units);
+    *left = rest.unwrap_or(0);
+    rest.map(drop)
+}
+
 /// Las formas ya calculadas y las operaciones que quedan para las demás.
 pub(super) struct Layouts {
     seen: HashMap<Vec<u64>, Option<Rc<Layout>>>,
     work: usize,
-    /// Trapecios que quedan por repartir.
+    /// Bytes que quedan por repartir.
     room: usize,
 }
 
@@ -151,8 +181,13 @@ impl Layouts {
         Self {
             seen: HashMap::new(),
             work,
-            room: MODEL_TRAPEZOIDS,
+            room: MODEL_BYTES,
         }
+    }
+
+    /// Si ya no queda para ninguna figura más.
+    pub fn exhausted(&self) -> bool {
+        self.work == 0 || self.room == 0
     }
 
     /// Compila las capas sobre la celda `bbox`. `paint` da el contenido de cada
@@ -165,16 +200,22 @@ impl Layouts {
         paint: &[Slot],
         color: impl Fn(Slot) -> [f32; 3],
     ) -> Option<Grid> {
+        if self.exhausted() {
+            return None;
+        }
         let key = key(&bbox, &mut layers);
         let layout = match self.seen.get(&key) {
             Some(layout) => layout.clone(),
             None => {
                 let layout = layout(bbox, &layers, &mut self.work).map(Rc::new);
+                // Lo que no cabe no se guarda; el fallo también ocupa su clave.
+                let bytes = layout.as_ref().map_or(0, |l| l.bytes());
+                spend(&mut self.room, size_of_val(key.as_slice()) + bytes)?;
                 self.seen.insert(key, layout.clone());
                 layout
             }
         }?;
-        self.room = self.room.checked_sub(layout.trapezoids.len())?;
+        spend(&mut self.room, layout.bytes())?;
         let painted = |slot: Slot| match slot {
             Slot::Child(layer) => paint[layer as usize],
             other => other,
@@ -327,9 +368,12 @@ fn flatten(
 }
 
 /// Error de aplanado en unidades de una celda de lado `side` que mide
-/// `pixels` píxeles. El tamaño se redondea a la potencia de dos de encima.
+/// `pixels` píxeles (infinito si no se sabe: 2048). El tamaño se redondea a la
+/// potencia de dos de encima; una curva que así pida demasiados tramos se
+/// rechaza.
 pub(super) fn tolerance(side: f64, pixels: f64) -> f64 {
-    let pixels = pixels.clamp(8.0, 2048.0).log2().ceil().exp2();
+    let pixels = if pixels.is_finite() { pixels } else { 2048.0 };
+    let pixels = pixels.clamp(8.0, 65536.0).log2().ceil().exp2();
     TOLERANCE * side / pixels
 }
 
@@ -521,6 +565,12 @@ fn cuts(layers: &[Outline], bbox: &Rect, axis: usize) -> Vec<f64> {
     straight
 }
 
+/// Ordena las alturas y junta las que distan `eps` o menos.
+fn merge(out: &mut Vec<f64>, eps: f64) {
+    out.sort_by(f64::total_cmp);
+    out.dedup_by(|b, a| *b - *a <= eps);
+}
+
 /// Alturas en que se corta la celda: cortes de la cuadrícula, extremos de
 /// bordes, cruces entre bordes y cruces con los lados de la celda.
 fn breaks(edges: &[Edge], bbox: &Rect, ys: &[f64], eps: f64, work: &mut usize) -> Option<Vec<f64>> {
@@ -537,19 +587,25 @@ fn breaks(edges: &[Edge], bbox: &Rect, ys: &[f64], eps: f64, work: &mut usize) -
             );
         }
         for b in edges[i + 1..].iter().take_while(|b| b.y0 < a.y1) {
-            *work = work.checked_sub(1)?;
+            spend(work, 1)?;
             let (from, to) = (b.y0.max(lo), a.y1.min(b.y1).min(hi));
             let y = (b.at - a.at) / (a.slope - b.slope);
             if y > from + eps && y < to - eps {
                 out.push(y);
             }
         }
-        if out.len() > 4 * MAX_EDGES {
-            return None;
+        // Se junta lo repetido de tarde en tarde y se cuenta lo que queda.
+        if out.len() > 8 * MAX_EDGES {
+            merge(&mut out, eps);
+            if out.len() > 4 * MAX_EDGES {
+                return None;
+            }
         }
     }
-    out.sort_by(f64::total_cmp);
-    out.dedup_by(|b, a| *b - *a <= eps);
+    merge(&mut out, eps);
+    if out.len() > 4 * MAX_EDGES {
+        return None;
+    }
     // El borde de la celda se conserva exacto.
     *out.last_mut()? = hi;
     Some(out)
@@ -590,7 +646,7 @@ impl Sweep<'_> {
         self.active.retain(|e| e.y1 > middle);
         self.active
             .sort_by(|a, b| a.x(middle).total_cmp(&b.x(middle)));
-        *work = work.checked_sub(1 + self.active.len() * (1 + self.layers.len() / 8))?;
+        spend(work, 1 + self.active.len() * (1 + self.layers.len() / 8))?;
         self.winding.fill(0);
         let mut out: Vec<Span> = Vec::new();
         let (mut from, mut line) = (bbox.x0(), [bbox.x0(), 0.0]);
@@ -667,7 +723,7 @@ fn scatter(
         if x0 >= right.1 - eps {
             break;
         }
-        *work = work.checked_sub(1)?;
+        spend(work, 1)?;
         let rect = [x0.max(left.0), low, x1.min(right.1), high];
         if rect[2] - rect[0] <= eps {
             continue;

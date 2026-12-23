@@ -28,6 +28,18 @@ pub(super) const PIXEL_WORK: u32 = 4096;
 /// con tres niveles la mediana ya pide 15.000 unidades, y con 16.384 el p99 del
 /// error era 14 niveles de 255; con 32.768 es 3.
 pub(super) const FIGURE_WORK: u32 = 8 * PIXEL_WORK;
+/// Ancho de los tramos de fila que comparten presupuesto en las celdas con
+/// figuras. Se calculan siempre enteros, así que el color no depende de cómo se
+/// repartan los hilos.
+pub(super) const SEGMENT: i32 = 64;
+/// Trabajo de una página entera en celdas con figuras, que se reparte a partes
+/// iguales entre sus píxeles: unos 20 s de CPU en el peor caso medido. Gastado
+/// el de un tramo, lo que queda de él pesa su color medio.
+pub(super) const PAGE_WORK: usize = 3 << 26;
+/// Un tramo no baja de esto, el doble de lo que más gasta `babel` (7.840), ni
+/// pasa de 12.288 por píxel.
+pub(super) const SEGMENT_FLOOR: u32 = 1 << 14;
+pub(super) const SEGMENT_WORK: u32 = 3 << 18;
 /// Lo mismo para una textura entera, sumados sus téxeles. Agotado, la celda se
 /// queda sin textura: no se guarda un téxel a medias. Construir texturas va
 /// aparte de `PIXEL_WORK`: cada una se intenta una vez, pero un modelo hostil
@@ -41,8 +53,8 @@ const RASTER_WORK: u32 = 16;
 /// Celdas de distancia al origen a partir de las cuales las coordenadas ya no
 /// distinguen una baldosa de la siguiente.
 const MAX_TILES: f64 = 1e12;
-/// Vértices de una huella recortada. Cada nivel añade como mucho cuatro; antes
-/// de bajar a un hijo se mira que quepan.
+/// Vértices de una huella recortada. Cada nivel añade como mucho cuatro, o seis
+/// con casillas de rectas; antes de bajar a un hijo se mira que quepan.
 pub(super) const MAX_VERTICES: usize = 16;
 
 /// Si desde `from` se puede repartir el lado `side` de una huella sobre `cell`.
@@ -93,6 +105,17 @@ impl Polygon {
         out.points[2] = (x0 + a + c, y0 + b + d);
         out.points[3] = (x0 + c, y0 + d);
         out.len = 4;
+        out
+    }
+
+    /// Polígono regular de `corners` vértices.
+    #[cfg(test)]
+    pub fn regular((x, y): (f64, f64), radius: f64, corners: usize) -> Self {
+        let mut out = Self::EMPTY;
+        for i in 0..corners {
+            let (sin, cos) = (i as f64 / corners as f64 * std::f64::consts::TAU).sin_cos();
+            out.push((x + radius * cos, y + radius * sin));
+        }
         out
     }
 

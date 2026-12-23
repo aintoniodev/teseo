@@ -3,6 +3,7 @@
 //! compartir código con `shapes.rs` ni `area.rs`.
 
 use super::Model;
+use super::area::{Coverage, Polygon};
 use super::eval::Instance;
 use super::model::STOP_AREA;
 use super::tests::{push_fill, rect_path};
@@ -355,19 +356,21 @@ fn difference(scene: &Scene, tiling: TilingId, slow: &Slow, to_device: Matrix) -
     (mean, all[all.len() * 99 / 100])
 }
 
+/// Celdas de 80, 31 y 320 píxeles; rectas, giradas y sesgadas.
+const VIEWS: [[f64; 6]; 4] = [
+    [0.8, 0.0, 0.0, 0.8, 3.3, 1.9],
+    [0.31, 0.0, 0.0, -0.31, 0.4, 70.2],
+    [2.9, 1.3, -1.3, 2.9, 40.0, -17.0],
+    [0.9, 0.2, 0.5, 0.7, -11.0, 5.0],
+];
+
 #[test]
 fn shapes_match_the_slow_model_at_every_size() {
-    // Celdas de 80, 31 y 320 píxeles; rectas, giradas y sesgadas.
-    let views = [
-        Matrix::new(0.8, 0.0, 0.0, 0.8, 3.3, 1.9),
-        Matrix::new(0.31, 0.0, 0.0, -0.31, 0.4, 70.2),
-        Matrix::new(2.9, 1.3, -1.3, 2.9, 40.0, -17.0),
-        Matrix::new(0.9, 0.2, 0.5, 0.7, -11.0, 5.0),
-    ];
     // Medido: con un nivel, hasta 0,4 y 2,0; con dos, hasta 0,7 y 3,4.
     for (levels, mean_limit, p99_limit) in [(1, 0.6, 3.0), (2, 1.0, 5.0)] {
         let (scene, tiling, slow) = case(levels);
-        for view in views {
+        for [a, b, c, d, e, f] in VIEWS {
+            let view = Matrix::new(a, b, c, d, e, f);
             let (mean, p99) = difference(&scene, tiling, &slow, view);
             assert!(
                 mean <= mean_limit && p99 <= p99_limit,
@@ -375,6 +378,130 @@ fn shapes_match_the_slow_model_at_every_size() {
             );
         }
     }
+}
+
+/// Una madre solo de rectángulos cuyas dos mitades son mosaicos de `case(1)`.
+fn mother() -> (Scene, TilingId, Slow) {
+    let mut scene = Scene::new();
+    let bbox = Rect::new(0.0, 0.0, CELL, CELL);
+    let (child, below) = build(&mut scene, 1);
+    let node = scene.add_node(Node {
+        bbox: Some(bbox),
+        group: None,
+        ops: Vec::new(),
+    });
+    let mut tiling = Tiling {
+        cell: child,
+        to_node: Matrix::identity(),
+        bbox,
+        x_step: CELL,
+        y_step: CELL,
+    };
+    for (half, to_node) in matrices(2).into_iter().enumerate() {
+        let x = half as f64 * 0.5 * CELL;
+        let rect = rect_path(&mut scene, Rect::new(x, 0.0, x + 0.5 * CELL, CELL));
+        tiling.to_node = to_node;
+        let paint = Paint::Tiling(scene.add_tiling(tiling.clone()));
+        push_fill(
+            &mut scene,
+            node,
+            rect,
+            FillRule::NonZero,
+            paint,
+            State::default(),
+        );
+    }
+    tiling.cell = node;
+    tiling.to_node = Matrix::identity();
+    let root = scene.add_tiling(tiling);
+    let mut slow = Slow {
+        background: [[0.0; 3]; 2],
+        figures: Vec::new(),
+        child: Some((Box::new(below), matrices(2))),
+        mean: [0.0; 3],
+    };
+    slow.measure();
+    (scene, root, slow)
+}
+
+/// Las figuras de los descendientes piden el mismo presupuesto que las propias.
+#[test]
+fn a_mother_of_rects_over_shapes_matches_the_slow_model() {
+    let (scene, tiling, slow) = mother();
+    for [a, b, c, d, e, f] in VIEWS {
+        let view = Matrix::new(a, b, c, d, e, f);
+        let (mean, p99) = difference(&scene, tiling, &slow, view);
+        println!("madre {}: media {mean:.3} p99 {p99:.2}", view.a);
+        // Con el presupuesto de una celda lisa, p99 5,8 en la vista sesgada.
+        assert!(
+            mean <= 1.0 && p99 <= 5.0,
+            "{view:?}: media {mean:.3} p99 {p99:.2}"
+        );
+    }
+}
+
+/// Muchos lunares sin hijos delante del anidado no le quitan el presupuesto:
+/// solo se compilan los mosaicos que anidan y sus descendientes.
+#[test]
+fn flat_tilings_before_a_nest_do_not_use_its_budget() {
+    let mut scene = Scene::new();
+    let bbox = Rect::new(0.0, 0.0, CELL, CELL);
+    for i in 0..120 {
+        let node = scene.add_node(Node {
+            bbox: Some(bbox),
+            group: None,
+            ops: Vec::new(),
+        });
+        let rect = rect_path(&mut scene, bbox);
+        let white = Paint::Rgb([1.0; 3]);
+        push_fill(
+            &mut scene,
+            node,
+            rect,
+            FillRule::NonZero,
+            white,
+            State::default(),
+        );
+        let mut figure = needles(60);
+        // Cada una distinta: no comparten forma.
+        figure.contours.push(polygon(&[
+            (1.0, 1.0),
+            (2.0 + f64::from(i) * 0.01, 1.0),
+            (1.0, 2.0),
+        ]));
+        let path = path(&mut scene, &figure);
+        let black = Paint::Rgb(figure.color);
+        push_fill(&mut scene, node, path, figure.rule, black, State::default());
+        // Cada capa de más encarece cada franja del barrido.
+        for _ in 0..200 {
+            let grey = Paint::Rgb([0.5; 3]);
+            push_fill(
+                &mut scene,
+                node,
+                rect,
+                FillRule::NonZero,
+                grey,
+                State::default(),
+            );
+        }
+        scene.add_tiling(Tiling {
+            cell: node,
+            to_node: Matrix::identity(),
+            bbox,
+            x_step: CELL,
+            y_step: CELL,
+        });
+    }
+    let (cell, _) = build(&mut scene, 1);
+    let nest = scene.add_tiling(Tiling {
+        cell,
+        to_node: Matrix::identity(),
+        bbox,
+        x_step: CELL,
+        y_step: CELL,
+    });
+    let model = Model::build_at(&scene, &Matrix::identity());
+    assert!(model.root(nest).is_some(), "el anidado se compila");
 }
 
 /// Una celda con `count` triángulos finos cruzados entre sí.
@@ -411,8 +538,8 @@ fn a_cell_with_too_many_crossing_edges_falls_back() {
         white,
         State::default(),
     );
-    // 600 bordes, bajo `MAX_EDGES`: los que saltan son los topes de cruces y
-    // trapecios.
+    // 600 bordes, bajo `MAX_EDGES`: el tope que salta es el de alturas de corte
+    // (`breaks`), por los cruces.
     let figure = needles(200);
     let path = path(&mut scene, &figure);
     let black = Paint::Rgb(figure.color);
@@ -485,27 +612,23 @@ fn a_nest_with_shapes_that_leaves_a_hole_falls_back() {
     assert!(holed(false).is_empty(), "un hueco no se compila");
 }
 
-/// Con tres niveles de giros distintos el recorte acumula vértices: ninguno se
-/// puede perder (`Polygon::push` lo comprueba al depurar).
+/// Una huella de 12 vértices sobre un hijo con figuras no baja: recortada en
+/// él puede llegar a 18, y solo caben 16. Con 10, sí baja.
 #[test]
-fn three_turned_levels_keep_every_vertex() {
-    let (scene, tiling, _) = case(3);
-    for view in [
-        Matrix::new(2.9, 1.3, -1.3, 2.9, 40.0, -17.0),
-        Matrix::new(9.0, 4.0, -4.0, 9.0, -100.0, -90.0),
-        Matrix::new(0.9, 0.2, 0.5, 0.7, -11.0, 5.0),
-    ] {
-        let mut scene = scene.clone();
-        scene.tilings[tiling.index()].to_node = view;
-        let model = Model::build_at(&scene, &Matrix::identity());
-        let root = model.root(tiling).expect("se compila");
-        let instance = Instance::new(&model, root, &view).expect("instancia");
-        for y in 0..120 {
-            for x in 0..120 {
-                std::hint::black_box(instance.pixel(x, y));
-            }
-        }
-    }
+fn a_footprint_with_no_room_for_six_more_vertices_uses_the_mean() {
+    let (scene, tiling, _) = case(2);
+    let model = Model::build_at(&scene, &Matrix::identity());
+    let root = model.root(tiling).expect("se compila");
+    let child = model.cells[root as usize].children[1].mean.map(f64::from);
+    // Sobre el fondo de la mitad derecha, bajo todas las figuras.
+    let color = |corners| {
+        let polygon = Polygon::regular((60.0, 1.8), 1.0, corners);
+        let mut work = u32::MAX;
+        Coverage::mean(&model.cells, root, 0.01, &polygon, &mut work)
+    };
+    let far = |a: [f64; 3]| (0..3).map(|k| (a[k] - child[k]).abs()).fold(0.0, f64::max);
+    assert!(far(color(12)) < 1e-6, "{:?} contra {child:?}", color(12));
+    assert!(far(color(10)) > 1e-3, "{:?} es la media", color(10));
 }
 
 /// El contorno de un cuarto de círculo de radio `r` en una celda de 100

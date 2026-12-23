@@ -3,9 +3,9 @@
 use crate::geom::Matrix;
 use crate::scene::{NodeId, Op, Paint, PaintId, Scene};
 
-/// Visitas que se hacen como mucho: un fichero hostil comparte nodos y mosaicos
-/// en árbol.
-const MAX_VISITS: usize = 1 << 14;
+/// Operaciones que se miran como mucho: un fichero hostil comparte nodos y
+/// mosaicos en árbol, y repite un XObject grande con `Do`.
+const MAX_VISITS: usize = 1 << 20;
 
 /// Para cada mosaico, la mayor escala (píxeles por unidad de su espacio) con la
 /// que se pinta desde la página; `None` si no se llegó a él.
@@ -20,13 +20,14 @@ pub(super) fn scales(scene: &Scene, page_to_pixel: &Matrix) -> Vec<Option<f64>> 
     }
     let mut visits = 0;
     while let Some((node, to_pixel)) = walk.pending.pop() {
-        visits += 1;
-        if visits > MAX_VISITS {
-            break;
-        }
         let Some(node) = scene.nodes.get(node.index()) else {
             continue;
         };
+        // La página se mira entera; lo demás, mientras quede.
+        if visits > MAX_VISITS {
+            break;
+        }
+        visits += 1 + node.ops.len();
         for op in &node.ops {
             walk.visit(op, &to_pixel);
         }

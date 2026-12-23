@@ -180,7 +180,7 @@ pub(super) struct Raster {
 impl Raster {
     fn new(cells: &[Cell], cell: &Cell, area: f64) -> Option<Self> {
         let mut texels = vec![[0.0f32; 4]; SIDE * HEIGHT];
-        let mut work = if cell.ranges.is_empty() {
+        let mut work = if !cell.figures {
             TEXTURE_WORK
         } else {
             FIGURE_TEXTURE_WORK
