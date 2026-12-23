@@ -79,7 +79,9 @@ impl Page {
     /// Aplica un segmento; `true` si la página se acabó.
     pub(super) fn apply(&mut self, segment: &Segment<'_>) -> Result<bool, Error> {
         // Un número repetido que falle no puede dejar en pie al anterior.
-        self.stored.remove(&segment.number);
+        if matches!(segment.kind, 0 | 4 | 16 | 20 | 36 | 40 | 53) {
+            self.stored.remove(&segment.number);
+        }
         self.check_referred(segment)?;
         match segment.kind {
             0 => self.symbols(segment)?,

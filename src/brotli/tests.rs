@@ -64,3 +64,49 @@ fn noise_never_panics() {
         drop(decode(&broken, 4096));
     }
 }
+
+/// Las mismas secuencias con las que se generaron los ficheros de `fixtures`,
+/// comprimidos con `brotli` 1.2.1; los metadatos, a mano y comprobados con él.
+fn sequence(seed: u32, len: usize) -> impl Iterator<Item = u32> {
+    std::iter::successors(Some(seed), |s| {
+        Some(s.wrapping_mul(1_103_515_245).wrapping_add(12345))
+    })
+    .skip(1)
+    .take(len)
+    .map(|s| s >> 16)
+}
+
+/// Tramos de 1500 bytes de tres alfabetos sin nada en común.
+fn blocks() -> Vec<u8> {
+    let alphabets: [[u8; 4]; 3] = [*b"etao", *b"0123", [200, 201, 202, 203]];
+    sequence(7, 9000)
+        .enumerate()
+        .map(|(i, x)| alphabets[(i / 1500) % 3][x as usize & 3])
+        .collect()
+}
+
+#[test]
+fn uncompressed_block() {
+    let noise: Vec<u8> = sequence(1, 300).map(|x| x as u8).collect();
+    let packed = include_bytes!("fixtures/raw.br");
+    assert_eq!(decode(packed, 1 << 20).unwrap(), noise);
+}
+
+/// Tres tipos de bloque de literales.
+#[test]
+fn several_block_types() {
+    let packed = include_bytes!("fixtures/blocks.br");
+    assert_eq!(decode(packed, 1 << 20).unwrap(), blocks());
+}
+
+#[test]
+fn large_window() {
+    let packed = include_bytes!("fixtures/large.br");
+    assert_eq!(decode(packed, 1 << 20).unwrap(), blocks()[..600]);
+}
+
+#[test]
+fn metadata_blocks_add_nothing() {
+    let packed = include_bytes!("fixtures/metadata.br");
+    assert_eq!(decode(packed, 100).unwrap(), b"hola.");
+}

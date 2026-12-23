@@ -2117,6 +2117,32 @@ mod tests {
         assert_eq!(&*doc.stream_data(s.as_stream().unwrap()).unwrap(), [0x00]);
     }
 
+    /// Unos globales que no se pueden leer no se llevan lo que la página dibuja
+    /// por sí sola: aquí, una fila negra sin nada referido.
+    #[test]
+    fn broken_jbig2_globals_keep_the_rest_of_the_page() {
+        let page: &[u8] = &[
+            0, 0, 0, 1, 48, 0, 1, 0, 0, 0, 19, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4,
+            0, 0,
+        ];
+        let mut body =
+            b"<< /Length 30 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 5 0 R >> \
+            >>\nstream\n"
+                .to_vec();
+        body.extend_from_slice(page);
+        body.extend_from_slice(b"\nendstream");
+        let objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /MediaBox [0 0 10 10] >>".to_vec(),
+            body,
+            b"<< /Length 4 /Filter /FlateDecode >>\nstream\nhola\nendstream".to_vec(),
+        ];
+        let doc = Document::from_bytes(build_classic(&objects, "")).unwrap();
+        let s = doc.resolve(ObjRef { num: 4, r#gen: 0 }).unwrap();
+        assert_eq!(&*doc.stream_data(s.as_stream().unwrap()).unwrap(), [0x00]);
+    }
+
     #[test]
     fn encryption_unsupported() {
         let objects = vec![

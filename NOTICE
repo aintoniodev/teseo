@@ -106,3 +106,9 @@ Teseo incluye material de terceros.
    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
    THE SOFTWARE.
+
+7. Flujos de prueba de JBIG2 (src/jbig2/fixtures/, salvo mixed.jb2 y
+   wide-patterns.jb2, que son propios): los flujos de imagen de las páginas
+   test/pdfs/bitmap-*.pdf de pdf.js, https://github.com/mozilla/pdf.js,
+   commit fee7cd0a. Licencia Apache 2.0
+   (https://www.apache.org/licenses/LICENSE-2.0). Solo se usan en las pruebas.

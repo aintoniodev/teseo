@@ -96,6 +96,26 @@ fn text_uses_symbols_from_the_globals() {
     assert_eq!(out, [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
 }
 
+/// El primer diccionario está cortado: sin él, el símbolo 0 del texto sería
+/// el del segundo, que es otro. No se dibuja texto.
+#[test]
+fn a_broken_dictionary_leaves_no_text_instead_of_another() {
+    let mut cut = vec![0, 1];
+    cut.extend(words(&[2, 2]));
+    cut.extend(bits("10  1110 101"));
+    let mut text = text_page();
+    let at = text
+        .windows(3)
+        .position(|w| w == [6, 0x20, 1])
+        .expect("cabecera del texto");
+    text.splice(at + 1..at + 3, [0x40, 3, 1]);
+    let globals = [segment(3, 0, &[], &cut), dictionary()].concat();
+    let whole = decode(&text_page(), &dictionary(), 100).unwrap();
+    assert_ne!(whole, [0xff; 8]);
+    // Sin nada que dibujar, el error es el del diccionario cortado.
+    assert!(decode(&text, &globals, 100).is_err());
+}
+
 #[test]
 fn a_file_header_in_front_is_tolerated() {
     let mut file = vec![
