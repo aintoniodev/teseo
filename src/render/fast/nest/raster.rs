@@ -327,8 +327,10 @@ fn paint(
             match piece.slot {
                 Slot::Solid(color) => accumulate(texel, color.map(f64::from), cover),
                 Slot::Child(index) => {
-                    let whole = Polygon::rectangle(rect);
-                    let color = child_color(cells, cell, area, index, &whole, work);
+                    let [x0, y0, x1, y1] = rect;
+                    let size = (x1 - x0) * (y1 - y0);
+                    let whole = (Polygon::rectangle(rect), size);
+                    let color = child_color(cells, cell, area, index, whole, work);
                     accumulate(texel, color, cover);
                 }
                 Slot::Mixed(mixed) => {
@@ -356,7 +358,10 @@ fn paint_shapes(
         let cover = inside.size() * sx * sy;
         if cover > 0.0 {
             let color = match shape.slot {
-                Slot::Child(index) => child_color(cells, cell, area, index, &inside, work),
+                Slot::Child(index) => {
+                    let part = (inside, inside.size());
+                    child_color(cells, cell, area, index, part, work)
+                }
                 Slot::Solid(color) => color.map(f64::from),
                 Slot::Mixed(_) => unreachable!("un trapecio no es mixto"),
             };
@@ -371,13 +376,13 @@ fn accumulate(texel: &mut [f32; 4], color: [f64; 3], cover: f64) {
     }
 }
 
-/// Color del hijo `index` sobre el trozo `polygon` de la celda.
+/// Color del hijo `index` sobre el trozo `polygon`, de área `size`.
 fn child_color(
     cells: &[Cell],
     cell: &Cell,
     area: f64,
     index: u32,
-    polygon: &Polygon,
+    (mut polygon, size): (Polygon, f64),
     work: &mut u32,
 ) -> [f64; 3] {
     let child = &cell.children[index as usize];
@@ -385,8 +390,6 @@ fn child_color(
         return child.mean.map(f64::from);
     }
     let inv = &child.inv;
-    let size = polygon.size();
-    let mut polygon = *polygon;
     polygon.map(|(x, y)| (inv.a * x + inv.c * y + inv.e, inv.b * x + inv.d * y + inv.f));
     // Un téxel de la madre abarca varios del hijo: su textura basta.
     let below = &cells[child.cell as usize];
