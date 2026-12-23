@@ -90,9 +90,25 @@ fn spaced(data: &[u8], pos: usize) -> Option<(f64, usize)> {
         .then(|| (value, skip_white(data, end)))
 }
 
-/// Un relleno suelto: por la vía corta y, si no, con el lector general.
-pub(super) fn read(data: &[u8], pos: usize, out: &mut Parsed, runs: &mut Runs) -> Option<usize> {
-    shape(data, pos, out, runs, quick::value).or_else(|| shape(data, pos, out, runs, spaced))
+/// Un relleno suelto escrito con un blanco entre piezas.
+#[inline(always)]
+pub(super) fn quick_fill(
+    data: &[u8],
+    pos: usize,
+    out: &mut Parsed,
+    runs: &mut Runs,
+) -> Option<usize> {
+    shape(data, pos, out, runs, quick::value)
+}
+
+/// Un relleno suelto con cualquier escritura.
+pub(super) fn any_fill(
+    data: &[u8],
+    pos: usize,
+    out: &mut Parsed,
+    runs: &mut Runs,
+) -> Option<usize> {
+    shape(data, pos, out, runs, spaced)
 }
 
 #[cfg(test)]

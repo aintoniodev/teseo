@@ -16,6 +16,8 @@ mod shapes;
 mod state;
 
 #[cfg(test)]
+mod figure_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::geom::Matrix;
@@ -214,7 +216,13 @@ fn prefix_fits(raws: &[&[u8]]) -> bool {
     let Some((_, last)) = parse::split_points(&prefix) else {
         return false;
     };
-    parse::parse(&prefix[..last]).is_ok_and(|parsed| parsed.figures() >= MIN_PREFIX_SEGMENTS)
+    // Con rellenos y poco contenido, el camino general ya es barato y esta
+    // ruta no tiene que cambiar el dibujo de una página corriente.
+    let long = prefix.len() >= PREFIX;
+    parse::parse(&prefix[..last]).is_ok_and(|parsed| {
+        parsed.figures() >= MIN_PREFIX_SEGMENTS
+            && (long || parsed.figures() == parsed.segments.len())
+    })
 }
 
 /// Infla y lee todos los flujos; `false` si hubo que renunciar.

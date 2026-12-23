@@ -332,6 +332,34 @@ fn operator(word: &[u8], args: &Operands<'_>) -> Result<Option<Op>, Unsupported>
     }))
 }
 
+/// Las figuras sueltas que empiecen en `pos`: una, o la racha entera de las
+/// que vienen como las escriben los productores. Devuelve dónde sigue.
+#[inline(always)]
+fn figures(data: &[u8], mut pos: usize, out: &mut Parsed, runs: &mut Runs) -> Option<usize> {
+    if let Some((seg, end)) = quick::segment(data, pos) {
+        runs.switch(out, Kind::Segment);
+        out.segments.push(seg);
+        pos = skip_white(data, end);
+        while let Some((seg, end)) = quick::segment(data, pos) {
+            out.segments.push(seg);
+            pos = skip_white(data, end);
+        }
+        return Some(pos);
+    }
+    if let Some(mut pos) = shapes::quick_fill(data, pos, out, runs) {
+        while let Some(end) = shapes::quick_fill(data, pos, out, runs) {
+            pos = end;
+        }
+        return Some(pos);
+    }
+    if let Some((seg, end)) = segment(data, pos) {
+        runs.switch(out, Kind::Segment);
+        out.segments.push(seg);
+        return Some(skip_white(data, end));
+    }
+    shapes::any_fill(data, pos, out, runs)
+}
+
 /// Lee un trozo que empieza y acaba en frontera de operador.
 pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
     let mut out = Parsed {
@@ -342,17 +370,11 @@ pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
     let mut runs = Runs::default();
     let mut pos = skip_white(data, 0);
     while pos < data.len() {
-        if args.is_empty() {
-            if let Some((seg, end)) = quick::segment(data, pos).or_else(|| segment(data, pos)) {
-                runs.switch(&mut out, Kind::Segment);
-                out.segments.push(seg);
-                pos = skip_white(data, end);
-                continue;
-            }
-            if let Some(end) = shapes::read(data, pos, &mut out, &mut runs) {
-                pos = end;
-                continue;
-            }
+        if args.is_empty()
+            && let Some(end) = figures(data, pos, &mut out, &mut runs)
+        {
+            pos = end;
+            continue;
         }
         let start = pos;
         match data[pos] {

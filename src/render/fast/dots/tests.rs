@@ -1,7 +1,7 @@
 use super::*;
 
 /// Flujo zlib sin comprimir, en bloques almacenados.
-fn zlib_stored(data: &[u8]) -> Vec<u8> {
+pub(super) fn zlib_stored(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0x78, 0x01];
     let mut chunks = data.chunks(0xffff).peekable();
     while let Some(chunk) = chunks.next() {
@@ -21,7 +21,7 @@ fn zlib_stored(data: &[u8]) -> Vec<u8> {
 }
 
 /// Imagen de 40×40 con un punto de usuario por píxel.
-fn view() -> View {
+pub(super) fn view() -> View {
     View {
         width: 40,
         height: 40,
@@ -62,13 +62,13 @@ fn content() -> String {
     text
 }
 
-fn pixel(image: &[u8], x: usize, y: usize) -> [u8; 3] {
+pub(super) fn pixel(image: &[u8], x: usize, y: usize) -> [u8; 3] {
     let at = (y * 40 + x) * 3;
     [image[at], image[at + 1], image[at + 2]]
 }
 
 /// Lo dibuja entregando los trozos de `size` bytes en el orden dado.
-fn draw_chunked(text: &str, size: usize, reverse: bool) -> Option<Vec<u8>> {
+pub(super) fn draw_chunked(text: &str, size: usize, reverse: bool) -> Option<Vec<u8>> {
     let canvas = Canvas::new(40, 40);
     let run = Run::new(&canvas, view().page_to_pixel);
     let mut chunks: Vec<(u64, &[u8])> = text
