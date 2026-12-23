@@ -109,3 +109,23 @@ decide. Falta medirlo con la máquina en reposo.
 Lo siguiente en la entrega es absorber el trazado abierto (unos 33 ms) y mandar
 (15 ms). Para bajar el hilo más cargado hay que gastar menos al dibujar o
 repartir las bandas entre más hilos.
+
+## Tope del reparto medido al interpretar
+
+`0 0 999 999 re f` repetido da unas 30 000 operaciones por bloque que tocan
+todas las bandas, y hasta 8 bloques adelantados guardaban a la vez su reparto.
+Ahora un bloque con más de 2²¹ entradas lo prepara la entrega, como antes: los
+ocho suman 64 MiB como mucho. El abismo a 4000 px llega a 8 753 (`outg7`) y
+8 465 (`outg8`).
+
+Memoria con 240 000 tiras de alto completo (binarios sin LTO), contra `main`
+(`215b01ee`):
+
+| Alto | `main` | Rama |
+|---|---|---|
+| 1000 px (entra en el tope) | 217 MB | 260 MB |
+| 4000 px (lo pasa) | 1 335 MB | 1 336 MB |
+| 16 000 px (lo pasa), huella a los 100 s | 11,5 y 14,0 GB | 10,8 y 11,2 GB |
+
+A 16 000 px no acaba en 500 s en ninguna, así que la cifra no es el máximo de
+la página. La huella la ponen los búferes de subpíxeles, que ya están en `main`.

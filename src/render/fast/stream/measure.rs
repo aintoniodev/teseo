@@ -18,6 +18,11 @@ use crate::scene::{Op, PathData, PathId, Scene};
 use crate::view::View;
 use std::sync::Arc;
 
+/// Entradas del reparto por bandas que se admiten en un bloque medido al
+/// interpretar. Hay hasta 8 bloques adelantados a la vez: con este tope suman
+/// 64 MiB como mucho. Uno que las pase lo prepara la entrega, de uno en uno.
+const MAX_BLOCK_ENTRIES: usize = 1 << 21;
+
 /// Lo que necesita preparar una operación además de la escena.
 #[derive(Clone, Copy)]
 pub(super) struct Measurer<'a> {
@@ -150,7 +155,16 @@ impl Measurer<'_> {
             layout.strokes[index as usize] = stroke;
             layout.boxes[index as usize] = region;
         }
-        (layout.band_offsets, layout.band_ops) = splice_bands(&layout, &late, self.layout)?;
+        let added = late.iter().map(|&index| &layout.boxes[index as usize]);
+        let total = layout.band_ops.len() + band_entries(added, self.layout);
+        (layout.band_offsets, layout.band_ops) = if total > MAX_BLOCK_ENTRIES {
+            // Insertar tendría a la vez el reparto viejo, el nuevo y las
+            // listas de lo insertado: se suelta lo viejo y se reparte entero.
+            layout.band_ops = Vec::new();
+            route_bands(&layout.boxes, self.layout.count, self.layout.height)?
+        } else {
+            splice_bands(&layout, &late, self.layout)?
+        };
         Some(layout)
     }
 }
@@ -184,6 +198,11 @@ impl Measure for Measurer<'_> {
             }
             boxes.push(self.plan_op(scene, op, None, &mut None)?.1);
         }
+        // Antes de reservar nada: en una página alta, muchas figuras grandes
+        // dan miles de millones de entradas.
+        if band_entries(boxes.iter(), self.layout) > MAX_BLOCK_ENTRIES {
+            return None;
+        }
         let (band_offsets, band_ops) = route_bands(&boxes, self.layout.count, self.layout.height)?;
         let layout = Layout {
             strokes: vec![None; boxes.len()],
@@ -193,6 +212,14 @@ impl Measure for Measurer<'_> {
         };
         Some(Measured { layout, late })
     }
+}
+
+/// Entradas que ocupa el reparto de `boxes`: una por banda que toca cada una.
+fn band_entries<'a>(boxes: impl Iterator<Item = &'a Region>, bands: BandLayout) -> usize {
+    boxes
+        .filter_map(|b| band_span(b, bands.count, bands.height))
+        .map(|span| span.end() - span.start() + 1)
+        .fold(0, usize::saturating_add)
 }
 
 /// El reparto de `layout` más las operaciones `late`, que se repartieron como
