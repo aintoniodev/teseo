@@ -252,11 +252,11 @@ fn lab_to_rgb(white: [f64; 3], [l, a, b]: [f64; 3]) -> [f32; 3] {
         white[1] * inverse(fy),
         white[2] * inverse(fy - b / 200.0),
     ];
-    xyz_to_srgb(white, xyz)
+    xyz_to_srgb_linear(white, xyz).map(srgb_encode)
 }
 
-/// XYZ relativo a `white`, adaptado a D65 y codificado en sRGB.
-fn xyz_to_srgb(white: [f64; 3], xyz: [f64; 3]) -> [f32; 3] {
+/// XYZ relativo a `white`, adaptado a D65, en el RGB lineal de sRGB.
+fn xyz_to_srgb_linear(white: [f64; 3], xyz: [f64; 3]) -> [f64; 3] {
     let source = multiply(&BRADFORD, white);
     let target = multiply(&BRADFORD, D65);
     let mut cone = multiply(&BRADFORD, xyz);
@@ -265,8 +265,7 @@ fn xyz_to_srgb(white: [f64; 3], xyz: [f64; 3]) -> [f32; 3] {
             cone[i] *= target[i] / source[i];
         }
     }
-    let linear = multiply(&XYZ_TO_SRGB, multiply(&BRADFORD_INVERSE, cone));
-    linear.map(srgb_encode)
+    multiply(&XYZ_TO_SRGB, multiply(&BRADFORD_INVERSE, cone))
 }
 
 fn unsupported(name: &[u8]) -> Error {

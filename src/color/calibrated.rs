@@ -4,11 +4,18 @@
 //! saldría mucho más oscuro. Sin `/WhitePoint` utilizable no hay calibración y
 //! vale el espacio de dispositivo. `/BlackPoint` se ignora.
 
-use super::{Space, numbers, srgb_encode, xyz_to_srgb};
+use super::{Space, numbers, srgb_encode, xyz_to_srgb_linear};
 use crate::document::Document;
 use crate::error::Error;
 use crate::syntax::{Dict, Obj};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+/// Puntos de la curva de sRGB; entre dos se interpola.
+const STEPS: usize = 4096;
+static CURVE: LazyLock<Vec<f32>> = LazyLock::new(|| {
+    let at = |i: usize| srgb_encode(i as f64 / STEPS as f64);
+    (0..=STEPS).map(at).collect()
+});
 
 #[derive(Debug, Clone, Copy)]
 pub enum Calibrated {
@@ -16,9 +23,9 @@ pub enum Calibrated {
         gamma: f64,
     },
     Rgb {
-        white: [f64; 3],
         gamma: [f64; 3],
-        /// Una fila por componente: su X, su Y y su Z.
+        /// Lo que aporta cada componente al RGB lineal de sRGB: calibración,
+        /// adaptación del blanco y paso de XYZ, todo en uno.
         matrix: [[f64; 3]; 3],
     },
 }
@@ -35,19 +42,34 @@ impl Calibrated {
     pub(super) fn rgb(&self, [a, b, c]: [f64; 3]) -> [f32; 3] {
         match *self {
             // El punto blanco se adapta a D65: queda un gris neutro.
-            Calibrated::Gray { gamma } => [srgb_encode(a.powf(gamma)); 3],
-            Calibrated::Rgb {
-                white,
-                gamma,
-                matrix,
-            } => {
-                let linear = [a.powf(gamma[0]), b.powf(gamma[1]), c.powf(gamma[2])];
-                let xyz =
-                    std::array::from_fn(|axis| (0..3).map(|i| matrix[i][axis] * linear[i]).sum());
-                xyz_to_srgb(white, xyz)
+            Calibrated::Gray { gamma } => [encode(decode(a, gamma)); 3],
+            Calibrated::Rgb { gamma, matrix } => {
+                let [a, b, c] = [
+                    decode(a, gamma[0]),
+                    decode(b, gamma[1]),
+                    decode(c, gamma[2]),
+                ];
+                std::array::from_fn(|i| {
+                    encode(matrix[0][i] * a + matrix[1][i] * b + matrix[2][i] * c)
+                })
             }
         }
     }
+}
+
+fn decode(value: f64, gamma: f64) -> f64 {
+    if gamma == 1.0 {
+        value
+    } else {
+        value.powf(gamma)
+    }
+}
+
+fn encode(linear: f64) -> f32 {
+    let at = linear.clamp(0.0, 1.0) * STEPS as f64;
+    let low = (at as usize).min(STEPS - 1);
+    let t = (at - low as f64) as f32;
+    CURVE[low] + (CURVE[low + 1] - CURVE[low]) * t
 }
 
 pub(super) fn parse_gray(doc: &Document, raw: Option<&Obj>) -> Result<Space, Error> {
@@ -79,10 +101,10 @@ pub(super) fn parse_rgb(doc: &Document, raw: Option<&Obj>) -> Result<Space, Erro
     if !gamma.iter().all(|&g| usable(g)) {
         return Ok(Space::Rgb);
     }
+    let columns = [[m[0], m[1], m[2]], [m[3], m[4], m[5]], [m[6], m[7], m[8]]];
     Ok(Space::Calibrated(Box::new(Calibrated::Rgb {
-        white,
         gamma,
-        matrix: [[m[0], m[1], m[2]], [m[3], m[4], m[5]], [m[6], m[7], m[8]]],
+        matrix: columns.map(|xyz| xyz_to_srgb_linear(white, xyz)),
     })))
 }
 
