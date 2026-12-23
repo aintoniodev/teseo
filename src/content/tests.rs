@@ -1270,8 +1270,11 @@ fn cycles_and_depth_limits() {
         "<< /ExtGState << /GS 5 0 R >> >>",
         &[gs, &mask_form],
     );
-    // El `gs` circular se salta y el relleno se pinta.
-    assert!(e.is_ok());
+    // La máscara circular no se puede construir: no deja ver nada.
+    let states = e.unwrap().states;
+    let masks: Vec<_> = states.iter().filter_map(|s| s.soft_mask.as_ref()).collect();
+    assert!(!masks.is_empty());
+    assert!(masks.iter().any(|mask| mask.is_blank()));
 
     // Cadena de 300 formularios permitida; 301 error.
     fn chain_scene(n: usize) -> Result<Scene, Error> {

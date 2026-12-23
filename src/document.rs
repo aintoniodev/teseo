@@ -544,6 +544,10 @@ pub struct Document {
     repair: OnceLock<Option<Box<Document>>>,
     /// Bytes que quedan para buscar finales de flujo sin `/Length`.
     search_budget: AtomicU64,
+    /// Finales de flujo ya buscados, por donde empiezan sus datos.
+    stream_ends: Mutex<HashMap<usize, Option<usize>>>,
+    /// Páginas bajo cada nodo del árbol sin `/Count`.
+    page_counts: Mutex<HashMap<ObjRef, u32>>,
 }
 
 struct Section {
@@ -1089,13 +1093,21 @@ impl Document {
     fn from_parts(source: Source) -> Result<Self, Error> {
         match Self::from_xref(source.clone()) {
             Ok(doc) if doc.root_is_readable() => Ok(doc),
-            Ok(doc) => Ok(recover::recover(&source).unwrap_or(doc)),
+            Ok(doc) => Ok(recover::recover(&source, Some(&doc.xref)).unwrap_or(doc)),
             Err(error @ Error::Unsupported(_)) => Err(error),
-            Err(error) => recover::recover(&source).map_err(|second| match second {
+            Err(error) => recover::recover(&source, None).map_err(|second| match second {
                 Error::Unsupported(_) => second,
                 _ => error,
             }),
         }
+    }
+
+    pub(crate) fn page_count_of(&self, node: ObjRef) -> Option<u32> {
+        self.page_counts.lock().unwrap().get(&node).copied()
+    }
+
+    pub(crate) fn remember_page_count(&self, node: ObjRef, count: u32) {
+        self.page_counts.lock().unwrap().insert(node, count);
     }
 
     fn root_is_readable(&self) -> bool {
@@ -1121,6 +1133,8 @@ impl Document {
             lenient: false,
             repair: OnceLock::new(),
             search_budget: AtomicU64::new(search_bytes),
+            stream_ends: Mutex::default(),
+            page_counts: Mutex::default(),
         }
     }
 
@@ -1346,7 +1360,10 @@ impl Document {
 
     fn repaired(&self) -> Option<&Document> {
         self.repair
-            .get_or_init(|| recover::recover(&self.source).ok().map(Box::new))
+            .get_or_init(|| {
+                let fixed = recover::recover(&self.source, Some(&self.xref));
+                fixed.ok().map(Box::new)
+            })
             .as_deref()
     }
 
@@ -1443,13 +1460,21 @@ impl Document {
         if let Some(end) = end {
             return Ok(end);
         }
+        let known = self.stream_ends.lock().unwrap().get(&data_start).copied();
+        let end = known.unwrap_or_else(|| self.search_end(data_start));
+        end.ok_or_else(|| syntax(data_start, "falta endstream"))
+    }
+
+    fn search_end(&self, data_start: usize) -> Option<usize> {
+        let data: &[u8] = &self.source;
         let budget = self.search_budget.load(Ordering::Relaxed);
         let limit = usize::try_from(budget).unwrap_or(usize::MAX);
         let end = recover::search_stream_end(data, data_start.min(data.len()), limit);
         let spent = end.map_or(budget, |end| end.saturating_sub(data_start) as u64);
         self.search_budget
             .store(budget.saturating_sub(spent), Ordering::Relaxed);
-        end.ok_or_else(|| syntax(data_start, "falta endstream"))
+        self.stream_ends.lock().unwrap().insert(data_start, end);
+        end
     }
 
     fn read_compressed(

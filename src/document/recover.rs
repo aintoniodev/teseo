@@ -3,7 +3,7 @@
 //! `N G obj`, `trailer` y flujos de objetos, y gana la definición más
 //! adelantada en el fichero, como en una actualización incremental.
 
-use super::{Document, XrefEntry, XrefStorage, XrefTable, merge_missing};
+use super::{Document, XrefEntry, XrefStorage, XrefTable, merge_missing, stream_eol};
 use crate::crypt::Decryption;
 use crate::error::Error;
 use crate::source::Source;
@@ -46,20 +46,6 @@ fn is_white(b: u8) -> bool {
 
 fn is_break(b: u8) -> bool {
     is_white(b) || b"()<>[]{}/%".contains(&b)
-}
-
-/// Dónde empieza `needle` en `data` a partir de `from`.
-pub(super) fn find(data: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    let (&first, rest) = needle.split_first()?;
-    let mut at = from;
-    while let Some(hit) = data.get(at..)?.iter().position(|&b| b == first) {
-        at += hit;
-        if data[at + 1..].starts_with(rest) {
-            return Some(at);
-        }
-        at += 1;
-    }
-    None
 }
 
 /// El número que termina justo antes de `end`, y dónde empieza.
@@ -107,25 +93,108 @@ fn object_header(data: &[u8], at: usize) -> Option<Found> {
     })
 }
 
+/// Bytes que se miran como mucho en busca del cierre de una cadena.
+const MAX_STRING: usize = 1 << 16;
+
+/// Dónde acaba la cadena que se abre en `at`, si se cierra cerca.
+fn string_end(data: &[u8], at: usize) -> Option<usize> {
+    let window = &data[..data.len().min(at.saturating_add(MAX_STRING))];
+    let mut depth = 0usize;
+    let mut i = at;
+    while i < window.len() {
+        match window[i] {
+            b'\\' => i += 1,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Fin de los datos según un `/Length` directo que caiga en `endstream`. El
+/// diccionario está entre `dict_at` y la palabra `stream`, en `at`.
+fn declared_end(data: &[u8], dict_at: usize, at: usize) -> Option<usize> {
+    let mut lex = Lexer::new(&data[..at], dict_at);
+    let Ok(Obj::Dict(dict)) = lex.parse_object() else {
+        return None;
+    };
+    let length = usize::try_from(dict.get(b"Length")?.as_i64()?).ok()?;
+    let end = stream_eol(data, at + 6).checked_add(length)?;
+    (end <= data.len() && ends_stream(data, end)).then_some(end)
+}
+
+/// Dónde se sigue tras unos datos sin `/Length` que valga: tras `endstream`, o
+/// en la cabecera de un objeto a principio de línea si falta.
+fn next_mark(data: &[u8], from: usize) -> Option<usize> {
+    (from..data.len()).find_map(|at| {
+        let rest = &data[at..];
+        if rest.starts_with(b"endstream") {
+            Some(at + 9)
+        } else if rest.starts_with(b"obj") {
+            let found = object_header(data, at)?;
+            matches!(data.get(found.offset.wrapping_sub(1)), Some(b'\r' | b'\n'))
+                .then_some(found.offset)
+        } else {
+            None
+        }
+    })
+}
+
 fn scan(data: &[u8]) -> Scan {
     let mut scan = Scan::default();
     let mut at = 0;
-    // Tras una búsqueda fallida de `endstream` ya no se vuelve a buscar.
-    let mut endstreams = true;
+    // Tras una búsqueda fallida ya no se vuelve a buscar.
+    let mut marks = true;
+    // Tras una cadena sin cerrar, no se buscan más en lo ya mirado.
+    let mut strings_from = 0;
+    // Dónde empieza el diccionario del objeto abierto.
+    let mut body: Option<usize> = None;
     while at < data.len() && scan.objects.len() < MAX_FOUND {
         let rest = &data[at..];
         match data[at] {
             b'o' if rest.starts_with(b"obj") => {
                 if let Some(found) = object_header(data, at) {
                     scan.objects.push(found);
+                    body = Some(at + 3);
                 }
             }
+            b'e' if rest.starts_with(b"endobj") => body = None,
+            // Lo que va en un comentario o en una cadena no es un objeto.
+            b'%' => {
+                let line = rest.iter().position(|&b| b == b'\r' || b == b'\n');
+                at += line.unwrap_or(rest.len());
+                continue;
+            }
+            b'(' if body.is_some() && at >= strings_from => match string_end(data, at) {
+                Some(end) => {
+                    at = end;
+                    continue;
+                }
+                None => strings_from = at.saturating_add(MAX_STRING),
+            },
             // Los datos de un flujo no se miran: pueden llevar otro PDF.
-            b's' if endstreams && rest.starts_with(b"stream") => {
+            b's' if rest.starts_with(b"stream") => {
                 if data[..space_before(data, at)].ends_with(b">>") {
-                    match find(data, at + 6, b"endstream") {
-                        Some(end) => at = end + 8,
-                        None => endstreams = false,
+                    let declared = body.take().and_then(|dict| declared_end(data, dict, at));
+                    if let Some(end) = declared {
+                        at = end;
+                        continue;
+                    }
+                    if marks {
+                        match next_mark(data, at + 6) {
+                            Some(next) => {
+                                at = next;
+                                continue;
+                            }
+                            None => marks = false,
+                        }
                     }
                 }
             }
@@ -253,7 +322,8 @@ fn find_catalog(doc: &Document, scan: &Scan, definitions: &[Definition]) -> Opti
 }
 
 /// Abre el documento ignorando su xref.
-pub(super) fn recover(source: &Source) -> Result<Document, Error> {
+/// `known` es la xref que sí se leyó: lo que da por libre no reaparece.
+pub(super) fn recover(source: &Source, known: Option<&XrefTable>) -> Result<Document, Error> {
     let data: &[u8] = source;
     let scan = scan(data);
     if scan.objects.is_empty() {
@@ -272,6 +342,9 @@ pub(super) fn recover(source: &Source) -> Result<Document, Error> {
     doc.rebuilt();
     doc.crypt = Decryption::open(&doc.trailer, data.len(), &mut |obj| doc.deref(obj))?;
     compressed(&doc, &scan, &mut definitions);
+    if let Some(known) = known {
+        definitions.retain(|&(num, _, _)| known.get(num).tag() != XrefEntry::FREE.tag());
+    }
     doc.xref = table(definitions.clone());
     if !doc.root_is_readable() {
         let root = find_catalog(&doc, &scan, &definitions).ok_or(Error::Missing("Root"))?;

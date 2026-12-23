@@ -15,8 +15,9 @@ use crate::error::Error;
 use crate::geom::{Matrix, Point};
 use crate::scene::{
     Blend, Clip, ClipId, FillRule, GlyphId, GlyphRun, MatrixId, Op, Paint, PaintId, PathBuilder,
-    PathId, RunGlyph, State, StateId, StrokeId, StrokeStyle, Tiling,
+    PathId, RunGlyph, SoftMask, State, StateId, StrokeId, StrokeStyle, Tiling,
 };
+use crate::syntax::ObjRef;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -340,6 +341,16 @@ impl RunBuilder {
     }
 }
 
+/// Un camino por pintar, ya guardado en la escena.
+struct PaintedPath {
+    mode: PaintMode,
+    rule: FillRule,
+    path_id: PathId,
+    path_ctm: Matrix,
+    dual: bool,
+    spec_local_ctm: Matrix,
+}
+
 pub struct Exec<'a> {
     pub(crate) scope: ResourceScopeId,
     pub(crate) depth: usize,
@@ -438,7 +449,7 @@ impl<'d> Builder<'d> {
                 Ok(Some(tok)) => tok,
                 Ok(None) => break,
                 Err(e) => {
-                    self.forgive_token(&mut lex, e)?;
+                    self.skip_token(&exec, &mut lex, e)?;
                     continue;
                 }
             };
@@ -452,11 +463,11 @@ impl<'d> Builder<'d> {
                         start: start as u32,
                         len: len as u32,
                     }),
-                    Err(e) => self.forgive_token(&mut lex, e)?,
+                    Err(e) => self.skip_token(&exec, &mut lex, e)?,
                 },
                 TokenKind::DictStart => match skip_dict(&mut lex) {
                     Ok(()) => exec.operands.push(Operand::Dict),
-                    Err(e) => self.forgive_token(&mut lex, e)?,
+                    Err(e) => self.skip_token(&exec, &mut lex, e)?,
                 },
                 // Cierres sueltos.
                 TokenKind::ArrayEnd | TokenKind::DictEnd => {
@@ -574,7 +585,7 @@ impl<'d> Builder<'d> {
                     if SPEC {
                         return Err(e);
                     }
-                    self.forgive_token(lex, e)?;
+                    self.skip_token(exec, lex, e)?;
                     continue;
                 }
             };
@@ -595,7 +606,7 @@ impl<'d> Builder<'d> {
                         if SPEC {
                             return Err(e);
                         }
-                        self.forgive_token(lex, e)?;
+                        self.skip_token(exec, lex, e)?;
                     }
                 },
                 TokenKind::DictStart => match skip_dict(lex) {
@@ -607,7 +618,7 @@ impl<'d> Builder<'d> {
                         if SPEC {
                             return Err(e);
                         }
-                        self.forgive_token(lex, e)?;
+                        self.skip_token(exec, lex, e)?;
                     }
                 },
                 TokenKind::ArrayEnd | TokenKind::DictEnd => {
@@ -638,6 +649,25 @@ impl<'d> Builder<'d> {
         Ok(lex.boundary_bad())
     }
 
+    fn skip_token<const B: bool>(
+        &mut self,
+        exec: &Exec<'_>,
+        lex: &mut Lexer<'_, B>,
+        error: Error,
+    ) -> Result<(), Error> {
+        self.forgive_token(lex, error)?;
+        self.lose_text_clip(exec);
+        Ok(())
+    }
+
+    /// En los modos que recortan, lo que se salta puede ser texto del recorte:
+    /// queda al menos un recorte vacío, nunca ninguno.
+    fn lose_text_clip(&mut self, exec: &Exec<'_>) {
+        if exec.state.render_mode >= 4 {
+            self.text.open_clip();
+        }
+    }
+
     /// Un operador que falla por el fichero no hace nada.
     fn forgive_operator<const B: bool>(
         &mut self,
@@ -647,9 +677,20 @@ impl<'d> Builder<'d> {
         error: Error,
     ) -> Result<(), Error> {
         self.forgive(error)?;
+        self.lose_text_clip(exec);
         match word {
-            // Su `EMC` no debe cerrar la secuencia de fuera.
-            b"BMC" | b"BDC" => exec.marks.begin(false),
+            // Su `EMC` no debe cerrar la secuencia de fuera. Si no se sabe qué
+            // capa es, no se enseña.
+            b"BMC" => exec.marks.begin(false),
+            b"BDC" => {
+                let layer = matches!(exec.operands.name(1, "BDC"), Ok(b"OC"));
+                exec.marks.begin(layer);
+            }
+            // Con la fuente anterior se escribiría otro texto.
+            b"Tf" => {
+                exec.state.font = None;
+                exec.last_font = None;
+            }
             // Sin final de imagen, el resto son sus datos.
             b"BI" => lex.advance(lex.rest().len()),
             _ => {}
@@ -1580,9 +1621,33 @@ impl<'d> Builder<'d> {
         Ok(())
     }
 
+    /// `None`, o una fuente que no se puede leer, deja la página sin fuente:
+    /// con la anterior se escribiría otro texto.
+    fn apply_extgstate_font(
+        &mut self,
+        exec: &mut Exec<'_>,
+        font: Option<(ObjRef, f64)>,
+    ) -> Result<(), Error> {
+        exec.state.font = None;
+        exec.last_font = None;
+        if let Some((reference, size)) = font {
+            match self.get_font_ref(reference) {
+                Ok(font) => {
+                    exec.state.font = Some(font);
+                    exec.state.font_size = size;
+                }
+                Err(error) => self.forgive(error)?,
+            }
+        }
+        Ok(())
+    }
+
     fn apply_extgstate(&mut self, exec: &mut Exec<'_>, def: &ExtGStateDef) -> Result<(), Error> {
         if def.ais_true {
             return Err(Error::Unsupported("AIS".into()));
+        }
+        if let Some(lost) = &def.lost {
+            self.forgive(lost.copy())?;
         }
         if let Some(v) = def.line_width {
             exec.state.line_width = v;
@@ -1609,10 +1674,8 @@ impl<'d> Builder<'d> {
         if let Some(v) = def.blend {
             exec.state.blend = v;
         }
-        if let Some((reference, size)) = &def.font {
-            let font = self.get_font_ref(*reference)?;
-            exec.state.font = Some(font);
-            exec.state.font_size = *size;
+        if let Some(font) = &def.font {
+            self.apply_extgstate_font(exec, *font)?;
         }
         if let Some(action) = &def.soft_mask {
             let ctm = exec.state.ctm;
@@ -2237,113 +2300,20 @@ impl<'d> Builder<'d> {
         }
         let dual = SPEC && spec_prior;
         let stored_ctm = if dual { spec_local_ctm } else { path.path_ctm };
-        if nonempty {
-            match mode {
-                PaintMode::Fill => {
-                    if SPEC {
-                        let paint = match self.spec_paint(exec, true)? {
-                            Some(p) => p,
-                            None => return Ok(()),
-                        };
-                        let state_value = exec.state.scene_state();
-                        let state = self.intern_spec_state(exec, state_value);
-                        let to_node =
-                            self.intern_spec_path_matrix(exec, dual, spec_local_ctm, path.path_ctm);
-                        exec.ops.push(Op::Fill {
-                            path: path_id.expect("ruta con contenido"),
-                            to_node,
-                            rule,
-                            paint,
-                            state,
-                        });
-                    } else {
-                        let resolved = self.resolve_paint(exec.state.fill_color, exec.depth)?;
-                        let path_id = path_id.expect("ruta con contenido");
-                        self.push_fill(exec, path_id, path.path_ctm, rule, resolved)?;
-                    }
-                }
-                PaintMode::Stroke => {
-                    if SPEC {
-                        let paint = match self.spec_paint(exec, false)? {
-                            Some(p) => p,
-                            None => return Ok(()),
-                        };
-                        let style = self.intern_spec_stroke(exec, exec.state.stroke_style());
-                        let state_value = exec.state.scene_state();
-                        let state = self.intern_spec_state(exec, state_value);
-                        let to_node =
-                            self.intern_spec_path_matrix(exec, dual, spec_local_ctm, path.path_ctm);
-                        exec.ops.push(Op::Stroke {
-                            path: path_id.expect("ruta con contenido"),
-                            to_node,
-                            style,
-                            paint,
-                            state,
-                        });
-                    } else {
-                        let resolved = self.resolve_paint(exec.state.stroke_color, exec.depth)?;
-                        let path_id = path_id.expect("ruta con contenido");
-                        self.push_stroke(exec, path_id, path.path_ctm, resolved)?;
-                    }
-                }
-                PaintMode::Both => {
-                    if SPEC {
-                        let s = Self::spec(exec);
-                        for bit in [INH_BLEND, INH_FILL_ALPHA, INH_STROKE_ALPHA, INH_SOFT_MASK] {
-                            if s.flags & bit != 0 {
-                                s.used_default |= bit;
-                            }
-                        }
-                    }
-                    if exec.state.fill_alpha != 1.0
-                        || exec.state.stroke_alpha != 1.0
-                        || exec.state.blend != Blend::Normal
-                        || exec.state.soft_mask.is_some()
-                    {
-                        return Err(Error::Unsupported(
-                            "B/b con transparencia: ISO 32000 11.7.4.4 forma un grupo knockout"
-                                .into(),
-                        ));
-                    }
-                    if SPEC {
-                        let fill_paint = match self.spec_paint(exec, true)? {
-                            Some(p) => p,
-                            None => return Ok(()),
-                        };
-                        let stroke_paint = match self.spec_paint(exec, false)? {
-                            Some(p) => p,
-                            None => return Ok(()),
-                        };
-                        let style = self.intern_spec_stroke(exec, exec.state.stroke_style());
-                        let state_value = exec.state.scene_state();
-                        let state = self.intern_spec_state(exec, state_value);
-                        let to_node =
-                            self.intern_spec_path_matrix(exec, dual, spec_local_ctm, path.path_ctm);
-                        let path_id = path_id.expect("ruta con contenido");
-                        exec.ops.push(Op::Fill {
-                            path: path_id,
-                            to_node,
-                            rule,
-                            paint: fill_paint,
-                            state,
-                        });
-                        exec.ops.push(Op::Stroke {
-                            path: path_id,
-                            to_node,
-                            style,
-                            paint: stroke_paint,
-                            state,
-                        });
-                    } else {
-                        let fill = self.resolve_paint(exec.state.fill_color, exec.depth)?;
-                        let stroke = self.resolve_paint(exec.state.stroke_color, exec.depth)?;
-                        let path_id = path_id.expect("ruta con contenido");
-                        self.push_fill(exec, path_id, path.path_ctm, rule, fill)?;
-                        self.push_stroke(exec, path_id, path.path_ctm, stroke)?;
-                    }
-                }
-            }
-        }
+        // El error espera: un `W` pendiente recorta aunque el pintado falle.
+        let painted = if nonempty {
+            let at = PaintedPath {
+                mode,
+                rule,
+                path_id: path_id.expect("ruta con contenido"),
+                path_ctm: path.path_ctm,
+                dual,
+                spec_local_ctm,
+            };
+            self.push_paint::<SPEC>(exec, at)
+        } else {
+            Ok(())
+        };
         if (path.pending_nonzero || path.pending_evenodd)
             && let Some(id) = path_id
         {
@@ -2374,6 +2344,131 @@ impl<'d> Builder<'d> {
         builder.verbs.clear();
         builder.points.clear();
         exec.path.builder = builder;
+        painted
+    }
+
+    fn push_paint<const SPEC: bool>(
+        &mut self,
+        exec: &mut Exec<'_>,
+        at: PaintedPath,
+    ) -> Result<(), Error> {
+        let PaintedPath {
+            mode,
+            rule,
+            path_id,
+            path_ctm,
+            dual,
+            spec_local_ctm,
+        } = at;
+        match mode {
+            PaintMode::Fill => {
+                if SPEC {
+                    let paint = match self.spec_paint(exec, true)? {
+                        Some(p) => p,
+                        None => return Ok(()),
+                    };
+                    let state_value = exec.state.scene_state();
+                    let state = self.intern_spec_state(exec, state_value);
+                    let to_node =
+                        self.intern_spec_path_matrix(exec, dual, spec_local_ctm, path_ctm);
+                    exec.ops.push(Op::Fill {
+                        path: path_id,
+                        to_node,
+                        rule,
+                        paint,
+                        state,
+                    });
+                } else {
+                    let resolved = self.resolve_paint(exec.state.fill_color, exec.depth)?;
+                    self.push_fill(exec, path_id, path_ctm, rule, resolved)?;
+                }
+            }
+            PaintMode::Stroke => {
+                if SPEC {
+                    let paint = match self.spec_paint(exec, false)? {
+                        Some(p) => p,
+                        None => return Ok(()),
+                    };
+                    let style = self.intern_spec_stroke(exec, exec.state.stroke_style());
+                    let state_value = exec.state.scene_state();
+                    let state = self.intern_spec_state(exec, state_value);
+                    let to_node =
+                        self.intern_spec_path_matrix(exec, dual, spec_local_ctm, path_ctm);
+                    exec.ops.push(Op::Stroke {
+                        path: path_id,
+                        to_node,
+                        style,
+                        paint,
+                        state,
+                    });
+                } else {
+                    let resolved = self.resolve_paint(exec.state.stroke_color, exec.depth)?;
+                    self.push_stroke(exec, path_id, path_ctm, resolved)?;
+                }
+            }
+            PaintMode::Both => {
+                if SPEC {
+                    let s = Self::spec(exec);
+                    for bit in [INH_BLEND, INH_FILL_ALPHA, INH_STROKE_ALPHA, INH_SOFT_MASK] {
+                        if s.flags & bit != 0 {
+                            s.used_default |= bit;
+                        }
+                    }
+                }
+                // Con una máscara que no deja ver nada no hay grupo que formar.
+                if exec
+                    .state
+                    .soft_mask
+                    .as_ref()
+                    .is_some_and(SoftMask::is_blank)
+                {
+                    return Ok(());
+                }
+                if exec.state.fill_alpha != 1.0
+                    || exec.state.stroke_alpha != 1.0
+                    || exec.state.blend != Blend::Normal
+                    || exec.state.soft_mask.is_some()
+                {
+                    return Err(Error::Unsupported(
+                        "B/b con transparencia: ISO 32000 11.7.4.4 forma un grupo knockout".into(),
+                    ));
+                }
+                if SPEC {
+                    let fill_paint = match self.spec_paint(exec, true)? {
+                        Some(p) => p,
+                        None => return Ok(()),
+                    };
+                    let stroke_paint = match self.spec_paint(exec, false)? {
+                        Some(p) => p,
+                        None => return Ok(()),
+                    };
+                    let style = self.intern_spec_stroke(exec, exec.state.stroke_style());
+                    let state_value = exec.state.scene_state();
+                    let state = self.intern_spec_state(exec, state_value);
+                    let to_node =
+                        self.intern_spec_path_matrix(exec, dual, spec_local_ctm, path_ctm);
+                    exec.ops.push(Op::Fill {
+                        path: path_id,
+                        to_node,
+                        rule,
+                        paint: fill_paint,
+                        state,
+                    });
+                    exec.ops.push(Op::Stroke {
+                        path: path_id,
+                        to_node,
+                        style,
+                        paint: stroke_paint,
+                        state,
+                    });
+                } else {
+                    let fill = self.resolve_paint(exec.state.fill_color, exec.depth)?;
+                    let stroke = self.resolve_paint(exec.state.stroke_color, exec.depth)?;
+                    self.push_fill(exec, path_id, path_ctm, rule, fill)?;
+                    self.push_stroke(exec, path_id, path_ctm, stroke)?;
+                }
+            }
+        }
         Ok(())
     }
 

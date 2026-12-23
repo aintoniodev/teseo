@@ -1,5 +1,6 @@
 //! Lectura del `/SMask` de un estado gráfico (ISO 32000-1 §11.6.5.2).
 
+use super::lenient::is_damage;
 use super::resources::{SoftMaskAction, as_number, get_optional, required};
 use crate::color::Space;
 use crate::document::Document;
@@ -37,8 +38,11 @@ impl TransferTables {
         if let Some(table) = key.and_then(|k| self.by_ref.get(&k)) {
             return Ok(Some(table.clone()));
         }
-        let Some(table) = transfer_table(doc, tr)? else {
-            return Ok(None);
+        let table = match transfer_table(doc, tr) {
+            Ok(Some(table)) => table,
+            // Una función que no vale cuenta como identidad.
+            Err(error) if !is_damage(&error) => return Err(error),
+            _ => return Ok(None),
         };
         self.bytes += table.len() * size_of::<u32>();
         if self.bytes > self.limit {
@@ -148,7 +152,7 @@ fn transfer_table(doc: &Document, tr: &Obj) -> Result<Option<Arc<[u32]>>, Error>
         if name == b"Identity" {
             return Ok(None);
         }
-        return Err(Error::Unsupported(format!(
+        return Err(Error::Invalid(format!(
             "SMask /TR /{}",
             String::from_utf8_lossy(name)
         )));

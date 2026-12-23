@@ -189,6 +189,19 @@ fn metadata_and_crypt_filter_exceptions() {
     ));
 }
 
+/// Con `/StmF` y `/StrF` en `Identity`, un flujo aún puede pedir `/StdCF`.
+#[test]
+fn identity_defaults_still_decrypt_a_named_filter() {
+    let mut v = vectors::R4_RC4;
+    let encrypt = v.encrypt.replace(
+        "/StmF /StdCF /StrF /StdCF",
+        "/StmF /Identity /StrF /Identity",
+    );
+    v.encrypt = encrypt.leak();
+    let doc = open(&v, "/Filter /Crypt /DecodeParms << /Name /StdCF >>").unwrap();
+    assert_eq!(plain_stream(&doc), STREAM);
+}
+
 #[test]
 fn user_password_is_reported() {
     for v in [vectors::R3_PWD, vectors::R6_PWD] {

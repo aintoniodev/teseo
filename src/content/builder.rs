@@ -1,11 +1,13 @@
 //! Construcción de la `Scene`, deduplicación de nodos y estado, y caché de
 //! recursos.
 
+use crate::content::extgstate::parse_extgstate;
+use crate::content::lenient::Skips;
 use crate::content::optional::{self, OptionalContent};
 use crate::content::resources::{
     ExtGStateDef, FontDef, FormDef, FormResources, PaintType, ParsedPattern, ResourceScopeId,
-    SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_extgstate, parse_font,
-    parse_form_def, parse_image, parse_pattern_header,
+    SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_font, parse_form_def,
+    parse_image, parse_pattern_header,
 };
 use crate::content::state::{
     ColorSpace, ColorValue, ColorValueKey, FontDefId, GraphicsState, PatternColor, PatternColorKey,
@@ -222,8 +224,11 @@ pub struct Builder<'d> {
     /// Texto pintado glifo a glifo: trazados, recorte y topes.
     pub(crate) text: crate::content::embedded_text::OutlineText,
     /// Fallos del fichero ya perdonados y el primero de ellos.
-    pub(crate) skipped: u32,
-    pub(crate) first_skipped: Option<Error>,
+    pub(crate) skips: Skips,
+    /// Recursos que ya fallaron, con su error.
+    pub(crate) failed: HashMap<ObjRef, Error>,
+    /// Máscaras suaves que no se pudieron construir enteras.
+    pub(crate) broken_masks: HashMap<ObjRef, Option<Error>>,
 }
 
 impl<'d> Builder<'d> {
@@ -265,8 +270,9 @@ impl<'d> Builder<'d> {
             prefetched_streams: HashMap::new(),
             prefetched_headers: HashMap::new(),
             live_content: 0,
-            skipped: 0,
-            first_skipped: None,
+            skips: Skips::default(),
+            failed: HashMap::new(),
+            broken_masks: HashMap::new(),
             prefetched_shadings: HashMap::new(),
             text: Default::default(),
         }
@@ -425,7 +431,7 @@ impl<'d> Builder<'d> {
             return Ok(id);
         }
         let raw = Obj::Ref(reference);
-        let def = parse_font(self.doc, &raw)?;
+        let def = self.remembered(reference, |b| parse_font(b.doc, &raw))?;
         let id = FontDefId(self.fonts.len() as u32);
         self.fonts.push(def);
         self.font_refs.insert(reference, id);
@@ -593,6 +599,10 @@ impl<'d> Builder<'d> {
         if let Some(def) = self.forms.get(&reference) {
             return Ok(def.clone());
         }
+        self.remembered(reference, |b| b.read_form_def(reference))
+    }
+
+    fn read_form_def(&mut self, reference: ObjRef) -> Result<Arc<FormDef>, Error> {
         let resolved = self.doc.resolve(reference)?;
         let stream = resolved
             .as_stream()
@@ -611,6 +621,10 @@ impl<'d> Builder<'d> {
         if let Some(&id) = self.image_refs.get(&reference) {
             return Ok(id);
         }
+        self.remembered(reference, |b| b.read_image(reference))
+    }
+
+    fn read_image(&mut self, reference: ObjRef) -> Result<ImageId, Error> {
         let resolved = self.doc.resolve(reference)?;
         let stream = resolved
             .as_stream()
@@ -655,7 +669,10 @@ impl<'d> Builder<'d> {
             .and_then(|reference| self.prefetched_headers.get(&reference).cloned());
         let parsed = match cached {
             Some(header) => ParsedPattern::Tiling(header),
-            None => parse_pattern_header(self.doc, raw)?,
+            None => match raw.as_ref() {
+                Some(r) => self.remembered(r, |b| parse_pattern_header(b.doc, raw))?,
+                None => parse_pattern_header(self.doc, raw)?,
+            },
         };
         let id = match parsed {
             ParsedPattern::Tiling(header) => {
@@ -880,7 +897,7 @@ impl<'d> Builder<'d> {
             }
         }
         if chunks.is_empty() {
-            self.check_something_drawn()?;
+            self.skips.check_something_drawn(&self.scene)?;
         }
         Ok(chunks)
     }
@@ -892,7 +909,7 @@ impl<'d> Builder<'d> {
     ) -> Result<Scene, Error> {
         self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
         let chunks = self.load_content_chunks(page)?;
-        crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options)
+        crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options, self.skips)
     }
 
     pub fn build_page_scene_with_options_stats(
@@ -902,7 +919,9 @@ impl<'d> Builder<'d> {
     ) -> Result<(Scene, crate::content::ParallelStats), Error> {
         self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
         let chunks = self.load_content_chunks(page)?;
-        crate::content::parallel::build_scene_parallel_stats(self.doc, page, chunks, options)
+        crate::content::parallel::build_scene_parallel_stats(
+            self.doc, page, chunks, options, self.skips,
+        )
     }
 
     /// Devuelve los flujos en bruto si todo el contenido son FlateDecode sin
@@ -1001,7 +1020,9 @@ impl<'d> Builder<'d> {
             let _ = source.advise(crate::sys::Advice::DontNeed, 0..source.len());
         }
         if let Some(options) = crate::content::parallel::options_for_total(total) {
-            return crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options);
+            return crate::content::parallel::build_scene_parallel(
+                self.doc, page, chunks, options, self.skips,
+            );
         }
         if total < 1 << 20 {
             self.prefetch_patterns(page);
@@ -1012,7 +1033,7 @@ impl<'d> Builder<'d> {
         let initial = GraphicsState::default();
         let ops = self.execute_content(&chunks, ResourceScopeId::Page, Box::new(initial), 0)?;
         self.scene.nodes[0].ops = ops;
-        self.check_something_drawn()?;
+        self.skips.check_something_drawn(&self.scene)?;
         self.scene.validate()?;
         Ok(self.scene)
     }
@@ -1056,14 +1077,19 @@ impl<'d> Builder<'d> {
                 state.soft_mask = None;
                 Ok(())
             }
+            SoftMaskAction::Broken => {
+                state.soft_mask = Some(self.blank_mask());
+                Ok(())
+            }
             SoftMaskAction::Mask { form, params } => {
-                let def = self.get_form_def(*form)?;
-                let placement = def.matrix.then(ctm);
-                let node = self.build_form_node(&def, scope, state, placement, depth)?;
-                state.soft_mask = Some(SoftMask {
-                    node,
-                    to_node: placement,
-                    params: params.clone(),
+                let built = self.whole_mask(*form, state, scope, ctm, depth)?;
+                state.soft_mask = Some(match built {
+                    Some((node, to_node)) => SoftMask {
+                        node,
+                        to_node,
+                        params: params.clone(),
+                    },
+                    None => self.blank_mask(),
                 });
                 Ok(())
             }

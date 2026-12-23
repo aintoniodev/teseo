@@ -17,6 +17,22 @@ pub enum Error {
     Invalid(String),
 }
 
+impl Error {
+    /// El mismo error otra vez: `std::io::Error` no permite `Clone`.
+    pub(crate) fn copy(&self) -> Self {
+        match self {
+            Error::Io(e) => Error::Io(e.kind().into()),
+            Error::Syntax { offset, what } => Error::Syntax {
+                offset: *offset,
+                what,
+            },
+            Error::Unsupported(name) => Error::Unsupported(name.clone()),
+            Error::Missing(what) => Error::Missing(what),
+            Error::Invalid(detail) => Error::Invalid(detail.clone()),
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

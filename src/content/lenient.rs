@@ -3,36 +3,115 @@
 
 use crate::content::builder::Builder;
 use crate::content::lexer::Lexer;
+use crate::content::resources::ResourceScopeId;
+use crate::content::state::GraphicsState;
 use crate::error::Error;
-use crate::scene::Op;
+use crate::geom::Matrix;
+use crate::scene::{Node, NodeId, Op, Scene, SoftMask};
+use crate::syntax::ObjRef;
 
 /// Fallos que se perdonan como mucho. Acota lo que cuesta un fichero hostil,
 /// como un formulario que se llama a sí mismo dos veces.
 pub(crate) const MAX_SKIPPED: u32 = 100_000;
 
+/// Si el error es del fichero y no de lo que Teseo no sabe hacer.
+pub(crate) fn is_damage(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Syntax { .. } | Error::Invalid(_) | Error::Missing(_)
+    )
+}
+
+/// Lo que se ha saltado al interpretar una página.
+#[derive(Debug, Default)]
+pub(crate) struct Skips {
+    count: u32,
+    first: Option<Error>,
+}
+
+impl Skips {
+    /// El error queda para cuando no hay nada que dibujar: entonces se
+    /// devuelve el primero que se perdonó.
+    pub(crate) fn check_something_drawn(&self, scene: &Scene) -> Result<(), Error> {
+        let mut ops = scene.nodes.iter().flat_map(|node| &node.ops);
+        match &self.first {
+            Some(first) if ops.all(|op| matches!(op, Op::Child { .. })) => Err(first.copy()),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl Builder<'_> {
     /// Deja pasar un error de un fichero mal escrito, o lo devuelve.
     pub(crate) fn forgive(&mut self, error: Error) -> Result<(), Error> {
-        let damaged = matches!(
-            error,
-            Error::Syntax { .. } | Error::Invalid(_) | Error::Missing(_)
-        );
-        if !damaged || self.skipped >= MAX_SKIPPED {
+        if !is_damage(&error) || self.skips.count >= MAX_SKIPPED {
             return Err(error);
         }
-        self.skipped += 1;
-        self.first_skipped.get_or_insert(error);
+        self.skips.count += 1;
+        self.skips.first.get_or_insert(error);
         Ok(())
     }
 
-    /// El error queda para cuando no hay nada que dibujar: entonces se
-    /// devuelve el primero que se perdonó.
-    pub(crate) fn check_something_drawn(&mut self) -> Result<(), Error> {
-        let mut ops = self.scene.nodes.iter().flat_map(|node| &node.ops);
-        if ops.all(|op| matches!(op, Op::Child { .. })) {
-            return self.first_skipped.take().map_or(Ok(()), Err);
+    /// Lee un recurso con `read` y recuerda el fallo: uno roto y grande no se
+    /// vuelve a leer en cada uso.
+    pub(crate) fn remembered<T>(
+        &mut self,
+        reference: ObjRef,
+        read: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if let Some(error) = self.failed.get(&reference) {
+            return Err(error.copy());
         }
-        Ok(())
+        let result = read(self);
+        if let Err(error) = &result {
+            self.failed.insert(reference, error.copy());
+        }
+        result
+    }
+
+    /// Una máscara suave que vale 0 en todas partes.
+    pub(crate) fn blank_mask(&mut self) -> SoftMask {
+        SoftMask {
+            node: self.scene.add_node(Node::default()),
+            to_node: Matrix::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            params: None,
+        }
+    }
+
+    /// El grupo de una máscara y su matriz, o `None` si está roto, es circular
+    /// o le falta algún trozo: una máscara a medias destaparía lo que oculta.
+    pub(crate) fn whole_mask(
+        &mut self,
+        form: ObjRef,
+        state: &GraphicsState,
+        scope: ResourceScopeId,
+        ctm: Matrix,
+        depth: usize,
+    ) -> Result<Option<(NodeId, Matrix)>, Error> {
+        if let Some(known) = self.broken_masks.get(&form) {
+            if let Some(error) = known.as_ref().map(Error::copy) {
+                self.forgive(error)?;
+            }
+            return Ok(None);
+        }
+        let before = self.skips.count;
+        let built = self.get_form_def(form).and_then(|def| {
+            let placement = def.matrix.then(ctm);
+            let node = self.build_form_node(&def, scope, state, placement, depth)?;
+            Ok((node, placement))
+        });
+        match built {
+            Ok(mask) if self.skips.count == before => Ok(Some(mask)),
+            Ok(_) => {
+                self.broken_masks.insert(form, None);
+                Ok(None)
+            }
+            Err(error) => {
+                self.broken_masks.insert(form, Some(error.copy()));
+                self.forgive(error)?;
+                Ok(None)
+            }
+        }
     }
 
     /// Como `forgive`, para un error de sintaxis al leer: además pasa del byte

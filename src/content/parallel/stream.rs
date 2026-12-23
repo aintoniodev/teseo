@@ -11,6 +11,7 @@ use super::{
     ChunkKind, OutputChunk, ParallelStats, Predicted, Session, SpecTry, TableCounts, predict_state,
 };
 use crate::content::interp::PathState;
+use crate::content::lenient::Skips;
 use crate::content::state::GraphicsState;
 use crate::document::Document;
 use crate::error::Error;
@@ -651,6 +652,7 @@ pub(crate) fn build_scene_streaming(
 
     let pipeline = Pipeline::new(SCENE_LIMITS);
     let mut session = Session {
+        skips: Skips::default(),
         fonts: Vec::new(),
         patterns: Vec::new(),
         shadings: Vec::new(),

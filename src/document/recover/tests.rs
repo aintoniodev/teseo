@@ -1,7 +1,10 @@
 use crate::content::build_scene;
 use crate::document::Document;
+use crate::geom::Matrix;
 use crate::pages::PageTree;
+use crate::render::{self, Mode, Options};
 use crate::syntax::{Obj, ObjRef};
+use crate::view::View;
 
 const CATALOG: &str = "<< /Type /Catalog /Pages 2 0 R >>";
 const PAGES: &str = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
@@ -187,4 +190,91 @@ fn huge_generation_in_a_used_entry_rebuilds_the_index() {
     let text = String::from_utf8(bytes).unwrap();
     let text = text.replacen("00000 n", "65536 n", 1);
     assert_eq!(painted(text.into_bytes()), 1);
+}
+
+/// Color del centro de la primera página, de 100×100.
+fn center(doc: &Document) -> [u8; 3] {
+    let tree = PageTree::open(doc).unwrap();
+    let page = tree.page(doc, 1).unwrap();
+    let scene = build_scene(doc, &page).unwrap();
+    let view = View {
+        width: 100,
+        height: 100,
+        page_to_pixel: Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 100.0),
+    };
+    let options = Options { mode: Mode::Fast };
+    let image = render::render(&scene, &view, &options).unwrap();
+    let i = (50 * 100 + 50) * 3;
+    [image.rgb[i], image.rgb[i + 1], image.rgb[i + 2]]
+}
+
+const RED_PAGE: &str = "1 0 0 rg 0 0 100 100 re f";
+const RED: [u8; 3] = [255, 0, 0];
+
+#[test]
+fn a_searched_stream_end_is_remembered() {
+    // Sin memoria, el presupuesto de búsqueda se acaba a la quinta lectura.
+    let data = format!("{RED_PAGE}{}", " q Q".repeat(100_000));
+    let body = stream("/Nada 1", &data, "endstream");
+    let doc = open(classic(&[CATALOG, PAGES, PAGE, &body], 65535, 0));
+    for _ in 0..30 {
+        assert_eq!(center(&doc), RED);
+    }
+}
+
+#[test]
+fn an_attached_pdf_does_not_replace_objects() {
+    let inner = "5 0 obj\n<< >>\nstream\nabc\nendstream\nendobj\n\
+                 4 0 obj\n<< /Length 20 >>\nstream\n0 g 0 0 100 100 re f\nendstream\nendobj\n";
+    let body = stream(
+        &format!("/Length {}", RED_PAGE.len()),
+        RED_PAGE,
+        "endstream",
+    );
+    let attached = stream(&format!("/Length {}", inner.len()), inner, "endstream");
+    let (text, _) = bodies(&[CATALOG, PAGES, PAGE, &body, &attached]);
+    assert_eq!(center(&open(text.into_bytes())), RED);
+}
+
+#[test]
+fn a_stream_without_endstream_does_not_swallow_the_next_objects() {
+    let (mut text, _) = bodies(&[CATALOG, PAGES, PAGE]);
+    text += "9 0 obj\n<< >>\nstream\nxx\nendobj\n";
+    text += &format!("4 0 obj\n<< /Length 25 >>\nstream\n{RED_PAGE}\nendstream\nendobj\n");
+    assert_eq!(center(&open(text.into_bytes())), RED);
+}
+
+#[test]
+fn headers_in_strings_and_comments_are_not_objects() {
+    let body = stream(
+        &format!("/Length {}", RED_PAGE.len()),
+        RED_PAGE,
+        "endstream",
+    );
+    let string = "(4 0 obj << >> endobj \\) 3 0 obj null)";
+    let (mut text, _) = bodies(&[CATALOG, PAGES, PAGE, &body, string]);
+    text += "% 3 0 obj null endobj\n";
+    assert_eq!(center(&open(text.into_bytes())), RED);
+}
+
+#[test]
+fn an_object_freed_by_the_xref_stays_free() {
+    let body = stream("/Length 16", SQUARE, "endstream");
+    let (mut out, offsets) = bodies(&[CATALOG, PAGES, PAGE, &body, "(borrado)"]);
+    let xref = out.len();
+    out += "xref\n0 6\n0000000000 65535 f \n";
+    for (i, offset) in offsets.iter().enumerate() {
+        match i {
+            4 => out += "0000000000 00001 f \n",
+            // El contenido mal apuntado obliga a reconstruir.
+            3 => out += &format!("{:010} 00000 n \n", offset + 3),
+            _ => out += &format!("{offset:010} 00000 n \n"),
+        }
+    }
+    out += &format!("trailer\n<< /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+    let doc = open(out.into_bytes());
+    assert_eq!(data_of(&doc, 4), SQUARE.as_bytes());
+    let repaired = doc.repaired().expect("índice reconstruido");
+    let obj = repaired.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap();
+    assert!(matches!(obj, Obj::Null));
 }

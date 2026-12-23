@@ -29,6 +29,13 @@ pub(crate) struct OutlineText {
 }
 
 impl OutlineText {
+    /// Deja abierto el recorte del texto, aunque se quede sin glifos.
+    pub(crate) fn open_clip(&mut self) {
+        self.clip.get_or_insert_default();
+    }
+}
+
+impl OutlineText {
     /// Copia de un contorno en otro espacio, descontada del tope de la página.
     fn place(&mut self, path: &PathData, matrix: Matrix) -> Result<PathData, Error> {
         self.placed_points = self.placed_points.saturating_add(path.points.len());

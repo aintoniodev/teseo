@@ -4,6 +4,7 @@ mod annotations;
 pub(crate) mod builder;
 pub mod compare;
 mod embedded_text;
+mod extgstate;
 pub(crate) mod image_mask;
 mod images;
 mod inline;
@@ -23,6 +24,8 @@ pub(crate) mod state;
 mod stencil;
 pub(crate) mod text;
 
+#[cfg(test)]
+mod damage_tests;
 #[cfg(test)]
 mod standard_font_tests;
 #[cfg(test)]

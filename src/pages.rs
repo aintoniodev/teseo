@@ -266,7 +266,7 @@ impl PageTree {
         let root_dict = root_obj
             .as_dict()
             .ok_or_else(|| Error::Invalid("nodo raíz de páginas no es diccionario".into()))?;
-        let count = count::of(doc, root_dict)?;
+        let count = count::of(doc, root, root_dict)?;
         Ok(Self {
             root,
             count,
@@ -411,7 +411,7 @@ fn choose_kid(doc: &Document, kids: &[Obj], remaining: &mut u32) -> Result<(ObjR
             .as_ref()
             .ok_or_else(|| Error::Invalid("kid no es referencia".into()))?;
         let kid_obj = doc.resolve(kid_ref)?;
-        let kid_count = kid_count_normal(doc, &kid_obj)?;
+        let kid_count = kid_count_normal(doc, kid_ref, &kid_obj)?;
         if *remaining > kid_count {
             *remaining -= kid_count;
             continue;
@@ -458,14 +458,14 @@ fn indexed_lookup(index: &PageIndex, reference: ObjRef) -> Option<Indexed<'_>> {
     index.lookup(reference.num)
 }
 
-fn kid_count_normal(doc: &Document, kid_obj: &Obj) -> Result<u32, Error> {
+fn kid_count_normal(doc: &Document, kid: ObjRef, kid_obj: &Obj) -> Result<u32, Error> {
     let kid_dict = kid_obj
         .as_dict()
         .ok_or_else(|| Error::Invalid("kid no es diccionario".into()))?;
     if let Some(kids) = kid_dict.get(b"Kids")
         && !matches!(doc.deref(kids)?, Obj::Null)
     {
-        count::of(doc, kid_dict)
+        count::of(doc, kid, kid_dict)
     } else {
         Ok(1)
     }

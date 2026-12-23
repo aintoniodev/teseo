@@ -59,20 +59,24 @@ pub(super) fn open(dict: &Dict, id: &[u8], deref: &mut Deref<'_>) -> Result<Secu
     let revision = integer(dict, b"R", deref)?.ok_or(Error::Missing("/R en /Encrypt"))?;
     let encrypt_metadata =
         version < 4 || !matches!(get(dict, b"EncryptMetadata", deref)?, Obj::Bool(false));
-    // Solo van cifrados los adjuntos: el documento se ve sin clave.
-    if version >= 4 && only_embedded_files(dict, deref)? {
-        return Ok(Security {
-            key: Vec::new(),
-            stm: Method::Identity,
-            strf: Method::Identity,
-            filters: Vec::new(),
-            encrypt_metadata,
-        });
-    }
-    let key = match (version, revision) {
-        (1 | 2 | 4, 2..=4) => legacy_key(dict, id, (version, revision), encrypt_metadata, deref)?,
-        (5, 5 | 6) => modern_key(dict, revision, deref)?,
-        _ => return Err(unsupported(format!("/V {version} /R {revision}"))),
+    let derived = match (version, revision) {
+        (1 | 2 | 4, 2..=4) => legacy_key(dict, id, (version, revision), encrypt_metadata, deref),
+        (5, 5 | 6) => modern_key(dict, revision, deref),
+        _ => Err(unsupported(format!("/V {version} /R {revision}"))),
+    };
+    let key = match derived {
+        Ok(key) => key,
+        // Solo van cifrados los adjuntos: el documento se ve sin clave.
+        Err(_) if version >= 4 && only_embedded_files(dict, deref)? => {
+            return Ok(Security {
+                key: Vec::new(),
+                stm: Method::Identity,
+                strf: Method::Identity,
+                filters: Vec::new(),
+                encrypt_metadata,
+            });
+        }
+        Err(error) => return Err(error),
     };
     let mut security = Security {
         key,

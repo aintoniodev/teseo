@@ -484,7 +484,7 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
     fn style_operator(&mut self, word: &[u8]) -> Result<(), Fail> {
         match word {
             b"w" => {
-                self.state.line_width = self.num(0)?;
+                self.state.line_width = self.num(0)?.abs();
                 self.wrote(INH_LINE_WIDTH);
             }
             b"J" => {

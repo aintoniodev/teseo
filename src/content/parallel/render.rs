@@ -195,6 +195,7 @@ fn stream_predict(
 
 fn new_session() -> Session {
     Session {
+        skips: Default::default(),
         fonts: Vec::new(),
         patterns: Vec::new(),
         shadings: Vec::new(),

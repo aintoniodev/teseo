@@ -29,6 +29,7 @@ use crate::content::interp::{
     INH_STROKE_COLOR, INH_STROKE_SPACE, INH_TEXT_LINE_MATRIX, INH_TEXT_MATRIX, INH_WORD_SPACING,
     PathState, PriorPoint, SpecControl,
 };
+use crate::content::lenient::Skips;
 use crate::content::lexer::{Lexer, TokenKind};
 use crate::content::operands::{parse_array, skip_dict};
 use crate::content::resources::{FontDef, ResourceScopeId};
@@ -322,6 +323,8 @@ fn run_spec_chunk_scene(
 type AcceptedChunk = (Scene, Vec<Op>, Option<(PathId, PathData)>, TableBases);
 
 struct Session {
+    /// Lo saltado hasta aquí, como lo llevaría el camino en serie.
+    skips: Skips,
     fonts: Vec<FontDef>,
     patterns: Vec<PatternInfo>,
     shadings: Vec<Shading>,
@@ -1002,7 +1005,8 @@ fn range_end_ok(chunks: &[Vec<u8>], start: u64, end: u64, total: u64) -> bool {
         let tok = match lex.next() {
             Ok(Some(tok)) => tok,
             Ok(None) => return !lex.boundary_bad() && !has_operands,
-            Err(_) => return !lex.boundary_bad(),
+            // Lo que no se entiende puede dejar operandos para lo que sigue.
+            Err(_) => return false,
         };
         match tok.kind {
             TokenKind::Number(_)
@@ -1011,13 +1015,13 @@ fn range_end_ok(chunks: &[Vec<u8>], start: u64, end: u64, total: u64) -> bool {
             | TokenKind::Hex(_) => has_operands = true,
             TokenKind::ArrayStart => match parse_array(&mut lex, &mut arena, tok.offset) {
                 Ok(_) => has_operands = true,
-                Err(_) => return !lex.boundary_bad(),
+                Err(_) => return false,
             },
             TokenKind::DictStart => match skip_dict(&mut lex) {
                 Ok(()) => has_operands = true,
-                Err(_) => return !lex.boundary_bad(),
+                Err(_) => return false,
             },
-            TokenKind::ArrayEnd | TokenKind::DictEnd => return true,
+            TokenKind::ArrayEnd | TokenKind::DictEnd => return false,
             TokenKind::Keyword(word) => {
                 has_operands = matches!(word, b"true" | b"false" | b"null" | b"{" | b"}");
             }
@@ -1043,6 +1047,7 @@ fn redo_chunk(
     }
     let mut builder = Builder::new_seeded(doc, session.fonts.clone(), patterns, Scene::new());
     builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
+    builder.skips = std::mem::take(&mut session.skips);
     let mut init = ExecStart {
         state: std::mem::take(&mut session.state),
         saved: std::mem::take(&mut session.saved),
@@ -1061,6 +1066,7 @@ fn redo_chunk(
             "el corte de contenido no es válido al rehacer un trozo".into(),
         ));
     }
+    session.skips = std::mem::take(&mut builder.skips);
     let (mut scene, fonts, mut patterns) = builder.into_parts();
     for (i, pattern) in patterns.iter_mut().enumerate() {
         if let PatternInfo::Shading { shading, .. } = pattern {
@@ -1118,8 +1124,10 @@ fn phase_two(
     mut tries: Vec<SpecTry>,
     total: u64,
     predicted: Predicted,
+    skips: Skips,
 ) -> Result<Session, Error> {
     let mut session = Session {
+        skips,
         fonts: Vec::new(),
         patterns: Vec::new(),
         shadings: Vec::new(),
@@ -1205,8 +1213,9 @@ pub(crate) fn build_scene_parallel(
     page: &PageInfo,
     chunks: Vec<Vec<u8>>,
     options: ParallelOptions,
+    skips: Skips,
 ) -> Result<Scene, Error> {
-    build_scene_parallel_stats(doc, page, chunks, options).map(|(scene, _)| scene)
+    build_scene_parallel_stats(doc, page, chunks, options, skips).map(|(scene, _)| scene)
 }
 
 pub(crate) fn build_scene_parallel_stats(
@@ -1214,6 +1223,7 @@ pub(crate) fn build_scene_parallel_stats(
     page: &PageInfo,
     chunks: Vec<Vec<u8>>,
     options: ParallelOptions,
+    skips: Skips,
 ) -> Result<(Scene, ParallelStats), Error> {
     let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
     if total == 0 {
@@ -1255,7 +1265,8 @@ pub(crate) fn build_scene_parallel_stats(
     let tries = run_tasks(options.threads, ranges.len(), |i| {
         run_spec_chunk(doc, page, &chunks, &ranges[i], &predicted)
     });
-    let session = phase_two(doc, page, &chunks, &ranges, tries, total, predicted)?;
+    let mut session = phase_two(doc, page, &chunks, &ranges, tries, total, predicted, skips)?;
+    let skips = std::mem::take(&mut session.skips);
     let counts = session.counts;
     let outputs = session.outputs;
     let stats = session.stats;
@@ -1265,6 +1276,7 @@ pub(crate) fn build_scene_parallel_stats(
         scene.nodes.push(Node::default());
     }
     scene.nodes[0].group = page.group;
+    skips.check_something_drawn(&scene)?;
     scene.validate()?;
     Ok((scene, stats))
 }

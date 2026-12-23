@@ -89,7 +89,7 @@ impl<'a> Walk<'a> {
         let Ok(obj) = self.doc.resolve(reference) else {
             return Ok(None);
         };
-        Ok(kid_count_normal(self.doc, &obj)
+        Ok(kid_count_normal(self.doc, reference, &obj)
             .ok()
             .map(|count| Kid::Resolved(obj, count)))
     }
