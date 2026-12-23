@@ -1,0 +1,55 @@
+# Abismo 21: el plano girado vuelve al camino en flujo
+
+La arena metió el plano entero del abismo dentro de `q a b c d e f cm`
+(girado entre 8° y 22°). La página salía del flujo: 48 s y 3,8 GB.
+
+## Qué la sacaba
+
+- La rejilla rápida de rectángulos exigía la matriz alineada con los ejes; las
+  manzanas de los niveles 6 a 10 pasan de los puntos que admite el trazador
+  general, así que la página iba entera al camino general.
+- Ya en flujo, los rótulos con matriz girada se rasterizaban glifo a glifo.
+- El intérprete directo suponía la identidad al empezar cada bloque: dentro de
+  `q … cm` casi todos se repetían en serie.
+
+## Qué cambia
+
+- Con cualquier matriz invertible (giro, sesgo, reflejo), la rejilla se lee en
+  coordenadas de usuario y cada trazo se pinta como dos polígonos con el área
+  exacta en cada subcelda. La letra diminuta, igual.
+- Los trazos de menos de 1/4 de subcelda suman largo por ancho a lo largo del
+  eje; las figuras de menos de una subcelda, su área en el centro.
+- La matriz que se supone al empezar un bloque es la del último aceptado.
+- Con la matriz alineada, el camino es el de antes.
+
+Solo el camino de subpíxeles (flujo y escena simple) sabe de rejillas giradas;
+el de bandas sigue con el trazador general.
+
+## Cifras (`outg7`, 992 px, binario con LTO)
+
+| | Base | Rama | Abismo sin girar (`outn5`) |
+|---|---|---|---|
+| Tiempo (máquina con carga 30 a 60) | 181 s | 1,0 a 2,1 s | 0,7 a 1,2 s |
+| Instrucciones, 10 hilos | 3 918 G | 36,9 G | 32,0 G |
+| Instrucciones, 1 hilo | | 33,6 G | |
+| CPU | 276 s | 2,8 a 3,0 s | 2,3 a 2,4 s |
+| Memoria | 1,5 a 3,8 GB | 190 MB | 190 MB |
+
+Sin carga no se ha podido medir: el tiempo real es solo orientativo.
+
+## Fidelidad
+
+- Testigos en verde con las semillas de `outg7`, `outg8`, 4242 y 98765.
+- Mismos bytes con 1, 2, 3 y 10 hilos.
+- Los atajos de área, contra la cobertura exacta de los mismos polígonos:
+  media 0,06, máximo 2.
+- Páginas de prueba con giros de 0,3°, 17°, 45°, 90° con reflejo y un sesgo,
+  contra `--exact --samples 16`: media 1,8 a 3,0. La misma página sin girar,
+  por la ruta recta de siempre, da 2,2: son páginas densas a propósito y la
+  ruta nueva queda a la par.
+
+## Límites
+
+- Una rejilla girada con lados curvos o guiones sigue por el trazador general,
+  con su tope de 16 384 puntos; por encima, camino general.
+- Con menos de 32 MB comprimidos no se prueba el flujo (como antes).
