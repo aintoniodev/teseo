@@ -408,9 +408,13 @@ pub(super) trait Points {
 
 /// Estado de los carriles.
 struct Lanes {
+    #[expect(
+        clippy::vec_box,
+        reason = "cada vuelta los intercambia: mover el puntero, no el carril"
+    )]
     regs: Vec<Box<Lane>>,
     /// Instantánea de cada ranura que cambia.
-    snap: Vec<Box<Lane>>,
+    snap: Vec<Lane>,
     bad: Box<[u64; WIDTH]>,
     point: [usize; WIDTH],
     /// Vueltas dadas (o saltadas) y vueltas que quedan.
@@ -542,7 +546,7 @@ impl Lanes {
         }
         Self {
             regs,
-            snap: vec![Box::new([0.0; WIDTH]); kernel.next.len()],
+            snap: vec![[0.0; WIDTH]; kernel.next.len()],
             bad: Box::new([0; WIDTH]),
             point: [0; WIDTH],
             done: [0; WIDTH],
@@ -560,8 +564,9 @@ impl Lanes {
                 return;
             };
             let lane = self.active;
-            for slot in 0..kernel.roles.len() {
-                self.regs[slot][lane] = points.load(point, slot);
+            let slots = self.regs.iter_mut().take(kernel.roles.len());
+            for (slot, reg) in slots.enumerate() {
+                reg[lane] = points.load(point, slot);
             }
             self.point[lane] = point;
             self.bad[lane] = 0;
@@ -677,8 +682,9 @@ impl Lanes {
         if self.bad[lane] != 0 {
             points.fail(point);
         } else {
-            for slot in 0..kernel.roles.len() {
-                points.store(point, slot, self.regs[slot][lane]);
+            let slots = self.regs.iter().take(kernel.roles.len());
+            for (slot, reg) in slots.enumerate() {
+                points.store(point, slot, reg[lane]);
             }
         }
         self.active -= 1;
@@ -686,8 +692,8 @@ impl Lanes {
         if lane == last {
             return;
         }
-        for slot in 0..kernel.roles.len() {
-            self.regs[slot][lane] = self.regs[slot][last];
+        for reg in self.regs.iter_mut().take(kernel.roles.len()) {
+            reg[lane] = reg[last];
         }
         for snap in &mut self.snap {
             snap[lane] = snap[last];
