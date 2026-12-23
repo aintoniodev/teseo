@@ -2,15 +2,17 @@
 
 use crate::color::Space;
 use crate::content::builder::Builder;
-use crate::content::deferred;
+use crate::content::deferred::{self, Input};
 use crate::content::inline::{self, Inline};
 use crate::content::interp::{Exec, PaintMode, PathState};
+use crate::content::state::ColorValue;
 use crate::content::lexer::Lexer;
 use crate::content::resources::ResourceScopeId;
 use crate::content::stencil;
 use crate::error::Error;
 use crate::scene::{FillRule, ImageData, ImageId, Op};
-use crate::syntax::{Dict, Stream};
+use crate::syntax::{Dict, ObjRef, Stream};
+use std::sync::Arc;
 
 impl Builder<'_> {
     /// Cualquier operador, incluido `BI`, que además consume del flujo.
@@ -52,8 +54,7 @@ impl Builder<'_> {
         }
         let data = &rest[data];
         if stencil::is_mask(self.doc, &dict)? {
-            let decoded = stencil::inline_samples(self.doc, &dict, data)?;
-            return self.paint_stencil(exec, &dict, &decoded);
+            return self.inline_stencil(exec, dict, data);
         }
         let image =
             deferred::inline_placeholder(self.doc, dict, data, self.annotation_bytes.is_some())?;
@@ -106,28 +107,67 @@ impl Builder<'_> {
         Ok(space.and_then(Result::ok).map(|space| space.components()))
     }
 
-    /// Un XObject `ImageMask`.
+    /// Un XObject `ImageMask`. Con color liso queda pendiente hasta tener la
+    /// escena; un patrón o un degradado se rellenan ya, por rectángulos.
     pub(crate) fn stencil_xobject(
         &mut self,
         exec: &mut Exec<'_>,
+        reference: Option<ObjRef>,
         stream: &Stream,
     ) -> Result<(), Error> {
-        let samples = stencil::stream_samples(self.doc, stream)?;
-        self.paint_stencil(exec, &stream.dict, &samples)
+        if !Self::shows_fill(exec) {
+            return Ok(());
+        }
+        let ColorValue::Rgb(color) = exec.state.fill_color else {
+            let samples = stencil::stream_samples(self.doc, stream)?;
+            return self.fill_stencil(exec, &stream.dict, &samples);
+        };
+        let key = reference.map(|r| (r, color.map(f32::to_bits)));
+        let image = match key.and_then(|k| self.stencil_refs.get(&k)) {
+            Some(&image) => image,
+            None => {
+                let input = Input::Stream(Arc::new(stream.clone()));
+                let optional = self.annotation_bytes.is_some();
+                let image =
+                    deferred::stencil_placeholder(self.doc, reference, input, color, optional)?;
+                let image = self.scene.add_image(image);
+                self.stencil_refs.extend(key.map(|key| (key, image)));
+                image
+            }
+        };
+        self.paint_image(exec, image);
+        Ok(())
+    }
+
+    fn inline_stencil(
+        &mut self,
+        exec: &mut Exec<'_>,
+        dict: Dict,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        if !Self::shows_fill(exec) {
+            return Ok(());
+        }
+        let ColorValue::Rgb(color) = exec.state.fill_color else {
+            let samples = stencil::inline_samples(self.doc, &dict, data)?;
+            return self.fill_stencil(exec, &dict, &samples);
+        };
+        let input = Input::Inline(Box::new(dict), data.to_vec());
+        let optional = self.annotation_bytes.is_some();
+        let image = deferred::stencil_placeholder(self.doc, None, input, color, optional)?;
+        let image = self.scene.add_image(image);
+        self.paint_image(exec, image);
+        Ok(())
     }
 
     /// Rellena con la pintura actual los píxeles que la plantilla deja pintar.
-    fn paint_stencil(
+    fn fill_stencil(
         &mut self,
         exec: &mut Exec<'_>,
         dict: &Dict,
         samples: &[u8],
     ) -> Result<(), Error> {
-        let placed = self.scale.map(|scale| exec.graphics().ctm.then(scale));
-        let drawn = placed.map(|m| (m.a.hypot(m.b), m.c.hypot(m.d)));
-        let used = drawn.map(|drawn| (self.stencil_rects, drawn));
-        let (builder, rects) = stencil::path(self.doc, dict, samples, used)?;
-        self.stencil_rects += rects;
+        let builder = stencil::path(self.doc, dict, samples)?;
         if builder.verbs.is_empty() {
             return Ok(());
         }

@@ -296,22 +296,17 @@ fn blend_mode(doc: &Document, dict: &Dict) -> Result<Blend, Error> {
 /// Si al dibujar la página hay que poner alguna anotación: las rutas que no
 /// construyen la escena renuncian entonces.
 pub(crate) fn adds_ink(doc: &Document, page: &PageInfo) -> Result<bool, Error> {
-    let scene = append(doc, page, Scene::new(), None)?;
+    let scene = append(doc, page, Scene::new())?;
     Ok(!scene.nodes[scene.root.index()].ops.is_empty())
 }
 
 /// Pinta las anotaciones de la página encima de la escena de su contenido.
-pub(crate) fn append(
-    doc: &Document,
-    page: &PageInfo,
-    scene: Scene,
-    scale: Option<Matrix>,
-) -> Result<Scene, Error> {
+pub(crate) fn append(doc: &Document, page: &PageInfo, scene: Scene) -> Result<Scene, Error> {
     let found = drawable(doc, page)?;
     if found.is_empty() {
         return Ok(scene);
     }
-    let (mut scene, ops) = paint(builder_for(doc, page, scene, scale), page, &found)?;
+    let (mut scene, ops) = paint(builder_for(doc, page, scene), page, &found)?;
     if !ops.is_empty() {
         isolate_page_group(&mut scene);
         scene.nodes[scene.root.index()].ops.extend(ops);
@@ -319,15 +314,9 @@ pub(crate) fn append(
     Ok(scene)
 }
 
-fn builder_for<'d>(
-    doc: &'d Document,
-    page: &PageInfo,
-    scene: Scene,
-    scale: Option<Matrix>,
-) -> Builder<'d> {
+fn builder_for<'d>(doc: &'d Document, page: &PageInfo, scene: Scene) -> Builder<'d> {
     let mut builder = Builder::new_seeded(doc, Vec::new(), Vec::new(), scene);
     builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
-    builder.scale = scale;
     builder.annotation_bytes = Some(0);
     builder
 }
@@ -349,10 +338,10 @@ fn paint<'d>(
                 let mark = Mark::of(&builder.scene);
                 let node = lenient(form_node(&mut builder, appearance))?.flatten();
                 if node.is_none() {
-                    let (builder_doc, builder_scale) = (builder.doc, builder.scale);
+                    let builder_doc = builder.doc;
                     let (mut scene, _, _) = builder.into_parts();
                     mark.rewind(&mut scene);
-                    builder = builder_for(builder_doc, page, scene, builder_scale);
+                    builder = builder_for(builder_doc, page, scene);
                 }
                 nodes.insert(appearance.form, node);
                 node

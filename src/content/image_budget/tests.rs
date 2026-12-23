@@ -201,24 +201,6 @@ fn an_image_over_budget_is_averaged_while_read() {
     }
 }
 
-#[test]
-fn stencils_over_budget_lose_resolution() {
-    let doc = document(&[]);
-    let mut dict = Dict::new();
-    for key in [&b"Width"[..], b"Height"] {
-        dict.insert(key, Obj::Int(512));
-    }
-    // Un tablero de un píxel: un rectángulo por píxel pintado.
-    let samples: Vec<u8> = (0..512)
-        .flat_map(|y| [if y % 2 == 0 { 0x55u8 } else { 0xaa }; 64])
-        .collect();
-    let path = |used| crate::content::stencil::path(&doc, &dict, &samples, used).unwrap();
-    assert!(path(None).1 > 100_000);
-    assert!(path(Some((1 << 21, (30.0, 30.0)))).1 <= 1 << 12);
-    // Dibujada a su tamaño no se reduce aunque el presupuesto esté gastado.
-    assert!(path(Some((1 << 21, (512.0, 512.0)))).1 > 100_000);
-}
-
 /// Una máscara leída reducida no pasa a quien la pide entera: con la primera
 /// todavía viva, la caché del documento distingue los tamaños.
 #[test]

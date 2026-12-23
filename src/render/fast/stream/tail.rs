@@ -19,7 +19,6 @@ pub(super) fn paint_tail(
     tail: Tail,
 ) -> Option<Image> {
     let mut builder = Builder::new(doc);
-    builder.scale = Some(view.page_to_pixel);
     builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
     let mut state = Box::new(tail.state);
     if let Some(name) = &tail.font {

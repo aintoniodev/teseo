@@ -216,11 +216,8 @@ pub struct Builder<'d> {
     patterns: Vec<PatternInfo>,
     shading_refs: HashMap<ObjRef, ShadingId>,
     image_refs: HashMap<ObjRef, ImageId>,
-    /// De las coordenadas del nodo en construcción a píxeles; `None` sin vista
-    /// de salida, y entonces nada se reduce.
-    pub(crate) scale: Option<Matrix>,
-    /// Rectángulos que las plantillas llevan sumados.
-    pub(crate) stencil_rects: usize,
+    /// Las plantillas pendientes ya puestas en la escena, por objeto y color.
+    pub(crate) stencil_refs: HashMap<(ObjRef, [u32; 3]), ImageId>,
     /// Si lo de ahora son anotaciones, los bytes de imagen que han leído.
     pub(crate) annotation_bytes: Option<usize>,
     prefetched_streams: HashMap<ObjRef, Vec<u8>>,
@@ -252,8 +249,7 @@ impl<'d> Builder<'d> {
         Self {
             doc,
             scene,
-            scale: None,
-            stencil_rects: 0,
+            stencil_refs: HashMap::new(),
             annotation_bytes: None,
             optional_content: None,
             resource_tables: HashMap::new(),
@@ -760,10 +756,7 @@ impl<'d> Builder<'d> {
             ops: Vec::new(),
         });
         self.active.push(def.object);
-        let outer = self.scale;
-        self.scale = outer.map(|outer| placement.then(outer));
         let result = self.execute_stream(&def.stream, None, effective_scope, initial, depth);
-        self.scale = outer;
         self.active.pop();
         let ops = result?;
         self.scene.nodes[node_id.index()].ops = ops;
@@ -890,7 +883,7 @@ impl<'d> Builder<'d> {
     ) -> Result<Scene, Error> {
         self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
         let chunks = self.load_content_chunks(page)?;
-        crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options, self.scale)
+        crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options)
     }
 
     pub fn build_page_scene_with_options_stats(
@@ -901,7 +894,7 @@ impl<'d> Builder<'d> {
         self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
         let chunks = self.load_content_chunks(page)?;
         crate::content::parallel::build_scene_parallel_stats(
-            self.doc, page, chunks, options, self.scale,
+            self.doc, page, chunks, options,
         )
     }
 
@@ -1010,7 +1003,7 @@ impl<'d> Builder<'d> {
         }
         if let Some(options) = crate::content::parallel::options_for_total(total) {
             return crate::content::parallel::build_scene_parallel(
-                self.doc, page, chunks, options, self.scale,
+                self.doc, page, chunks, options,
             );
         }
         if total < 1 << 20 {

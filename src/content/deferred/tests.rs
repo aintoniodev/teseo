@@ -163,23 +163,6 @@ fn hidden_colors_do_not_bleed_through_a_soft_mask() {
     assert!(rgb[middle * 3] > 250, "{}", rgb[middle * 3]);
 }
 
-/// Un tramado de un píxel, reducido, sigue siendo un tramado y no negro.
-#[test]
-fn a_halved_dither_stays_half_painted() {
-    let doc = Document::from_bytes(file("", b"", "<< >>", &[])).unwrap();
-    let mut dict = crate::syntax::Dict::new();
-    for key in [&b"Width"[..], b"Height"] {
-        dict.insert(key, crate::syntax::Obj::Int(512));
-    }
-    let samples: Vec<u8> = (0..512)
-        .flat_map(|y| [if y % 2 == 0 { 0x55u8 } else { 0xaa }; 64])
-        .collect();
-    let (_, rects) =
-        crate::content::stencil::path(&doc, &dict, &samples, Some((1 << 21, (30.0, 30.0))))
-            .unwrap();
-    assert!(rects > 1000, "{rects}");
-}
-
 /// Cien imágenes Flate de 1000 px dibujadas a 1000 px no pierden ninguno.
 #[test]
 fn many_lazy_photos_keep_their_pixels() {
@@ -303,4 +286,82 @@ fn an_image_soft_mask_replaces_the_state_one_in_annotations() {
         })
         .collect();
     assert_eq!(masked, [false]);
+}
+
+/// Tablero de un píxel: 1,28 millones de rectángulos con 1600 de lado, así
+/// que dos no caben en los de la página.
+fn checker_stencil(phase: usize) -> Vec<u8> {
+    let data: Vec<u8> = (0..1600)
+        .flat_map(|y: usize| [if (y + phase) % 2 == 0 { 0x55u8 } else { 0xaa }; 200])
+        .collect();
+    image(1600, 1600, "/ImageMask true", &data)
+}
+
+fn pixels(scene: &Scene, view: &View) -> Vec<u8> {
+    let options = crate::render::Options {
+        mode: crate::render::Mode::Fast,
+    };
+    crate::render::render(scene, view, &options).unwrap().rgb
+}
+
+/// La mayor diferencia con la escena exacta, construida con `threads` hilos.
+fn off_exact(doc: &Document, threads: usize) -> u8 {
+    let page = PageTree::open(doc).unwrap().page(doc, 1).unwrap();
+    let view = View::new(&page, 1000);
+    let options = ParallelOptions {
+        chunk_bytes: 64,
+        threads,
+    };
+    let scene = build_scene_with_options_for(doc, &page, options, &view).unwrap();
+    let exact = build_scene(doc, &page).unwrap();
+    let (ours, theirs) = (pixels(&scene, &view), pixels(&exact, &view));
+    ours.iter()
+        .zip(&theirs)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap()
+}
+
+/// Un formulario reutilizado enseña la plantilla igual de fina en la colocación
+/// grande, se pinte antes o después que la pequeña.
+#[test]
+fn a_reused_form_keeps_its_stencil_sharp_in_any_order() {
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 1 1] \
+         /Resources << /XObject << /B 7 0 R >> >>",
+        b"/B Do",
+    );
+    let extras = [checker_stencil(0), form, checker_stencil(1)];
+    let first = "q 10 0 0 10 0 90 cm /I0 Do Q\n";
+    let small = "q 10 0 0 10 20 90 cm /I1 Do Q\n";
+    let large = "q 80 0 0 80 0 0 cm /I1 Do Q\n";
+    for content in [[first, small, large], [first, large, small]] {
+        let doc = pdf(&content.concat(), 2, &extras);
+        let off = off_exact(&doc, 1);
+        assert!(off <= 3, "{off} {content:?}");
+    }
+}
+
+/// Las que no caben en rectángulos no bajan del doble de lo dibujado, con
+/// cualquier corte.
+#[test]
+fn stencils_over_budget_keep_twice_the_drawn_size() {
+    let filler = "0 0 1 1 re f\n".repeat(40);
+    let content = draw(0, 80, 0) + &filler + &draw(1, 80, 10) + &filler + &draw(2, 80, 20);
+    let extras = [checker_stencil(0), checker_stencil(1), checker_stencil(0)];
+    let doc = pdf(&content, 3, &extras);
+    for threads in [1, 3, 10] {
+        let off = off_exact(&doc, threads);
+        assert!(off <= 3, "{threads}: {off}");
+    }
+}
+
+/// Las repeticiones de una plantilla cuentan una vez: se rellenan todas.
+#[test]
+fn repeated_stencils_count_once() {
+    let content = draw(0, 40, 0) + &draw(0, 40, 40) + &draw(0, 40, 20);
+    let doc = pdf(&content, 1, &[checker_stencil(0)]);
+    let scene = scene(&doc);
+    assert!(scene.images.is_empty());
+    assert_eq!(scene.paths.len(), 1);
 }

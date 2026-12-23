@@ -3,6 +3,7 @@
 //! hilos la hayan construido.
 
 use crate::content::image_budget::{self, BUDGET, Shrink, Size};
+use crate::content::stencil;
 use crate::content::resources::{
     ImageInput, get_optional, image_header, image_size, lazy_rgb, parse_image_source,
     parse_interpolate,
@@ -19,6 +20,7 @@ use std::sync::Arc;
 const EAGER: usize = 64 << 20;
 
 mod footprint;
+mod stencils;
 pub(crate) use footprint::drawn_sizes;
 
 /// Lo que hace falta para leer una imagen más tarde.
@@ -33,9 +35,11 @@ pub struct PendingImage {
     /// La pinta una anotación y es demasiado grande para leerla al momento: si
     /// falla, no se ve y la página sigue.
     optional: bool,
+    /// El color de relleno si es una plantilla.
+    stencil: Option<[f32; 3]>,
 }
 
-enum Input {
+pub(crate) enum Input {
     Stream(Arc<Stream>),
     Inline(Box<Dict>, Vec<u8>),
 }
@@ -106,6 +110,34 @@ fn pending(
             soft,
             opaque,
             optional,
+            stencil: None,
+        })),
+    })
+}
+
+/// El de una plantilla de color liso: se decide con la escena completa si se
+/// pinta con rectángulos o como máscara.
+pub(crate) fn stencil_placeholder(
+    doc: &Document,
+    reference: Option<ObjRef>,
+    input: Input,
+    color: [f32; 3],
+    optional: bool,
+) -> Result<ImageSource, Error> {
+    let (dict, _) = input.parts();
+    let (width, height) = stencil::size(doc, dict)?;
+    stencil::painted_bit(doc, dict)?;
+    Ok(ImageSource {
+        width: width as u32,
+        height: height as u32,
+        interpolate: false,
+        data: ImageData::Pending(Arc::new(PendingImage {
+            reference,
+            input,
+            soft: false,
+            opaque: false,
+            optional,
+            stencil: Some(color),
         })),
     })
 }
@@ -119,6 +151,11 @@ struct Group {
 
 /// Lee las imágenes pendientes de `scene`. Sin `view`, todas enteras.
 pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) -> Result<(), Error> {
+    stencils::vectorize(doc, scene, view.is_some())?;
+    let pending = |image: &ImageSource| matches!(image.data, ImageData::Pending(_));
+    if !scene.images.iter().any(pending) {
+        return Ok(());
+    }
     let drawn = view.map(|view| {
         let opaque = |image: usize| match &scene.images[image].data {
             ImageData::Pending(pending) => pending.opaque,
@@ -136,6 +173,10 @@ pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) ->
             drawn: group.drawn,
             factor,
         });
+        if group.pending.stencil.is_some() {
+            stencils::masks(doc, scene, &group, shrink)?;
+            continue;
+        }
         let (dict, input) = group.pending.input.parts();
         let image = match parse_image_source(doc, dict, input, shrink) {
             Ok(image) => image,
@@ -157,9 +198,8 @@ fn group(scene: &Scene, drawn: Option<&[(f64, f64)]>) -> Vec<Group> {
             continue;
         };
         let own = drawn.and_then(|d| d.get(id)).copied().unwrap_or_default();
-        let known = pending
-            .reference
-            .and_then(|r| by_reference.get(&r).copied());
+        let key = stencils::key(pending);
+        let known = key.as_ref().and_then(|k| by_reference.get(k).copied());
         match known {
             Some(at) => {
                 let group: &mut Group = &mut groups[at];
@@ -167,8 +207,8 @@ fn group(scene: &Scene, drawn: Option<&[(f64, f64)]>) -> Vec<Group> {
                 group.drawn = (group.drawn.0.max(own.0), group.drawn.1.max(own.1));
             }
             None => {
-                if let Some(reference) = pending.reference {
-                    by_reference.insert(reference, groups.len());
+                if let Some(key) = key {
+                    by_reference.insert(key, groups.len());
                 }
                 groups.push(Group {
                     pending: pending.clone(),
@@ -202,6 +242,10 @@ fn factor_of(doc: &Document, groups: &[Group]) -> Result<Option<f64>, Error> {
 /// no se pueda saber aquí se cuenta al leerla.
 fn planes(doc: &Document, pending: &PendingImage) -> Result<Vec<(Size, usize)>, Error> {
     let (dict, input) = pending.input.parts();
+    if pending.stencil.is_some() {
+        let (width, height) = stencil::size(doc, dict)?;
+        return Ok(vec![((width as u32, height as u32), 1)]);
+    }
     let Ok((size, bits)) = image_header(doc, dict) else {
         return Ok(Vec::new());
     };

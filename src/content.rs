@@ -98,16 +98,14 @@ pub fn build_scene_with_options_stats(
 /// Construye el contenido con `build`, le pone las anotaciones y lee las
 /// imágenes que hayan quedado pendientes.
 fn finish<'d>(
-    mut builder: Builder<'d>,
+    builder: Builder<'d>,
     page: &PageInfo,
     view: Option<&View>,
     build: impl FnOnce(Builder<'d>) -> Result<Scene, Error>,
 ) -> Result<Scene, Error> {
     let doc = builder.doc;
-    let scale = view.map(|view| view.page_to_pixel);
-    builder.scale = scale;
     let scene = build(builder)?;
-    let mut scene = annotations::append(doc, page, scene, scale)?;
+    let mut scene = annotations::append(doc, page, scene)?;
     deferred::resolve(doc, &mut scene, view)?;
     Ok(scene)
 }
