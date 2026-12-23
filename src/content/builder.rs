@@ -3,7 +3,7 @@
 
 use crate::content::deferred;
 use crate::content::extgstate::parse_extgstate;
-use crate::content::lenient::Skips;
+use crate::content::lenient::{Failed, Skips};
 use crate::content::meshes::{MeshBudget, is_lattice};
 use crate::content::optional::{self, OptionalContent};
 use crate::content::resources::{
@@ -234,7 +234,7 @@ pub struct Builder<'d> {
     /// Fallos del fichero ya perdonados y el primero de ellos.
     pub(crate) skips: Skips,
     /// Recursos que ya fallaron, con su error.
-    pub(crate) failed: HashMap<ObjRef, Error>,
+    pub(crate) failed: HashMap<Failed, Error>,
     /// Máscaras suaves que no se pudieron construir enteras.
     pub(crate) broken_masks: HashMap<ObjRef, Option<Error>>,
 }
@@ -402,6 +402,10 @@ impl<'d> Builder<'d> {
     }
 
     pub fn get_font(&mut self, scope: ResourceScopeId, name: &[u8]) -> Result<FontDefId, Error> {
+        self.remembered_name("Font", scope, name, |b| b.read_font(scope, name))
+    }
+
+    fn read_font(&mut self, scope: ResourceScopeId, name: &[u8]) -> Result<FontDefId, Error> {
         if let Some(id) = self
             .resource_tables
             .get(&scope)
@@ -510,6 +514,16 @@ impl<'d> Builder<'d> {
         scope: ResourceScopeId,
         name: &[u8],
     ) -> Result<ColorSpace, Error> {
+        self.remembered_name("ColorSpace", scope, name, |b| {
+            b.read_colorspace(scope, name)
+        })
+    }
+
+    fn read_colorspace(
+        &mut self,
+        scope: ResourceScopeId,
+        name: &[u8],
+    ) -> Result<ColorSpace, Error> {
         if let Some(cs) = self
             .resource_tables
             .get(&scope)
@@ -531,6 +545,10 @@ impl<'d> Builder<'d> {
     }
 
     pub fn get_shading(&mut self, scope: ResourceScopeId, name: &[u8]) -> Result<ShadingId, Error> {
+        self.remembered_name("Shading", scope, name, |b| b.read_shading(scope, name))
+    }
+
+    fn read_shading(&mut self, scope: ResourceScopeId, name: &[u8]) -> Result<ShadingId, Error> {
         if let Some(&id) = self
             .resource_tables
             .get(&scope)
@@ -645,6 +663,14 @@ impl<'d> Builder<'d> {
     }
 
     pub fn get_pattern_def(
+        &mut self,
+        scope: ResourceScopeId,
+        name: &[u8],
+    ) -> Result<PatternDefId, Error> {
+        self.remembered_name("Pattern", scope, name, |b| b.read_pattern_def(scope, name))
+    }
+
+    fn read_pattern_def(
         &mut self,
         scope: ResourceScopeId,
         name: &[u8],

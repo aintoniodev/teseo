@@ -10,6 +10,13 @@ use crate::geom::Matrix;
 use crate::scene::{Node, NodeId, Op, Scene, SoftMask};
 use crate::syntax::ObjRef;
 
+/// El recurso que falló.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Failed {
+    Object(ObjRef),
+    Named(&'static str, ResourceScopeId, Vec<u8>),
+}
+
 /// Fallos que se perdonan como mucho. Acota lo que cuesta un fichero hostil,
 /// como un formulario que se llama a sí mismo dos veces.
 pub(crate) const MAX_SKIPPED: u32 = 100_000;
@@ -60,12 +67,38 @@ impl Builder<'_> {
         reference: ObjRef,
         read: impl FnOnce(&mut Self) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        if let Some(error) = self.failed.get(&reference) {
+        let key = Failed::Object(reference);
+        if let Some(error) = self.failed.get(&key) {
             return Err(error.copy());
         }
         let result = read(self);
         if let Err(error) = &result {
-            self.failed.insert(reference, error.copy());
+            self.failed.insert(key, error.copy());
+        }
+        result
+    }
+
+    /// Como `remembered`, para un recurso escrito directamente en los
+    /// recursos, que no tiene referencia.
+    pub(crate) fn remembered_name<T>(
+        &mut self,
+        category: &'static str,
+        scope: ResourceScopeId,
+        name: &[u8],
+        read: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        // Sin fallos no se copia el nombre: es el camino de cada operador.
+        if !self.failed.is_empty()
+            && let Some(error) = self
+                .failed
+                .get(&Failed::Named(category, scope, name.to_vec()))
+        {
+            return Err(error.copy());
+        }
+        let result = read(self);
+        if let Err(error) = &result {
+            let key = Failed::Named(category, scope, name.to_vec());
+            self.failed.insert(key, error.copy());
         }
         result
     }
