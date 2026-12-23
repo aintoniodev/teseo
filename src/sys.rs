@@ -129,6 +129,13 @@ fn raw_usage() -> Option<[i64; 18]> {
     (status == 0).then_some(usage)
 }
 
+/// La memoria residente máxima que ha usado el proceso.
+pub fn peak_resident_bytes() -> Option<u64> {
+    // `ru_maxrss` va tras los dos tiempos; macOS la da en bytes y Linux en KiB.
+    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    raw_usage().map(|usage| usage[4].max(0) as u64 * unit)
+}
+
 /// Tiempo de CPU del proceso (usuario más sistema), para los bancos de medida.
 /// Devuelve cero si el sistema no lo da.
 pub fn process_cpu_time() -> std::time::Duration {
