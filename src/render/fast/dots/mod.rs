@@ -1,12 +1,14 @@
-//! Páginas enormes de trazos sueltos (planos de CAD pintados a puntos):
-//! millones de `x y m x y l S` con extremo redondo, cada uno un disco.
+//! Páginas enormes de figuras sueltas (planos de CAD pintados a puntos):
+//! millones de trazos `x y m x y l S`, cuadraditos `x y w h re f` y polígonos
+//! rellenos de pocos vértices.
 //!
 //! El contenido se infla en paralelo por trozos y cada hilo lee el suyo nada
 //! más inflarlo, sin guardar escena. El estado gráfico se aplica en el orden
-//! del contenido y los discos se pintan en máscaras de cobertura por color
-//! (`paint`), y la frase de cada trazo se lee por la vía corta (`quick`) si
-//! viene escrita como la escriben los productores. Lo que no sea un trazo opaco sin uniones con estado sencillo
-//! hace que la página siga por el camino general.
+//! del contenido y las figuras se pintan en máscaras de cobertura por color
+//! (`paint`, `fill`); las frases se leen por la vía corta (`quick`, `shapes`)
+//! si vienen escritas como las escriben los productores. Lo que no sea una
+//! figura opaca, pequeña y sin uniones hace que la página siga por el camino
+//! general.
 
 mod fill;
 mod paint;
