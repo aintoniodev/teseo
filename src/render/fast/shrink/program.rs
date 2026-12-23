@@ -1,6 +1,7 @@
 //! De la escena a una lista de recortes, restauraciones y rellenos.
 
-use super::shape::Shape;
+use super::polygon::{Edge, MAX_EDGES};
+use super::shape::{Outlines, Shape};
 use crate::pool;
 use crate::scene::{Blend, ClipId, Op, Paint, Scene};
 use crate::view::View;
@@ -29,6 +30,8 @@ pub(super) enum Step {
 pub(super) struct Program {
     pub steps: Vec<Step>,
     pub shapes: Vec<Shape>,
+    /// Lados de las figuras poligonales.
+    pub edges: Vec<Edge>,
 }
 
 /// Cambios de recorte entre dos operaciones: hasta dónde se vuelve y qué se
@@ -119,27 +122,85 @@ fn plain_fills(scene: &Scene, ops: &[Op]) -> Option<Fills> {
         .collect()
 }
 
-/// Prepara en paralelo las figuras de los rellenos y de los recortes.
-fn shapes_of(scene: &Scene, ops: &[Op], clips: &[ClipId], view: &View) -> Vec<Shape> {
+/// Prepara en paralelo las figuras de los rellenos y de los recortes, y los
+/// lados de sus polígonos.
+fn shapes_of(scene: &Scene, ops: &[Op], clips: &[ClipId], view: &View) -> (Vec<Shape>, Vec<Edge>) {
     let total = ops.len() + clips.len();
     let mut shapes = vec![Shape::Empty; total];
     let chunk = 1024;
-    let parts: Vec<Mutex<&mut [Shape]>> = shapes.chunks_mut(chunk).map(Mutex::new).collect();
+    let parts: Vec<Mutex<(&mut [Shape], Vec<Edge>)>> = shapes
+        .chunks_mut(chunk)
+        .map(|part| Mutex::new((part, Vec::new())))
+        .collect();
     pool::parallel_chunks(total, chunk, |_, range| {
-        let mut out = parts[range.start / chunk].lock().expect("figuras");
-        for (slot, i) in out.iter_mut().zip(range) {
+        let mut part = parts[range.start / chunk].lock().expect("figuras");
+        let mut outlines = Outlines::new(view.width, view.height);
+        for (slot, i) in part.0.iter_mut().zip(range) {
             *slot = match ops.get(i) {
-                Some(op) => shape_of_fill(scene, op, view),
+                Some(op) => shape_of_fill(scene, op, view, &mut outlines),
                 None => {
                     let clip = &scene.clips[clips[i - ops.len()].index()];
                     let to_device = clip.to_node.then(view.page_to_pixel);
-                    Shape::new(scene, clip.path, &to_device, clip.rule)
+                    Shape::new(scene, clip.path, &to_device, clip.rule, &mut outlines)
                 }
             };
         }
+        part.1 = outlines.edges;
     });
-    drop(parts);
-    shapes
+    let locals: Vec<Vec<Edge>> = parts
+        .into_iter()
+        .map(|part| part.into_inner().expect("figuras").1)
+        .collect();
+    let edges = gather(&mut shapes, chunk, locals, scene, ops, clips, view);
+    (shapes, edges)
+}
+
+/// Junta los lados de cada tanda, en su orden. Los de las tandas que ya no
+/// caben se aplanarán en cada banda.
+fn gather(
+    shapes: &mut [Shape],
+    chunk: usize,
+    locals: Vec<Vec<Edge>>,
+    scene: &Scene,
+    ops: &[Op],
+    clips: &[ClipId],
+    view: &View,
+) -> Vec<Edge> {
+    let mut edges: Vec<Edge> = Vec::new();
+    for (index, (part, local)) in shapes.chunks_mut(chunk).zip(locals).enumerate() {
+        let fits = edges.len() + local.len() <= MAX_EDGES;
+        let base = edges.len() as u32;
+        for (k, shape) in part.iter_mut().enumerate() {
+            let Shape::Polygon(polygon) = shape else {
+                continue;
+            };
+            if fits {
+                polygon.start += base;
+                continue;
+            }
+            let i = index * chunk + k;
+            let rule = polygon.rule;
+            let (path, to_device) = match ops.get(i) {
+                Some(&Op::Fill { path, to_node, .. }) => {
+                    let matrix = scene.matrices.get(to_node.index());
+                    (path, matrix.map(|m| m.then(view.page_to_pixel)))
+                }
+                _ => {
+                    let clip = &scene.clips[clips[i - ops.len()].index()];
+                    (clip.path, Some(clip.to_node.then(view.page_to_pixel)))
+                }
+            };
+            *shape = to_device.map_or(Shape::Empty, |to_device| Shape::Path {
+                path,
+                to_device,
+                rule,
+            });
+        }
+        if fits {
+            edges.extend(local);
+        }
+    }
+    edges
 }
 
 /// Construye el programa a partir de rellenos y recortes ya extraídos de
@@ -149,6 +210,7 @@ pub(super) fn build_from_stream(
     clip_shapes: &[u32],
     fills: &[([f32; 3], f32, Option<ClipId>, u32)],
     shapes: Vec<Shape>,
+    edges: Vec<Edge>,
 ) -> Option<Program> {
     let mut chain = Chain {
         changes: Vec::with_capacity(fills.len()),
@@ -218,7 +280,11 @@ pub(super) fn build_from_stream(
             alpha,
         });
     }
-    Some(Program { steps, shapes })
+    Some(Program {
+        steps,
+        shapes,
+        edges,
+    })
 }
 
 /// Un relleno sin recorte que no cubre la página obliga a seguir el recorte
@@ -232,12 +298,13 @@ fn covers_page(shape: &Shape, view: &View) -> bool {
 /// sin recorte y para en la primera parcial.
 fn has_loose_partial(scene: &Scene, ops: &[Op], fills: &Fills, view: &View) -> bool {
     let loose = ops.iter().zip(fills).filter(|(_, fill)| fill.2.is_none());
+    let mut outlines = Outlines::new(view.width, view.height);
     loose
-        .map(|(op, _)| shape_of_fill(scene, op, view))
+        .map(|(op, _)| shape_of_fill(scene, op, view, &mut outlines))
         .any(|shape| !covers_page(&shape, view))
 }
 
-fn shape_of_fill(scene: &Scene, op: &Op, view: &View) -> Shape {
+fn shape_of_fill(scene: &Scene, op: &Op, view: &View, outlines: &mut Outlines) -> Shape {
     let Op::Fill {
         path,
         to_node,
@@ -249,7 +316,7 @@ fn shape_of_fill(scene: &Scene, op: &Op, view: &View) -> Shape {
     };
     let matrix = scene.matrices.get(to_node.index());
     matrix.map_or(Shape::Empty, |m| {
-        Shape::new(scene, *path, &m.then(view.page_to_pixel), *rule)
+        Shape::new(scene, *path, &m.then(view.page_to_pixel), *rule, outlines)
     })
 }
 
@@ -266,7 +333,7 @@ pub(super) fn build(scene: &Scene, ops: &[Op], view: &View, strict: bool) -> Opt
     }
     let clips_of_ops: Vec<_> = fills.iter().map(|f| f.2).collect();
     let chain = follow_clips(scene, &clips_of_ops)?;
-    let shapes = shapes_of(scene, ops, &chain.pushed, view);
+    let (shapes, edges) = shapes_of(scene, ops, &chain.pushed, view);
     let mut steps = Vec::with_capacity(ops.len() + chain.pushed.len());
     if chain.root_saved {
         steps.push(Step::Save(ROOT));
@@ -289,5 +356,9 @@ pub(super) fn build(scene: &Scene, ops: &[Op], view: &View, strict: bool) -> Opt
             alpha,
         });
     }
-    Some(Program { steps, shapes })
+    Some(Program {
+        steps,
+        shapes,
+        edges,
+    })
 }

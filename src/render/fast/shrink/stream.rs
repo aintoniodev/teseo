@@ -1,8 +1,9 @@
 //! Construcción en flujo del programa de `shrink` para evitar materializar
 //! una `Scene` con cientos de miles de `PathData`.
 
+use super::polygon::MAX_EDGES;
 use super::program::{self, Program};
-use super::shape::Shape;
+use super::shape::{Outlines, Shape};
 use super::{MIN_CLIPS, render_program};
 use crate::content::parallel::OutputChunk;
 use crate::content::parallel::render::{
@@ -23,6 +24,8 @@ struct Collector {
     clip_shapes: Vec<u32>,
     fills: Vec<([f32; 3], f32, Option<ClipId>, u32)>,
     shapes: Vec<Shape>,
+    /// Lados de los polígonos; vacío hasta saber el tamaño de la página.
+    outlines: Option<Outlines>,
     chunks: usize,
     ok: bool,
     /// Un relleno sin recorte que no cubre la página: obliga a seguir el
@@ -39,6 +42,7 @@ impl Collector {
     }
 
     fn push_shape(&mut self, shape: Shape) -> Option<u32> {
+        // Un trazado sin polígono necesitaría la escena, que aquí no se guarda.
         if matches!(shape, Shape::Path { .. }) {
             return None;
         }
@@ -53,13 +57,14 @@ impl Collector {
         path: PathId,
         to_device: &Matrix,
         rule: FillRule,
+        outlines: &mut Outlines,
     ) -> Shape {
         if let Some((oid, data)) = override_path
             && *oid == path
         {
-            return Shape::from_ref(data.path_ref(), path, to_device, rule);
+            return Shape::from_ref(data.path_ref(), path, to_device, rule, outlines);
         }
-        Shape::new(scene, path, to_device, rule)
+        Shape::new(scene, path, to_device, rule, outlines)
     }
 
     fn absorb(&mut self, chunk: &OutputChunk, view: &View) -> bool {
@@ -85,6 +90,10 @@ impl Collector {
             return false;
         }
         let ov = chunk.path_override.as_ref();
+        let mut outlines = self
+            .outlines
+            .take()
+            .unwrap_or_else(|| Outlines::new(view.width, view.height));
         let Some(path_base) = u32::try_from(chunk.bases.path).ok() else {
             return false;
         };
@@ -94,7 +103,7 @@ impl Collector {
             };
             let local_path = PathId(local_id);
             let to_device = clip.to_node.then(view.page_to_pixel);
-            let shape = Self::shape_of(scene, ov, local_path, &to_device, clip.rule);
+            let shape = Self::shape_of(scene, ov, local_path, &to_device, clip.rule, &mut outlines);
             let Some(shape_id) = self.push_shape(shape) else {
                 return false;
             };
@@ -124,7 +133,8 @@ impl Collector {
             let Some(m) = scene.matrices.get(to_node.index()) else {
                 return false;
             };
-            let shape = Self::shape_of(scene, ov, path, &m.then(view.page_to_pixel), rule);
+            let to_device = m.then(view.page_to_pixel);
+            let shape = Self::shape_of(scene, ov, path, &to_device, rule, &mut outlines);
             let Some(shape_id) = self.push_shape(shape) else {
                 return false;
             };
@@ -134,7 +144,9 @@ impl Collector {
             self.fills
                 .push((*color, st.fill_alpha.clamp(0.0, 1.0), st.clip, shape_id));
         }
-        true
+        let fits = outlines.edges.len() <= MAX_EDGES;
+        self.outlines = Some(outlines);
+        fits
     }
 
     fn covers_page(&self, shape: u32, view: &View) -> bool {
@@ -154,6 +166,7 @@ impl Collector {
             &self.clip_shapes,
             &self.fills,
             self.shapes,
+            self.outlines.map_or_else(Vec::new, |o| o.edges),
         )
     }
 }

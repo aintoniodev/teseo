@@ -1,5 +1,7 @@
 //! Figuras en píxeles y sus intervalos en cada subfila.
 
+use super::polygon::{self, Edge, Polygon};
+
 use crate::geom::{Matrix, Point};
 use crate::render::fast::flatten::{self, Line, Region};
 use crate::scene::{FillRule, PathId, PathRef, Scene, Segment};
@@ -28,6 +30,8 @@ pub(super) enum Shape {
         cy: f64,
         r: f64,
     },
+    Polygon(Polygon),
+    /// Trazado cuyos lados no caben en el programa: se aplana en cada banda.
     Path {
         path: PathId,
         to_device: Matrix,
@@ -35,15 +39,40 @@ pub(super) enum Shape {
     },
 }
 
-impl Shape {
-    pub fn new(scene: &Scene, path: PathId, to_device: &Matrix, rule: FillRule) -> Self {
-        if to_device.invert().is_none() {
-            return Shape::Empty;
+/// Donde se preparan las figuras: la página y los lados de los polígonos.
+pub(super) struct Outlines {
+    page: Region,
+    lines: Vec<Line>,
+    pub edges: Vec<Edge>,
+}
+
+impl Outlines {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            page: Region {
+                x0: 0,
+                y0: 0,
+                x1: i32::try_from(width).unwrap_or(i32::MAX),
+                y1: i32::try_from(height).unwrap_or(i32::MAX),
+            },
+            lines: Vec::new(),
+            edges: Vec::new(),
         }
+    }
+}
+
+impl Shape {
+    pub fn new(
+        scene: &Scene,
+        path: PathId,
+        to_device: &Matrix,
+        rule: FillRule,
+        outlines: &mut Outlines,
+    ) -> Self {
         let Some(data) = scene.paths.get(path) else {
             return Shape::Empty;
         };
-        Self::from_ref(data, path, to_device, rule)
+        Self::from_ref(data, path, to_device, rule, outlines)
     }
 
     pub(super) fn from_ref(
@@ -51,17 +80,23 @@ impl Shape {
         path: PathId,
         to_device: &Matrix,
         rule: FillRule,
+        outlines: &mut Outlines,
     ) -> Self {
         if to_device.invert().is_none() {
             return Shape::Empty;
         }
-        circle_ref(data, to_device)
-            .or_else(|| rect_ref(data, to_device))
-            .unwrap_or(Shape::Path {
+        if let Some(shape) = circle_ref(data, to_device).or_else(|| rect_ref(data, to_device)) {
+            return shape;
+        }
+        let Outlines { page, lines, edges } = outlines;
+        polygon::build(data, to_device, page, rule, lines, edges).map_or(
+            Shape::Path {
                 path,
                 to_device: *to_device,
                 rule,
-            })
+            },
+            Shape::Polygon,
+        )
     }
 }
 
@@ -200,7 +235,7 @@ pub(super) fn sample_y(top: usize, row: usize) -> f64 {
 
 impl Spans {
     /// Calcula en `rows` los intervalos de `shape` dentro de `[0, width]`.
-    pub fn compute(&mut self, scene: &Scene, shape: &Shape, region: &Region) {
+    pub fn compute(&mut self, scene: &Scene, edges: &[Edge], shape: &Shape, region: &Region) {
         let top = region.y0 as usize;
         let count = region.height() as usize * SUBROWS;
         let width = region.x1 as f32;
@@ -230,6 +265,15 @@ impl Spans {
                     }
                 }
             }
+            Shape::Polygon(polygon) => {
+                self.start(count);
+                for edge in polygon.edges(edges) {
+                    let slope = edge.slope;
+                    let (y0, y1) = (edge.y0 - top as f32, edge.y1 - top as f32);
+                    self.cross(count, (edge.x0, y0), y1, slope, edge.dir);
+                }
+                self.close(width, polygon.rule);
+            }
             Shape::Path {
                 path,
                 to_device,
@@ -237,34 +281,49 @@ impl Spans {
             } => {
                 if let Some(data) = scene.paths.get(path) {
                     flatten::flatten(data, &to_device, region, &mut self.lines);
-                    self.scan(count, rule);
+                    self.start(count);
+                    for i in 0..self.lines.len() {
+                        let line = self.lines[i];
+                        if line.y0 == line.y1 {
+                            continue;
+                        }
+                        let slope = (line.x1 - line.x0) / (line.y1 - line.y0);
+                        let (top, bottom, dir) = if line.y1 > line.y0 {
+                            ((line.x0, line.y0), line.y1, 1)
+                        } else {
+                            ((line.x1, line.y1), line.y0, -1)
+                        };
+                        self.cross(count, top, bottom, slope, dir);
+                    }
+                    self.close(width, rule);
                 }
             }
         }
     }
 
-    /// Cortes de las aristas con cada subfila y regla de relleno.
-    fn scan(&mut self, count: usize, rule: FillRule) {
+    fn start(&mut self, count: usize) {
         self.crossings.resize_with(count, Vec::new);
         for row in &mut self.crossings {
             row.clear();
         }
+    }
+
+    /// Apunta los cortes de un lado que baja de `(x0, y0)` hasta `y1` con las
+    /// subfilas de la banda.
+    fn cross(&mut self, count: usize, (x0, y0): (f32, f32), y1: f32, slope: f32, dir: i32) {
         let scale = SUBROWS as f32;
-        for line in &self.lines {
-            if line.y0 == line.y1 {
-                continue;
-            }
-            let dir = if line.y1 > line.y0 { 1 } else { -1 };
-            let (low, high) = (line.y0.min(line.y1), line.y0.max(line.y1));
-            let first = (low * scale - 0.5).ceil().max(0.0) as usize;
-            let last = ((high * scale - 0.5).ceil().max(0.0) as usize).min(count);
-            let slope = (line.x1 - line.x0) / (line.y1 - line.y0);
-            let rows = self.crossings.iter_mut().enumerate();
-            for (i, row) in rows.take(last).skip(first) {
-                let y = (i as f32 + 0.5) / scale;
-                row.push((line.x0 + (y - line.y0) * slope, dir));
-            }
+        let first = (y0 * scale - 0.5).ceil().max(0.0) as usize;
+        let last = ((y1 * scale - 0.5).ceil().max(0.0) as usize).min(count);
+        let rows = self.crossings.iter_mut().enumerate();
+        for (i, row) in rows.take(last).skip(first) {
+            let y = (i as f32 + 0.5) / scale;
+            row.push((x0 + (y - y0) * slope, dir));
         }
+    }
+
+    /// Aplica la regla de relleno. Un tramo que sigue abierto al final llega
+    /// hasta el borde: los lados de más a la derecha no se guardan.
+    fn close(&mut self, width: f32, rule: FillRule) {
         for (cross, row) in self.crossings.iter_mut().zip(&mut self.rows) {
             cross.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             let mut winding = 0i32;
@@ -278,11 +337,14 @@ impl Spans {
                     _ => {}
                 }
             }
+            if inside(winding, rule) && width > start {
+                row.push((start, width));
+            }
         }
     }
 }
 
-fn inside(winding: i32, rule: FillRule) -> bool {
+pub(super) fn inside(winding: i32, rule: FillRule) -> bool {
     match rule {
         FillRule::NonZero => winding != 0,
         FillRule::EvenOdd => winding & 1 != 0,
