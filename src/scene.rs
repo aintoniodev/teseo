@@ -463,6 +463,8 @@ pub struct Tiling {
 pub enum Paint {
     Rgb([f32; 3]),
     Tiling(TilingId),
+    /// El sitio de una pieza omitida; se decide al acabar la escena.
+    Mark,
 }
 
 /// Serie de glifos: una por cada `Tj`, `TJ`, `'` o `"`.
@@ -688,6 +690,8 @@ pub struct Scene {
     pub alpha_is_shape: bool,
     /// Texto que no se pudo dibujar al construirla.
     pub lost_text: LostText,
+    /// Piezas de un fichero dañado que se han omitido al construirla.
+    pub skipped: u32,
 }
 
 /// Fuentes que se nombran en un aviso como mucho, y bytes de cada nombre.
@@ -752,14 +756,25 @@ impl Scene {
             glyphs: Vec::new(),
             alpha_is_shape: false,
             lost_text: LostText::default(),
+            skipped: 0,
         }
     }
 
     /// Lo que la página no ha podido dibujar tal cual, para quien la muestre.
     pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.skipped > 0 {
+            out.push(format!(
+                "contenido dañado: {} sin dibujar",
+                match self.skipped {
+                    1 => "1 pieza".into(),
+                    n => format!("{n} piezas"),
+                }
+            ));
+        }
         let lost = &self.lost_text;
         if lost.chars == 0 {
-            return Vec::new();
+            return out;
         }
         let fonts: Vec<&str> = lost.fonts.iter().map(String::as_str).collect();
         let what = if lost.chars == 1 {
@@ -767,11 +782,12 @@ impl Scene {
         } else {
             "caracteres"
         };
-        vec![format!(
+        out.push(format!(
             "{} {what} sin letra que dibujar: fuentes {}",
             lost.chars,
             fonts.join(", ")
-        )]
+        ));
+        out
     }
 
     pub fn add_node(&mut self, node: Node) -> NodeId {

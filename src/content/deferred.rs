@@ -21,6 +21,7 @@ use std::sync::Arc;
 const EAGER: usize = 64 << 20;
 
 mod budget;
+mod damaged;
 mod footprint;
 mod reading;
 mod stencils;
@@ -177,15 +178,16 @@ pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) ->
         ImageData::Pending(pending) => pending.stencil.is_some(),
         _ => false,
     };
+    let mut failed = damaged::Failures::default();
     if scene.images.iter().any(is_stencil) {
         // El reparto entre rectángulos y máscaras no puede cambiar de un
         // azulejo a otro: miraría la escala y no lo que cae dentro.
         let drawn = view.map(|view| scaled_sizes(scene, view));
-        stencils::vectorize(doc, scene, drawn.as_deref())?;
+        stencils::vectorize(doc, scene, drawn.as_deref(), &mut failed)?;
     }
     let pending = |image: &ImageSource| matches!(image.data, ImageData::Pending(_));
     if !scene.images.iter().any(pending) {
-        return Ok(());
+        return failed.settle(scene);
     }
     // Las plantillas a máscara se reducen por la escala de la página, no por lo
     // que cae en la vista: así todos los azulejos las leen igual.
@@ -221,19 +223,27 @@ pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) ->
             let shrink = scaled
                 .as_deref()
                 .map(|scaled| stencils::shrink(scaled, &group.ids, plan.factor));
-            stencils::masks(doc, scene, group, shrink)?;
+            stencils::masks(doc, scene, group, shrink, &mut failed)?;
         }
     }
-    let images = reading::read(doc, scene, &groups, plan.factor.is_some())?;
+    let images = reading::read(doc, &groups, plan.factor.is_some());
     for ((group, _), image) in groups.into_iter().zip(images) {
-        let Some(image) = image else {
-            continue;
-        };
-        for id in group.ids {
-            scene.images[id] = image.clone();
+        match image {
+            None => {}
+            Some(Ok(image)) => {
+                if let Input::Stream(stream) = &group.pending.input
+                    && doc.is_partial(stream)
+                {
+                    failed.cut(&group.ids);
+                }
+                for id in group.ids {
+                    scene.images[id] = image.clone();
+                }
+            }
+            Some(Err(error)) => failed.omit(scene, &group.ids, &group.pending, error)?,
         }
     }
-    Ok(())
+    failed.settle(scene)
 }
 
 /// A cuántos píxeles se dibuja cada imagen de la escena.

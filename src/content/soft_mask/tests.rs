@@ -235,11 +235,16 @@ fn non_isolated_group_blends_with_the_backdrop_color() {
 }
 
 #[test]
-fn transfer_must_have_one_input_and_one_output() {
+fn transfer_that_is_not_one_to_one_blanks_the_mask() {
     let form = group("0 0 50 50", "/CS /DeviceGray", "", "1 g 0 0 30 30 re f");
     let two = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0] /C1 [1 1] /N 1 >>";
-    let bytes = pdf(PAGE, &format!("/S /Luminosity /G 5 0 R /TR {two}"), &[form]);
-    assert!(matches!(draw(&bytes, Mode::Fast), Err(Error::Invalid(_))));
+    let mask = format!("/S /Luminosity /G 5 0 R /TR {two}");
+    let bytes = pdf(
+        "1 g 0 0 100 100 re f /G gs 0 g 0 0 100 100 re f",
+        &mask,
+        &[form],
+    );
+    check(&bytes, &[(15, 15, 0.0), (75, 75, 0.0)]);
 }
 
 #[test]

@@ -353,6 +353,11 @@ fn paint_spec(scene: &Scene, paint: PaintId) -> PaintSpec {
             rgb: Some(*rgb),
             tiling: None,
         },
+        // Una marca sin decidir no destapa nada.
+        Paint::Mark => PaintSpec {
+            rgb: Some(crate::content::marks::GRAY),
+            tiling: None,
+        },
         Paint::Tiling(tiling) => {
             let tiling = &scene.tilings[tiling.index()];
             PaintSpec {

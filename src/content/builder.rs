@@ -2,14 +2,15 @@
 //! recursos.
 
 use crate::color::{Space, cmyk};
-use crate::content::damage;
 use crate::content::deferred;
+use crate::content::extgstate::parse_extgstate;
+use crate::content::lenient::{Failed, Skips, is_damage};
 use crate::content::meshes::{MeshBudget, is_lattice};
 use crate::content::optional::{self, OptionalContent};
 use crate::content::resources::{
     ExtGStateDef, FontDef, FormDef, FormResources, PaintType, ParsedPattern, ResourceScopeId,
-    SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_extgstate, parse_font,
-    parse_form_def, parse_pattern_header,
+    SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_font, parse_form_def,
+    parse_pattern_header,
 };
 use crate::content::room;
 use crate::content::state::{
@@ -226,7 +227,6 @@ pub struct Builder<'d> {
     patterns: Vec<PatternInfo>,
     shading_refs: HashMap<(ObjRef, bool), ShadingId>,
     image_refs: HashMap<(ObjRef, bool), Option<ImageId>>,
-    pub(crate) damage: damage::Damage,
     /// Las plantillas pendientes ya puestas en la escena, por objeto y color.
     pub(crate) stencil_refs: HashMap<(ObjRef, [u32; 3]), ImageId>,
     /// El trazado de cada plantilla con patrón o degradado; `None` si no pinta.
@@ -242,6 +242,14 @@ pub struct Builder<'d> {
     pub(crate) meshes: MeshBudget,
     /// Texto pintado glifo a glifo: trazados, recorte y topes.
     pub(crate) text: crate::content::embedded_text::OutlineText,
+    /// Fallos del fichero ya perdonados y el primero de ellos.
+    pub(crate) skips: Skips,
+    /// Nodos a los que les falta algo, con cuánto se saltó al construirlos.
+    pub(crate) torn_nodes: HashMap<NodeId, u32>,
+    /// Recursos que ya fallaron, con su error.
+    pub(crate) failed: HashMap<Failed, Error>,
+    /// Máscaras suaves que no se pudieron construir enteras.
+    pub(crate) broken_masks: HashMap<ObjRef, Option<Error>>,
 }
 
 impl<'d> Builder<'d> {
@@ -284,10 +292,13 @@ impl<'d> Builder<'d> {
             patterns,
             shading_refs: HashMap::new(),
             image_refs: HashMap::new(),
-            damage: damage::Damage::default(),
             prefetched_streams: HashMap::new(),
             prefetched_headers: HashMap::new(),
             live_content: 0,
+            skips: Skips::default(),
+            failed: HashMap::new(),
+            torn_nodes: HashMap::new(),
+            broken_masks: HashMap::new(),
             prefetched_shadings: HashMap::new(),
             meshes: Default::default(),
             text: Default::default(),
@@ -407,6 +418,10 @@ impl<'d> Builder<'d> {
     }
 
     pub fn get_font(&mut self, scope: ResourceScopeId, name: &[u8]) -> Result<FontDefId, Error> {
+        self.remembered_name("Font", scope, name, |b| b.read_font(scope, name))
+    }
+
+    fn read_font(&mut self, scope: ResourceScopeId, name: &[u8]) -> Result<FontDefId, Error> {
         if let Some(id) = self
             .resource_tables
             .get(&scope)
@@ -447,7 +462,7 @@ impl<'d> Builder<'d> {
             return Ok(id);
         }
         let raw = Obj::Ref(reference);
-        let def = parse_font(self.doc, &raw)?;
+        let def = self.remembered(reference, |b| parse_font(b.doc, &raw))?;
         let id = FontDefId(self.fonts.len() as u32);
         self.fonts.push(def);
         self.font_refs.insert(reference, id);
@@ -515,6 +530,16 @@ impl<'d> Builder<'d> {
         scope: ResourceScopeId,
         name: &[u8],
     ) -> Result<ColorSpace, Error> {
+        self.remembered_name("ColorSpace", scope, name, |b| {
+            b.read_colorspace(scope, name)
+        })
+    }
+
+    fn read_colorspace(
+        &mut self,
+        scope: ResourceScopeId,
+        name: &[u8],
+    ) -> Result<ColorSpace, Error> {
         if let Some(cs) = self
             .resource_tables
             .get(&scope)
@@ -536,6 +561,10 @@ impl<'d> Builder<'d> {
     }
 
     pub fn get_shading(&mut self, scope: ResourceScopeId, name: &[u8]) -> Result<ShadingId, Error> {
+        self.remembered_name("Shading", scope, name, |b| b.read_shading(scope, name))
+    }
+
+    fn read_shading(&mut self, scope: ResourceScopeId, name: &[u8]) -> Result<ShadingId, Error> {
         if let Some(&id) = self
             .resource_tables
             .get(&scope)
@@ -626,6 +655,10 @@ impl<'d> Builder<'d> {
         if let Some(def) = self.forms.get(&reference) {
             return Ok(def.clone());
         }
+        self.remembered(reference, |b| b.read_form_def(reference))
+    }
+
+    fn read_form_def(&mut self, reference: ObjRef) -> Result<Arc<FormDef>, Error> {
         let resolved = self.doc.resolve(reference)?;
         let stream = resolved
             .as_stream()
@@ -648,7 +681,7 @@ impl<'d> Builder<'d> {
             return id.ok_or(Error::Missing("XObject Image roto"));
         }
         let loaded = self.load_image_id(reference);
-        if loaded.as_ref().map_err(damage::skippable).err() != Some(false) {
+        if loaded.as_ref().map_err(is_damage).err() != Some(false) {
             self.image_refs.insert(key, loaded.as_ref().ok().copied());
         }
         loaded
@@ -666,7 +699,20 @@ impl<'d> Builder<'d> {
         Ok(self.scene.add_image(image))
     }
 
+    /// Si se está construyendo ya el formulario `object`.
+    pub(crate) fn is_active(&self, object: ObjRef) -> bool {
+        self.active.contains(&object)
+    }
+
     pub fn get_pattern_def(
+        &mut self,
+        scope: ResourceScopeId,
+        name: &[u8],
+    ) -> Result<PatternDefId, Error> {
+        self.remembered_name("Pattern", scope, name, |b| b.read_pattern_def(scope, name))
+    }
+
+    fn read_pattern_def(
         &mut self,
         scope: ResourceScopeId,
         name: &[u8],
@@ -704,7 +750,10 @@ impl<'d> Builder<'d> {
             .and_then(|reference| self.prefetched_headers.get(&reference).cloned());
         let parsed = match cached {
             Some(header) => ParsedPattern::Tiling(header),
-            None => parse_pattern_header(self.doc, raw)?,
+            None => match raw.as_ref() {
+                Some(r) => self.remembered(r, |b| parse_pattern_header(b.doc, raw))?,
+                None => parse_pattern_header(self.doc, raw)?,
+            },
         };
         let id = match parsed {
             ParsedPattern::Tiling(header) => {
@@ -794,15 +843,18 @@ impl<'d> Builder<'d> {
             && self.room.fits(id)
         {
             self.room.leave(outer);
-            self.damage.recall(id);
+            self.reuse_node(id);
             return Ok(id);
         }
+        // Un error perdonado sigue: la escala vuelve a ser la de fuera.
         if depth > MAX_DEPTH {
+            self.room.leave(outer);
             return Err(Error::Invalid(format!(
                 "más de {MAX_DEPTH} niveles de anidamiento"
             )));
         }
         if self.active.contains(&def.object) {
+            self.room.leave(outer);
             return Err(Error::Invalid(
                 "ciclo en formularios, patrones o máscaras".into(),
             ));
@@ -813,14 +865,15 @@ impl<'d> Builder<'d> {
             ops: Vec::new(),
         });
         self.active.push(def.object);
-        let before = self.damage.count();
+        let before = self.skips.count();
+        let source = (def.object, &*def.stream);
         let boxed = self.room.boxed();
-        let result = self.execute_stream(&def.stream, None, effective_scope, initial, depth);
+        let result = self.execute_stream(source, None, effective_scope, initial, depth);
         self.active.pop();
         self.room.mark(boxed, node_id);
         self.room.leave(outer);
+        self.built_node(node_id, before);
         let ops = result?;
-        self.damage.mark(before, node_id);
         self.scene.nodes[node_id.index()].ops = ops;
         self.node_cache.insert(key, node_id);
         Ok(node_id)
@@ -863,7 +916,7 @@ impl<'d> Builder<'d> {
         });
         let key = (key, cmyk::device_formula());
         if let Some(&id) = self.node_cache.get(&key) {
-            self.damage.recall(id);
+            self.reuse_node(id);
             return Ok(id);
         }
         if depth > MAX_DEPTH {
@@ -891,14 +944,15 @@ impl<'d> Builder<'d> {
         }
         self.active.push(object);
         let decoded = self.prefetched_streams.remove(&object);
-        let before = self.damage.count();
+        let before = self.skips.count();
+        let source = (object, &*stream);
         // La celda se repite a la escala del patrón: sin cajas dentro.
         let outer = self.room.unknown();
-        let result = self.execute_stream(&stream, decoded, effective_scope, initial, depth);
+        let result = self.execute_stream(source, decoded, effective_scope, initial, depth);
         self.room.leave(outer);
         self.active.pop();
+        self.built_node(node_id, before);
         let ops = result?;
-        self.damage.mark(before, node_id);
         self.scene.nodes[node_id.index()].ops = ops;
         self.node_cache.insert(key, node_id);
         Ok(node_id)
@@ -917,7 +971,7 @@ impl<'d> Builder<'d> {
     /// descomprimido (`decoded`) o por descomprimir.
     fn execute_stream(
         &mut self,
-        stream: &Stream,
+        (object, stream): (ObjRef, &Stream),
         decoded: Option<Vec<u8>>,
         scope: ResourceScopeId,
         initial: Box<GraphicsState>,
@@ -925,22 +979,37 @@ impl<'d> Builder<'d> {
     ) -> Result<Vec<Op>, Error> {
         let bytes = match decoded {
             Some(bytes) => bytes,
-            None => self.load_content(stream)?,
+            // Un flujo que no se descomprime se intenta una sola vez.
+            None => self.remembered_content(object, |b| b.load_content(stream))?,
         };
+        self.note_partial(stream);
         let len = bytes.len();
         let ops = self.execute_content(&[bytes], scope, initial, depth);
         self.live_content = self.live_content.saturating_sub(len);
         ops
     }
 
+    fn load_content_at(&mut self, reference: ObjRef) -> Result<Vec<u8>, Error> {
+        let resolved = self.doc.resolve(reference)?;
+        let stream = resolved
+            .as_stream()
+            .ok_or_else(|| Error::Invalid("Contents no es un flujo".into()))?;
+        let content = self.load_content(stream)?;
+        self.note_partial(stream);
+        Ok(content)
+    }
+
     fn load_content_chunks(&mut self, page: &PageInfo) -> Result<Vec<Vec<u8>>, Error> {
         let mut chunks = Vec::with_capacity(page.contents.len());
         for reference in &page.contents {
-            let resolved = self.doc.resolve(*reference)?;
-            let stream = resolved
-                .as_stream()
-                .ok_or_else(|| Error::Invalid("Contents no es un flujo".into()))?;
-            chunks.push(self.load_content(stream)?);
+            // Un flujo ilegible no se lleva los demás.
+            match self.load_content_at(*reference) {
+                Ok(chunk) => chunks.push(chunk),
+                Err(error) => self.forgive(error)?,
+            }
+        }
+        if chunks.is_empty() {
+            self.skips.check_something_drawn(&mut self.scene)?;
         }
         Ok(chunks)
     }
@@ -952,7 +1021,7 @@ impl<'d> Builder<'d> {
     ) -> Result<Scene, Error> {
         self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
         let chunks = self.load_content_chunks(page)?;
-        crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options)
+        crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options, self.skips)
     }
 
     pub fn build_page_scene_with_options_stats(
@@ -962,7 +1031,9 @@ impl<'d> Builder<'d> {
     ) -> Result<(Scene, crate::content::ParallelStats), Error> {
         self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
         let chunks = self.load_content_chunks(page)?;
-        crate::content::parallel::build_scene_parallel_stats(self.doc, page, chunks, options)
+        crate::content::parallel::build_scene_parallel_stats(
+            self.doc, page, chunks, options, self.skips,
+        )
     }
 
     /// Devuelve los flujos en bruto si todo el contenido son FlateDecode sin
@@ -1069,7 +1140,9 @@ impl<'d> Builder<'d> {
             let _ = source.advise(crate::sys::Advice::DontNeed, 0..source.len());
         }
         if let Some(options) = crate::content::parallel::options_for_total(total) {
-            return crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options);
+            return crate::content::parallel::build_scene_parallel(
+                self.doc, page, chunks, options, self.skips,
+            );
         }
         if total < 1 << 20 {
             self.prefetch_patterns(page);
@@ -1080,6 +1153,7 @@ impl<'d> Builder<'d> {
         let initial = GraphicsState::default();
         let ops = self.execute_content(&chunks, ResourceScopeId::Page, Box::new(initial), 0)?;
         self.scene.nodes[0].ops = ops;
+        self.skips.check_something_drawn(&mut self.scene)?;
         self.scene.validate()?;
         Ok(self.scene)
     }
@@ -1123,18 +1197,21 @@ impl<'d> Builder<'d> {
                 state.soft_mask = None;
                 Ok(())
             }
+            SoftMaskAction::Broken => {
+                state.soft_mask = Some(self.blank_mask());
+                Ok(())
+            }
             SoftMaskAction::Mask { form, params } => {
-                let def = self.get_form_def(*form)?;
-                let placement = def.matrix.then(ctm);
                 let luminosity = MaskParams::luminosity(params.as_deref());
                 let _formula = cmyk::use_device_formula(luminosity);
-                let before = self.damage.count();
-                let node = self.build_form_node(&def, scope, state, placement, depth)?;
-                self.damage.require_whole(before)?;
-                state.soft_mask = Some(SoftMask {
-                    node,
-                    to_node: placement,
-                    params: params.clone(),
+                let built = self.whole_mask(*form, state, scope, ctm, depth)?;
+                state.soft_mask = Some(match built {
+                    Some((node, to_node)) => SoftMask {
+                        node,
+                        to_node,
+                        params: params.clone(),
+                    },
+                    None => self.blank_mask(),
                 });
                 Ok(())
             }

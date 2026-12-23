@@ -343,6 +343,7 @@ pub(crate) fn merge_outputs(
         glyphs,
         alpha_is_shape,
         lost_text,
+        skipped: 0,
     }
 }
 

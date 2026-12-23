@@ -4,16 +4,18 @@ mod annotations;
 mod bits;
 pub(crate) mod builder;
 pub mod compare;
-mod damage;
 pub mod deferred;
 mod embedded_text;
+mod extgstate;
 pub(crate) mod image_budget;
 pub(crate) mod image_mask;
 mod images;
 mod inline;
 mod interp;
 mod jpx_image;
+mod lenient;
 mod lexer;
+pub(crate) mod marks;
 pub(crate) mod meshes;
 mod operands;
 pub(crate) mod optional;
@@ -29,6 +31,10 @@ pub(crate) mod state;
 mod stencil;
 pub(crate) mod text;
 
+#[cfg(test)]
+mod damage_tests;
+#[cfg(test)]
+mod omitted_tests;
 #[cfg(test)]
 mod standard_font_tests;
 #[cfg(test)]
@@ -111,6 +117,7 @@ fn finish<'d>(
     let scene = build(builder)?;
     let mut scene = annotations::append(doc, page, scene)?;
     deferred::resolve(doc, &mut scene, view)?;
+    marks::settle(&mut scene, page.crop_box);
     Ok(scene)
 }
 

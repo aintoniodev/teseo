@@ -294,8 +294,16 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn classify_word(&self, start: usize) -> Result<Token, Error> {
-        let word = &self.input[start..self.pos];
+    fn classify_word(&mut self, start: usize) -> Result<Token, Error> {
+        let input = self.input;
+        let mut word = &input[start..self.pos];
+        // `59endobj`: hay productores que se comen el blanco.
+        if let Some(number) = word.strip_suffix(b"endobj")
+            && number.last().is_some_and(u8::is_ascii_digit)
+        {
+            word = number;
+            self.pos = start + number.len();
+        }
         match word {
             b"true" => return Ok(Token::Bool(true)),
             b"false" => return Ok(Token::Bool(false)),

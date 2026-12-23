@@ -171,7 +171,15 @@ fn search_end(
     rejected
         .first()
         .copied()
+        .or_else(|| glued_end(bytes, start))
         .ok_or_else(|| invalid("falta `EI`"))
+}
+
+/// Un `EI` pegado a los datos, sin blanco: solo si cierra el contenido.
+fn glued_end(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let tail = bytes.iter().rposition(|&b| !is_white(b))? + 1;
+    let at = tail.checked_sub(2).filter(|&at| at >= start)?;
+    is_end_operator(bytes, at).then_some((at, tail))
 }
 
 /// Falso solo si se sabe que `data` se queda corto.
@@ -274,4 +282,15 @@ fn find_i(bytes: &[u8]) -> Option<usize> {
     }
     let base = blocks.len() * WIDTH;
     rest.iter().position(|&b| b == b'I').map(|j| base + j)
+}
+/// Tras el `EI` de una imagen que no se entiende; sin él, todo son sus datos.
+pub(super) fn past_end(rest: &[u8]) -> usize {
+    let white = |b: &u8| matches!(b, 0x00 | 0x09 | 0x0a | 0x0c | 0x0d | 0x20);
+    let ends = |b: &u8| white(b) || b"()<>[]{}/%".contains(b);
+    let found = (0..rest.len().saturating_sub(1)).find(|&at| {
+        &rest[at..at + 2] == b"EI"
+            && at.checked_sub(1).is_none_or(|before| white(&rest[before]))
+            && rest.get(at + 2).is_none_or(ends)
+    });
+    found.map_or(rest.len(), |at| at + 2)
 }

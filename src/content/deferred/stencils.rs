@@ -4,6 +4,7 @@
 //! lo dibujado o más, como cualquier imagen con máscara. El reparto sigue el número de objeto, no el orden de pintado, y
 //! las repeticiones de una plantilla cuentan una vez.
 
+use super::damaged::Failures;
 use super::{Group, PendingImage};
 use crate::content::bits::BitReducer;
 use crate::content::image_budget::{Shrink, Size};
@@ -49,6 +50,7 @@ pub(super) fn vectorize(
     doc: &Document,
     scene: &mut Scene,
     drawn: Option<&[(f64, f64)]>,
+    failed: &mut Failures,
 ) -> Result<(), Error> {
     let mut stencils: BTreeMap<Key, (Arc<PendingImage>, Vec<usize>)> = BTreeMap::new();
     for (id, image) in scene.images.iter().enumerate() {
@@ -78,13 +80,15 @@ pub(super) fn vectorize(
             }
             Ok(None) if drawn.is_some() => continue,
             Ok(None) => return Err(Error::Unsupported("plantilla demasiado compleja".into())),
-            Err(_) if pending.optional => None,
-            Err(error) => return Err(error),
+            Err(error) => {
+                failed.omit(scene, &ids, &pending, error)?;
+                continue;
+            }
         };
         traced.extend(ids.into_iter().map(|id| (id, path)));
     }
     if !traced.is_empty() {
-        rewrite(scene, &traced);
+        rewrite(scene, &traced, failed);
     }
     Ok(())
 }
@@ -114,7 +118,7 @@ enum Place {
 }
 
 /// Quita de la escena las imágenes de `traced` y pone rellenos en su lugar.
-fn rewrite(scene: &mut Scene, traced: &HashMap<usize, Option<PathId>>) {
+fn rewrite(scene: &mut Scene, traced: &HashMap<usize, Option<PathId>>, failed: &mut Failures) {
     let mut paints = HashMap::new();
     let images = std::mem::take(&mut scene.images);
     let places: Vec<Place> = images
@@ -137,6 +141,10 @@ fn rewrite(scene: &mut Scene, traced: &HashMap<usize, Option<PathId>>) {
             }))
         })
         .collect();
+    failed.renumber(|id| match places[id] {
+        Place::Image(moved) => Some(moved.index()),
+        Place::Fill(_) => None,
+    });
     for node in &mut scene.nodes {
         node.ops.retain_mut(|op| {
             let Op::Image {
@@ -191,28 +199,25 @@ pub(super) fn masks(
     scene: &mut Scene,
     group: &Group,
     shrink: Option<Shrink>,
+    failed: &mut Failures,
 ) -> Result<(), Error> {
     let alpha = match coverage(doc, &group.pending, shrink) {
-        Ok(alpha) => Some(alpha),
-        Err(_) if group.pending.optional => None,
-        Err(error) => return Err(error),
+        Ok(alpha) => alpha,
+        Err(error) => return failed.omit(scene, &group.ids, &group.pending, error),
     };
     for &id in &group.ids {
         let ImageData::Pending(pending) = &scene.images[id].data else {
             continue;
         };
         let color = pending.stencil.unwrap_or_default();
-        scene.images[id] = match &alpha {
-            Some(alpha) => ImageSource {
-                width: 1,
-                height: 1,
-                interpolate: false,
-                data: ImageData::Masked {
-                    rgb: Arc::from(color.map(|v| (v * 255.0).round() as u8)),
-                    alpha: alpha.clone(),
-                },
+        scene.images[id] = ImageSource {
+            width: 1,
+            height: 1,
+            interpolate: false,
+            data: ImageData::Masked {
+                rgb: Arc::from(color.map(|v| (v * 255.0).round() as u8)),
+                alpha: alpha.clone(),
             },
-            None => super::unseen(),
         };
     }
     Ok(())

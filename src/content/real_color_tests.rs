@@ -96,7 +96,9 @@ fn masked_image(mask_dict: &str, mask: &[u8]) -> Scene {
     );
     let dict = format!("/Type /XObject /Subtype /Image /Width 2 /Height 1 {mask_dict}");
     let resources = "<< /XObject << /I 5 0 R >> >>";
-    page(b"/I Do", resources, &[image, stream(&dict, mask)]).unwrap()
+    // El relleno: sin nada más que dibujar, la imagen rota sería el error.
+    let content = b"/I Do 0 0 1 1 re f";
+    page(content, resources, &[image, stream(&dict, mask)]).unwrap()
 }
 
 #[test]

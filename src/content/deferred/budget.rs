@@ -48,7 +48,8 @@ pub(super) fn plan(doc: &Document, groups: &mut [Group]) -> Result<Plan, Error> 
 pub(super) fn totals(doc: &Document, groups: &mut [Group]) -> Result<(usize, usize), Error> {
     let mut shared: HashMap<MaskRef, (f64, f64)> = HashMap::new();
     for group in groups.iter_mut() {
-        group.mask = mask_of(doc, &group.pending)?;
+        // Lo que no se deja leer falla después, con su imagen.
+        group.mask = mask_of(doc, &group.pending).unwrap_or_default();
         if let Some(mask) = group.mask {
             let most = shared.entry(mask).or_default();
             *most = (most.0.max(group.drawn.0), most.1.max(group.drawn.1));
@@ -58,7 +59,7 @@ pub(super) fn totals(doc: &Document, groups: &mut [Group]) -> Result<(usize, usi
     let mut counted = HashSet::new();
     for group in groups.iter_mut() {
         group.shared = group.mask.and_then(|mask| shared.get(&mask).copied());
-        for plane in planes(doc, &group.pending)? {
+        for plane in planes(doc, &group.pending).unwrap_or_default() {
             if plane.mask.is_some_and(|mask| !counted.insert(mask)) {
                 continue;
             }

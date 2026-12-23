@@ -9,11 +9,13 @@ use crate::error::Error;
 use std::io::Read;
 
 mod parallel;
+mod salvage;
 pub(crate) use parallel::clear_pools;
 pub use parallel::{
     OrderedReader, inflate_chunks, inflate_chunks_bounded, inflate_chunks_windowed,
     inflate_ordered, inflate_ordered_with_ahead, inflate_parallel, inflate_parallel_limited,
 };
+pub(crate) use salvage::salvage;
 
 /// Ventana de historia que exige DEFLATE.
 const HISTORY_SIZE: usize = 1 << 15;

@@ -149,7 +149,7 @@ fn transfer_table(doc: &Document, tr: &Obj) -> Result<Option<Arc<[u32]>>, Error>
         if name == b"Identity" {
             return Ok(None);
         }
-        return Err(Error::Unsupported(format!(
+        return Err(Error::Invalid(format!(
             "SMask /TR /{}",
             String::from_utf8_lossy(name)
         )));

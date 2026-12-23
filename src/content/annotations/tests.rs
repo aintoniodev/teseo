@@ -282,7 +282,8 @@ fn what_is_not_supported_is_skipped_without_a_trace() {
 
 #[test]
 fn a_broken_image_in_an_appearance_leaves_the_rest() {
-    // Como en la página: la imagen rota se salta y lo demás se pinta.
+    // Como en la página: la imagen rota se salta, lo demás se pinta y donde
+    // estaba queda en gris.
     let jpx = stream(
         "/Type /XObject /Subtype /Image /Width 1 /Height 1 /Filter /JPXDecode \
          /ColorSpace /DeviceRGB /BitsPerComponent 8",
@@ -294,7 +295,7 @@ fn a_broken_image_in_an_appearance_leaves_the_rest() {
     );
     let page = format!("/Annots [{}]", annot("10 10 90 90", 4, ""));
     let doc = document("", &page, vec![appearance, jpx]);
-    assert_eq!(at(&draw(&doc).unwrap(), 50, 50), [255, 0, 0]);
+    assert_eq!(at(&draw(&doc).unwrap(), 50, 50), [191; 3]);
 }
 
 #[test]

@@ -3,9 +3,8 @@
 //! presupuesto, cada una se reduce píxel a píxel mientras se lee, así que las
 //! pequeñas, y varios tramos a la vez, se reparten entre hilos.
 
-use super::{Group, unseen};
+use super::Group;
 use crate::color::cmyk;
-use crate::content::damage;
 use crate::content::image_budget::Shrink;
 use crate::content::image_mask::LastWeights;
 use crate::content::jpx_image;
@@ -13,7 +12,7 @@ use crate::content::resources::{image_header, image_size, parse_image_sharing};
 use crate::document::Document;
 use crate::error::Error;
 use crate::pool::{parallel_map, thread_count};
-use crate::scene::{ImageSource, Scene};
+use crate::scene::ImageSource;
 
 /// Hasta aquí una imagen se lee a la vez que otras: lo que retiene cada hilo
 /// mientras tanto son unos pocos megas.
@@ -30,35 +29,24 @@ struct Run {
     pixels: u64,
 }
 
+type Read = Result<ImageSource, Error>;
+
 /// Las imágenes leídas de los grupos que no son plantillas, en el orden de
-/// `groups`; `None` en las plantillas. Con `spread`, entre hilos.
+/// `groups`; `None` en las plantillas. Con `spread`, entre hilos. Las que fallan
+/// no paran a las demás.
 pub(super) fn read(
     doc: &Document,
-    scene: &Scene,
     groups: &[(Group, Option<Shrink>)],
     spread: bool,
-) -> Result<Vec<Option<ImageSource>>, Error> {
-    let one = |at: usize, weights: &LastWeights| -> Result<ImageSource, Error> {
+) -> Vec<Option<Read>> {
+    let one = |at: usize, weights: &LastWeights| -> Read {
         let (group, shrink) = &groups[at];
         let (dict, input) = group.pending.input.parts();
         // Aquí y no fuera: el modo es de cada hilo.
         let _formula = cmyk::use_device_formula(group.pending.device_formula);
-        match parse_image_sharing(doc, dict, input, *shrink, weights) {
-            Ok(image) => Ok(image),
-            Err(_) if group.pending.optional => Ok(unseen()),
-            // Un XObject roto se omite; dentro de una máscara no, que al
-            // faltar podría aclararla.
-            Err(error)
-                if group.pending.reference.is_some()
-                    && damage::skippable(&error)
-                    && !damage::in_mask(scene, &group.ids) =>
-            {
-                Ok(unseen())
-            }
-            Err(error) => Err(error),
-        }
+        parse_image_sharing(doc, dict, input, *shrink, weights)
     };
-    let mut images: Vec<Option<ImageSource>> = groups.iter().map(|_| None).collect();
+    let mut images: Vec<Option<Read>> = groups.iter().map(|_| None).collect();
     let mut runs = runs(doc, groups).into_iter().peekable();
     while let Some(first) = runs.next() {
         let mut pixels = first.pixels;
@@ -73,7 +61,7 @@ pub(super) fn read(
         }
         let firsts = parallel_map(batch.len(), |i| one(batch[i].at[0], &batch[i].weights));
         for (run, image) in batch.iter().zip(firsts) {
-            images[run.at[0]] = Some(image?);
+            images[run.at[0]] = Some(image);
         }
         let mut together = Vec::new();
         for run in &batch {
@@ -81,16 +69,16 @@ pub(super) fn read(
                 if spread && is_small(doc, &groups[at].0) {
                     together.push((at, &run.weights));
                 } else {
-                    images[at] = Some(one(at, &run.weights)?);
+                    images[at] = Some(one(at, &run.weights));
                 }
             }
         }
         let read = parallel_map(together.len(), |i| one(together[i].0, together[i].1));
         for ((at, _), image) in together.into_iter().zip(read) {
-            images[at] = Some(image?);
+            images[at] = Some(image);
         }
     }
-    Ok(images)
+    images
 }
 
 fn runs(doc: &Document, groups: &[(Group, Option<Shrink>)]) -> Vec<Run> {

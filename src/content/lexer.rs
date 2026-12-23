@@ -214,6 +214,20 @@ impl<'a, const B: bool> Lexer<'a, B> {
         data.get(self.pos..).unwrap_or(&[])
     }
 
+    /// Dónde va la lectura, para volver con `rewind`.
+    pub(crate) fn position(&self) -> (usize, usize, u64) {
+        (self.chunk, self.pos, self.offset_base)
+    }
+
+    pub(crate) fn rewind(&mut self, (chunk, pos, offset_base): (usize, usize, u64)) {
+        (self.chunk, self.pos, self.offset_base) = (chunk, pos, offset_base);
+    }
+
+    /// Devuelve a `rest` los últimos `count` bytes leídos del flujo actual.
+    pub(crate) fn unread(&mut self, count: usize) {
+        self.pos = self.pos.saturating_sub(count);
+    }
+
     /// Salta `count` bytes de `rest`.
     pub fn advance(&mut self, count: usize) {
         self.pos += count.min(self.rest().len());

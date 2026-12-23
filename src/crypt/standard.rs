@@ -59,10 +59,24 @@ pub(super) fn open(dict: &Dict, id: &[u8], deref: &mut Deref<'_>) -> Result<Secu
     let revision = integer(dict, b"R", deref)?.ok_or(Error::Missing("/R en /Encrypt"))?;
     let encrypt_metadata =
         version < 4 || !matches!(get(dict, b"EncryptMetadata", deref)?, Obj::Bool(false));
-    let key = match (version, revision) {
-        (1 | 2 | 4, 2..=4) => legacy_key(dict, id, (version, revision), encrypt_metadata, deref)?,
-        (5, 5 | 6) => modern_key(dict, revision, deref)?,
-        _ => return Err(unsupported(format!("/V {version} /R {revision}"))),
+    let derived = match (version, revision) {
+        (1 | 2 | 4, 2..=4) => legacy_key(dict, id, (version, revision), encrypt_metadata, deref),
+        (5, 5 | 6) => modern_key(dict, revision, deref),
+        _ => Err(unsupported(format!("/V {version} /R {revision}"))),
+    };
+    let key = match derived {
+        Ok(key) => key,
+        // Solo van cifrados los adjuntos: el documento se ve sin clave.
+        Err(_) if version >= 4 && only_embedded_files(dict, deref)? => {
+            return Ok(Security {
+                key: Vec::new(),
+                stm: Method::Identity,
+                strf: Method::Identity,
+                filters: Vec::new(),
+                encrypt_metadata,
+            });
+        }
+        Err(error) => return Err(error),
     };
     let mut security = Security {
         key,
@@ -77,6 +91,18 @@ pub(super) fn open(dict: &Dict, id: &[u8], deref: &mut Deref<'_>) -> Result<Secu
         security.strf = security.default_filter(&get(dict, b"StrF", deref)?)?;
     }
     Ok(security)
+}
+
+/// `/StmF` y `/StrF` son `Identity`: solo van cifrados los adjuntos.
+fn only_embedded_files(dict: &Dict, deref: &mut Deref<'_>) -> Result<bool, Error> {
+    for key in [&b"StmF"[..], b"StrF"] {
+        match get(dict, key, deref)? {
+            Obj::Null => {}
+            Obj::Name(name) if name.as_ref() == b"Identity" => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// Los filtros de `/CF` con su método. El que no sabemos aplicar se queda en
@@ -178,30 +204,48 @@ fn needs_password() -> Error {
     Error::Unsupported("cifrado: el documento necesita contraseña".into())
 }
 
-/// Algoritmo 2.A de ISO 32000-2: la clave de las revisiones 5 y 6.
+/// Algoritmo 2.A de ISO 32000-2: la clave de las revisiones 5 y 6, con la
+/// contraseña vacía de usuario o, si no abre, de propietario.
 fn modern_key(dict: &Dict, revision: i64, deref: &mut Deref<'_>) -> Result<Vec<u8>, Error> {
     let user = string(dict, b"U", 48, deref)?;
-    let (check, salts) = user.split_at(32);
-    let (validation, wrap) = salts.split_at(8);
-    if password_hash(revision, validation) != check {
-        return Err(needs_password());
+    if let Some(key) = unwrap_key(dict, revision, &user, &[], (b"UE", deref))? {
+        return Ok(key);
     }
-    let intermediate = password_hash(revision, wrap);
-    let mut key = string(dict, b"UE", 32, deref)?;
+    let owner = string(dict, b"O", 48, deref)?;
+    // El propietario mezcla además la `/U` entera.
+    unwrap_key(dict, revision, &owner, &user[..48], (b"OE", deref))?.ok_or_else(needs_password)
+}
+
+/// La clave del fichero envuelta en `entry` si la contraseña vacía casa con
+/// `record`, que es `/U` o `/O`.
+fn unwrap_key(
+    dict: &Dict,
+    revision: i64,
+    record: &[u8],
+    user: &[u8],
+    (entry, deref): (&[u8], &mut Deref<'_>),
+) -> Result<Option<Vec<u8>>, Error> {
+    let (check, salts) = record.split_at(32);
+    let (validation, wrap) = salts.split_at(8);
+    if password_hash(revision, validation, user) != check {
+        return Ok(None);
+    }
+    let intermediate = password_hash(revision, &wrap[..8], user);
+    let mut key = string(dict, entry, 32, deref)?;
     Aes::decryptor(&intermediate).cbc_decrypt(&[0; 16], &mut key);
-    Ok(key)
+    Ok(Some(key))
 }
 
 /// Resumen de la contraseña vacía con su sal: SHA-256 en la revisión 5 y el
-/// algoritmo 2.B en la 6. Sin contraseña de propietario no entra `/U`.
-fn password_hash(revision: i64, salt: &[u8]) -> Vec<u8> {
-    let mut hash = sha256(salt);
+/// algoritmo 2.B en la 6. `user` es `/U` al probar la de propietario.
+fn password_hash(revision: i64, salt: &[u8], user: &[u8]) -> Vec<u8> {
+    let mut hash = sha256(&[salt, user].concat());
     if revision == 5 {
         return hash;
     }
     let mut round = 0u32;
     loop {
-        let mut block = hash.repeat(64);
+        let mut block = [hash.as_slice(), user].concat().repeat(64);
         let (key, rest) = hash.split_at(16);
         let mut iv = [0u8; 16];
         iv.copy_from_slice(&rest[..16]);
