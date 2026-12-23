@@ -31,8 +31,8 @@ mod tests;
 mod window;
 
 pub use chain::{
-    OrderedReader, inflate_chunks, inflate_chunks_bounded, inflate_ordered,
-    inflate_ordered_with_ahead, inflate_parallel, inflate_parallel_limited,
+    OrderedReader, inflate_chunks, inflate_chunks_bounded, inflate_chunks_windowed,
+    inflate_ordered, inflate_ordered_with_ahead, inflate_parallel, inflate_parallel_limited,
 };
 
 /// Flujos menores que esto van por el camino en serie.
