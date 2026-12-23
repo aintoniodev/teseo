@@ -141,35 +141,33 @@ pub fn parse_array<'a, const B: bool>(
     // Dónde se cerraría si falta el `]`: antes del primer operador.
     let mut cut = None;
     loop {
-        let next = lex.next_common();
-        let unclosed = matches!(
-            &next,
-            Err(_)
-                | Ok(None)
-                | Ok(Some(Token {
-                    kind: TokenKind::ArrayStart,
-                    ..
-                }))
-        );
-        if unclosed
-            && !lex.at_limit()
-            && let Some((position, len)) = cut
-        {
-            lex.rewind(position);
-            arena.truncate(len);
-            flawed = true;
-            break;
-        }
-        let Some(tok) = next? else {
-            if lex.at_limit() {
-                lex.mark_limit_bad();
+        let tok = match lex.next_common() {
+            Ok(Some(tok)) if !matches!(tok.kind, TokenKind::ArrayStart) || cut.is_none() => tok,
+            // Otro `[` o el final sin haber visto el `]`: faltaba.
+            other => {
+                if !lex.at_limit()
+                    && let Some((position, len)) = cut
+                {
+                    lex.rewind(position);
+                    arena.truncate(len);
+                    break;
+                }
+                let Some(tok) = other? else {
+                    if lex.at_limit() {
+                        lex.mark_limit_bad();
+                    }
+                    return Err(Error::Syntax {
+                        offset,
+                        what: "array sin cerrar",
+                    });
+                };
+                tok
             }
-            return Err(Error::Syntax {
-                offset,
-                what: "array sin cerrar",
-            });
         };
         match tok.kind {
+            TokenKind::Number(v) => arena.push(ArrayItem::Number(v)),
+            TokenKind::Literal(s) => arena.push(ArrayItem::Str(s, StringKind::Literal)),
+            TokenKind::Hex(s) => arena.push(ArrayItem::Str(s, StringKind::Hex)),
             TokenKind::ArrayEnd => break,
             TokenKind::Keyword(word) if cut.is_none() && is_known_operator(word) => {
                 lex.unread(word.len());
@@ -191,10 +189,7 @@ fn push_item<'a, const B: bool>(
     kind: TokenKind<'a>,
 ) -> Result<bool, Error> {
     let item = match kind {
-        TokenKind::Number(v) => ArrayItem::Number(v),
         TokenKind::Name(n) => ArrayItem::Name(n),
-        TokenKind::Literal(s) => ArrayItem::Str(s, StringKind::Literal),
-        TokenKind::Hex(s) => ArrayItem::Str(s, StringKind::Hex),
         TokenKind::ArrayStart => {
             skip_array(lex)?;
             ArrayItem::Other
