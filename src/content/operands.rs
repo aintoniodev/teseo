@@ -1,7 +1,7 @@
 //! Pila fija de operandos y análisis de arrays y diccionarios de contenido.
 
 use crate::content::interp::is_known_operator;
-use crate::content::lexer::{Lexer, StringKind, TokenKind};
+use crate::content::lexer::{Lexer, StringKind, Token, TokenKind};
 use crate::error::Error;
 
 const CAP: usize = 64;
@@ -129,7 +129,8 @@ impl<'a> OperandStack<'a> {
     }
 }
 
-/// Analiza un array que empieza en el token `[` ya consumido.
+/// Analiza un array que empieza en el token `[` ya consumido. El último valor
+/// dice si le falta el `]` o traía basura.
 pub fn parse_array<'a, const B: bool>(
     lex: &mut Lexer<'a, B>,
     arena: &mut Vec<ArrayItem<'a>>,
@@ -137,8 +138,29 @@ pub fn parse_array<'a, const B: bool>(
 ) -> Result<(usize, usize, bool), Error> {
     let start = arena.len();
     let mut flawed = false;
+    // Dónde se cerraría si falta el `]`: antes del primer operador.
+    let mut cut = None;
     loop {
-        let Some(tok) = lex.next_common()? else {
+        let next = lex.next_common();
+        let unclosed = matches!(
+            &next,
+            Err(_)
+                | Ok(None)
+                | Ok(Some(Token {
+                    kind: TokenKind::ArrayStart,
+                    ..
+                }))
+        );
+        if unclosed
+            && !lex.at_limit()
+            && let Some((position, len)) = cut
+        {
+            lex.rewind(position);
+            arena.truncate(len);
+            flawed = true;
+            break;
+        }
+        let Some(tok) = next? else {
             if lex.at_limit() {
                 lex.mark_limit_bad();
             }
@@ -148,36 +170,45 @@ pub fn parse_array<'a, const B: bool>(
             });
         };
         match tok.kind {
-            TokenKind::Number(v) => arena.push(ArrayItem::Number(v)),
-            TokenKind::Name(n) => arena.push(ArrayItem::Name(n)),
-            TokenKind::Literal(s) => arena.push(ArrayItem::Str(s, StringKind::Literal)),
-            TokenKind::Hex(s) => arena.push(ArrayItem::Str(s, StringKind::Hex)),
             TokenKind::ArrayEnd => break,
-            TokenKind::ArrayStart => {
-                skip_array(lex)?;
-                arena.push(ArrayItem::Other);
+            TokenKind::Keyword(word) if cut.is_none() && is_known_operator(word) => {
+                lex.unread(word.len());
+                cut = Some((lex.position(), arena.len()));
+                lex.advance(word.len());
+                flawed = true;
             }
-            TokenKind::DictStart => {
-                skip_dict(lex)?;
-                arena.push(ArrayItem::Other);
-            }
-            TokenKind::DictEnd => flawed = true,
-            TokenKind::Keyword(word) => match word {
-                b"true" | b"false" => arena.push(ArrayItem::Bool),
-                b"null" => arena.push(ArrayItem::Null),
-                // Falta el `]`: se cierra aquí y el operador se ejecuta.
-                _ if is_known_operator(word) => {
-                    lex.unread(word.len());
-                    flawed = true;
-                    break;
-                }
-                // Basura dentro del array: se salta.
-                _ => flawed = true,
-            },
+            kind => flawed |= !push_item(lex, arena, kind)?,
         }
     }
     let len = arena.len() - start;
     Ok((start, len, flawed))
+}
+
+/// Añade un elemento del array; `false` si es basura y se salta.
+fn push_item<'a, const B: bool>(
+    lex: &mut Lexer<'a, B>,
+    arena: &mut Vec<ArrayItem<'a>>,
+    kind: TokenKind<'a>,
+) -> Result<bool, Error> {
+    let item = match kind {
+        TokenKind::Number(v) => ArrayItem::Number(v),
+        TokenKind::Name(n) => ArrayItem::Name(n),
+        TokenKind::Literal(s) => ArrayItem::Str(s, StringKind::Literal),
+        TokenKind::Hex(s) => ArrayItem::Str(s, StringKind::Hex),
+        TokenKind::ArrayStart => {
+            skip_array(lex)?;
+            ArrayItem::Other
+        }
+        TokenKind::DictStart => {
+            skip_dict(lex)?;
+            ArrayItem::Other
+        }
+        TokenKind::Keyword(b"true" | b"false") => ArrayItem::Bool,
+        TokenKind::Keyword(b"null") => ArrayItem::Null,
+        _ => return Ok(false),
+    };
+    arena.push(item);
+    Ok(true)
 }
 
 /// Descarta un array anidado cuyo `[` ya se consumió.

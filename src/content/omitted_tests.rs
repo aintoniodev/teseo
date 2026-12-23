@@ -271,3 +271,22 @@ fn j_searched_stream_ends_do_not_depend_on_the_order() {
         assert!(doc.resolve(ObjRef { num, r#gen: 0 }).is_ok(), "{num}");
     }
 }
+
+#[test]
+fn c_a_closed_array_with_operators_inside_stays_whole() {
+    use crate::content::lexer::Lexer;
+    use crate::content::operands::parse_array;
+    let cases: [(&[u8], usize, &[u8]); 3] = [
+        (b"(a) 0 Tc (b) ] TJ", 3, b" TJ"),
+        (b"(a) n 0 0 re [(b)] TJ", 1, b"n 0 0 re [(b)] TJ"),
+        (b"(a) n 0 0 re", 1, b"n 0 0 re"),
+    ];
+    for (content, items, rest) in cases {
+        let chunks = [content.to_vec()];
+        let mut lex = Lexer::new(&chunks);
+        let mut arena = Vec::new();
+        let (_, len, flawed) = parse_array(&mut lex, &mut arena, 0).unwrap();
+        assert!(flawed);
+        assert_eq!((len, lex.rest()), (items, rest));
+    }
+}

@@ -2,7 +2,7 @@
 //! Se omite cada una sin destapar lo que ocultaba.
 
 use super::{PendingImage, unseen};
-use crate::content::lenient::is_damage;
+use crate::content::lenient::{is_broken_piece, is_damage};
 use crate::content::marks::{is_mark, mark_op, unit_square};
 use crate::error::Error;
 use crate::geom::Matrix;
@@ -32,7 +32,10 @@ impl Failures {
             if !is_damage(&error) {
                 return Err(error);
             }
-            self.first.get_or_insert(error);
+            // Un XObject imagen roto no hace fallar una página sin nada más.
+            if pending.reference.is_none() || !is_broken_piece(&error) {
+                self.first.get_or_insert(error);
+            }
         }
         for &id in ids {
             scene.images[id] = unseen();

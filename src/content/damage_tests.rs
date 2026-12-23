@@ -271,8 +271,8 @@ fn a_damaged_image_is_the_only_thing_left_out() {
     );
     assert_eq!(at(&shown, 50, 75), RED);
     assert_eq!(at(&shown, 50, 25), WHITE);
-    // Sin nada más que dibujar, su error.
-    assert!(scene(&pdf(HALF, resources, &bad), None).is_err());
+    // Sola, la página sale en blanco, como en los demás lectores.
+    assert_eq!(at(&draw(HALF, resources, &bad), 50, 25), WHITE);
 }
 
 #[test]

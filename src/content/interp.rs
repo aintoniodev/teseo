@@ -702,6 +702,19 @@ impl<'d> Builder<'d> {
         }
     }
 
+    /// Si el `Do` que ha fallado nombra una imagen.
+    fn draws_image(&mut self, exec: &Exec<'_>) -> bool {
+        let raw = exec
+            .operands
+            .name(0, "Do")
+            .and_then(|name| self.get_xobject_raw(exec.scope, name.as_ref()));
+        raw.and_then(|raw| self.doc.deref(&raw))
+            .is_ok_and(|object| {
+                let subtype = object.as_stream().and_then(|s| s.dict.get(b"Subtype"));
+                subtype.and_then(crate::syntax::Obj::as_name) == Some(b"Image")
+            })
+    }
+
     /// Un operador que falla por el fichero no hace nada.
     fn forgive_operator(
         &mut self,
@@ -709,7 +722,11 @@ impl<'d> Builder<'d> {
         word: &[u8],
         error: Error,
     ) -> Result<(), Error> {
-        self.forgive(error)?;
+        if word == b"sh" || word == b"Do" && self.draws_image(exec) {
+            self.forgive_piece(error)?;
+        } else {
+            self.forgive(error)?;
+        }
         self.lose_text_clip(exec);
         let builds_path = matches!(word, b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re");
         exec.path.broken |= builds_path || exec.path.has_path;

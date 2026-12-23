@@ -32,6 +32,16 @@ pub(crate) fn is_damage(error: &Error) -> bool {
     )
 }
 
+/// Si es una pieza rota que por sí sola no hace fallar la página: un XObject
+/// imagen o un sombreado. Los topes de tamaño no lo son.
+pub(crate) fn is_broken_piece(error: &Error) -> bool {
+    match error {
+        Error::Missing(_) => true,
+        Error::Invalid(why) => !why.contains("demasiado"),
+        _ => false,
+    }
+}
+
 /// Lo que se ha saltado al interpretar una página.
 #[derive(Debug, Default)]
 pub(crate) struct Skips {
@@ -71,6 +81,16 @@ impl Builder<'_> {
         }
         self.skips.count += 1;
         self.skips.first.get_or_insert(error);
+        Ok(())
+    }
+
+    /// Como `forgive`, para una imagen o un sombreado: si no queda nada más
+    /// que dibujar, la página sale en blanco y no en error.
+    pub(crate) fn forgive_piece(&mut self, error: Error) -> Result<(), Error> {
+        if !is_broken_piece(&error) || self.skips.count >= MAX_SKIPPED {
+            return self.forgive(error);
+        }
+        self.skips.count += 1;
         Ok(())
     }
 
