@@ -153,8 +153,8 @@ impl Builder<'_> {
                 let samples = stencil::stream_samples(self.doc, stream)?;
                 let builder = stencil::path(self.doc, &stream.dict, &samples)?;
                 let empty = builder.verbs.is_empty();
-                let path = (!empty)
-                    .then(|| self.scene.add_path_slice(&builder.verbs, &builder.points));
+                let path =
+                    (!empty).then(|| self.scene.add_path_slice(&builder.verbs, &builder.points));
                 self.stencil_paths.extend(reference.map(|r| (r, path)));
                 path
             }

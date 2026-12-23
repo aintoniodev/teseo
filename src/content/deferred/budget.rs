@@ -70,7 +70,11 @@ pub(super) fn bilevel(doc: &Document, group: &Group) -> Option<Shrink> {
     let pixels = u64::from(width) * u64::from(height);
     let space = get_optional(doc, dict, b"ColorSpace").ok()??;
     let gray = space.as_name() == Some(b"DeviceGray");
-    if bits != 1 || !gray || pixels < SCAN_PIXELS || crate::content::pixels::is_dct(doc, dict).ok()? {
+    if bits != 1
+        || !gray
+        || pixels < SCAN_PIXELS
+        || crate::content::pixels::is_dct(doc, dict).ok()?
+    {
         return None;
     }
     let shrink = Shrink::new(group.drawn, 1.0);

@@ -5,7 +5,8 @@
 use crate::content::image_budget::Shrink;
 use crate::content::image_mask::LastWeights;
 use crate::content::resources::{
-    ImageInput, get_optional, image_header, parse_image_sharing, parse_image_source, parse_interpolate,
+    ImageInput, get_optional, image_header, parse_image_sharing, parse_image_source,
+    parse_interpolate,
 };
 use crate::content::stencil;
 use crate::document::Document;
