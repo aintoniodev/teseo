@@ -128,7 +128,7 @@ fn rows_of(edges: &[Edge], grid: Grid, mut f: impl FnMut(Range<usize>)) {
 }
 
 impl Loops {
-    /// Anota una aguja en píxeles.
+    /// Anota una aguja en píxeles, con la punta primero.
     pub(super) fn needle(&mut self, p: &[Point; 3]) {
         let v = p.map(|q| [q.x as f32, q.y as f32]);
         self.needles

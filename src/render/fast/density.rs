@@ -39,6 +39,15 @@ const MAX_BASE: f64 = 0.5;
 const MIN_LENGTH: f64 = 0.05;
 /// Una aguja es delgada si su base no pasa de esta fracción del largo.
 const MAX_WIDTH_RATIO: f64 = 0.1;
+/// Coordenada máxima en píxeles: el corte va en `f32`, que más lejos ya salta
+/// de décimas en décimas de píxel.
+const MAX_COORDINATE: f64 = 1e6;
+/// Área, en píxeles cuadrados, que pueden sumar los triángulos que por
+/// diminutos no se dibujan; con más, se notan.
+const MAX_HIDDEN: f64 = 1.0;
+/// Unidades por píxel cuadrado de esa suma, en enteros para que no dependa del
+/// reparto entre hilos.
+const HIDDEN_UNIT: f64 = 1_048_576.0;
 /// Verbos por tanda de trabajo, redondeados al subtrazado siguiente.
 const JOB: usize = 8192;
 /// Hilos que acumulan lazos a la vez como mucho.
@@ -71,6 +80,8 @@ struct Grid {
 struct Worker {
     sign: i8,
     needles: usize,
+    /// Área de lo que no se dibuja por diminuto, en `HIDDEN_UNIT`.
+    hidden: u64,
     loops: zones::Loops,
     /// Camino abierto de la descomposición, reutilizado entre subtrazados.
     stack: Vec<Point>,
@@ -113,10 +124,18 @@ pub(super) fn recognize_ops(
     Some(Density {
         width: view.width,
         height: view.height,
-        levels: union::cover(loops.iter().flat_map(|l| &l.needles), grid),
+        levels: union::cover(loops.iter().flat_map(|l| &l.needles), grid)?,
         exact,
         color,
     })
+}
+
+/// `None` si algún punto queda fuera de lo que el corte en `f32` resuelve.
+fn within_reach(points: &[Point]) -> Option<()> {
+    points
+        .iter()
+        .all(|p| p.x.abs() <= MAX_COORDINATE && p.y.abs() <= MAX_COORDINATE)
+        .then_some(())
 }
 
 /// Sentido de giro de un lazo convexo simple: 0 si no tiene área, `None` si no
@@ -129,6 +148,10 @@ fn convex_sign(points: &[Point]) -> Option<i8> {
         let (a, b, c) = (points[i % n], points[(i + 1) % n], points[(i + 2) % n]);
         let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
         if !cross.is_finite() {
+            return None;
+        }
+        // Media vuelta sobre sí mismo: el lazo tiene un pincho.
+        if cross == 0.0 && (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y) < 0.0 {
             return None;
         }
         left |= cross > 0.0;
@@ -277,6 +300,12 @@ fn merge(workers: Vec<Worker>) -> Option<Vec<zones::Loops>> {
     if needles < MIN_NEEDLES {
         return None;
     }
+    let hidden = workers
+        .iter()
+        .fold(0u64, |sum, w| sum.saturating_add(w.hidden));
+    if hidden as f64 > MAX_HIDDEN * HIDDEN_UNIT {
+        return None;
+    }
     let sign = workers.iter().map(|w| w.sign).find(|&s| s != 0)?;
     if workers.iter().any(|w| w.sign != 0 && w.sign != sign) {
         return None;
@@ -368,6 +397,7 @@ impl Worker {
         }
         self.stack.truncate(at + 1);
         let points = &points[..count];
+        within_reach(points)?;
         let sign = convex_sign(points)?;
         if sign != 0 {
             self.agree(sign)?;
@@ -385,14 +415,21 @@ impl Worker {
     }
 
     fn add(&mut self, p: [Point; 3]) -> Option<()> {
+        within_reach(&p)?;
         let cross = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x);
         if !cross.is_finite() {
             return None;
         }
         let side = |a: Point, b: Point| (b.x - a.x).powi(2) + (b.y - a.y).powi(2);
         let sides = [side(p[1], p[2]), side(p[2], p[0]), side(p[0], p[1])];
-        // Sin área, o tan corta que no se ve: no aporta nada ni decide el sentido.
-        if cross == 0.0 || sides.iter().all(|&s| s < MIN_LENGTH * MIN_LENGTH) {
+        // Sin área no aporta nada; tan corta que no se ve, solo cuenta su área.
+        // Ninguna de las dos decide el sentido.
+        if cross == 0.0 {
+            return Some(());
+        }
+        if sides.iter().all(|&s| s < MIN_LENGTH * MIN_LENGTH) {
+            let area = (0.5 * cross.abs() * HIDDEN_UNIT).ceil() as u64;
+            self.hidden = self.hidden.saturating_add(area);
             return Some(());
         }
         self.agree(if cross > 0.0 { 1 } else { -1 })?;
@@ -413,7 +450,8 @@ impl Worker {
             return self.loops.shape(&p);
         }
         self.needles += 1;
-        self.loops.needle(&p);
+        // La punta primero: de ella sale el eje, se escriba como se escriba.
+        self.loops.needle(&[p[apex], a, b]);
         Some(())
     }
 }

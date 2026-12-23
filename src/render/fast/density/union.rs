@@ -23,18 +23,37 @@ const SCALE: usize = 64 * WORDS;
 pub(super) const FULL: u32 = (LINES * SCALE) as u32;
 /// Filas de píxeles de una banda.
 const BAND: usize = 32;
+/// Cortes de una línea con un triángulo que se marcan como mucho. Un ovillo de
+/// un millón de aristas en 4 Mpx gasta la mitad.
+const MAX_CUTS: u64 = 1 << 31;
+/// Triángulos como mucho: cada uno ocupa 40 bytes, más su sitio en las bandas.
+const MAX_TRIANGLES: usize = 1 << 20;
 
-/// Cobertura de cada píxel, de 0 a `FULL`.
-pub(super) fn cover<'a>(needles: impl Iterator<Item = &'a [f32; 6]>, grid: Grid) -> Vec<u16> {
+/// Cobertura de cada píxel, de 0 a `FULL`, por la unión de las agujas, escritas
+/// con la punta primero. `None` si pasan de los topes de memoria o de tiempo.
+pub(super) fn cover<'a>(
+    needles: impl Iterator<Item = &'a [f32; 6]>,
+    grid: Grid,
+) -> Option<Vec<u16>> {
     let (mut steep, mut flat) = (Vec::new(), Vec::new());
+    let (mut cuts, mut count) = (0u64, 0usize);
     for n in needles {
         let v = [[n[0], n[1]], [n[2], n[3]], [n[4], n[5]]];
-        if is_steep(&v) {
-            steep.extend(Slanted::new(v, grid.height * LINES));
+        let (list, slanted) = if is_steep(&v) {
+            (&mut steep, Slanted::new(v, grid.height * LINES))
         } else {
             let turned = [[n[1], n[0]], [n[3], n[2]], [n[5], n[4]]];
-            flat.extend(Slanted::new(turned, grid.width * LINES));
+            (&mut flat, Slanted::new(turned, grid.width * LINES))
+        };
+        let Some(slanted) = slanted else {
+            continue;
+        };
+        cuts += u64::from(slanted.to - slanted.from);
+        count += 1;
+        if cuts > MAX_CUTS || count > MAX_TRIANGLES {
+            return None;
         }
+        list.push(slanted);
     }
     let mut levels = pass(&steep, grid.width, grid.height);
     let turned = pass(&flat, grid.height, grid.width);
@@ -44,20 +63,15 @@ pub(super) fn cover<'a>(needles: impl Iterator<Item = &'a [f32; 6]>, grid: Grid)
             *level = (h + v - (h * v + FULL / 2) / FULL) as u16;
         }
     }
-    levels
+    Some(levels)
 }
 
-/// El lado largo va más en vertical que en horizontal.
+/// El eje, de la base a la punta (el primer vértice), va más en vertical que en
+/// horizontal.
 fn is_steep(v: &[[f32; 2]; 3]) -> bool {
-    let mut best = (0.0f32, false);
-    for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let length = dx * dx + dy * dy;
-        if length > best.0 {
-            best = (length, dy.abs() > dx.abs());
-        }
-    }
-    best.1
+    let dx = v[0][0] - 0.5 * (v[1][0] + v[2][0]);
+    let dy = v[0][1] - 0.5 * (v[1][1] + v[2][1]);
+    dy.abs() > dx.abs()
 }
 
 /// Un triángulo listo para cortarlo con las líneas `k`, de centro en
@@ -204,5 +218,27 @@ fn mark(bits: &mut [u64], from: usize, to: usize) {
         bits[first] |= head;
         bits[first + 1..last].fill(!0);
         bits[last] |= tail;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRID: Grid = Grid {
+        width: 2048,
+        height: 2048,
+    };
+
+    #[test]
+    fn too_many_lines_or_triangles_give_up() {
+        let cover_of =
+            |needle: [f32; 6], count: usize| cover(std::iter::repeat_n(&needle, count), GRID);
+        // De lado a lado: 6144 líneas cada una.
+        let long = [1000.0, 2048.0, 1000.0, 0.0, 1000.3, 0.0];
+        assert!(cover_of(long, 100).is_some());
+        assert!(cover_of(long, (MAX_CUTS / 6144) as usize + 1).is_none());
+        let short = [10.0, 14.0, 10.0, 10.0, 10.3, 10.0];
+        assert!(cover_of(short, MAX_TRIANGLES + 1).is_none());
     }
 }

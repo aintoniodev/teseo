@@ -1,4 +1,5 @@
 use super::*;
+use crate::render::{Mode, Options};
 use crate::scene::{MatrixId, PathBuilder, State};
 
 const SIDE: u32 = 400;
@@ -69,8 +70,25 @@ fn assert_exact(triangles: &[[Point; 3]], name: &str, tolerance: f64) {
     let scene = scene(triangles, FillRule::NonZero, false);
     let drawn = recognize(&scene, &view()).unwrap().render();
     let exact = union_oracle(triangles, [0.1, 0.1, 0.35]);
-    let error = mean_error(&drawn.rgb, &exact);
-    assert!(error <= tolerance, "{name}: {error}");
+    assert_close(&drawn.rgb, &exact, name, tolerance, 8);
+}
+
+/// La media dentro de la tolerancia y el 99 % de los canales a `limit` niveles
+/// o menos.
+fn assert_close(drawn: &[u8], exact: &[u8], name: &str, tolerance: f64, limit: u8) {
+    let error = mean_error(drawn, exact);
+    let mut differences: Vec<u8> = drawn
+        .iter()
+        .zip(exact)
+        .map(|(x, y)| x.abs_diff(*y))
+        .collect();
+    differences.sort_unstable();
+    let p99 = differences[differences.len() * 99 / 100];
+    eprintln!("{name}: media {error:.3}, p99 {p99}");
+    assert!(
+        error <= tolerance && p99 <= limit,
+        "{name}: {error}, p99 {p99}"
+    );
 }
 
 /// La unión de los triángulos calculada sin atajos, como la referencia de la
@@ -353,7 +371,18 @@ fn ordered_needles_match_the_exact_drawing() {
             .map(|t| t.map(|p| Point::new(p.y, p.x)).map(|p| p))
             .map(|[a, b, c]| [a, c, b]),
     );
-    assert_exact(&combs, "peines cruzados", 3.0);
+    // Dos rejillas regulares a 90 grados no se cortan al azar, como supone la
+    // combinación de las dos familias: sale 0,23 de media y 10 de p99.
+    let crossed = scene(&combs, FillRule::NonZero, false);
+    let drawn = draw(&crossed);
+    let exact = union_oracle(&combs, [0.1, 0.1, 0.35]);
+    assert_close(&drawn, &exact, "peines cruzados", 0.3, 10);
+    for degrees in [44.0f64, 45.0, 46.0] {
+        let turn = move |_| degrees.to_radians();
+        assert_exact(&needles(3000, turn), "a 45 grados", 1.0);
+    }
+    let both = |i: usize| (44.0 + 2.0 * (i % 2) as f64).to_radians();
+    assert_exact(&needles(6000, both), "a los dos lados de 45", 1.0);
     for directions in [3, 5] {
         let turn = |i: usize| (i % directions) as f64 * std::f64::consts::PI / directions as f64;
         assert_exact(&needles(6000, turn), "pocas direcciones", 1.0);
@@ -455,5 +484,71 @@ fn a_crowded_row_of_even_odd_needles_is_drawn() {
         .collect();
     let scene = scene(&triangles, FillRule::EvenOdd, false);
     let image = crate::render::render(&scene, &view(), &Default::default()).unwrap();
-    assert!(image.rgb.iter().any(|&v| v < 250));
+    let exact = Options {
+        mode: Mode::Exact {
+            samples: 256,
+            seed: 1,
+        },
+    };
+    let exact = crate::render::render(&scene, &view(), &exact).unwrap();
+    assert_close(&image.rgb, &exact.rgb, "par-impar", 0.1, 1);
+}
+
+#[test]
+fn a_needle_written_from_another_vertex_keeps_its_family() {
+    // Isósceles a 45 grados: sus dos lados largos caen uno a cada lado.
+    let triangles = needles(5000, |_| std::f64::consts::FRAC_PI_4);
+    let plain = draw(&scene(&triangles, FillRule::NonZero, false));
+    for start in [1, 2] {
+        let turned: Vec<[Point; 3]> = triangles
+            .iter()
+            .map(|t| std::array::from_fn(|k| t[(start + k) % 3]))
+            .collect();
+        assert_eq!(plain, draw(&scene(&turned, FillRule::NonZero, false)));
+    }
+}
+
+#[test]
+fn a_loop_with_a_spike_is_not_convex() {
+    let spiked = [
+        (2.0, 3.0),
+        (2.0, 4.0),
+        (2.0, 0.0),
+        (3.0, 1.0),
+        (0.0, 3.0),
+        (1.0, 0.0),
+    ];
+    let mut points = spiked.map(|(x, y)| Point::new(x, y));
+    assert_eq!(convex_sign(&points), None);
+    points.reverse();
+    assert_eq!(convex_sign(&points), None);
+}
+
+#[test]
+fn coordinates_out_of_reach_keep_the_general_path() {
+    for far in [2e6, 1e39] {
+        let mut triangles = needles(5000, spread);
+        triangles[7][1] = Point::new(far, 0.5 * far);
+        let mut scene = scene(&triangles, FillRule::NonZero, false);
+        assert!(recognize(&scene, &view()).is_none(), "{far}");
+        scene.nodes[0].ops.clear();
+    }
+}
+
+#[test]
+fn a_mesh_of_tiny_triangles_is_not_dropped() {
+    // 2 × 2 px de triángulos de 0,03 px: todos sus lados bajo 0,05.
+    let mut triangles = needles(5000, spread);
+    let at = |i: u32, j: u32| Point::new(20.0 + 0.03 * f64::from(i), 20.0 + 0.03 * f64::from(j));
+    for i in 0..66 {
+        for j in 0..66 {
+            triangles.push([at(i, j), at(i + 1, j + 1), at(i + 1, j)]);
+            triangles.push([at(i, j), at(i, j + 1), at(i + 1, j + 1)]);
+        }
+    }
+    let rejected =
+        |t: &[[Point; 3]]| recognize(&scene(t, FillRule::NonZero, false), &view()).is_none();
+    assert!(rejected(&triangles));
+    // Unos pocos no se notan.
+    assert!(!rejected(&triangles[..5100]));
 }
