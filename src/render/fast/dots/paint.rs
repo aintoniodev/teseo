@@ -3,8 +3,9 @@
 //! conmutativo, así que el resultado no depende del reparto entre hilos; el
 //! orden entre colores lo dan las capas.
 
+use super::fill::dust;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Muestras por lado de píxel.
 pub(super) const SAMPLES: i64 = 8;
@@ -13,8 +14,17 @@ pub(super) const SAMPLES: i64 = 8;
 pub(super) const MIN_RADIUS: f64 = 0.71;
 /// Lado de una tesela, en píxeles.
 const TILE: usize = 64;
-/// Tope de teselas entre todas las capas (32 KiB cada una).
+/// Tope de teselas entre todas las capas (32 KiB cada una, y 4 KiB más si
+/// tiene polvo).
 const MAX_TILES: usize = 8192;
+/// Muestras de una caja desde las que un relleno cuenta en el presupuesto de
+/// área (64 píxeles); los menores los acota el largo del texto.
+const LARGE: i64 = 4096;
+/// Presupuesto de área de los rellenos grandes, en lienzos.
+const MAX_CANVASES: u64 = 64;
+/// Parte de los píxeles que pueden ser lados casi rectos fuera de la rejilla:
+/// con menos del 1 %, el p99 no los ve.
+const EDGE_SHARE: usize = 200;
 
 /// Rectángulo de muestras, con los extremos altos sin incluir.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,10 +51,17 @@ pub(super) struct Canvas {
     pub(super) width: usize,
     pub(super) height: usize,
     used: AtomicUsize,
+    /// Muestras de las cajas de los rellenos grandes.
+    filled: AtomicU64,
+    /// Píxeles de lados casi rectos que no caen en el borde de un píxel.
+    edges: AtomicUsize,
     pub(super) failed: AtomicBool,
 }
 
 type Tile = Box<[AtomicU64]>;
+/// Por píxel, la muestra más baja que se apuntó, o `NO_DUST`.
+type Dust = Box<[AtomicU8]>;
+const NO_DUST: u8 = u8::MAX;
 
 /// Muestras cubiertas por un color.
 pub(super) struct Layer {
@@ -53,7 +70,11 @@ pub(super) struct Layer {
     tiles: Vec<OnceLock<Option<Tile>>>,
     /// Por tesela, la muestra de cada píxel tocado por un disco que no cubrió
     /// ningún centro. Solo cuenta si el píxel queda sin nada más.
-    dust: Vec<OnceLock<Option<Tile>>>,
+    dust: Vec<OnceLock<Option<Dust>>>,
+    /// Qué teselas han gastado ya presupuesto: una por sitio, la pida antes
+    /// la cobertura o el polvo. Así la cuenta no depende del orden: el atajo
+    /// de `disc` solo se salta un apunte donde ya hay cobertura.
+    charged: Vec<AtomicBool>,
 }
 
 impl Canvas {
@@ -62,6 +83,8 @@ impl Canvas {
             width,
             height,
             used: AtomicUsize::new(0),
+            filled: AtomicU64::new(0),
+            edges: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
         }
     }
@@ -83,15 +106,47 @@ impl Canvas {
             across,
             tiles: (0..count).map(|_| OnceLock::new()).collect(),
             dust: (0..count).map(|_| OnceLock::new()).collect(),
+            charged: (0..count).map(|_| AtomicBool::new(false)).collect(),
         }
     }
 
-    fn new_tile(&self) -> Option<Tile> {
-        if self.used.fetch_add(1, Ordering::Relaxed) >= MAX_TILES {
-            self.failed.store(true, Ordering::Relaxed);
-            return None;
+    /// Apunta el área de un relleno, ya recortada y no vacía; `false` si el
+    /// total pasa del presupuesto. La suma no depende del orden.
+    #[inline(always)]
+    pub(super) fn charge_area(&self, area: SampleRect) -> bool {
+        let samples = (area.x1 - area.x0) * (area.y1 - area.y0);
+        if samples <= LARGE {
+            return true;
         }
-        Some((0..TILE * TILE).map(|_| AtomicU64::new(0)).collect())
+        let samples = samples as u64;
+        let limit = (self.width * self.height) as u64 * (SAMPLES * SAMPLES) as u64 * MAX_CANVASES;
+        // Relaxed: es una suma suelta, no publica otros datos.
+        self.filled.fetch_add(samples, Ordering::Relaxed) + samples <= limit
+    }
+
+    /// Apunta lados imprecisos, en píxeles; `false` si ya son demasiados.
+    /// La suma no depende del orden.
+    pub(super) fn charge_edges(&self, pixels: f64) -> bool {
+        let pixels = pixels.ceil() as usize;
+        if pixels == 0 {
+            return true;
+        }
+        // Relaxed: es una suma suelta, no publica otros datos.
+        let before = self.edges.fetch_add(pixels, Ordering::Relaxed);
+        before.saturating_add(pixels) <= self.width * self.height / EDGE_SHARE
+    }
+
+    /// Cobra la tesela de `charged` si aún no lo estaba; `false` si ya no
+    /// queda presupuesto.
+    fn charge(&self, charged: &AtomicBool) -> bool {
+        // Relaxed: solo se cuentan sitios distintos, y al renunciar no
+        // importa quién lo vea antes.
+        if !charged.swap(true, Ordering::Relaxed)
+            && self.used.fetch_add(1, Ordering::Relaxed) >= MAX_TILES
+        {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        !self.failed.load(Ordering::Relaxed)
     }
 }
 
@@ -99,8 +154,14 @@ impl Layer {
     /// Añade `mask` al píxel `(x, y)`, que está dentro del lienzo.
     #[inline(always)]
     fn or(&self, canvas: &Canvas, x: usize, y: usize, mask: u64) {
-        let slot = &self.tiles[y / TILE * self.across + x / TILE];
-        let Some(tile) = slot.get_or_init(|| canvas.new_tile()) else {
+        let index = y / TILE * self.across + x / TILE;
+        let slot = &self.tiles[index];
+        let new = || {
+            canvas
+                .charge(&self.charged[index])
+                .then(|| (0..TILE * TILE).map(|_| AtomicU64::new(0)).collect())
+        };
+        let Some(tile) = slot.get_or_init(new) else {
             return;
         };
         let word = &tile[(y % TILE) * TILE + x % TILE];
@@ -113,11 +174,31 @@ impl Layer {
         }
     }
 
+    /// Añade una caja de muestras, no vacía y dentro del lienzo, píxel a
+    /// píxel: máscara de filas por máscara de columnas.
+    #[inline(always)]
+    pub(super) fn block(&self, canvas: &Canvas, area: SampleRect) {
+        let part = |lo: i64, hi: i64, pixel: i64| {
+            let from = (lo - pixel * SAMPLES).max(0);
+            let to = (hi - pixel * SAMPLES).min(SAMPLES);
+            (from, to - from)
+        };
+        for y in area.y0 / SAMPLES..=(area.y1 - 1) / SAMPLES {
+            let (row, rows) = part(area.y0, area.y1, y);
+            let rows = (u64::MAX >> (64 - rows * SAMPLES)) << (row * SAMPLES);
+            for x in area.x0 / SAMPLES..=(area.x1 - 1) / SAMPLES {
+                let (col, cols) = part(area.x0, area.x1, x);
+                let cols = (((1u64 << cols) - 1) << col) * 0x0101_0101_0101_0101;
+                self.or(canvas, x as usize, y as usize, cols & rows);
+            }
+        }
+    }
+
     /// Si la caja de muestras, no vacía, ya está entera: en las manchas
     /// macizas casi todos los discos caen así y no hay más que hacer. Solo
     /// mira cajas de hasta dos píxeles por lado.
     #[inline(always)]
-    fn holds(&self, area: SampleRect) -> bool {
+    pub(super) fn holds(&self, area: SampleRect) -> bool {
         let (x0, x1) = (area.x0 / SAMPLES, (area.x1 - 1) / SAMPLES);
         let (y0, y1) = (area.y0 / SAMPLES, (area.y1 - 1) / SAMPLES);
         if x1 - x0 > 1 || y1 - y0 > 1 {
@@ -140,12 +221,17 @@ impl Layer {
     }
 
     /// Apunta la muestra `(i, j)` de un disco que no cubrió ningún centro.
-    fn touch(&self, canvas: &Canvas, i: i64, j: i64) {
+    pub(super) fn touch(&self, canvas: &Canvas, i: i64, j: i64) {
         let (x, y) = ((i / SAMPLES) as usize, (j / SAMPLES) as usize);
-        let slot = &self.dust[y / TILE * self.across + x / TILE];
-        if let Some(tile) = slot.get_or_init(|| canvas.new_tile()) {
-            let bit = 1u64 << (j % SAMPLES * SAMPLES + i % SAMPLES);
-            tile[(y % TILE) * TILE + x % TILE].fetch_or(bit, Ordering::Relaxed);
+        let index = y / TILE * self.across + x / TILE;
+        let new = || {
+            canvas
+                .charge(&self.charged[index])
+                .then(|| (0..TILE * TILE).map(|_| AtomicU8::new(NO_DUST)).collect())
+        };
+        if let Some(tile) = self.dust[index].get_or_init(new) {
+            let sample = (j % SAMPLES * SAMPLES + i % SAMPLES) as u8;
+            tile[(y % TILE) * TILE + x % TILE].fetch_min(sample, Ordering::Relaxed);
         }
     }
 
@@ -168,9 +254,9 @@ impl Layer {
         }
         match self.dust[y / TILE * self.across + x / TILE].get() {
             Some(Some(tile)) => {
-                let marks = tile[(y % TILE) * TILE + x % TILE].load(Ordering::Relaxed);
-                // La más baja, o ninguna.
-                1u64.checked_shl(marks.trailing_zeros()).unwrap_or(0)
+                let lowest = tile[(y % TILE) * TILE + x % TILE].load(Ordering::Relaxed);
+                // Con `NO_DUST`, ninguna.
+                1u64.checked_shl(u32::from(lowest)).unwrap_or(0)
             }
             _ => 0,
         }
@@ -178,7 +264,7 @@ impl Layer {
 }
 
 /// Acumula las filas de una figura y escribe una vez por píxel seguido.
-struct Writer<'a> {
+pub(super) struct Writer<'a> {
     canvas: &'a Canvas,
     layer: &'a Layer,
     x: usize,
@@ -187,7 +273,7 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(canvas: &'a Canvas, layer: &'a Layer) -> Self {
+    pub(super) fn new(canvas: &'a Canvas, layer: &'a Layer) -> Self {
         Self {
             canvas,
             layer,
@@ -199,7 +285,7 @@ impl<'a> Writer<'a> {
 
     /// Muestras `[i0, i1)` de la fila `j`, ya recortadas al lienzo.
     #[inline(always)]
-    fn span(&mut self, j: i64, i0: i64, i1: i64) {
+    pub(super) fn span(&mut self, j: i64, i0: i64, i1: i64) {
         let y = (j / SAMPLES) as usize;
         let shift = (j % SAMPLES) * SAMPLES;
         let mut i = i0;
@@ -218,7 +304,7 @@ impl<'a> Writer<'a> {
     }
 
     #[inline(always)]
-    fn flush(&mut self) {
+    pub(super) fn flush(&mut self) {
         if self.mask != 0 {
             self.layer.or(self.canvas, self.x, self.y, self.mask);
             self.mask = 0;
@@ -228,13 +314,13 @@ impl<'a> Writer<'a> {
 
 /// Primera muestra cuyo centro está en `lo` o después.
 #[inline(always)]
-fn first_sample(lo: f64) -> i64 {
+pub(super) fn first_sample(lo: f64) -> i64 {
     (lo - 0.5).ceil() as i64
 }
 
 /// Muestra siguiente a la última cuyo centro está en `hi` o antes.
 #[inline(always)]
-fn end_sample(hi: f64) -> i64 {
+pub(super) fn end_sample(hi: f64) -> i64 {
     ((hi - 0.5).floor() as i64).saturating_add(1)
 }
 
@@ -270,13 +356,7 @@ pub(super) fn disc(canvas: &Canvas, layer: &Layer, clip: SampleRect, c: [f64; 2]
     }
     writer.flush();
     if !hit && r < MIN_RADIUS {
-        // La muestra que contiene el centro, si el recorte la deja.
-        // Se compara en `f64`: un centro que no es un número no cae dentro.
-        if (clip.x0 as f64..clip.x1 as f64).contains(&c[0])
-            && (clip.y0 as f64..clip.y1 as f64).contains(&c[1])
-        {
-            layer.touch(canvas, c[0] as i64, c[1] as i64);
-        }
+        dust(canvas, layer, clip, c);
     }
 }
 
@@ -308,6 +388,20 @@ pub(super) fn capsule(
     let (ux, uy) = (dx / len, dy / len);
     let top = first_sample(p[1].min(q[1]) - r).max(clip.y0);
     let bottom = end_sample(p[1].max(q[1]) + r).min(clip.y1);
+    let left = first_sample(p[0].min(q[0]) - r).max(clip.x0);
+    let right = end_sample(p[0].max(q[0]) + r).min(clip.x1);
+    if left < right
+        && top < bottom
+        && layer.holds(SampleRect {
+            x0: left,
+            y0: top,
+            x1: right,
+            y1: bottom,
+        })
+    {
+        return;
+    }
+    let mut hit = false;
     let mut writer = Writer::new(canvas, layer);
     for j in top..bottom {
         let y = j as f64 + 0.5;
@@ -335,11 +429,20 @@ pub(super) fn capsule(
             let i0 = first_sample(lo).max(clip.x0);
             let i1 = end_sample(hi).min(clip.x1);
             if i0 < i1 {
+                hit = true;
                 writer.span(j, i0, i1);
             }
         }
     }
     writer.flush();
+    if !hit && r < MIN_RADIUS {
+        dust(
+            canvas,
+            layer,
+            clip,
+            [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5],
+        );
+    }
 }
 
 #[cfg(test)]
@@ -355,6 +458,32 @@ mod tests {
                 assert_eq!(got, want, "muestra {i},{j}");
             }
         }
+    }
+
+    #[test]
+    fn a_speck_over_a_solid_box_is_skipped() {
+        let canvas = Canvas::new(8, 8);
+        let layer = canvas.layer([0.0; 3]);
+        disc(&canvas, &layer, canvas.bounds(), [16.0, 16.0], 12.0);
+        disc(&canvas, &layer, canvas.bounds(), [16.0, 16.0], 0.6);
+        assert!(layer.dust[0].get().is_none(), "sin apunte de polvo");
+    }
+
+    /// Las teselas gastadas no pueden depender de qué se pintó antes.
+    #[test]
+    fn tiles_spent_do_not_depend_on_the_painting_order() {
+        let spent = |discs: [([f64; 2], f64); 2]| {
+            let canvas = Canvas::new(8, 8);
+            let layer = canvas.layer([0.0; 3]);
+            for (c, r) in discs {
+                disc(&canvas, &layer, canvas.bounds(), c, r);
+            }
+            canvas.used.load(Ordering::Relaxed)
+        };
+        // Uno macizo y uno que cae entre cuatro centros sin cubrir ninguno.
+        let (big, speck) = (([16.0, 16.0], 12.0), ([16.0, 16.0], 0.6));
+        assert_eq!(spent([big, speck]), 1);
+        assert_eq!(spent([speck, big]), 1);
     }
 
     #[test]

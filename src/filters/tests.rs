@@ -348,7 +348,7 @@ fn mismatched_parameters_and_unknown_filters_are_errors() {
     dict.insert(b"DecodeParms".to_vec(), Obj::Int(3));
     assert!(parse(&dict, |o| Ok(o.clone())).is_err());
     assert!(matches!(
-        run("JBIG2Decode", &[], b""),
+        run("JPXDecode", &[], b""),
         Err(Error::Unsupported(_))
     ));
 }
@@ -927,4 +927,12 @@ fn fax_decode_lenient(layout: Layout, width: usize, input: &[u8]) -> Result<Vec<
         .parms
         .insert(b"EncodedByteAlign".to_vec(), Obj::Bool(layout.byte_align));
     decode(&[chain], input, Cap::strict(1 << 22))
+}
+
+#[test]
+fn brotli_takes_the_flate_predictors() {
+    // `brotli -q 11` de dos filas con el predictor «Up» de PNG.
+    let packed = [0x8f, 0x02, 0x80, 0x02, 0x01, 0x02, 0x02, 0x01, 0x01, 0x03];
+    let parms = [("Predictor", 12), ("Columns", 2)];
+    assert_eq!(run("BrotliDecode", &parms, &packed).unwrap(), [1, 2, 2, 3]);
 }

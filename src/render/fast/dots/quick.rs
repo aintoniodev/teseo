@@ -82,6 +82,12 @@ fn repeated(data: &[u8], pos: usize, first: Number) -> Option<(Number, usize)> {
     number(data, pos)
 }
 
+/// Número de la vía corta y la posición tras su blanco.
+#[inline(always)]
+pub(super) fn value(data: &[u8], pos: usize) -> Option<(f64, usize)> {
+    number(data, pos).map(|(found, end)| (found.value, end))
+}
+
 /// El operador de una letra seguido de un blanco.
 #[inline(always)]
 fn operator(data: &[u8], pos: usize, op: u8) -> Option<usize> {

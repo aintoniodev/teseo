@@ -30,5 +30,6 @@ pub(super) fn paint_tail(
         .ok()?;
     let (mut scene, _, _) = builder.into_parts();
     scene.nodes[0].ops = ops;
+    crate::content::deferred::resolve(doc, &mut scene, Some(view)).ok()?;
     crate::render::fast::render_over(&scene, view, base)
 }

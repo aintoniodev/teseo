@@ -1,0 +1,226 @@
+//! Las plantillas (`ImageMask`) de color liso, resueltas con la escena
+//! completa. Las que juntas caben en `PAGE_RECTS` se vuelven trazados; las demás,
+//! una cobertura de 8 bits al doble de lo dibujado o más, como cualquier imagen
+//! con máscara. El reparto sigue el número de objeto, no el orden de pintado, y
+//! las repeticiones de una plantilla cuentan una vez.
+
+use super::{Group, PendingImage};
+use crate::content::image_budget::{AreaReducer, Shrink, Size};
+use crate::content::stencil::{self, MAX_RECTS, PAGE_RECTS};
+use crate::document::Document;
+use crate::error::Error;
+use crate::scene::{FillRule, ImageAlpha, ImageData, ImageSource, Op, Paint, PathId, Scene};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use super::Input;
+
+/// Qué plantillas son la misma.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Key {
+    Object(u32, u16),
+    /// El diccionario y los datos de una incrustada en el contenido.
+    Inline(String, Vec<u8>),
+}
+
+pub(super) fn key(pending: &PendingImage) -> Option<Key> {
+    match (pending.reference, &pending.input) {
+        (Some(r), _) => Some(Key::Object(r.num, r.r#gen)),
+        (None, Input::Inline(dict, data)) if pending.stencil.is_some() => {
+            Some(Key::Inline(format!("{dict:?}"), data.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn samples<'a>(doc: &Document, pending: &'a PendingImage) -> Result<Cow<'a, [u8]>, Error> {
+    Ok(Cow::Owned(match &pending.input {
+        Input::Stream(stream) => stencil::stream_samples(doc, stream)?,
+        Input::Inline(dict, data) => stencil::inline_samples(doc, dict, data)?,
+    }))
+}
+
+/// Cambia por rellenos las plantillas que caben en rectángulos. Sin
+/// `budgeted` (escena exacta) van todas, cada una con su propio tope.
+pub(super) fn vectorize(doc: &Document, scene: &mut Scene, budgeted: bool) -> Result<(), Error> {
+    let mut stencils: BTreeMap<Key, (Arc<PendingImage>, Vec<usize>)> = BTreeMap::new();
+    for (id, image) in scene.images.iter().enumerate() {
+        if let ImageData::Pending(pending) = &image.data
+            && pending.stencil.is_some()
+            && let Some(key) = key(pending)
+        {
+            let entry = stencils.entry(key);
+            let entry = entry.or_insert_with(|| (pending.clone(), Vec::new()));
+            entry.1.push(id);
+        }
+    }
+    let mut left = PAGE_RECTS;
+    // Las que dejan de ser imagen; `None` las que no pintan nada.
+    let mut traced: HashMap<usize, Option<PathId>> = HashMap::new();
+    for (pending, ids) in stencils.into_values() {
+        let allowed = if budgeted {
+            left.min(MAX_RECTS)
+        } else {
+            MAX_RECTS
+        };
+        let path = match trace(doc, &pending, allowed) {
+            Ok(Some((path, rects))) => {
+                left = left.saturating_sub(rects);
+                let empty = path.verbs.is_empty();
+                (!empty).then(|| scene.add_path_slice(&path.verbs, &path.points))
+            }
+            Ok(None) if budgeted => continue,
+            Ok(None) => return Err(Error::Unsupported("plantilla demasiado compleja".into())),
+            Err(_) if pending.optional => None,
+            Err(error) => return Err(error),
+        };
+        traced.extend(ids.into_iter().map(|id| (id, path)));
+    }
+    if !traced.is_empty() {
+        rewrite(scene, &traced);
+    }
+    Ok(())
+}
+
+fn trace(
+    doc: &Document,
+    pending: &PendingImage,
+    allowed: usize,
+) -> Result<Option<(crate::scene::PathBuilder, usize)>, Error> {
+    let (dict, _) = pending.input.parts();
+    let size = stencil::size(doc, dict)?;
+    let painted = stencil::painted_bit(doc, dict)?;
+    let samples = samples(doc, pending)?;
+    Ok(stencil::rectangles(&samples, size, painted, allowed))
+}
+
+/// Lo que ocupa una imagen que ha pasado a ser trazado.
+enum Place {
+    Image(crate::scene::ImageId),
+    Fill(Option<(PathId, crate::scene::PaintId)>),
+}
+
+/// Quita de la escena las imágenes de `traced` y pone rellenos en su lugar.
+fn rewrite(scene: &mut Scene, traced: &HashMap<usize, Option<PathId>>) {
+    let mut paints = HashMap::new();
+    let images = std::mem::take(&mut scene.images);
+    let places: Vec<Place> = images
+        .into_iter()
+        .enumerate()
+        .map(|(id, image)| {
+            let Some(path) = traced.get(&id) else {
+                return Place::Image(scene.add_image(image));
+            };
+            let color = match &image.data {
+                ImageData::Pending(pending) => pending.stencil.unwrap_or_default(),
+                _ => Default::default(),
+            };
+            Place::Fill(path.map(|path| {
+                let paint = paints.entry(color.map(f32::to_bits));
+                (
+                    path,
+                    *paint.or_insert_with(|| scene.add_paint(Paint::Rgb(color))),
+                )
+            }))
+        })
+        .collect();
+    for node in &mut scene.nodes {
+        node.ops.retain_mut(|op| {
+            let Op::Image {
+                image,
+                to_node,
+                state,
+            } = *op
+            else {
+                return true;
+            };
+            match places[image.index()] {
+                Place::Image(moved) => {
+                    *op = Op::Image {
+                        image: moved,
+                        to_node,
+                        state,
+                    };
+                }
+                Place::Fill(Some((path, paint))) => {
+                    *op = Op::Fill {
+                        path,
+                        to_node,
+                        rule: FillRule::NonZero,
+                        paint,
+                        state,
+                    };
+                }
+                Place::Fill(None) => return false,
+            }
+            true
+        });
+    }
+}
+
+/// La cobertura de una plantilla que no cabe en rectángulos, entera o reducida
+/// por áreas, puesta con su color en cada hueco del grupo.
+pub(super) fn masks(
+    doc: &Document,
+    scene: &mut Scene,
+    group: &Group,
+    shrink: Option<Shrink>,
+) -> Result<(), Error> {
+    let alpha = match coverage(doc, &group.pending, shrink) {
+        Ok(alpha) => Some(alpha),
+        Err(_) if group.pending.optional => None,
+        Err(error) => return Err(error),
+    };
+    for &id in &group.ids {
+        let ImageData::Pending(pending) = &scene.images[id].data else {
+            continue;
+        };
+        let color = pending.stencil.unwrap_or_default();
+        scene.images[id] = match &alpha {
+            Some(alpha) => ImageSource {
+                width: 1,
+                height: 1,
+                interpolate: false,
+                data: ImageData::Masked {
+                    rgb: Arc::from(color.map(|v| (v * 255.0).round() as u8)),
+                    alpha: alpha.clone(),
+                },
+            },
+            None => super::unseen(),
+        };
+    }
+    Ok(())
+}
+
+fn coverage(
+    doc: &Document,
+    pending: &PendingImage,
+    shrink: Option<Shrink>,
+) -> Result<ImageAlpha, Error> {
+    let (dict, _) = pending.input.parts();
+    let (width, height) = stencil::size(doc, dict)?;
+    let painted = stencil::painted_bit(doc, dict)?;
+    let samples = samples(doc, pending)?;
+    let full: Size = (width as u32, height as u32);
+    let target = shrink.and_then(|s| s.target(full)).unwrap_or(full);
+    let mut reducer = AreaReducer::new(full, target, 1);
+    let mut line = vec![0u8; width];
+    let row_bytes = width.div_ceil(8);
+    for y in 0..height {
+        // Lo que falte de unos datos cortados no pinta.
+        let row = samples.get(y * row_bytes..).unwrap_or_default();
+        for (x, out) in line.iter_mut().enumerate() {
+            let bit = row.get(x / 8).map(|byte| byte & (0x80 >> (x % 8)) != 0);
+            *out = if bit == Some(painted) { 255 } else { 0 };
+        }
+        reducer.push(&line);
+    }
+    Ok(ImageAlpha {
+        width: target.0,
+        height: target.1,
+        interpolate: false,
+        replaces_soft_mask: false,
+        data: reducer.finish(),
+    })
+}
