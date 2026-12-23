@@ -156,7 +156,7 @@ fn the_lap_counter_is_skipped_only_when_nothing_reads_it() {
     // El paso depende de la vuelta: cambia de fórmula a partir de la 137.
     let (function, reads) = role(step(
         "4 lt",
-        "2 copy mul 4 index 137 lt {2 mul} {-2 mul} ifelse",
+        "2 copy mul 3 index 137 lt {2 mul} {-2 mul} ifelse",
         "exch sub",
     ));
     assert_eq!(reads, Some(Role::Core));

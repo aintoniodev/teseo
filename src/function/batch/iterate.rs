@@ -259,39 +259,35 @@ fn lower_op(node: &IrNode, ty_of: impl Fn(Operand) -> Ty) -> Option<(Code, [Oper
 }
 
 /// Nodos cuyo resultado hay que comprobar. Un no finito se propaga por suma,
-/// resta, producto, negación y valor absoluto, así que basta mirarlo donde sale
-/// de esa cadena: en quien lo compara, lo elige o lo guarda, o donde cambia la
-/// guarda.
-fn sinks(nodes: &[IrNode], outputs: &[Operand]) -> Vec<bool> {
-    let mut sink = vec![false; nodes.len()];
-    let mut used = vec![false; nodes.len()];
+/// resta, producto, negación y valor absoluto: si alguno de esos consume el
+/// nodo bajo una guarda que cubre la suya, el error aparece en él (o más
+/// allá, por inducción) y aquí no hace falta mirarlo.
+fn sinks(nodes: &[IrNode]) -> Vec<bool> {
+    let mut sink = vec![true; nodes.len()];
     for node in nodes {
         let passes = matches!(
             node.op,
             IrOp::Binary(Op::Add | Op::Sub | Op::Mul, _, _) | IrOp::Unary(Op::Neg | Op::Abs, _)
-        );
+        ) && matches!(node.ty, Ty::Real | Ty::Num);
         for child in children(&node.op).into_iter().flatten() {
             if let Operand::Node(i) = child {
-                used[i as usize] = true;
-                sink[i as usize] |= !passes || nodes[i as usize].guard != node.guard;
+                let covers = node.guard.is_none() || node.guard == nodes[i as usize].guard;
+                sink[i as usize] &= !(passes && covers);
             }
         }
-    }
-    for &out in outputs {
-        if let Operand::Node(i) = out {
-            used[i as usize] = true;
-            sink[i as usize] = true;
-        }
-    }
-    for (s, u) in sink.iter_mut().zip(used) {
-        *s |= !u;
     }
     sink
 }
 
 impl Kernel {
     /// Baja el paso (sin fundir) al núcleo, o `None` si usa algo que no tiene.
-    pub(super) fn build(types: &[Ty], outputs: &[Operand], nodes: &[IrNode]) -> Option<Self> {
+    /// `zero_unseen` dice que el programa no puede distinguir `-0.0` de `0`.
+    pub(super) fn build(
+        types: &[Ty],
+        outputs: &[Operand],
+        nodes: &[IrNode],
+        zero_unseen: bool,
+    ) -> Option<Self> {
         let slots = types.len();
         if slots == 0 || slots > MAX_SLOTS || outputs.len() != slots || nodes.len() > MAX_INSTS {
             return None;
@@ -304,7 +300,7 @@ impl Kernel {
             Operand::Slot(i) => types[i as usize],
             Operand::Node(i) => nodes[i as usize].ty,
         };
-        let sink = sinks(nodes, outputs);
+        let sink = sinks(nodes);
         let mut consts = Vec::new();
         let mut code = Vec::with_capacity(nodes.len());
         for (id, node) in nodes.iter().enumerate() {
@@ -316,8 +312,8 @@ impl Kernel {
                 _ => {
                     let (op, [a, b, c]) = lower_op(node, ty_of)?;
                     let check = match (node.ty, op) {
-                        (Ty::Num, Code::Mul) if a != b => Check::Product,
-                        (Ty::Num, Code::Neg) => Check::Negation,
+                        (Ty::Num, Code::Mul) if a != b && !zero_unseen => Check::Product,
+                        (Ty::Num, Code::Neg) if !zero_unseen => Check::Negation,
                         (Ty::Int, _) if node.can_error => Check::Int,
                         (Ty::Real | Ty::Num, _) if node.can_error && sink[id] => Check::Finite,
                         _ => Check::None,

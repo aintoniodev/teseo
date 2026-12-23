@@ -11,6 +11,9 @@ use super::trap::{self, TrapPlan};
 
 /// Puntos que se procesan de una vez en el programa exterior.
 const CHUNK: usize = 512;
+/// Con un bucle caro, más: los pocos puntos que dan todas las vueltas se
+/// juntan y llenan los carriles en vez de correr casi solos en cada trozo.
+const COSTLY_CHUNK: usize = 4096;
 
 /// Máscara vacía compartida.
 static NO_FLAGS: ArrBool = [false; BLOCK];
@@ -242,8 +245,13 @@ pub(crate) fn eval_compiled(
     let n = out.len();
     debug_assert!(flat.len() >= n * inputs);
     let mut scratch = vec![0.0f64; function.outputs()];
-    for chunk_start in (0..n).step_by(CHUNK) {
-        let m = (n - chunk_start).min(CHUNK);
+    let chunk = if compiled.is_costly() {
+        COSTLY_CHUNK
+    } else {
+        CHUNK
+    };
+    for chunk_start in (0..n).step_by(chunk) {
+        let m = (n - chunk_start).min(chunk);
         let nb = m.div_ceil(BLOCK);
         eval_chunk(
             compiled,

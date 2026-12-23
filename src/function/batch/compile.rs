@@ -549,7 +549,8 @@ fn compile_type4(
                 && template.output_types == template.input_types
                 && template.input_types.len() == out.outer_stack.len()
             {
-                let body = make_loop_body(count as u32, template, options);
+                let zero_unseen = interner.exact_zero;
+                let body = make_loop_body(count as u32, template, options, zero_unseen);
                 let body_len = body.input_types.len();
                 let input_vars = out.outer_stack.clone();
                 if input_vars.len() != body_len {
@@ -1217,7 +1218,12 @@ fn trap_body(template: &Template, options: Options) -> Option<Trap> {
         .flatten()
 }
 
-fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopBody {
+fn make_loop_body(
+    count: u32,
+    mut template: Template,
+    options: Options,
+    zero_unseen: bool,
+) -> LoopBody {
     let mandelbrot = options.fixed_point
         && if let Some(f) = template.fixed.as_ref() {
             match_template_mandelbrot(&template, f)
@@ -1227,7 +1233,10 @@ fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopB
     let trap = trap_body(&template, options);
     let general = options.cycles && options.fixed_point && !mandelbrot && count >= KERNEL_LAPS;
     let kernel = general
-        .then(|| Kernel::build(&template.input_types, &template.outputs, &template.nodes))
+        .then(|| {
+            let t = &template;
+            Kernel::build(&t.input_types, &t.outputs, &t.nodes, zero_unseen)
+        })
         .flatten()
         .map(Arc::new);
     if options.fuse {
