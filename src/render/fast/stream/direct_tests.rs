@@ -906,6 +906,13 @@ fn a_wrong_guess_of_the_matrix_redoes_the_block() {
         let scaled = "0.5 0 0 0.5 20 20 cm 80 80 60 40 re S Q";
         content.push_str(&format!("{} {scaled}\n", next()));
         content.push_str(&format!("{} 15 120 25 18 re f\n", next()));
+        // Fuera de todo `q`, donde un bloque se puede aceptar tal como se
+        // supuso: cada `cm` deja atrasada la matriz de los que van por delante.
+        for k in 0..12 {
+            content.push_str("0.97 0.03 -0.03 0.97 2 1 cm\n");
+            let x = 12 * k + 4;
+            content.push_str(&format!("{} {x} 140 9 7 re f {x} 4 9 7 re f\n", next()));
+        }
     }
     let mut rng = Rng::new(7);
     let pdf = page_pdf(content.as_bytes(), &[], &mut rng, false);
