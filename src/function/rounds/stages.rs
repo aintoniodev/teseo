@@ -22,6 +22,7 @@ use crate::sys;
 const MIN_RUN: usize = 32;
 
 /// Rondas seguidas que comparten núcleo, ya en la forma que este lee.
+#[derive(PartialEq)]
 pub(super) enum Stage {
     Modular {
         /// Por ronda: `[k, c, a, m]`.

@@ -2,7 +2,7 @@
 
 use crate::content::build_scene;
 use crate::content::image_budget::Shrink;
-use crate::content::images::tests::{file, stream};
+use crate::content::images::tests::{file, page, stream};
 use crate::content::resources::{ImageInput, parse_image_source};
 use crate::document::Document;
 use crate::error::Error;
@@ -259,4 +259,41 @@ fn many_blended_fill_and_strokes_in_a_form_do_not_walk_the_page() {
     assert_eq!(at(&page, 90, 90), WHITE);
     let spent = start.elapsed();
     assert!(spent.as_secs() < 25, "{spent:?}");
+}
+
+/// Cuántas veces se leen un sombreado y una imagen en `space` que pintan la
+/// página y el grupo de una máscara de luminosidad.
+fn reads_when_shared(space: &str, components: usize) -> (usize, usize) {
+    let inks = vec!["0"; components].join(" ");
+    let shading = format!(
+        "<< /ShadingType 2 /ColorSpace /{space} /Coords [0 0 100 0] /Function \
+         << /FunctionType 2 /Domain [0 1] /C0 [{inks}] /C1 [{inks}] /N 1 >> >>"
+    );
+    let dict = format!(
+        "/Type /XObject /Subtype /Image /ColorSpace /{space} /Width 1 /Height 1 \
+         /BitsPerComponent 8"
+    );
+    let used = "/XObject << /I 6 0 R >> /Shading << /S 7 0 R >>";
+    let group = format!(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency \
+         /CS /DeviceRGB >> /Resources << {used} >>"
+    );
+    let extras = [
+        stream(&group, b"/S sh /I Do"),
+        stream(&dict, &vec![0; components]),
+        shading.into_bytes(),
+    ];
+    let resources =
+        format!("<< /ExtGState << /M << /SMask << /S /Luminosity /G 5 0 R >> >> >> {used} >>");
+    // La máscara primero y la página después, y al revés.
+    let content = b"/S sh /I Do /M gs /S sh /I Do";
+    let scene = page(content, &resources, &extras).unwrap();
+    (scene.shadings.len(), scene.images.len())
+}
+
+#[test]
+fn only_cmyk_is_read_again_inside_a_luminosity_mask() {
+    assert_eq!(reads_when_shared("DeviceRGB", 3), (1, 1));
+    assert_eq!(reads_when_shared("DeviceGray", 1), (1, 1));
+    assert_eq!(reads_when_shared("DeviceCMYK", 4), (2, 2));
 }

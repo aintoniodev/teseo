@@ -70,6 +70,33 @@ impl Space {
         parse_nested(doc, raw, 0)
     }
 
+    /// Si convertir a RGB pasa por `DeviceCMYK`.
+    fn uses_cmyk(&self) -> bool {
+        match self {
+            Space::Cmyk => true,
+            Space::Indexed(indexed) => indexed.base.uses_cmyk(),
+            Space::Tint(tint) => match &tint.kind {
+                TintKind::Alternate { space, .. } => space.uses_cmyk(),
+                TintKind::Nothing | TintKind::All => false,
+            },
+            Space::Gray | Space::Rgb | Space::Lab(_) => false,
+        }
+    }
+
+    /// Si lo que se lea ahora de `dict`, una imagen o un sombreado, depende de
+    /// estar en una máscara de luminosidad. Lo que no convierte CMYK se lee
+    /// una sola vez para la página y la máscara.
+    pub(crate) fn formula_matters(doc: &Document, dict: &Dict) -> bool {
+        if !cmyk::device_formula() {
+            return false;
+        }
+        match dict.get(b"ColorSpace") {
+            Some(raw) => Space::parse(doc, raw).map_or(true, |space| space.uses_cmyk()),
+            // Las plantillas no tienen colores; una JPX puede traer CMYK.
+            None => dict.get(b"ImageMask").is_none(),
+        }
+    }
+
     pub fn components(&self) -> usize {
         match self {
             Space::Gray | Space::Indexed(_) => 1,

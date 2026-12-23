@@ -25,6 +25,21 @@ pub(crate) fn drawn_sizes(
     view: &View,
     opaque: &dyn Fn(usize) -> bool,
 ) -> Vec<(f64, f64)> {
+    sizes(scene, view, opaque, true)
+}
+
+/// Como `drawn_sizes`, contando también lo que cae fuera o tapado: solo depende
+/// de la escala, así que sale igual en todos los azulejos de una página.
+pub(crate) fn scaled_sizes(scene: &Scene, view: &View) -> Vec<(f64, f64)> {
+    sizes(scene, view, &|_| false, false)
+}
+
+fn sizes(
+    scene: &Scene,
+    view: &View,
+    opaque: &dyn Fn(usize) -> bool,
+    clipped: bool,
+) -> Vec<(f64, f64)> {
     let mut drawn = vec![(0.0f64, 0.0f64); scene.images.len()];
     let mut bounds: Vec<Option<Matrix>> = vec![None; scene.nodes.len()];
     let root = scene.root.index();
@@ -39,7 +54,7 @@ pub(crate) fn drawn_sizes(
         for (at, op) in scene.nodes[index].ops.iter().enumerate() {
             if let Op::Image { image, to_node, .. } = op
                 && !(index == root && hidden.contains(&at))
-                && in_view(view, &places[index], scene.matrices[to_node.index()])
+                && (!clipped || in_view(view, &places[index], scene.matrices[to_node.index()]))
             {
                 let m = absolute(scene.matrices[to_node.index()]).then(bound);
                 let size = &mut drawn[image.index()];

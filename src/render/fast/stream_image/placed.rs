@@ -140,6 +140,7 @@ fn reduce(image: &ImageSource, map: &AxisMap, area: &Area) -> Result<Option<Imag
                 interpolate: false,
                 replaces_soft_mask: false,
                 data: Arc::from(alpha),
+                levels: Default::default(),
             },
         }
     };

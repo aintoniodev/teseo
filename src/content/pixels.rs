@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::color::{MAX_COMPONENTS, Space, cmyk};
+use crate::content::bits::BitReducer;
 use crate::content::image_budget::{AreaReducer, MOST_SOURCE_PIXELS, Size};
 use crate::content::image_mask::Weights;
 use crate::content::resources::{ImageInput, get_optional, required};
@@ -74,9 +75,48 @@ pub(crate) fn decode_image(
     (size, bits, target): (Size, i64, Option<Size>),
     weights: Option<Weights>,
 ) -> Result<ImageData, Error> {
+    if let Some(target) = target.filter(|_| bits == 1 && weights.is_none())
+        && let Some(rgb) = bilevel(doc, dict, input, (size, target))?
+    {
+        return Ok(ImageData::Rgb(rgb));
+    }
     let reducer = target.map(|target| AreaReducer::new(size, target, 3).weighted(weights));
     let rgb = read_plane(doc, dict, input, (size, bits), (3, reducer))?;
     Ok(ImageData::Rgb(rgb))
+}
+
+/// La reducción de una imagen gris de 1 bit sin expandir sus muestras; `None`
+/// si no es una.
+fn bilevel(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (size, target): (Size, Size),
+) -> Result<Option<Arc<[u8]>>, Error> {
+    let raw_space = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
+    let space = Space::parse(doc, &raw_space)?;
+    if !matches!(space, Space::Gray) || is_dct(doc, dict)? {
+        return Ok(None);
+    }
+    if u64::from(size.0) * u64::from(size.1) > MOST_SOURCE_PIXELS {
+        return Err(Error::Invalid("imagen demasiado grande".into()));
+    }
+    let mut converter = Converter::new(doc, dict, &space, 1)?;
+    let levels = (converter.pixel(&[0])?[0], converter.pixel(&[1])?[0]);
+    let mut reducer = BitReducer::new(size, target, levels, 3);
+    let shape = ((size.0 as usize).div_ceil(8), size.1 as usize);
+    let chain = filters::parse(dict, |obj| doc.deref(obj))?;
+    let streamed = filters::for_each_row(&chain, input.raw(doc)?, shape, &mut |packed| {
+        reducer.push(packed);
+        Ok(())
+    })?;
+    if !streamed {
+        let data = packed_samples(doc, dict, input, shape)?;
+        data.chunks_exact(shape.0)
+            .take(shape.1)
+            .for_each(|packed| reducer.push(packed));
+    }
+    Ok(Some(reducer.finish()))
 }
 
 /// Como `decode_image`, quedándose con las `channels` primeras componentes de
@@ -101,20 +141,27 @@ fn read_plane(
 ) -> Result<Arc<[u8]>, Error> {
     let pixels = u64::from(size.0) * u64::from(size.1);
     let shape = (size, bits, reducer.is_some());
-    let mut plane = Vec::new();
+    // Ya en el `Arc` donde se quedará: copiarlo al final dejaba el pico doblado.
+    let mut plane: Arc<[u8]> = Arc::from([]);
+    let mut filled = 0;
     plane_rows(doc, dict, input, shape, channels, &mut |line| {
         match &mut reducer {
             Some(reducer) => reducer.push(line),
             None => {
                 // Se reserva con la primera fila: las muestras ya se han comprobado.
                 if plane.is_empty() {
-                    plane.reserve_exact(pixels as usize * channels);
+                    plane = std::iter::repeat_n(0, pixels as usize * channels).collect();
                 }
-                plane.extend_from_slice(line);
+                let room = Arc::get_mut(&mut plane)
+                    .and_then(|plane| plane.get_mut(filled..filled + line.len()));
+                if let Some(room) = room {
+                    room.copy_from_slice(line);
+                }
+                filled += line.len();
             }
         }
     })?;
-    Ok(reducer.map_or_else(|| Arc::from(plane), AreaReducer::finish))
+    Ok(reducer.map_or(plane, AreaReducer::finish))
 }
 
 /// Las filas de la imagen ya convertidas; con `streamed`, sin guardar entero lo

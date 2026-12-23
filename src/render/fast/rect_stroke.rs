@@ -32,6 +32,9 @@ pub(super) struct RectStroke {
     pub corner: Corner,
     pub bands: Vec<Vec<RectF>>,
     pub(super) compact: Option<CompactGrid>,
+    /// Con la rejilla girada, sesgada o reflejada: los rectángulos y el medio
+    /// ancho están en coordenadas de usuario y esta es su matriz a píxeles.
+    pub(super) frame: Option<Matrix>,
 }
 
 /// Fila contigua de rectángulos que comparten `(y0, y1)`.
@@ -249,7 +252,7 @@ pub(super) fn parse_grid(
     band_height: usize,
     view_width: u32,
     view_height: u32,
-) -> Option<Vec<Vec<RectF>>> {
+) -> Option<(Vec<Vec<RectF>>, Option<Matrix>)> {
     let mut bands: Vec<Vec<RectF>> = (0..band_count).map(|_| Vec::new()).collect();
     let mut parser = GridParser::new(m);
     let mut count = 0usize;
@@ -259,8 +262,8 @@ pub(super) fn parse_grid(
                 if let Some(rect) = parser.finish_subpath()? {
                     push_rect(
                         &mut bands,
+                        parser.device_box(rect, half_width),
                         rect,
-                        half_width,
                         band_height,
                         view_width,
                         view_height,
@@ -277,8 +280,8 @@ pub(super) fn parse_grid(
     if let Some(rect) = parser.finish_subpath()? {
         push_rect(
             &mut bands,
+            parser.device_box(rect, half_width),
             rect,
-            half_width,
             band_height,
             view_width,
             view_height,
@@ -293,8 +296,25 @@ pub(super) fn parse_grid(
             band.shrink_to_fit();
         }
     }
-    Some(bands)
+    Some((bands, parser.frame()))
 }
+
+/// Caja de un rectángulo llevado por una matriz cualquiera.
+fn framed_box(m: &Matrix, x0: f64, y0: f64, x1: f64, y1: f64) -> [f64; 4] {
+    let (w, h) = (x1 - x0, y1 - y0);
+    let p = m.apply(crate::geom::Point::new(x0, y0));
+    let (ax, ay, bx, by) = (m.a * w, m.b * w, m.c * h, m.d * h);
+    [
+        p.x + ax.min(0.0) + bx.min(0.0),
+        p.y + ay.min(0.0) + by.min(0.0),
+        p.x + ax.max(0.0) + bx.max(0.0),
+        p.y + ay.max(0.0) + by.max(0.0),
+    ]
+}
+
+/// Rectángulos por fila de una rejilla girada: una fila entera cruza muchas
+/// bandas y cada una tendría que recorrerla.
+const FRAMED_RUN: u32 = 32;
 
 /// Rejilla de rectángulos de un trazado enorme leída por partes: los
 /// subtrazados completos se convierten en cuanto llegan y el trazado abierto
@@ -330,11 +350,16 @@ impl GridSpill {
     }
 
     fn push(&mut self, rect: RectF) {
+        let longest = if self.parser.tilted.is_some() {
+            FRAMED_RUN
+        } else {
+            u32::MAX
+        };
         match self.rows.last_mut() {
             Some((y0, y1, count))
                 if y0.to_bits() == rect.y0.to_bits()
                     && y1.to_bits() == rect.y1.to_bits()
-                    && *count < u32::MAX =>
+                    && *count < longest =>
             {
                 *count += 1;
             }
@@ -386,7 +411,7 @@ impl GridSpill {
         band_count: usize,
         band_height: usize,
         view_height: u32,
-    ) -> Option<CompactGrid> {
+    ) -> Option<(CompactGrid, Option<Matrix>)> {
         for segment in rest.segments() {
             match segment {
                 Segment::Move(p) => {
@@ -409,6 +434,7 @@ impl GridSpill {
         let mut rows = Vec::with_capacity(self.rows.len());
         let mut band_rows: Vec<Vec<u32>> = (0..band_count).map(|_| Vec::new()).collect();
         let mut cursor = 0u32;
+        let frame = self.parser.frame();
         for (y0, y1, count) in self.rows {
             let start = cursor;
             cursor = cursor.checked_add(count)?;
@@ -420,11 +446,21 @@ impl GridSpill {
                 count,
             });
             let r = half_width;
-            if f64::from(y1) + r <= 0.0 || f64::from(y0) - r >= f64::from(view_height) {
+            let (mut top, mut bottom) = (f64::from(y0) - r, f64::from(y1) + r);
+            if let Some(m) = frame {
+                // Los rectángulos de una fila van en orden: bastan el primero
+                // y el último.
+                let span = |i: u32| self.spans[i as usize / SPILL_CHUNK][i as usize % SPILL_CHUNK];
+                let (first, last) = (span(start), span(cursor - 1));
+                let x0 = f64::from(first[0].min(last[0])) - r;
+                let x1 = f64::from(first[1].max(last[1])) + r;
+                [_, top, _, bottom] = framed_box(&m, x0, top, x1, bottom);
+            }
+            if bottom <= 0.0 || top >= f64::from(view_height) {
                 continue;
             }
-            let py0 = (f64::from(y0) - r).floor().max(0.0) as usize;
-            let py1_f = (f64::from(y1) + r).ceil() - 1.0;
+            let py0 = top.floor().max(0.0) as usize;
+            let py1_f = bottom.ceil() - 1.0;
             if py1_f < 0.0 {
                 continue;
             }
@@ -438,11 +474,12 @@ impl GridSpill {
                 band.push(row_index);
             }
         }
-        Some(CompactGrid {
+        let grid = CompactGrid {
             rows,
             spans: self.spans,
             band_rows,
-        })
+        };
+        Some((grid, frame))
     }
 }
 
@@ -476,16 +513,28 @@ struct GridParser {
     prev_y0: f32,
     prev_y1: f32,
     rows_dir: i8,
+    /// La matriz completa cuando no lleva ejes a ejes: la rejilla se lee en
+    /// coordenadas de usuario, desde su primer punto (`e`, `f`), para que
+    /// quepan en `f32` aunque estén lejos del origen.
+    tilted: Option<Matrix>,
+    anchored: bool,
 }
 
 impl GridParser {
     fn new(m: &Matrix) -> Self {
         let zero = crate::geom::Point::new(0.0, 0.0);
+        let tilted = (!super::plan::grid_matrix(m)).then_some(*m);
+        let (a, d, e, f) = match tilted {
+            Some(_) => (1.0, 1.0, 0.0, 0.0),
+            None => (m.a, m.d, m.e, m.f),
+        };
         Self {
-            a: m.a,
-            d: m.d,
-            e: m.e,
-            f: m.f,
+            a,
+            d,
+            e,
+            f,
+            tilted,
+            anchored: false,
             active: false,
             closed: false,
             n: 0,
@@ -504,10 +553,31 @@ impl GridParser {
 
     #[inline]
     fn begin(&mut self, p: crate::geom::Point) {
+        if self.tilted.is_some() && !self.anchored && p.x.is_finite() && p.y.is_finite() {
+            self.anchored = true;
+            (self.e, self.f) = (-p.x, -p.y);
+        }
         self.active = true;
         self.closed = false;
         self.n = 1;
         self.vertices[0] = p;
+    }
+
+    /// Matriz de los rectángulos leídos a píxeles, si no están ya en ellos.
+    fn frame(&self) -> Option<Matrix> {
+        self.tilted
+            .map(|m| Matrix::translate(-self.e, -self.f).then(m))
+    }
+
+    /// Caja en píxeles del trazo de un rectángulo leído.
+    #[inline]
+    fn device_box(&self, rect: RectF, r: f64) -> [f64; 4] {
+        let (x0, x1) = (f64::from(rect.x0) - r, f64::from(rect.x1) + r);
+        let (y0, y1) = (f64::from(rect.y0) - r, f64::from(rect.y1) + r);
+        match self.frame() {
+            Some(m) => framed_box(&m, x0, y0, x1, y1),
+            None => [x0, y0, x1, y1],
+        }
     }
 
     #[inline]
@@ -682,22 +752,17 @@ impl GridParser {
 #[allow(clippy::too_many_arguments)]
 fn push_rect(
     bands: &mut [Vec<RectF>],
+    [x0, y0, x1, y1]: [f64; 4],
     rect: RectF,
-    half_width: f64,
     band_height: usize,
     view_width: u32,
     view_height: u32,
 ) {
-    let r = half_width;
-    if f64::from(rect.y1) + r <= 0.0
-        || f64::from(rect.y0) - r >= view_height as f64
-        || f64::from(rect.x1) + r <= 0.0
-        || f64::from(rect.x0) - r >= view_width as f64
-    {
+    if y1 <= 0.0 || y0 >= view_height as f64 || x1 <= 0.0 || x0 >= view_width as f64 {
         return;
     }
-    let py0 = (f64::from(rect.y0) - r).floor().max(0.0) as usize;
-    let py1_f = (f64::from(rect.y1) + r).ceil() - 1.0;
+    let py0 = y0.floor().max(0.0) as usize;
+    let py1_f = y1.ceil() - 1.0;
     if py1_f < 0.0 {
         return;
     }

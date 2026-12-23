@@ -1,7 +1,7 @@
 //! Construcción de la `Scene`, deduplicación de nodos y estado, y caché de
 //! recursos.
 
-use crate::color::cmyk;
+use crate::color::{Space, cmyk};
 use crate::content::damage;
 use crate::content::deferred;
 use crate::content::meshes::{MeshBudget, is_lattice};
@@ -229,6 +229,8 @@ pub struct Builder<'d> {
     pub(crate) damage: damage::Damage,
     /// Las plantillas pendientes ya puestas en la escena, por objeto y color.
     pub(crate) stencil_refs: HashMap<(ObjRef, [u32; 3]), ImageId>,
+    /// El trazado de cada plantilla con patrón o degradado; `None` si no pinta.
+    pub(crate) stencil_paths: HashMap<ObjRef, Option<PathId>>,
     /// Si lo de ahora son anotaciones, los bytes de imagen que han leído.
     pub(crate) annotation_bytes: Option<usize>,
     prefetched_streams: HashMap<ObjRef, Vec<u8>>,
@@ -261,6 +263,7 @@ impl<'d> Builder<'d> {
             doc,
             scene,
             stencil_refs: HashMap::new(),
+            stencil_paths: HashMap::new(),
             annotation_bytes: None,
             optional_content: None,
             resource_tables: HashMap::new(),
@@ -563,7 +566,7 @@ impl<'d> Builder<'d> {
 
     pub fn get_shading_from_obj(&mut self, raw: &Obj) -> Result<ShadingId, Error> {
         let reference = raw.as_ref();
-        let formula = cmyk::device_formula();
+        let formula = cmyk::device_formula() && self.formula_matters(raw);
         if let Some(r) = reference
             && let Some(&id) = self.shading_refs.get(&(r, formula))
         {
@@ -579,6 +582,16 @@ impl<'d> Builder<'d> {
             self.shading_refs.insert((r, formula), id);
         }
         Ok(id)
+    }
+
+    /// `Space::formula_matters` del diccionario de `raw`, imagen o sombreado.
+    fn formula_matters(&self, raw: &Obj) -> bool {
+        let Ok(resolved) = self.doc.deref(raw) else {
+            return true;
+        };
+        let stream = resolved.as_stream().map(|stream| &stream.dict);
+        let dict = stream.or_else(|| resolved.as_dict());
+        dict.is_none_or(|dict| Space::formula_matters(self.doc, dict))
     }
 
     pub fn get_xobject_raw(&mut self, scope: ResourceScopeId, name: &[u8]) -> Result<Obj, Error> {
@@ -628,7 +641,8 @@ impl<'d> Builder<'d> {
     }
 
     pub fn get_image_id(&mut self, reference: ObjRef) -> Result<ImageId, Error> {
-        let key = (reference, cmyk::device_formula());
+        let formula = cmyk::device_formula() && self.formula_matters(&Obj::Ref(reference));
+        let key = (reference, formula);
         if let Some(&id) = self.image_refs.get(&key) {
             // `None`: ya se intentó y está rota; no se vuelve a decodificar.
             return id.ok_or(Error::Missing("XObject Image roto"));

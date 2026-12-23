@@ -48,7 +48,7 @@ pub(crate) struct Rounds {
     tail: Arc<[Instr]>,
     range: Vec<(f64, f64)>,
     /// Estado final de todas las celdas de entrada, si se calculó de antemano.
-    states: OnceLock<table::States>,
+    states: Arc<OnceLock<table::States>>,
     #[cfg(test)]
     fault: Option<table::Fault>,
 }
@@ -117,10 +117,35 @@ impl Rounds {
             exit,
             tail: tail.into(),
             range: range.clone(),
-            states: OnceLock::new(),
+            states: Arc::default(),
             #[cfg(test)]
             fault: None,
         })
+    }
+
+    /// Si `other` calcula lo mismo, pasa a usar su tabla.
+    pub(crate) fn share(&mut self, other: &Self) -> bool {
+        let same = self.count == other.count
+            && self.start == other.start
+            && self.domain == other.domain
+            && self.range == other.range
+            && self.exit == other.exit
+            && self.tail == other.tail
+            && self.stages == other.stages;
+        if same {
+            self.states = Arc::clone(&other.states);
+        }
+        same
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_table(&self) -> bool {
+        self.states.get().is_some()
+    }
+
+    /// Instrucciones que quedan para el intérprete tras las rondas.
+    pub(crate) fn tail_len(&self) -> usize {
+        self.tail.len()
     }
 
     /// Color de cada punto de `flat` (dos coordenadas por punto).

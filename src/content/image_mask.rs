@@ -3,7 +3,7 @@
 //! plano de alfa de 8 bits.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use crate::color::{MAX_COMPONENTS, Space};
 use crate::content::image_budget::{AreaReducer, MOST_SOURCE_PIXELS, Shrink, Size};
@@ -20,22 +20,23 @@ use crate::syntax::{Dict, Obj, ObjRef, Stream};
 
 pub(crate) mod matte;
 mod weights;
-pub(crate) use weights::{Weights, weights};
+pub(crate) use weights::{LastWeights, WeightRow, Weights, weights};
 
 /// Máscaras ya decodificadas de un documento, mientras alguna imagen las use:
 /// muchas imágenes pequeñas pueden compartir una máscara enorme. El plano va
 /// aparte, en débil; el booleano distingue `/SMask` de `/Mask`.
 #[derive(Default)]
-pub(crate) struct MaskCache {
-    masks: Mutex<HashMap<MaskKey, CachedMask>>,
-    /// Los pesos de la última máscara, mientras se leen las que la comparten.
-    weights: Mutex<Option<(ObjRef, bool, Weights)>>,
-}
+pub(crate) struct MaskCache(
+    Mutex<HashMap<MaskKey, CachedMask>>,
+    /// Las veces que se han calculado pesos de una máscara.
+    #[cfg(test)]
+    pub(crate) std::sync::atomic::AtomicUsize,
+);
 
 /// La máscara, si es `/SMask` y a qué tamaño se leyó.
 type MaskKey = (ObjRef, bool, Option<Size>);
 
-type CachedMask = (ImageAlpha, Weak<[u8]>);
+type CachedMask = (ImageAlpha, Weak<[u8]>, Weak<OnceLock<Vec<ImageAlpha>>>);
 
 impl MaskCache {
     /// La máscara `stream`, decodificada con `decode` si nadie la tiene ya. Se
@@ -50,10 +51,11 @@ impl MaskCache {
             let data = cached.1.upgrade()?;
             Some(ImageAlpha {
                 data,
+                levels: cached.2.upgrade().unwrap_or_default(),
                 ..cached.0.clone()
             })
         };
-        let lock = || self.masks.lock().unwrap_or_else(PoisonError::into_inner);
+        let lock = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(alpha) = lock().get(&key).and_then(live) {
             return Ok(alpha);
         }
@@ -64,32 +66,12 @@ impl MaskCache {
         }
         let empty = ImageAlpha {
             data: Arc::from([]),
+            levels: Default::default(),
             ..alpha.clone()
         };
-        cache.insert(key, (empty, Arc::downgrade(&alpha.data)));
+        let weak = (Arc::downgrade(&alpha.data), Arc::downgrade(&alpha.levels));
+        cache.insert(key, (empty, weak.0, weak.1));
         Ok(alpha)
-    }
-
-    /// Los pesos de la máscara `stream`, calculados con `compute` si la última
-    /// pedida era otra.
-    fn weights(
-        &self,
-        (stream, soft): (&Stream, bool),
-        compute: impl FnOnce() -> Result<Weights, Error>,
-    ) -> Result<Weights, Error> {
-        let mut last = self.weights.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((id, kind, weights)) = last.as_ref()
-            && (*id, *kind) == (stream.id, soft)
-        {
-            return Ok(weights.clone());
-        }
-        let weights = compute()?;
-        *last = Some((stream.id, soft, weights.clone()));
-        Ok(weights)
-    }
-
-    pub(crate) fn forget_weights(&self) {
-        *self.weights.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -211,6 +193,7 @@ fn gray_alpha(doc: &Document, stream: &Stream, target: Option<Size>) -> Result<I
         interpolate: parse_interpolate(doc, dict)?,
         replaces_soft_mask: true,
         data,
+        levels: Default::default(),
     })
 }
 
@@ -331,6 +314,7 @@ impl Plane {
             interpolate,
             replaces_soft_mask,
             data,
+            levels: Default::default(),
         }
     }
 }

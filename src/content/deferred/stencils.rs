@@ -1,12 +1,13 @@
 //! Las plantillas (`ImageMask`) de color liso, resueltas con la escena
-//! completa. Las que juntas caben en `PAGE_RECTS` se vuelven trazados; las demás,
-//! una cobertura de 8 bits al doble de lo dibujado o más, como cualquier imagen
-//! con máscara. El reparto sigue el número de objeto, no el orden de pintado, y
+//! completa. Las dispersas que juntas caben en `PAGE_RECTS` se vuelven
+//! trazados; las densas y las que no quepan, una cobertura de 8 bits al doble de
+//! lo dibujado o más, como cualquier imagen con máscara. El reparto sigue el número de objeto, no el orden de pintado, y
 //! las repeticiones de una plantilla cuentan una vez.
 
 use super::{Group, PendingImage};
-use crate::content::image_budget::{AreaReducer, Shrink, Size};
-use crate::content::stencil::{self, MAX_RECTS, PAGE_RECTS};
+use crate::content::bits::BitReducer;
+use crate::content::image_budget::{Shrink, Size};
+use crate::content::stencil::{self, DENSE_RECTS, MAX_RECTS, PAGE_RECTS};
 use crate::document::Document;
 use crate::error::Error;
 use crate::scene::{FillRule, ImageAlpha, ImageData, ImageSource, Op, Paint, PathId, Scene};
@@ -41,9 +42,14 @@ fn samples<'a>(doc: &Document, pending: &'a PendingImage) -> Result<Cow<'a, [u8]
     }))
 }
 
-/// Cambia por rellenos las plantillas que caben en rectángulos. Sin
-/// `budgeted` (escena exacta) van todas, cada una con su propio tope.
-pub(super) fn vectorize(doc: &Document, scene: &mut Scene, budgeted: bool) -> Result<(), Error> {
+/// Cambia por rellenos las plantillas que van en rectángulos. `drawn` es a
+/// cuántos píxeles se dibuja cada imagen; sin él (escena exacta) van todas, cada
+/// una con su propio tope.
+pub(super) fn vectorize(
+    doc: &Document,
+    scene: &mut Scene,
+    drawn: Option<&[(f64, f64)]>,
+) -> Result<(), Error> {
     let mut stencils: BTreeMap<Key, (Arc<PendingImage>, Vec<usize>)> = BTreeMap::new();
     for (id, image) in scene.images.iter().enumerate() {
         if let ImageData::Pending(pending) = &image.data
@@ -55,22 +61,22 @@ pub(super) fn vectorize(doc: &Document, scene: &mut Scene, budgeted: bool) -> Re
             entry.1.push(id);
         }
     }
-    let mut left = PAGE_RECTS;
+    let (mut left, mut dense) = (PAGE_RECTS, DENSE_RECTS);
     // Las que dejan de ser imagen; `None` las que no pintan nada.
     let mut traced: HashMap<usize, Option<PathId>> = HashMap::new();
     for (pending, ids) in stencils.into_values() {
-        let allowed = if budgeted {
-            left.min(MAX_RECTS)
-        } else {
-            MAX_RECTS
-        };
+        let area = drawn.map(|drawn| drawn_area(drawn, &ids));
+        let allowed = area.map_or(MAX_RECTS, |area| area.max(dense).min(left).min(MAX_RECTS));
         let path = match trace(doc, &pending, allowed) {
             Ok(Some((path, rects))) => {
                 left = left.saturating_sub(rects);
+                if area.is_some_and(|area| rects > area) {
+                    dense = dense.saturating_sub(rects);
+                }
                 let empty = path.verbs.is_empty();
                 (!empty).then(|| scene.add_path_slice(&path.verbs, &path.points))
             }
-            Ok(None) if budgeted => continue,
+            Ok(None) if drawn.is_some() => continue,
             Ok(None) => return Err(Error::Unsupported("plantilla demasiado compleja".into())),
             Err(_) if pending.optional => None,
             Err(error) => return Err(error),
@@ -81,6 +87,12 @@ pub(super) fn vectorize(doc: &Document, scene: &mut Scene, budgeted: bool) -> Re
         rewrite(scene, &traced);
     }
     Ok(())
+}
+
+/// Los píxeles que cubre la mayor colocación de una plantilla.
+fn drawn_area(drawn: &[(f64, f64)], ids: &[usize]) -> usize {
+    let area = |&id: &usize| drawn.get(id).map_or(0.0, |&(w, h)| w * h);
+    ids.iter().map(area).fold(0.0, f64::max).ceil() as usize
 }
 
 fn trace(
@@ -159,6 +171,19 @@ fn rewrite(scene: &mut Scene, traced: &HashMap<usize, Option<PathId>>) {
     }
 }
 
+/// A cuánto leer la máscara de una plantilla que se dibuja en `ids`: al doble
+/// de su mayor tamaño, quepa o no la página. Sin reducirla, un píxel que cubre
+/// miles de celdas solo puede muestrear unas pocas.
+pub(super) fn shrink(scaled: &[(f64, f64)], ids: &[usize], factor: Option<f64>) -> Shrink {
+    let largest = ids
+        .iter()
+        .filter_map(|&id| scaled.get(id))
+        .fold((0.0f64, 0.0f64), |most, &(w, h)| {
+            (most.0.max(w), most.1.max(h))
+        });
+    Shrink::new(largest, factor.map_or(1.0, |factor| factor.min(1.0)))
+}
+
 /// La cobertura de una plantilla que no cabe en rectángulos, entera o reducida
 /// por áreas, puesta con su color en cada hueco del grupo.
 pub(super) fn masks(
@@ -204,17 +229,22 @@ fn coverage(
     let samples = samples(doc, pending)?;
     let full: Size = (width as u32, height as u32);
     let target = shrink.and_then(|s| s.target(full)).unwrap_or(full);
-    let mut reducer = AreaReducer::new(full, target, 1);
-    let mut line = vec![0u8; width];
+    let levels = if painted { (0, 255) } else { (255, 0) };
+    let mut reducer = BitReducer::new(full, target, levels, 1);
     let row_bytes = width.div_ceil(8);
+    // Lo que falte de unos datos cortados no pinta.
+    let blank = if painted { 0x00 } else { 0xff };
+    let mut last = vec![blank; row_bytes];
     for y in 0..height {
-        // Lo que falte de unos datos cortados no pinta.
         let row = samples.get(y * row_bytes..).unwrap_or_default();
-        for (x, out) in line.iter_mut().enumerate() {
-            let bit = row.get(x / 8).map(|byte| byte & (0x80 >> (x % 8)) != 0);
-            *out = if bit == Some(painted) { 255 } else { 0 };
+        match row.get(..row_bytes) {
+            Some(row) => reducer.push(row),
+            None => {
+                last.fill(blank);
+                last[..row.len()].copy_from_slice(row);
+                reducer.push(&last);
+            }
         }
-        reducer.push(&line);
     }
     Ok(ImageAlpha {
         width: target.0,
@@ -222,5 +252,6 @@ fn coverage(
         interpolate: false,
         replaces_soft_mask: false,
         data: reducer.finish(),
+        levels: Default::default(),
     })
 }
