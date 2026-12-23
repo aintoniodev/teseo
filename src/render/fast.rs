@@ -36,6 +36,8 @@ mod mesh;
 mod pair;
 pub use mesh::{MeshTimings, render_timed as render_mesh_timed};
 mod plan;
+#[cfg(test)]
+mod ramp_tests;
 mod rect_stroke;
 mod shade;
 mod shade_smooth;

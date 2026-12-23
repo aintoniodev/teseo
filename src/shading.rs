@@ -26,6 +26,8 @@ use crate::geom::{Matrix, Point, Rect};
 use crate::syntax::{Dict, Obj};
 use std::sync::Arc;
 
+mod ramp;
+pub(crate) use ramp::Ramp;
 mod axial;
 mod color;
 mod compact;

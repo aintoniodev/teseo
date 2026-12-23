@@ -9,7 +9,10 @@ use super::mask::MaskData;
 use crate::error::Error;
 use crate::geom::Point;
 use crate::scene::{Blend, ShadingId, StateId};
-use crate::shading::ShadingKind;
+use crate::shading::{Ramp, ShadingKind};
+
+/// Sombreados de una escena con tabla de color como mucho.
+const MAX_RAMPS: usize = 512;
 
 /// Puntos que se evalúan de una vez (al menos una fila).
 const BATCH_POINTS: usize = 4096;
@@ -329,27 +332,54 @@ impl BandWorker<'_> {
         clip: &super::clip::ClipMask,
         mask: Option<&std::sync::Arc<MaskData>>,
     ) -> Result<(), Error> {
-        self.collect_shade_points(paint, rows, grid);
+        let index = paint.shading_id.index();
+        let shade = &self.scene.shadings[index];
+        let batch = self.plan.batches[index].as_ref();
+        let ramp = match batch {
+            // Con cientos de sombreados, casi todos diminutos, una tabla por
+            // cada uno costaría más que las muestras.
+            Some(batch)
+                if paint.to_domain.is_none()
+                    && grid > 2
+                    && self.scene.shadings.len() <= MAX_RAMPS =>
+            {
+                self.plan.ramps[index]
+                    .get_or_init(|| Ramp::new(shade, batch))
+                    .as_ref()
+            }
+            _ => None,
+        };
+        self.collect_shade_points(paint, rows, grid, ramp);
+        self.composite_flat_pixels(paint, clip, mask);
         if self.st.batch_groups.is_empty() {
             return Ok(());
         }
-        let index = paint.shading_id.index();
         self.st.batch_results.clear();
         self.st
             .batch_results
             .resize(self.st.batch_points.len(), None);
-        let batch = self.plan.batches[index]
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("función de sombreado no preparada".into()))?;
-        let shade = &self.scene.shadings[index];
+        let batch =
+            batch.ok_or_else(|| Error::Invalid("función de sombreado no preparada".into()))?;
         let st = &mut *self.st;
-        shade.colors_at(batch, &st.batch_points, &mut st.batch_results);
+        match ramp {
+            Some(ramp) => {
+                shade.ramp_colors_at(ramp, batch, &st.batch_points, &mut st.batch_results)
+            }
+            None => shade.colors_at(batch, &st.batch_points, &mut st.batch_results),
+        }
         self.composite_shade_groups(paint, grid, clip, mask);
         Ok(())
     }
 
     /// Los puntos a evaluar en las filas `rows`, agrupados por píxel.
-    fn collect_shade_points(&mut self, paint: &ShadePaint, rows: Region, grid: usize) {
+    /// Con tabla, los píxeles que se resuelven con un color van aparte.
+    fn collect_shade_points(
+        &mut self,
+        paint: &ShadePaint,
+        rows: Region,
+        grid: usize,
+        ramp: Option<&Ramp>,
+    ) {
         let ShadePaint {
             inv_device,
             to_domain,
@@ -360,8 +390,24 @@ impl BandWorker<'_> {
         self.st.batch_points.clear();
         self.st.batch_pixels.clear();
         self.st.batch_groups.clear();
+        self.st.batch_flat.clear();
+        let shade = &self.scene.shadings[paint.shading_id.index()];
         for row_abs in rows.y0..rows.y1 {
             for col in rows.x0..rows.x1 {
+                if let Some(ramp) = ramp {
+                    let points = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.5, 0.5)].map(
+                        |(dx, dy)| {
+                            inv_device
+                                .apply(Point::new(f64::from(col) + dx, f64::from(row_abs) + dy))
+                        },
+                    );
+                    if shading_bbox.is_none_or(|b| points.iter().all(|&p| b.contains(p)))
+                        && let Some(color) = shade.ramp_pixel(ramp, points)
+                    {
+                        self.st.batch_flat.push((col, row_abs, color));
+                        continue;
+                    }
+                }
                 let start = self.st.batch_points.len() as u32;
                 for sy in 0..grid {
                     for sx in 0..grid {
@@ -386,6 +432,24 @@ impl BandWorker<'_> {
                 if count > 0 {
                     self.st.batch_groups.push((col, row_abs, start, count));
                 }
+            }
+        }
+    }
+
+    /// Compone los píxeles de un solo color, cubiertos enteros.
+    fn composite_flat_pixels(
+        &mut self,
+        paint: &ShadePaint,
+        clip: &super::clip::ClipMask,
+        mask: Option<&std::sync::Arc<MaskData>>,
+    ) {
+        let (width, band_top) = (self.width, self.band_top);
+        let layer = self.st.stack.last_mut().expect("capa");
+        for &(col, row, color) in &self.st.batch_flat {
+            let clip_a = clip.alpha_at(col, row, band_top, width);
+            let alpha = paint.alpha_base * clip_a * mask.map_or(1.0, |m| m.at(col, row));
+            if clip_a > 0.0 && alpha > 0.0 {
+                layer.composite(col, row, color, alpha, paint.blend);
             }
         }
     }
