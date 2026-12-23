@@ -246,8 +246,8 @@ fn a_matte_of_another_size_does_not_stop_the_reduction() {
 #[test]
 fn many_blended_fill_and_strokes_in_a_form_do_not_walk_the_page() {
     let mut content = String::from("/G gs 1 0 0 rg 0 0 1 RG 1 w ");
-    for i in 0..4000 {
-        content.push_str(&format!("{} {} 1 1 re B ", i % 63, i / 63));
+    for i in 0..12000 {
+        content.push_str(&format!("{} {} 1 1 re B ", i % 63, i / 63 % 63));
     }
     let form = stream(
         "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ExtGState << \
@@ -258,5 +258,5 @@ fn many_blended_fill_and_strokes_in_a_form_do_not_walk_the_page() {
     let page = draw("/F Do", "<< /XObject << /F 5 0 R >> >>", &[form]).unwrap();
     assert_eq!(at(&page, 90, 90), WHITE);
     let spent = start.elapsed();
-    assert!(spent.as_secs() < 20, "{spent:?}");
+    assert!(spent.as_secs() < 25, "{spent:?}");
 }
