@@ -321,3 +321,18 @@ fn skipped_pieces_are_reported() {
     let text = warnings(&format!("] /Nada Do {RED_PAGE}"));
     assert_eq!(text, ["contenido dañado: 2 piezas sin dibujar"]);
 }
+
+#[test]
+fn a_cut_after_a_stray_close_keeps_the_operands() {
+    // Los operandos de `rg` quedan separados de él por un `]` suelto.
+    let content = "1 0 0 ] rg 0 0 100 100 re f 0 g q Q ".repeat(40);
+    assert_same(&content);
+    assert_eq!(at(&draw(&content, "", &[]), 50, 50), RED);
+}
+
+#[test]
+fn negative_line_width_in_parallel() {
+    let content = "q Q ".repeat(50) + "-40 w 0 50 m 100 50 l S";
+    assert_same(&content);
+    assert_eq!(at(&draw(&content, "", &[]), 50, 65), [0, 0, 0]);
+}
