@@ -417,9 +417,9 @@ fn image_rect(setup: &Setup) -> Rect {
     [x, y, x + setup.size.0, y + setup.size.1]
 }
 
-#[test]
-fn lossless_streams_round_trip() {
-    let cases = [
+/// Teselas, progresiones, modos y tamaños degenerados.
+fn shapes() -> Vec<Setup> {
+    vec![
         BASE,
         Setup { tile: 13, ..BASE },
         Setup {
@@ -445,6 +445,12 @@ fn lossless_streams_round_trip() {
             colour: false,
             ..BASE
         },
+    ]
+}
+
+/// Marcadores opcionales, rejillas desplazadas y cuantización.
+fn extras() -> Vec<Setup> {
+    vec![
         Setup {
             marked: true,
             tile: 20,
@@ -496,8 +502,12 @@ fn lossless_streams_round_trip() {
             levels: 4,
             ..BASE
         },
-    ];
-    for (case, setup) in cases.iter().enumerate() {
+    ]
+}
+
+#[test]
+fn lossless_streams_round_trip() {
+    for (case, setup) in shapes().iter().chain(&extras()).enumerate() {
         let image = picture(setup);
         let got = decode(&codestream(setup, &image)).unwrap();
         assert_eq!((got.width, got.height), setup.size);
