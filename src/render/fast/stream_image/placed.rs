@@ -108,6 +108,7 @@ fn reduce(image: &ImageSource, map: &AxisMap, area: &Area) -> Result<Option<Imag
         source,
         range,
         predictor,
+        cut,
     } = &image.data
     else {
         return Ok(None);
@@ -127,6 +128,7 @@ fn reduce(image: &ImageSource, map: &AxisMap, area: &Area) -> Result<Option<Imag
         range.clone(),
         *predictor,
         expected_bytes(image.width, image.height)?,
+        cut,
     )?;
     let (rgb, alpha) = reducer.finish(Front::Placed).into_placed()?;
     let data = if alpha.iter().all(|&a| a == 255) {

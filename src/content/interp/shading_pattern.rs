@@ -13,8 +13,8 @@ use crate::error::Error;
 use crate::font;
 use crate::geom::{Matrix, Point};
 use crate::scene::{
-    Blend, ClipId, FillRule, Node, Op, Paint, PathBuilder, PathId, RunGlyph, ShadingId, SoftMask,
-    State, StrokeId,
+    Blend, ClipId, FillRule, Group, Node, Op, Paint, PathBuilder, PathId, RunGlyph, ShadingId,
+    SoftMask, State, StrokeId,
 };
 
 /// Qué parte del trazado se pinta.
@@ -120,11 +120,14 @@ impl Builder<'_> {
             return Err(Error::Invalid("el patrón no es de sombreado".into()));
         };
         let state = self.shading_pattern_state(exec, target, matrix, ext_gstate.as_deref())?;
-        if let Some(color) = background {
-            self.push_background(exec, path, path_ctm, target, color, state.clone());
-        }
         let state = self.shape_state(path, path_ctm, target, state);
-        self.push_shade(exec, shading, matrix, state);
+        match background {
+            Some(color) => {
+                let under = (path, path_ctm, color);
+                self.push_backed_shade(exec, under, shading, matrix, state);
+            }
+            None => self.push_shade(exec, shading, matrix, state),
+        }
         Ok(())
     }
 
@@ -156,38 +159,76 @@ impl Builder<'_> {
         Ok(state)
     }
 
-    /// `/Background` se pinta debajo, en toda la figura (solo con patrón, no con `sh`).
-    fn push_background(
+    /// `/Background` y sombreado forman un solo objeto (solo con patrón, no con
+    /// `sh`): un grupo aislado al que el recorte, el alfa y la mezcla se
+    /// aplican una vez. Pintados por separado, el borde suave del recorte
+    /// contaba dos veces y el fondo asomaba sobre el papel.
+    fn push_backed_shade(
         &mut self,
         exec: &mut Exec<'_>,
-        path: PathId,
-        path_ctm: Matrix,
-        target: Target,
-        color: [f32; 3],
-        mut state: State,
+        (path, path_ctm, color): (PathId, Matrix, [f32; 3]),
+        shading: ShadingId,
+        matrix: Matrix,
+        state: State,
     ) {
-        let paint = self.intern_paint(Paint::Rgb(color));
-        let to_node = self.intern_matrix(path_ctm);
-        let op = match target {
-            Target::Fill(rule) => Op::Fill {
-                path,
-                to_node,
-                rule,
-                paint,
-                state: self.intern_state(state),
-            },
-            Target::Stroke(style) => {
-                state.stroke_alpha = state.fill_alpha;
-                Op::Stroke {
-                    path,
-                    to_node,
-                    style,
-                    paint,
-                    state: self.intern_state(state),
-                }
-            }
+        let Some(local) = self.scene.paths.get(path).and_then(|p| p.bbox()) else {
+            return;
         };
-        exec.ops.push(op);
+        // El fondo desborda el recorte para no sumar su propio borde; un trazo
+        // lo desborda con su grosor, así que se cubre su caja.
+        let area = match state.clip {
+            Some(clip) if state.soft_mask.is_some() => {
+                let clip = &self.scene.clips[clip.index()];
+                let outline = self.scene.paths.get(clip.path).and_then(|p| p.bbox());
+                outline.unwrap_or(local)
+            }
+            _ => local.transform_bbox(&path_ctm),
+        };
+        let margin = 2.0 * self.room.unit().unwrap_or(1.0);
+        let cover = self.add_box(area.x0(), area.y0(), area.x1(), area.y1(), margin);
+        // Dentro del grupo nada se dibuja fuera de esa caja.
+        let inner = State {
+            clip: Some(self.intern_clip(None, cover, Matrix::identity(), FillRule::NonZero)),
+            ..State::default()
+        };
+        let inner = self.intern_state(inner);
+        let fill = Op::Fill {
+            path: cover,
+            to_node: self.intern_matrix(Matrix::identity()),
+            rule: FillRule::NonZero,
+            paint: self.intern_paint(Paint::Rgb(color)),
+            state: inner,
+        };
+        let shade = Op::Shade {
+            shading,
+            to_node: self.intern_matrix(matrix),
+            state: inner,
+        };
+        let node = self.scene.add_node(Node {
+            bbox: None,
+            group: Some(Group {
+                isolated: true,
+                knockout: false,
+            }),
+            ops: vec![fill, shade],
+        });
+        let state = self.intern_state(state);
+        let to_node = self.intern_matrix(Matrix::identity());
+        exec.ops.push(Op::Child {
+            node,
+            to_node,
+            state,
+        });
+    }
+
+    fn add_box(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, margin: f64) -> PathId {
+        let mut outline = PathBuilder::new();
+        outline.move_to(Point::new(x0 - margin, y0 - margin));
+        outline.line_to(Point::new(x1 + margin, y0 - margin));
+        outline.line_to(Point::new(x1 + margin, y1 + margin));
+        outline.line_to(Point::new(x0 - margin, y1 + margin));
+        outline.close();
+        self.scene.add_path_slice(&outline.verbs, &outline.points)
     }
 
     /// Limita `state` a la figura: recorte en el relleno, máscara en el trazo.
@@ -223,13 +264,7 @@ impl Builder<'_> {
         let Some(area) = self.painted_box(path, path_ctm, style) else {
             return parent;
         };
-        let mut outline = PathBuilder::new();
-        outline.move_to(Point::new(area.x0(), area.y0()));
-        outline.line_to(Point::new(area.x1(), area.y0()));
-        outline.line_to(Point::new(area.x1(), area.y1()));
-        outline.line_to(Point::new(area.x0(), area.y1()));
-        outline.close();
-        let rect = self.scene.add_path_slice(&outline.verbs, &outline.points);
+        let rect = self.add_box(area.x0(), area.y0(), area.x1(), area.y1(), 0.0);
         Some(self.intern_clip(parent, rect, Matrix::identity(), FillRule::NonZero))
     }
 

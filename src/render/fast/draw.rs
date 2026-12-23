@@ -614,6 +614,7 @@ impl<'a> BandWorker<'a> {
             return Ok(());
         }
         match paint_copy {
+            Paint::Mark => return Err(Error::Invalid("marca sin resolver".into())),
             Paint::Rgb(color) => {
                 let cov = std::mem::take(&mut self.st.coverage);
                 self.composite_coverage(
@@ -713,16 +714,14 @@ impl<'a> BandWorker<'a> {
         };
         let tone = super::stroke::stroke(data, style, &m, &region, &mut self.st.lines)?;
         let alpha = state.stroke_alpha * tone.0;
-        self.st.rasterizer.fill(
-            &self.st.lines,
-            FillRule::NonZero,
-            &region,
-            &mut self.st.coverage,
-        );
+        self.st
+            .rasterizer
+            .fill_stroke(data, &m, &self.st.lines, &region, &mut self.st.coverage);
         if self.st.coverage.is_empty() {
             return Ok(());
         }
         match paint_copy {
+            Paint::Mark => return Err(Error::Invalid("marca sin resolver".into())),
             Paint::Rgb(color) => {
                 let cov = std::mem::take(&mut self.st.coverage);
                 self.composite_coverage(
@@ -1162,6 +1161,7 @@ impl<'a> BandWorker<'a> {
             }
         }
         match paint {
+            Paint::Mark => return Err(Error::Invalid("marca sin resolver".into())),
             Paint::Rgb(color) => {
                 self.composite_coverage(
                     &cov,

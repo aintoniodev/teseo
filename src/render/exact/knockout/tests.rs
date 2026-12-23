@@ -189,24 +189,22 @@ fn non_isolated_groups_without_knockout_match_between_modes() {
 }
 
 #[test]
-fn a_tiling_pattern_inside_knockout_is_unsupported() {
+fn a_tiling_pattern_inside_knockout_is_one_element() {
     // `/F1` hace de patrón: un flujo más, que el recurso del grupo nombra.
-    let cell = "/PatternType 1 /PaintType 1 /TilingType 1 /XStep 4 /YStep 4";
-    let user = format!("{KO} /Resources << /Pattern << /P0 6 0 R >> >>");
+    let cell = "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4";
+    let user = format!("{KO} /Resources << /ExtGState << {STATES} >> /Pattern << /P0 6 0 R >> >>");
     let bytes = pdf(
         "",
         PAGE,
         &[
-            (&user, "/Pattern cs /P0 scn 0 0 20 20 re f"),
+            (&user, "/Half gs /Pattern cs /P0 scn 0 0 20 20 re f"),
             (cell, "1 0 0 rg 0 0 2 2 re f"),
         ],
     );
-    for mode in [Mode::exact(4), Mode::Fast] {
-        match draw(bytes.clone(), mode) {
-            Err(Error::Unsupported(text)) => assert!(text.contains("knockout"), "{text}"),
-            other => panic!("se esperaba Unsupported: {:?}", other.map(|_| ())),
-        }
-    }
+    // Un cuadro rojo de 2 puntos cada 4, a medias sobre el fondo de la página.
+    let image = both(bytes);
+    assert_color(&image, 1, 1, [230, 77, 51]);
+    assert_color(&image, 3, 1, BACK);
 }
 
 /// Grupo knockout con un patrón de sombreado rojo liso `/P0` y lo que añada `extra`.
@@ -247,17 +245,12 @@ fn a_shading_pattern_stroke_only_knocks_out_the_stroke() {
 }
 
 #[test]
-fn a_translucent_pattern_background_is_unsupported_in_knockout() {
+fn a_translucent_pattern_background_is_one_element_in_knockout() {
     let group = with_shading("/Background [0 1 0]");
     let body = "/Half gs /Pattern cs /P0 scn 0 0 20 20 re f";
-    for mode in [Mode::exact(4), Mode::Fast] {
-        match draw(pdf("", PAGE, &[(&group, body)]), mode) {
-            Err(Error::Unsupported(text)) => assert!(text.contains("Background"), "{text}"),
-            other => panic!("se esperaba Unsupported: {:?}", other.map(|_| ())),
-        }
-    }
-    let opaque = "/Pattern cs /P0 scn 0 0 20 20 re f";
-    assert_color(&both(pdf("", PAGE, &[(&group, opaque)])), 8, 8, [255, 0, 0]);
+    // El fondo queda bajo el sombreado dentro del mismo elemento: no asoma.
+    let image = both(pdf("", PAGE, &[(&group, body)]));
+    assert_color(&image, 8, 8, [230, 77, 51]);
 }
 
 #[test]

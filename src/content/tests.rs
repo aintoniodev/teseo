@@ -921,13 +921,14 @@ fn shading_pattern_clips_with_path_and_paints_text() {
     assert_eq!(sh, sh2);
     assert_eq!(s.shadings.len(), 1);
 
+    // El `SCN` sin espacio de patrón se salta y el trazo se pinta.
     assert!(
         scene(
             "/Pattern cs /P SCN 0 0 1 1 re S",
             resources,
             &[pattern, shading, &func]
         )
-        .is_err()
+        .is_ok()
     );
     let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
     let txt_res = "<< /Pattern << /P 5 0 R >> /Font << /F1 8 0 R >> >>";
@@ -955,10 +956,12 @@ fn pattern_background_is_painted_before_the_shading() {
         &[pattern, shading, &func],
     )
     .unwrap();
-    assert!(matches!(
-        s.nodes[0].ops[..],
-        [Op::Fill { .. }, Op::Shade { .. }]
-    ));
+    let [Op::Child { node, .. }] = s.nodes[0].ops[..] else {
+        panic!("se esperaba un grupo: {:?}", s.nodes[0].ops);
+    };
+    let group = &s.nodes[node.index()];
+    assert!(group.group.is_some_and(|g| g.isolated && !g.knockout));
+    assert!(matches!(group.ops[..], [Op::Fill { .. }, Op::Shade { .. }]));
 }
 
 #[test]
@@ -1251,7 +1254,8 @@ fn cycles_and_depth_limits() {
         "<< /Pattern << /P 5 0 R >> >>",
         &[&self_pat],
     );
-    assert!(matches!(e, Err(Error::Invalid(s)) if s.contains("ciclo")));
+    // La celda no pinta nada y el relleno de la página sigue.
+    assert!(e.is_ok());
 
     // Ciclo de máscaras.
     let gs = "<< /SMask << /S /Luminosity /G 6 0 R >> >>";
@@ -1264,7 +1268,11 @@ fn cycles_and_depth_limits() {
         "<< /ExtGState << /GS 5 0 R >> >>",
         &[gs, &mask_form],
     );
-    assert!(matches!(e, Err(Error::Invalid(s)) if s.contains("ciclo")));
+    // La máscara circular no se puede construir: no deja ver nada.
+    let states = e.unwrap().states;
+    let masks: Vec<_> = states.iter().filter_map(|s| s.soft_mask.as_ref()).collect();
+    assert!(!masks.is_empty());
+    assert!(masks.iter().any(|mask| mask.is_blank()));
 
     // Cadena de 300 formularios permitida; 301 error.
     fn chain_scene(n: usize) -> Result<Scene, Error> {

@@ -8,9 +8,10 @@
 //! La idea de la textura de celda con un número entero de téxeles es la de
 //! Galgo y PDFinitivo (MIT).
 
-use super::area::{MAX_VERTICES, Polygon, TEXTURE_WORK};
+use super::area::{FIGURE_TEXTURE_WORK, MAX_VERTICES, Polygon, TEXTURE_WORK};
 use super::model::{Cell, Slot};
 use super::pieces::Piece;
+use super::shapes::Trapezoid;
 use std::sync::OnceLock;
 
 /// Téxeles a lo ancho de la textura de una celda, filas del nivel más fino y
@@ -179,7 +180,11 @@ pub(super) struct Raster {
 impl Raster {
     fn new(cells: &[Cell], cell: &Cell, area: f64) -> Option<Self> {
         let mut texels = vec![[0.0f32; 4]; SIDE * HEIGHT];
-        let mut work = TEXTURE_WORK;
+        let mut work = if !cell.figures {
+            TEXTURE_WORK
+        } else {
+            FIGURE_TEXTURE_WORK
+        };
         for piece in &cell.pieces {
             paint(cells, cell, area, piece, &mut work, &mut texels);
             if work == 0 {
@@ -322,39 +327,83 @@ fn paint(
                 cell.bbox.x0() + right / sx,
                 cell.bbox.y0() + high / sy,
             ];
-            let color = slot_color(cells, cell, area, piece.slot, rect, work);
-            for (total, value) in texels[j * SIDE + i].iter_mut().zip(color) {
-                *total += (value * cover) as f32;
+            let texel = &mut texels[j * SIDE + i];
+            match piece.slot {
+                Slot::Solid(color) => accumulate(texel, color.map(f64::from), cover),
+                Slot::Child(index) => {
+                    let [x0, y0, x1, y1] = rect;
+                    let whole = ((x1 - x0) * (y1 - y0), || Polygon::rectangle(rect));
+                    let color = child_color(cells, cell, area, index, whole, work);
+                    accumulate(texel, color, cover);
+                }
+                Slot::Mixed(mixed) => {
+                    let shapes = cell.shapes(mixed);
+                    paint_shapes(cells, cell, area, (shapes, rect, (sx, sy)), work, texel);
+                }
             }
         }
     }
 }
 
-/// Color del contenido `slot` sobre el rectángulo `rect` de la celda.
-fn slot_color(
+/// Pinta en un téxel los trapecios de una casilla mixta.
+#[inline(never)]
+fn paint_shapes(
     cells: &[Cell],
     cell: &Cell,
     area: f64,
-    slot: Slot,
-    rect: [f64; 4],
+    (shapes, rect, (sx, sy)): (&[Trapezoid], [f64; 4], (f64, f64)),
+    work: &mut u32,
+    texel: &mut [f32; 4],
+) {
+    let whole = Polygon::rectangle(rect);
+    for shape in shapes {
+        // Gastado, la textura se descarta entera.
+        *work = work.saturating_sub(1);
+        if *work == 0 {
+            return;
+        }
+        let inside = whole.within(rect, shape, (0.0, 0.0));
+        let cover = inside.size() * sx * sy;
+        if cover > 0.0 {
+            let color = match shape.slot {
+                Slot::Child(index) => {
+                    let part = (inside.size(), || inside);
+                    child_color(cells, cell, area, index, part, work)
+                }
+                Slot::Solid(color) => color.map(f64::from),
+                Slot::Mixed(_) => unreachable!("un trapecio no es mixto"),
+            };
+            accumulate(texel, color, cover);
+        }
+    }
+}
+
+fn accumulate(texel: &mut [f32; 4], color: [f64; 3], cover: f64) {
+    for (total, value) in texel.iter_mut().zip(color) {
+        *total += (value * cover) as f32;
+    }
+}
+
+/// Color del hijo `index` sobre el trozo `polygon`, de área `size`.
+fn child_color(
+    cells: &[Cell],
+    cell: &Cell,
+    area: f64,
+    index: u32,
+    (size, polygon): (f64, impl FnOnce() -> Polygon),
     work: &mut u32,
 ) -> [f64; 3] {
-    let index = match slot {
-        Slot::Solid(color) => return color.map(f64::from),
-        Slot::Child(index) => index,
-    };
     let child = &cell.children[index as usize];
     if area > child.stop_area {
         return child.mean.map(f64::from);
     }
-    let [x0, y0, x1, y1] = rect;
     let inv = &child.inv;
-    let mut polygon = Polygon::rectangle([x0, y0, x1, y1]);
+    let mut polygon = polygon();
     polygon.map(|(x, y)| (inv.a * x + inv.c * y + inv.e, inv.b * x + inv.d * y + inv.f));
     // Un téxel de la madre abarca varios del hijo: su textura basta.
     let below = &cells[child.cell as usize];
     let area = area * child.det_abs;
-    let texel = ((x1 - x0) * (y1 - y0) * child.det_abs / below.area).sqrt();
+    let texel = (size * child.det_abs / below.area).sqrt();
     // La textura del hijo solo sirve si el píxel cae cerca de aquel para el que
     // se dibuja: por debajo aplanaría de más, y muy por encima resolvería nietos
     // que este píxel no ve, y así en cadena por todos los niveles. No la corta

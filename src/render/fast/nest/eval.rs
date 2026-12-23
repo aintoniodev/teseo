@@ -15,8 +15,13 @@
 //! sigue un solo hijo por nivel, así que es lineal en los niveles (128 como
 //! mucho). Solo ramifica por hijo el recorte, que se hace como mucho una vez, o
 //! cuatro si son nodos de una tabla, y cada uno con `PIXEL_WORK` de trabajo.
+//! Con figuras son `FIGURE_WORK`, y los píxeles de un tramo de fila comparten
+//! el trabajo que les toca de `PAGE_WORK`.
 
-use super::area::{Coverage, PIXEL_WORK, Polygon, affordable, walkable};
+use super::area::{
+    Coverage, FIGURE_WORK, PAGE_WORK, PIXEL_WORK, Polygon, SEGMENT, SEGMENT_FLOOR, SEGMENT_WORK,
+    affordable, walkable,
+};
 use super::leaf::{self, MIN_WIDTH, MIN_WIDTH_PERIODIC, Table};
 use super::model::{Cell, Model, STOP_AREA, Slot};
 use crate::geom::Matrix;
@@ -110,9 +115,18 @@ pub struct Instance<'a> {
     /// Con periodo entero en píxeles solo se evalúa un periodo y se tabulan
     /// menos huellas.
     periodic: bool,
+    /// Trabajo de un tramo de fila, en celdas con figuras.
+    segment_work: u32,
 }
 
 impl<'a> Instance<'a> {
+    /// Reparte `PAGE_WORK` entre los `pixels` píxeles de la página.
+    pub fn on_page(mut self, pixels: usize) -> Self {
+        let share = PAGE_WORK / pixels.max(1) * SEGMENT as usize;
+        self.segment_work = share.clamp(SEGMENT_FLOOR as usize, SEGMENT_WORK as usize) as u32;
+        self
+    }
+
     /// `pattern_to_device` lleva el espacio del patrón raíz a píxeles.
     pub fn new(model: &'a Model, root: u32, pattern_to_device: &Matrix) -> Option<Self> {
         let inv = pattern_to_device.invert()?;
@@ -132,6 +146,7 @@ impl<'a> Instance<'a> {
             },
             origin: (pattern_to_device.e, pattern_to_device.f),
             periodic: false,
+            segment_work: SEGMENT_WORK,
         })?;
         instance.periodic = instance.period(pattern_to_device).is_some();
         Some(instance)
@@ -162,6 +177,15 @@ impl<'a> Instance<'a> {
         to_bytes(self.cover(&self.root, &mut kinds, self.corner(x, y)))
     }
 
+    /// Múltiplo en píxeles del que deben ser los lados de un bloque en `x`.
+    pub fn block_width(&self) -> i32 {
+        if self.cells[self.root.cell as usize].figures {
+            SEGMENT
+        } else {
+            16
+        }
+    }
+
     /// Escribe en `out` los colores del bloque `[x0, x1) × [y0, y1)`, fila a
     /// fila.
     pub fn render_block(&self, block: &mut Block<'_>, x0: i32, y0: i32, x1: i32, y1: i32) {
@@ -178,7 +202,13 @@ impl<'a> Instance<'a> {
         let mut frame = self.root;
         loop {
             let cell = &self.cells[frame.cell as usize];
-            match self.uniform(cell, &frame, self.corner(x, y), (w, h)) {
+            let found = if cell.ranges.is_empty() {
+                self.uniform::<false>(cell, &frame, self.corner(x, y), (w, h), &mut 0)
+            } else {
+                let free = &mut { u32::MAX };
+                self.uniform::<true>(cell, &frame, self.corner(x, y), (w, h), free)
+            };
+            match found {
                 Some(Found {
                     slot: Slot::Child(index),
                     off,
@@ -200,7 +230,22 @@ impl<'a> Instance<'a> {
     /// Píxeles `[x0, x1)` de la fila `y`, todos dentro de la celda de `frame`.
     /// Mientras la huella siga en las mismas casillas se avanza de golpe; solo
     /// los píxeles a caballo de casillas distintas se cubren uno a uno.
-    fn row(&self, frame: &Frame, out: &mut Block<'_>, y: i32, (x0, x1): (i32, i32)) {
+    fn row(&self, frame: &Frame, out: &mut Block<'_>, y: i32, run: (i32, i32)) {
+        if self.cells[frame.cell as usize].ranges.is_empty() {
+            self.row_in::<false>(frame, out, y, run);
+        } else {
+            self.row_in::<true>(frame, out, y, run);
+        }
+    }
+
+    /// `row` para una celda con figuras o sin ellas: cada una con su código.
+    fn row_in<const FIGURES: bool>(
+        &self,
+        frame: &Frame,
+        out: &mut Block<'_>,
+        y: i32,
+        (x0, x1): (i32, i32),
+    ) {
         let cell = &self.cells[frame.cell as usize];
         if frame.area > STOP_AREA * cell.area {
             out.fill_row(y, (x0, x1), to_bytes(cell.mean.map(f64::from)));
@@ -209,8 +254,15 @@ impl<'a> Instance<'a> {
         let mut x = x0;
         while x < x1 {
             let at = self.corner(x, y);
-            let Some(found) = self.uniform(cell, frame, at, (1.0, 1.0)) else {
-                let color = self.straddling(frame, &mut out.kinds, at);
+            if cell.figures && out.spent(x, y, self.segment_work) {
+                let end = x1.min((x.div_euclid(SEGMENT) + 1) * SEGMENT);
+                out.fill_row(y, (x, end), to_bytes(cell.mean.map(f64::from)));
+                x = end;
+                continue;
+            }
+            let found = self.uniform::<FIGURES>(cell, frame, at, (1.0, 1.0), &mut out.left);
+            let Some(found) = found else {
+                let color = self.straddling(frame, &mut out.kinds, at, &mut out.left);
                 out.fill_row(y, (x, x + 1), to_bytes(color));
                 x += 1;
                 continue;
@@ -218,6 +270,7 @@ impl<'a> Instance<'a> {
             let end = x1.min(x.saturating_add(found.run(frame)));
             match found.slot {
                 Slot::Solid(color) => out.fill_row(y, (x, end), to_bytes(color.map(f64::from))),
+                Slot::Mixed(_) => unreachable!("una casilla mixta no es uniforme"),
                 Slot::Child(index) => {
                     let child = frame.descend(&cell.children[index as usize], found.off);
                     self.row(&child, out, y, (x, end));
@@ -257,12 +310,13 @@ impl<'a> Instance<'a> {
     /// Casilla única que contiene la huella del rectángulo de `w × h` píxeles
     /// con esquina en `(ux, uy)`.
     #[inline(always)]
-    fn uniform(
+    fn uniform<const FIGURES: bool>(
         &self,
         cell: &Cell,
         frame: &Frame,
         (ux, uy): (f64, f64),
         (w, h): (f64, f64),
+        work: &mut u32,
     ) -> Option<Found> {
         let margin = HULL_MARGIN * w.min(h).min(1.0);
         let (w, h) = (w - 2.0 * margin, h - 2.0 * margin);
@@ -288,23 +342,26 @@ impl<'a> Instance<'a> {
         let nx = cell.xs.len() - 1;
         let (ix0, ix1) = (cell.axis_x.index(min.0), cell.axis_x.index(max.0));
         let (iy0, iy1) = (cell.axis_y.index(min.1), cell.axis_y.index(max.1));
-        let slot = cell.slots[iy0 * nx + ix0];
-        for iy in iy0..=iy1 {
-            for ix in ix0..=ix1 {
-                if cell.slots[iy * nx + ix] != slot {
-                    return None;
+        let (slot, room) = if !FIGURES {
+            let slot = cell.slots[iy0 * nx + ix0];
+            for iy in iy0..=iy1 {
+                for ix in ix0..=ix1 {
+                    if cell.slots[iy * nx + ix] != slot {
+                        return None;
+                    }
                 }
             }
-        }
+            let corner = [cell.xs[ix0], cell.ys[iy0]];
+            (slot, (corner, [cell.xs[ix1 + 1], cell.ys[iy1 + 1]]))
+        } else {
+            cell.slot_over((ix0, ix1), (iy0, iy1), [min.0, min.1, max.0, max.1], work)?
+        };
         Some(Found {
             slot,
             off,
             min,
             max,
-            room: (
-                [cell.xs[ix0], cell.ys[iy0]],
-                [cell.xs[ix1 + 1], cell.ys[iy1 + 1]],
-            ),
+            room,
         })
     }
 
@@ -317,23 +374,38 @@ impl<'a> Instance<'a> {
             if frame.area > STOP_AREA * cell.area {
                 return cell.mean.map(f64::from);
             }
-            match self.uniform(cell, &frame, at, (1.0, 1.0)) {
+            let found = if cell.ranges.is_empty() {
+                self.uniform::<false>(cell, &frame, at, (1.0, 1.0), &mut 0)
+            } else {
+                self.uniform::<true>(cell, &frame, at, (1.0, 1.0), &mut { u32::MAX })
+            };
+            match found {
                 Some(Found {
                     slot: Slot::Solid(color),
                     ..
                 }) => return color.map(f64::from),
                 Some(Found {
+                    slot: Slot::Mixed(_),
+                    ..
+                }) => unreachable!("una casilla mixta no es uniforme"),
+                Some(Found {
                     slot: Slot::Child(index),
                     off,
                     ..
                 }) => frame = frame.descend(&cell.children[index as usize], off),
-                None => return self.straddling(&frame, kinds, at),
+                None => return self.straddling(&frame, kinds, at, &mut { u32::MAX }),
             }
         }
     }
 
     /// Color de un píxel a caballo de varias casillas de la celda de `frame`.
-    fn straddling(&self, frame: &Frame, kinds: &mut Kinds, at: (f64, f64)) -> [f64; 3] {
+    fn straddling(
+        &self,
+        frame: &Frame,
+        kinds: &mut Kinds,
+        at: (f64, f64),
+        left: &mut u32,
+    ) -> [f64; 3] {
         let cell = &self.cells[frame.cell as usize];
         let footprint = [frame.a, frame.b, frame.c, frame.d];
         let center = || frame.point(at.0 + 0.5, at.1 + 0.5);
@@ -345,7 +417,7 @@ impl<'a> Instance<'a> {
             Kind::Table(table) => self
                 .tabulated(table, cell, frame.cell, center())
                 .map(f64::from),
-            Kind::Exact => self.integrate(frame.cell, frame.area, center(), footprint),
+            Kind::Exact => self.integrate(frame.cell, frame.area, center(), footprint, left),
         }
     }
 
@@ -357,14 +429,22 @@ impl<'a> Instance<'a> {
         area: f64,
         (x, y): (f64, f64),
         footprint: [f64; 4],
+        left: &mut u32,
     ) -> [f64; 3] {
         let cell = &self.cells[index as usize];
         if !walkable(cell, (x, y), (footprint[2], footprint[3])) {
             return cell.mean.map(f64::from);
         }
         let polygon = Polygon::parallelogram((x, y), footprint);
-        let mut work = PIXEL_WORK;
-        Coverage::mean(self.cells, index, area, &polygon, &mut work)
+        if !cell.figures {
+            let mut work = PIXEL_WORK;
+            return Coverage::mean(self.cells, index, area, &polygon, &mut work);
+        }
+        let limit = FIGURE_WORK.min(*left);
+        let mut work = limit;
+        let color = Coverage::mean(self.cells, index, area, &polygon, &mut work);
+        *left -= limit - work;
+        color
     }
 
     /// Valor de la tabla de la celda `index` en `center`.
@@ -372,7 +452,9 @@ impl<'a> Instance<'a> {
     fn tabulated(&self, table: &Table, cell: &Cell, index: u32, center: (f64, f64)) -> [f32; 3] {
         table.color(cell, center, |at, footprint| {
             let [a, b, c, d] = footprint;
-            self.integrate(index, (a * d - b * c).abs(), at, footprint)
+            // Un nodo lo calcula quien llega antes: no gasta de ningún tramo.
+            let area = (a * d - b * c).abs();
+            self.integrate(index, area, at, footprint, &mut { u32::MAX })
         })
     }
 }
@@ -422,6 +504,9 @@ pub struct Block<'a> {
     x_base: i32,
     y_base: i32,
     kinds: Kinds,
+    /// Tramo de fila en curso y trabajo que le queda.
+    segment: (i32, i32),
+    left: u32,
 }
 
 impl<'a> Block<'a> {
@@ -433,7 +518,20 @@ impl<'a> Block<'a> {
             x_base,
             y_base,
             kinds: Kinds::default(),
+            segment: (i32::MIN, i32::MIN),
+            left: 0,
         }
+    }
+
+    /// Si el tramo de `(x, y)` ya no tiene trabajo; al cambiar de tramo se
+    /// repone.
+    fn spent(&mut self, x: i32, y: i32, work: u32) -> bool {
+        let segment = (x.div_euclid(SEGMENT), y);
+        if segment != self.segment {
+            self.segment = segment;
+            self.left = work;
+        }
+        self.left == 0
     }
 
     #[inline(always)]

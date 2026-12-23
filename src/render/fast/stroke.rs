@@ -195,39 +195,16 @@ fn point_segment_distance_sq(p: Point, a: Point, b: Point) -> f64 {
     dx * dx + dy * dy
 }
 
-/// Apertura angular de las direcciones de los tres lados del polígono de
-/// control: el menor arco que las contiene a todas.
-fn direction_spread(e0: Point, e1: Point, e2: Point) -> f64 {
-    let mut angles = [0.0f64; 3];
-    let mut count = 0usize;
-    for e in [e0, e1, e2] {
-        if e.x != 0.0 || e.y != 0.0 {
-            angles[count] = e.y.atan2(e.x);
-            count += 1;
-        }
-    }
-    if count < 2 {
-        return 0.0;
-    }
-    let angles = &mut angles[..count];
-    insertion_sort_angles(angles);
-    let mut max_gap = std::f64::consts::TAU - (angles[count - 1] - angles[0]);
-    for pair in angles.windows(2) {
-        max_gap = max_gap.max(pair[1] - pair[0]);
-    }
-    std::f64::consts::TAU - max_gap
-}
-
-fn insertion_sort_angles(values: &mut [f64]) {
-    for i in 1..values.len() {
-        let v = values[i];
-        let mut j = i;
-        while j > 0 && values[j - 1] > v {
-            values[j] = values[j - 1];
-            j -= 1;
-        }
-        values[j] = v;
-    }
+/// Si las direcciones de los tres lados del polígono de control, sin contar
+/// los nulos, se separan dos a dos como mucho el ángulo de tangente `tan`,
+/// menor que un cuarto de vuelta.
+fn turns_at_most(edges: [Point; 3], tan: f64) -> bool {
+    let near = |a: Point, b: Point| {
+        let null = (a.x == 0.0 && a.y == 0.0) || (b.x == 0.0 && b.y == 0.0);
+        null || cross(a, b).abs() <= dot(a, b) * tan && dot(a, b) > 0.0
+    };
+    let [e0, e1, e2] = edges;
+    near(e0, e1) && near(e1, e2) && near(e0, e2)
 }
 
 /// Aplana una cúbica de un trazo de forma adaptativa y con la tangente
@@ -260,6 +237,7 @@ fn stroke_cubic_points(
     } else {
         MAX_CURVE_TURN
     };
+    let turn_tan = max_turn.tan();
     let mut stack: Vec<(u8, Point, Point, Point, Point)> = Vec::new();
     stack.push((0, p0, c1, c2, p3));
     let mut last = p0;
@@ -270,8 +248,8 @@ fn stroke_cubic_points(
         let e2 = Point::new(a3.x - a2.x, a3.y - a2.y);
         let flat = point_segment_distance_sq(a1, a0, a3) <= tol_sq
             && point_segment_distance_sq(a2, a0, a3) <= tol_sq;
-        // La apertura (tres `atan2`) solo decide cuando el tramo ya es plano.
-        let small_turn = flat && direction_spread(e0, e1, e2) <= max_turn;
+        // El giro solo decide cuando el tramo ya es plano.
+        let small_turn = flat && turns_at_most([e0, e1, e2], turn_tan);
         let can_split = depth < 48 && leaves.saturating_add(stack.len()) < MAX_CURVE_SEGMENTS;
         if small_turn || !can_split {
             leaves += 1;
@@ -700,9 +678,22 @@ fn build_pattern(style: &StrokeStyle) -> Result<BuiltPattern, Error> {
 struct ArcConfig {
     r: f64,
     tol: f64,
+    /// Coseno de un giro algo menor que el paso de un arco: por encima, el
+    /// arco es un solo tramo y no hace falta medir el ángulo.
+    one_step: f64,
 }
 
 impl ArcConfig {
+    fn new(r: f64, tol: f64) -> Self {
+        let max_step = 2.0 * (1.0 - tol / r).clamp(-1.0, 1.0).acos();
+        let one_step = if r > tol && tol > 0.0 && max_step < 1.0 {
+            (max_step * 0.999).cos()
+        } else {
+            f64::INFINITY
+        };
+        Self { r, tol, one_step }
+    }
+
     fn segments(&self, angle: f64) -> usize {
         let a = angle.abs();
         if a <= 1e-12 {
@@ -856,6 +847,12 @@ fn append_join(
         }
         LineJoin::Round => {
             let u2 = Point::new(-d2.y * side, d2.x * side);
+            if dot(u1, u2) > arc.one_step {
+                if !closing {
+                    push_point(out, o2);
+                }
+                return;
+            }
             let delta = cross(u1, u2).atan2(dot(u1, u2));
             let n = arc.segments(delta);
             let count = if closing { n.saturating_sub(1) } else { n };
@@ -1513,10 +1510,7 @@ fn draw_subpaths(
         to_device: frame.to_device,
         region: frame.region,
         r: frame.r,
-        arc: ArcConfig {
-            r: frame.r,
-            tol: ARC_TOLERANCE / frame.max_scale,
-        },
+        arc: ArcConfig::new(frame.r, ARC_TOLERANCE / frame.max_scale),
         out,
         poly: Vec::new(),
         side_a: Vec::new(),
@@ -1942,6 +1936,7 @@ fn union_fraction(pattern: &DashPattern, extension: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    mod dense;
     use super::*;
     use crate::render::exact::geometry::{Run, Scratch, StrokeShape};
     use crate::render::fast::coverage::{Coverage, Rasterizer};

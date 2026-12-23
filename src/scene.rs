@@ -9,6 +9,9 @@ use crate::source::Source;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod cut;
+pub use cut::Cut;
+
 macro_rules! id_type {
     ($name:ident) => {
         /// Identificador dentro de su vector en `Scene`.
@@ -463,6 +466,8 @@ pub struct Tiling {
 pub enum Paint {
     Rgb([f32; 3]),
     Tiling(TilingId),
+    /// El sitio de una pieza omitida; se decide al acabar la escena.
+    Mark,
 }
 
 /// Serie de glifos: una por cada `Tj`, `TJ`, `'` o `"`.
@@ -597,6 +602,8 @@ pub enum ImageData {
         range: Range<usize>,
         /// El predictor que hay que deshacer tras inflar.
         predictor: Option<Predictor>,
+        /// Puesta si al dibujarla no llega entera.
+        cut: Cut,
     },
     /// Todavía sin leer: la construcción de la escena la sustituye al acabar.
     Pending(Arc<crate::content::deferred::PendingImage>),
@@ -688,6 +695,8 @@ pub struct Scene {
     pub alpha_is_shape: bool,
     /// Texto que no se pudo dibujar al construirla.
     pub lost_text: LostText,
+    /// Piezas de un fichero dañado que se han omitido al construirla.
+    pub skipped: u32,
 }
 
 /// Fuentes que se nombran en un aviso como mucho, y bytes de cada nombre.
@@ -752,14 +761,31 @@ impl Scene {
             glyphs: Vec::new(),
             alpha_is_shape: false,
             lost_text: LostText::default(),
+            skipped: 0,
         }
     }
 
     /// Lo que la página no ha podido dibujar tal cual, para quien la muestre.
     pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        // Con lo que se ha cortado al dibujar, si ya se ha dibujado.
+        let cut = self
+            .images
+            .iter()
+            .filter(|image| matches!(&image.data, ImageData::Flate { cut, .. } if cut.is_set()));
+        let skipped = self.skipped.saturating_add(cut.count() as u32);
+        if skipped > 0 {
+            out.push(format!(
+                "contenido dañado: {} sin dibujar",
+                match skipped {
+                    1 => "1 pieza".into(),
+                    n => format!("{n} piezas"),
+                }
+            ));
+        }
         let lost = &self.lost_text;
         if lost.chars == 0 {
-            return Vec::new();
+            return out;
         }
         let fonts: Vec<&str> = lost.fonts.iter().map(String::as_str).collect();
         let what = if lost.chars == 1 {
@@ -767,11 +793,12 @@ impl Scene {
         } else {
             "caracteres"
         };
-        vec![format!(
+        out.push(format!(
             "{} {what} sin letra que dibujar: fuentes {}",
             lost.chars,
             fonts.join(", ")
-        )]
+        ));
+        out
     }
 
     pub fn add_node(&mut self, node: Node) -> NodeId {

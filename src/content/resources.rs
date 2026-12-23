@@ -1,23 +1,19 @@
 //! Lectura de recursos PDF: formularios, patrones, fuentes, estados, imágenes y
 //! espacios de color.
 
-use super::soft_mask::{TransferTables, parse_soft_mask};
 use crate::color::Space;
 use crate::content::image_budget::Shrink;
 use crate::content::image_mask;
 use crate::content::jpx_image;
 use crate::content::pixels;
-use crate::content::state::{
-    ColorSpace, DeviceSpace, SharedSpace, clamp_unit, parse_blend_name, parse_line_cap,
-    parse_line_join,
-};
+use crate::content::state::{ColorSpace, DeviceSpace, SharedSpace, parse_blend_name};
 use crate::document::Document;
 use crate::error::Error;
 use crate::filters::{self, Cap, Predictor};
 use crate::fonts::PdfFont;
 use crate::geom::{Matrix, Rect};
 use crate::pages::parse_group_value;
-use crate::scene::{Blend, Group, ImageAlpha, ImageData, ImageSource, LineCap, LineJoin};
+use crate::scene::{Blend, Cut, Group, ImageAlpha, ImageData, ImageSource, LineCap, LineJoin};
 use crate::soft_mask::MaskParams;
 use crate::source::Source;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
@@ -130,23 +126,21 @@ fn parse_own_resources(doc: &Document, dict: &Dict, owner: ObjRef) -> Result<For
         Obj::Ref(r) => {
             let resolved = doc.resolve(*r)?;
             match resolved {
-                Obj::Null => Ok(FormResources::Inherit),
                 Obj::Dict(d) => Ok(FormResources::Own {
                     scope: ResourceScopeId::Indirect(*r),
                     dict: d,
                 }),
-                _ => Err(Error::Invalid("Resources no es diccionario".into())),
+                _ => Ok(FormResources::Inherit),
             }
         }
         _ => {
             let resolved = doc.deref(raw)?;
             match resolved {
-                Obj::Null => Ok(FormResources::Inherit),
                 Obj::Dict(d) => Ok(FormResources::Own {
                     scope: ResourceScopeId::Owner(owner),
                     dict: d,
                 }),
-                _ => Err(Error::Invalid("Resources no es diccionario".into())),
+                _ => Ok(FormResources::Inherit),
             }
         }
     }
@@ -292,6 +286,8 @@ pub fn parse_tiling_pattern_header(
 #[derive(Debug, Clone)]
 pub enum SoftMaskAction {
     None,
+    /// No se puede construir: mientras rija no se pinta nada.
+    Broken,
     Mask {
         form: ObjRef,
         params: Option<Arc<MaskParams>>,
@@ -309,11 +305,14 @@ pub struct ExtGStateDef {
     pub stroke_alpha: Option<f32>,
     pub blend: Option<Blend>,
     pub soft_mask: Option<SoftMaskAction>,
-    pub font: Option<(ObjRef, f64)>,
+    /// `Some(None)`: trae una fuente que no se entiende.
+    pub font: Option<Option<(ObjRef, f64)>>,
     pub ais_true: bool,
+    /// La primera clave que no se entendió; las demás valen igual.
+    pub lost: Option<Arc<Error>>,
 }
 
-fn parse_blend(doc: &Document, obj: &Obj) -> Result<Blend, Error> {
+pub(super) fn parse_blend(doc: &Document, obj: &Obj) -> Result<Blend, Error> {
     let resolved = doc.deref(obj)?;
     match resolved {
         Obj::Name(n) => {
@@ -349,87 +348,6 @@ fn parse_blend(doc: &Document, obj: &Obj) -> Result<Blend, Error> {
         }
         _ => Err(Error::Invalid("BM no es nombre ni array".into())),
     }
-}
-
-pub fn parse_extgstate(
-    doc: &Document,
-    obj: &Obj,
-    tables: &mut TransferTables,
-) -> Result<ExtGStateDef, Error> {
-    let resolved = doc.deref(obj)?;
-    let dict = resolved
-        .as_dict()
-        .ok_or_else(|| Error::Invalid("ExtGState no es diccionario".into()))?;
-    let mut out = ExtGStateDef::default();
-    if let Some(v) = get_optional(doc, dict, b"LW")? {
-        out.line_width = Some(as_number(&v, "LW")?);
-    }
-    if let Some(v) = get_optional(doc, dict, b"LC")? {
-        let n = as_integer(&v, "LC")?;
-        out.line_cap = Some(parse_line_cap(n)?);
-    }
-    if let Some(v) = get_optional(doc, dict, b"LJ")? {
-        let n = as_integer(&v, "LJ")?;
-        out.line_join = Some(parse_line_join(n)?);
-    }
-    if let Some(v) = get_optional(doc, dict, b"ML")? {
-        out.miter_limit = Some(as_number(&v, "ML")?);
-    }
-    if let Some(v) = get_optional(doc, dict, b"D")? {
-        let arr = v
-            .as_array()
-            .ok_or_else(|| Error::Invalid("D no es array".into()))?;
-        if arr.len() != 2 {
-            return Err(Error::Invalid("D debe tener dos elementos".into()));
-        }
-        let dash_obj = doc.deref(&arr[0])?;
-        let dash_arr = dash_obj
-            .as_array()
-            .ok_or_else(|| Error::Invalid("D[0] no es array".into()))?;
-        let mut dash = Vec::with_capacity(dash_arr.len());
-        for item in dash_arr.iter() {
-            let d = doc.deref(item)?;
-            dash.push(as_number(&d, "D")?);
-        }
-        let phase_obj = doc.deref(&arr[1])?;
-        let phase = as_number(&phase_obj, "D[1]")?;
-        out.dash = Some((dash, phase));
-    }
-    if let Some(v) = get_optional(doc, dict, b"ca")? {
-        out.fill_alpha = Some(clamp_unit(as_number(&v, "ca")?));
-    }
-    if let Some(v) = get_optional(doc, dict, b"CA")? {
-        out.stroke_alpha = Some(clamp_unit(as_number(&v, "CA")?));
-    }
-    if let Some(v) = get_optional(doc, dict, b"BM")? {
-        out.blend = Some(parse_blend(doc, &v)?);
-    }
-    if let Some(v) = get_optional(doc, dict, b"SMask")? {
-        out.soft_mask = Some(parse_soft_mask(doc, &v, tables)?);
-    }
-    if let Some(v) = get_optional(doc, dict, b"Font")? {
-        let arr = v
-            .as_array()
-            .ok_or_else(|| Error::Invalid("Font de ExtGState no es array".into()))?;
-        if arr.len() != 2 {
-            return Err(Error::Invalid(
-                "Font de ExtGState debe tener dos elementos".into(),
-            ));
-        }
-        let font_ref = arr[0].as_ref().ok_or_else(|| {
-            Error::Invalid("Font de ExtGState debe ser una referencia indirecta".into())
-        })?;
-        let size_obj = doc.deref(&arr[1])?;
-        let size = as_number(&size_obj, "Font de ExtGState")?;
-        out.font = Some((font_ref, size));
-    }
-    if let Some(v) = get_optional(doc, dict, b"AIS")? {
-        let ais = v
-            .as_bool()
-            .ok_or_else(|| Error::Invalid("AIS no es booleano".into()))?;
-        out.ais_true = ais;
-    }
-    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -849,7 +767,12 @@ pub(crate) fn lazy_rgb(
 
 /// Un flujo de fichero que solo lleva Flate, sin predictor.
 fn is_lazy(doc: &Document, dict: &Dict, input: &ImageInput<'_>) -> Result<bool, Error> {
-    Ok(matches!(input, ImageInput::Stream(_)) && is_single_flate_without_predictor(doc, dict)?)
+    let ImageInput::Stream(stream) = input else {
+        return Ok(false);
+    };
+    // Con la cabecera rota se lee ya, para omitirla a tiempo.
+    Ok(is_single_flate_without_predictor(doc, dict)?
+        && crate::flate::starts_well(doc.raw_stream(stream)?))
 }
 
 /// Gris o RGB sin conversión de color. Un flujo RGB que solo lleva Flate se
@@ -892,6 +815,7 @@ pub(crate) fn flate_range(
             range: 0..plain.len(),
             source: Source::from(plain),
             predictor,
+            cut: Cut::default(),
         });
     }
     let bad = |_| Error::Invalid("rango de imagen no válido".into());
@@ -901,6 +825,7 @@ pub(crate) fn flate_range(
         source: doc.source().clone(),
         range: start..end,
         predictor,
+        cut: Cut::default(),
     })
 }
 

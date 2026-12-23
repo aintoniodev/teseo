@@ -25,22 +25,22 @@ pub(crate) enum Extended {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Sampled {
-    domain: Vec<(f64, f64)>,
-    range: Vec<(f64, f64)>,
-    size: Vec<usize>,
-    bits: u32,
-    encode: Vec<(f64, f64)>,
-    decode: Vec<(f64, f64)>,
-    data: Vec<u8>,
+    pub(super) domain: Vec<(f64, f64)>,
+    pub(super) range: Vec<(f64, f64)>,
+    pub(super) size: Vec<usize>,
+    pub(super) bits: u32,
+    pub(super) encode: Vec<(f64, f64)>,
+    pub(super) decode: Vec<(f64, f64)>,
+    pub(super) data: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct Stitched {
-    domain: (f64, f64),
-    range: Option<Vec<(f64, f64)>>,
-    parts: Vec<Function>,
-    bounds: Vec<f64>,
-    encode: Vec<(f64, f64)>,
+    pub(super) domain: (f64, f64),
+    pub(super) range: Option<Vec<(f64, f64)>>,
+    pub(super) parts: Vec<Function>,
+    pub(super) bounds: Vec<f64>,
+    pub(super) encode: Vec<(f64, f64)>,
 }
 
 /// Lee una función de tipo 0 o 3 ya resuelta.
@@ -335,6 +335,20 @@ impl Stitched {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Function {
+    /// Una función a trozos sobre `0..1`, cada trozo con `/Encode [0 1]`.
+    pub(crate) fn stitched_for_test(parts: Vec<Function>, bounds: Vec<f64>) -> Self {
+        Function::from_extended(Extended::Stitched(Stitched {
+            domain: (0.0, 1.0),
+            range: None,
+            encode: vec![(0.0, 1.0); parts.len()],
+            parts,
+            bounds,
+        }))
     }
 }
 

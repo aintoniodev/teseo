@@ -82,6 +82,7 @@ fn scene_with(to_page: Matrix, state: impl FnOnce(&mut Scene) -> State) -> Scene
             range: 0..data.len(),
             source: Source::from(data),
             predictor: None,
+            cut: Default::default(),
         },
     });
     let state = state(&mut scene);

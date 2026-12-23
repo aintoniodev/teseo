@@ -7,10 +7,18 @@
 //! del orden de llegada de los trozos ni del número de hilos.
 
 use crate::error::Error;
-use crate::filters::{Predictor, inflate_predicted};
+use crate::filters::{Predictor, inflate_predicted, salvage_predicted};
+
+/// El de las marcas: lo que no se ha podido leer no destapa nada.
+const DAMAGED_GRAY: u8 = 191;
+/// Bytes de imagen que se reconstruyen como mucho de una cortada.
+const SALVAGE_LIMIT: u64 = 128 << 20;
+/// Lo que puede dar de sí como mucho un byte de Flate: lo leído que no llega
+/// a justificar el tamaño no se rellena.
+const DEFLATE_RATIO: u64 = 1032;
 use crate::geom::Matrix;
 use crate::image::Image;
-use crate::scene::{Blend, ImageData, ImageSource, Op, Scene};
+use crate::scene::{Blend, Cut, ImageData, ImageSource, Op, Scene};
 use crate::source::Source;
 use crate::view::View;
 use std::cell::RefCell;
@@ -1055,23 +1063,80 @@ fn run_reduction(
     range: Range<usize>,
     predictor: Option<Predictor>,
     expected_bytes: u64,
+    cut: &Cut,
 ) -> Result<Reducer, Error> {
     let input = source
         .get(range)
         .ok_or_else(|| Error::Invalid("rango de imagen no válido".into()))?;
-    let reducer = Reducer::new(
-        src_w,
-        src_h,
-        out_w,
-        out_h,
-        transposed,
-        ax,
-        cx,
-        ay,
-        cy,
-        pixel_area,
-        expected_bytes,
-    )?;
+    let new = |src_w, src_h, expected_bytes| {
+        Reducer::new(
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            transposed,
+            ax,
+            cx,
+            ay,
+            cy,
+            pixel_area,
+            expected_bytes,
+        )
+    };
+    let reducer = new(src_w, src_h, expected_bytes)?;
+    let Err(error) = feed_whole(&reducer, input, predictor, expected_bytes) else {
+        return Ok(reducer);
+    };
+    // Dañada: otra vez, con lo que se pueda leer y el resto en gris. Si no se
+    // puede, un solo punto gris en el mismo sitio.
+    let salvaged = salvage(input, predictor, expected_bytes).ok_or(error)?;
+    cut.set();
+    let Some(bytes) = salvaged else {
+        let reducer = new(1, 1, 3)?;
+        reducer.feed_bytes(0, &[DAMAGED_GRAY; 3]);
+        return Ok(reducer);
+    };
+    let reducer = new(src_w, src_h, expected_bytes)?;
+    feed_salvaged(&reducer, &bytes, expected_bytes);
+    Ok(reducer)
+}
+
+/// De un flujo que ha fallado: `None` si no es Flate; `Some(None)` si no hay
+/// que reconstruirlo, porque es demasiado grande para lo que se lee.
+fn salvage(input: &[u8], predictor: Option<Predictor>, expected: u64) -> Option<Option<Vec<u8>>> {
+    if expected > SALVAGE_LIMIT {
+        crate::flate::parse_zlib_header(input).ok()?;
+        return Some(None);
+    }
+    let bytes = salvage_predicted(input, predictor, expected as usize)?;
+    let enough = (bytes.len() as u64).saturating_mul(DEFLATE_RATIO) >= expected;
+    Some(enough.then_some(bytes))
+}
+
+/// Si no se ha cortado ninguna al dibujar.
+pub(super) fn whole(scene: &Scene) -> bool {
+    let cut =
+        |image: &ImageSource| matches!(&image.data, ImageData::Flate { cut, .. } if cut.is_set());
+    !scene.images.iter().any(cut)
+}
+
+/// Si la imagen llega entera, sin guardarla.
+pub(crate) fn flate_is_whole(input: &[u8], predictor: Option<Predictor>, expected: u64) -> bool {
+    match predictor {
+        Some(predictor) => {
+            inflate_predicted(input, predictor, expected, &|_, _| {}).unwrap_or(false)
+        }
+        None => crate::flate::inflate_chunks(input, |_, _| {}).is_ok_and(|len| len >= expected),
+    }
+}
+
+/// Pasa al reductor la imagen descomprimida; error si no llega entera.
+fn feed_whole(
+    reducer: &Reducer,
+    input: &[u8],
+    predictor: Option<Predictor>,
+    expected_bytes: u64,
+) -> Result<(), Error> {
     let feed = |pos: u64, bytes: &[u8]| reducer.feed_bytes(pos, bytes);
     let enough = match predictor {
         Some(predictor) => inflate_predicted(input, predictor, expected_bytes, &feed)?,
@@ -1082,17 +1147,24 @@ fn run_reduction(
             "imagen RGB truncada: el flujo Flate termina antes que la imagen".into(),
         ));
     }
-    if !reducer
-        .pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty()
-    {
+    let pending = reducer.pending.lock().unwrap_or_else(|e| e.into_inner());
+    if !pending.is_empty() {
         return Err(Error::Invalid(
             "imagen RGB incompleta al terminar el flujo Flate".into(),
         ));
     }
-    Ok(reducer)
+    Ok(())
+}
+
+fn feed_salvaged(reducer: &Reducer, bytes: &[u8], expected_bytes: u64) {
+    reducer.feed_bytes(0, bytes);
+    let gray = [DAMAGED_GRAY; 1 << 16];
+    let mut at = bytes.len() as u64;
+    while at < expected_bytes {
+        let len = (expected_bytes - at).min(gray.len() as u64);
+        reducer.feed_bytes(at, &gray[..len as usize]);
+        at += len;
+    }
 }
 
 /// Trabajo de reducción reconocido para la primera imagen de la página.
@@ -1111,6 +1183,7 @@ pub(super) struct StreamJob {
     cy: f64,
     pixel_area: f64,
     expected_bytes: u64,
+    cut: Cut,
 }
 
 /// Cómo caen los píxeles de la página, contados desde `(x0, y0)`, en el
@@ -1188,6 +1261,7 @@ pub(super) fn recognize(scene: &Scene, view: &View) -> Result<Option<StreamJob>,
         source,
         range,
         predictor,
+        cut,
     } = &image_src.data
     else {
         return Ok(None);
@@ -1196,12 +1270,12 @@ pub(super) fn recognize(scene: &Scene, view: &View) -> Result<Option<StreamJob>,
     let Some(map) = AxisMap::new(&op_to_device, 0, 0) else {
         return Ok(None);
     };
-    build_stream_job(image_src, (source, range, *predictor), view, map).map(Some)
+    build_stream_job(image_src, (source, range, *predictor, cut), view, map).map(Some)
 }
 
 fn build_stream_job(
     image_src: &ImageSource,
-    (source, range, predictor): (&Source, &Range<usize>, Option<Predictor>),
+    (source, range, predictor, cut): (&Source, &Range<usize>, Option<Predictor>, &Cut),
     view: &View,
     map: AxisMap,
 ) -> Result<StreamJob, Error> {
@@ -1223,6 +1297,7 @@ fn build_stream_job(
         cy: map.cy,
         pixel_area: map.pixel_area,
         expected_bytes,
+        cut: cut.clone(),
     })
 }
 
@@ -1249,6 +1324,7 @@ impl StreamJob {
             self.range,
             self.predictor,
             self.expected_bytes,
+            &self.cut,
         )?;
         let reduce_seconds = start.elapsed().as_secs_f64();
         let start = Instant::now();
@@ -1276,6 +1352,7 @@ impl StreamJob {
             self.range,
             self.predictor,
             self.expected_bytes,
+            &self.cut,
         )?;
         match reducer.finish(Front::Layer) {
             FinishResult::Layer(layer) => Ok(layer),
@@ -1306,7 +1383,45 @@ fn used_images(scene: &Scene) -> Vec<usize> {
         .collect()
 }
 
+/// Las muestras de la imagen. De una dañada, las que se puedan leer y el resto
+/// en gris; `None` si no se reconstruye y va entera en gris.
 fn decode_in_memory(
+    expected: usize,
+    source: &Source,
+    range: Range<usize>,
+    predictor: Option<Predictor>,
+    cut: &Cut,
+) -> Result<Option<Vec<u8>>, Error> {
+    let error = match decode_whole(expected, source, range.clone(), predictor) {
+        Ok(bytes) => return Ok(Some(bytes)),
+        Err(error) => error,
+    };
+    let salvaged = source
+        .get(range)
+        .and_then(|input| salvage(input, predictor, expected as u64));
+    let salvaged = salvaged.ok_or(error)?;
+    cut.set();
+    Ok(salvaged.map(|mut bytes| {
+        bytes.resize(expected, DAMAGED_GRAY);
+        bytes
+    }))
+}
+
+/// La imagen ya en memoria; sin muestras, un punto gris que la cubre entera.
+fn loaded(image: &ImageSource, bytes: Option<Vec<u8>>) -> ImageSource {
+    let (width, height, bytes) = match bytes {
+        Some(bytes) => (image.width, image.height, bytes),
+        None => (1, 1, vec![DAMAGED_GRAY; 3]),
+    };
+    ImageSource {
+        width,
+        height,
+        interpolate: image.interpolate,
+        data: ImageData::Rgb(Arc::from(bytes)),
+    }
+}
+
+fn decode_whole(
     expected: usize,
     source: &Source,
     range: Range<usize>,
@@ -1358,26 +1473,23 @@ fn replacement_for_fast(
         source,
         range,
         predictor,
+        cut,
     } = &image.data
     else {
         return Ok(None);
     };
     let expected = expected_bytes(image.width, image.height)?;
     if expected <= limit {
-        let bytes = decode_in_memory(expected as usize, source, range.clone(), *predictor)?;
-        return Ok(Some(ImageSource {
-            width: image.width,
-            height: image.height,
-            interpolate: image.interpolate,
-            data: ImageData::Rgb(Arc::from(bytes)),
-        }));
+        let bytes = decode_in_memory(expected as usize, source, range.clone(), *predictor, cut)?;
+        return Ok(Some(loaded(image, bytes)));
     }
-    reduce_fallback(image, (source, range.clone(), *predictor), expected, view).map(Some)
+    let flate = (source, range.clone(), *predictor, cut);
+    reduce_fallback(image, flate, expected, view).map(Some)
 }
 
 fn reduce_fallback(
     image: &ImageSource,
-    (source, range, predictor): (&Source, Range<usize>, Option<Predictor>),
+    (source, range, predictor, cut): (&Source, Range<usize>, Option<Predictor>, &Cut),
     expected: u64,
     view: &View,
 ) -> Result<ImageSource, Error> {
@@ -1404,7 +1516,7 @@ fn reduce_fallback(
     let pixel_area = ax * ay;
     let reducer = run_reduction(
         src_w, src_h, target_w, target_h, false, ax, 0.0, ay, 0.0, pixel_area, source, range,
-        predictor, expected,
+        predictor, expected, cut,
     )?;
     let bytes = match reducer.finish(Front::RawImage) {
         FinishResult::Reduced(bytes) => bytes,
@@ -1443,19 +1555,24 @@ fn materialize_within(scene: &Scene, view: &View, limit: u64) -> Result<Option<S
         let image = &scene.images[index];
         let lazy = matches!(&image.data, ImageData::Flate { .. });
         let expected = expected_bytes(image.width, image.height)?;
-        let replacement = if let Some(plan) = &crowded
-            && over_budget::plain(image)
-            && expected <= limit
-        {
-            Some(over_budget::load(image, plan.shrink(index))?)
-        } else {
-            if lazy && expected > limit {
-                let target = cloned.get_or_insert_with(|| scene.clone());
-                if placed::place(target, index, view)? {
-                    continue;
-                }
+        // Una cortada no se puede leer así: sigue por el camino de siempre.
+        let shrunk = match &crowded {
+            Some(plan) if over_budget::plain(image) && expected <= limit => {
+                over_budget::load(image, plan.shrink(index)).ok()
             }
-            replacement_for_fast(index, scene, view, limit)?
+            _ => None,
+        };
+        let replacement = match shrunk {
+            Some(shrunk) => Some(shrunk),
+            None => {
+                if lazy && expected > limit {
+                    let target = cloned.get_or_insert_with(|| scene.clone());
+                    if placed::place(target, index, view)? {
+                        continue;
+                    }
+                }
+                replacement_for_fast(index, scene, view, limit)?
+            }
         };
         let Some(replacement) = replacement else {
             continue;
@@ -1490,6 +1607,7 @@ pub(crate) fn materialize_exact(scene: &Scene) -> Result<Option<Scene>, Error> {
             source,
             range,
             predictor,
+            cut,
         } = &image.data
         else {
             continue;
@@ -1500,9 +1618,9 @@ pub(crate) fn materialize_exact(scene: &Scene) -> Result<Option<Scene>, Error> {
                 "imagen con datos Flate de más de 1 GB en modo exacto".into(),
             ));
         }
-        let bytes = decode_in_memory(expected as usize, source, range.clone(), *predictor)?;
+        let bytes = decode_in_memory(expected as usize, source, range.clone(), *predictor, cut)?;
         let target = cloned.get_or_insert_with(|| scene.clone());
-        target.images[index].data = ImageData::Rgb(Arc::from(bytes));
+        target.images[index] = loaded(image, bytes);
     }
     Ok(cloned)
 }
@@ -1618,6 +1736,7 @@ mod tests {
             source: Source::from(z.clone()),
             range: 0..z.len(),
             predictor: None,
+            cut: Cut::default(),
         }
     }
 
@@ -1810,16 +1929,71 @@ mod tests {
         assert!(max_diff(&got, &expected) <= 1);
 
         let short = image_scene(2, 2, flate_data(&pixels[..11]), matrix, false);
-        let err = fast(&short, 2, 2).unwrap_err();
-        assert!(
-            matches!(&err, Error::Invalid(message) if message.contains("truncada")),
-            "{err}"
-        );
-        let err = exact(&short, 2, 2, 1).unwrap_err();
-        assert!(
-            matches!(&err, Error::Invalid(message) if message.contains("truncada")),
-            "{err}"
-        );
+        // Se dibuja lo que se ha leído; lo que falta, en gris.
+        for image in [fast(&short, 2, 2), exact(&short, 2, 2, 1)] {
+            let image = image.unwrap();
+            assert_eq!(
+                image.rgb[..11],
+                [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110]
+            );
+            assert_eq!(image.rgb[11], DAMAGED_GRAY);
+        }
+    }
+
+    /// Una imagen cortada de la que casi no se lee nada.
+    fn torn_scene(width: u32, height: u32) -> Scene {
+        let mut data = zlib_stored(&[0; 100]);
+        data.truncate(50);
+        let data = ImageData::Flate {
+            range: 0..data.len(),
+            source: Source::from(data),
+            predictor: None,
+            cut: Cut::default(),
+        };
+        let matrix = Matrix::new(4.0, 0.0, 0.0, -4.0, 0.0, 4.0);
+        image_scene(width, height, data, matrix, false)
+    }
+
+    #[test]
+    fn a_torn_image_too_big_to_rebuild_is_flat_gray() {
+        // 3 TB y 192 MB: ni se guardan ni se recorren en gris.
+        for (width, height) in [(1_000_000, 1_000_000), (8000, 8000)] {
+            let scene = torn_scene(width, height);
+            assert!(scene.warnings().is_empty());
+            let image = fast(&scene, 4, 4).unwrap();
+            assert!(image.rgb.iter().all(|&v| v == DAMAGED_GRAY));
+            assert_eq!(scene.warnings().len(), 1);
+        }
+    }
+
+    #[test]
+    fn torn_images_that_do_not_fit_together_are_gray() {
+        // Juntas pasan de 256 MB: se intentan leer en serie.
+        let mut scene = torn_scene(7000, 7000);
+        let second = torn_scene(7000, 7000);
+        let image = scene.add_image(second.images[0].clone());
+        let mut op = scene.nodes[scene.root.index()].ops[0];
+        let Op::Image { image: id, .. } = &mut op else {
+            panic!("no es una imagen");
+        };
+        *id = image;
+        let root = scene.root;
+        scene.nodes[root.index()].ops.push(op);
+        let image = fast(&scene, 4, 4).unwrap();
+        assert!(image.rgb.iter().all(|&v| v == DAMAGED_GRAY));
+    }
+
+    #[test]
+    fn salvage_is_bounded_by_what_was_read() {
+        let mut data = zlib_stored(&[0; 100]);
+        data.truncate(50);
+        assert!(matches!(salvage(&data, None, 1 << 40), Some(None)));
+        // Menos de 128 MB, pero 50 bytes no dan para tanto.
+        assert!(matches!(salvage(&data, None, 1 << 26), Some(None)));
+        let mut long = zlib_stored(&vec![0; 100_000]);
+        long.truncate(50_000);
+        assert!(matches!(salvage(&long, None, 100_000), Some(Some(_))));
+        assert!(salvage(b"no es zlib", None, 120).is_none());
     }
 
     #[test]
@@ -1831,6 +2005,7 @@ mod tests {
                 source: Source::from(Vec::new()),
                 range: 0..0,
                 predictor: None,
+                cut: Cut::default(),
             },
             Matrix::identity(),
             false,

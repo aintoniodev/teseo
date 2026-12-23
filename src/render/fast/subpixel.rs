@@ -742,6 +742,7 @@ fn paint_color(scene: &Scene, paint: crate::scene::PaintId) -> [f32; 3] {
             c[2].clamp(0.0, 1.0),
         ],
         Paint::Tiling(_) => [0.0, 0.0, 0.0],
+        Paint::Mark => crate::content::marks::GRAY,
     }
 }
 
@@ -992,9 +993,10 @@ fn draw_stroke_op(
     let m = target.scene.matrices[target.to_node.index()].then(target.node_to_device);
     // El tono de los guiones más finos que el píxel multiplica la cobertura.
     let tone = super::stroke::stroke(target.data, style, &m, &region, &mut worker.lines)?;
-    worker.rasterizer.fill(
+    worker.rasterizer.fill_stroke(
+        target.data,
+        &m,
         &worker.lines,
-        FillRule::NonZero,
         &region,
         &mut worker.coverage,
     );

@@ -18,6 +18,11 @@ pub(super) fn hex(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
             b'a'..=b'f' => b - b'a' + 10,
             b'A'..=b'F' => b - b'A' + 10,
             _ if is_white(b) => continue,
+            // Dañado: vale lo anterior.
+            _ if !out.is_empty() => {
+                super::note_partial();
+                break;
+            }
             _ => return Err(Error::Invalid("ASCIIHexDecode: dígito no válido".into())),
         };
         match high.take() {
@@ -58,6 +63,10 @@ pub(super) fn base85(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
                 }
             }
             _ if is_white(b) => {}
+            _ if !out.is_empty() => {
+                super::note_partial();
+                return Ok(out);
+            }
             _ => return Err(bad("carácter no válido")),
         }
         if out.len() > limit {

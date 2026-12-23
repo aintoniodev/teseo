@@ -11,7 +11,7 @@
 //! PDFium y Poppler toman esa opacidad por forma y lo dejan asomar, contra
 //! 11.4.6 (`perf_transparency_groups`); MuPDF coincide con esto.
 
-use super::{Canvas, OpCtx, Renderer, StateInfo, Worker, filter_active};
+use super::{Canvas, OpCtx, Renderer, StateInfo, TilingPaint, Worker, filter_active};
 use crate::error::Error;
 use crate::geom::Matrix;
 use crate::scene::{Blend, Group, NodeId, Op, ShadingId};
@@ -29,6 +29,11 @@ impl Canvas {
         self.shape.clear();
         self.shape.resize(self.rgba.len() / 4, false);
         self.track_shape = true;
+    }
+
+    /// Si algún elemento ha tocado la muestra; sin cuenta de forma, `false`.
+    pub(super) fn marked(&self, index: usize) -> bool {
+        self.track_shape && self.shape[index]
     }
 
     /// Un elemento toca la muestra `index`.
@@ -104,12 +109,67 @@ impl Renderer<'_> {
         self.worker.canvases[canvas_depth].track_shape
     }
 
-    /// Los mosaicos no informan todavía de su forma.
-    pub(super) fn reject_shaped_tiling(&self, canvas_depth: usize) -> Result<(), Error> {
-        if self.shaped(canvas_depth) {
-            return Err(Error::Unsupported(
-                "patrón de mosaico en grupo knockout".into(),
-            ));
+    /// Lienzo de una celda de mosaico; lleva la cuenta de su forma si el de
+    /// debajo la lleva.
+    pub(super) fn init_cell(&mut self, canvas_depth: usize, len: usize) {
+        self.ensure_canvases(canvas_depth + 1);
+        let shaped = self.shaped(canvas_depth);
+        let cell = &mut self.worker.canvases[canvas_depth + 1];
+        cell.init_isolated(len);
+        if shaped {
+            cell.start_shape();
+        }
+    }
+
+    /// Rellena con un mosaico. Sobre un lienzo con forma, el mosaico entero es
+    /// un solo elemento (11.4.6): sus celdas se componen antes entre sí, en un
+    /// lienzo aparte, para que una no borre a otra.
+    pub(super) fn paint_tiling(
+        &mut self,
+        ctx: OpCtx<'_, '_>,
+        paint: &TilingPaint,
+    ) -> Result<(), Error> {
+        if !self.shaped(ctx.canvas_depth) {
+            return self.tile_cells(ctx, paint);
+        }
+        self.paint_shaped_tiling(ctx, paint)
+    }
+
+    /// Fuera de línea: que no cambie cómo se compila el camino de siempre.
+    #[cold]
+    #[inline(never)]
+    fn paint_shaped_tiling(
+        &mut self,
+        ctx: OpCtx<'_, '_>,
+        paint: &TilingPaint,
+    ) -> Result<(), Error> {
+        let len = ctx.run.t.len();
+        self.init_cell(ctx.canvas_depth, len);
+        let inner = OpCtx {
+            canvas_depth: ctx.canvas_depth + 1,
+            offset: 0,
+            ..ctx
+        };
+        let plain = TilingPaint {
+            alpha: 1.0,
+            blend: Blend::Normal,
+            has_mask: false,
+            ..*paint
+        };
+        self.tile_cells(inner, &plain)?;
+        let Worker {
+            frames, canvases, ..
+        } = &mut *self.worker;
+        let masks = &frames[ctx.depth].mask_values;
+        let (left, right) = canvases.split_at_mut(ctx.canvas_depth + 1);
+        let (parent, tiles) = (&mut left[ctx.canvas_depth], &right[0]);
+        for i in (0..len).filter(|&i| tiles.marked(i)) {
+            let mask = if paint.has_mask { masks[i] } else { 1.0 };
+            // Aislado: el lienzo ya es el color y el alfa del mosaico.
+            let base = i * 4;
+            let color = std::array::from_fn(|c| tiles.rgba[base + c]);
+            let alpha = tiles.rgba[base + 3] * paint.alpha * mask;
+            parent.composite(ctx.offset + i, color, alpha, paint.blend);
         }
         Ok(())
     }

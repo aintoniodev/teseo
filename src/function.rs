@@ -12,12 +12,15 @@
 pub mod batch;
 mod bounds;
 mod canon;
+mod cuts;
 mod extended;
 mod program;
 mod rounds;
 mod straight;
 
 pub use batch::BatchFunction;
+#[cfg(test)]
+pub(crate) use batch::EVALUATED;
 pub(crate) use bounds::Axis;
 
 use crate::color::{MAX_COMPONENTS, Space, cmyk};
@@ -362,11 +365,7 @@ impl Function {
                 inner,
                 space,
                 device_formula,
-            } => {
-                // Se evalúa al pintar: el modo de ahora no es el de la lectura.
-                let _formula = cmyk::use_device_formula(*device_formula);
-                eval_converted(inner, space, input, output)
-            }
+            } => eval_converted(inner, (space, *device_formula), input, output),
             FunctionKind::Type2 {
                 domain,
                 c0,
@@ -447,9 +446,12 @@ impl Function {
     }
 }
 
+/// Fuera de línea: su pila y su guardián no deben pesar en `eval`, que es
+/// camino caliente de todos los sombreados.
+#[inline(never)]
 fn eval_converted(
     inner: &Function,
-    space: &Space,
+    (space, device_formula): (&Space, bool),
     input: &[f64],
     output: &mut [f64],
 ) -> Result<(), Error> {
@@ -458,6 +460,8 @@ fn eval_converted(
     }
     let mut components = [0.0f64; MAX_COMPONENTS];
     inner.eval(input, &mut components)?;
+    // Se evalúa al pintar: el modo de ahora no es el de la lectura.
+    let _formula = cmyk::use_device_formula(device_formula);
     let rgb = space.to_rgb(&components[..space.components()])?;
     // Un espacio sin tintas no pinta; el sombreado ya lo rechaza al leerse.
     let rgb = rgb.unwrap_or([1.0; 3]);

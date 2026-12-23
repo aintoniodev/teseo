@@ -117,6 +117,7 @@ fn plain() -> ImageData {
         range: 0..z.len(),
         source: Source::from(z),
         predictor: None,
+        cut: Default::default(),
     }
 }
 

@@ -36,6 +36,8 @@ mod mesh;
 mod pair;
 pub use mesh::{MeshTimings, render_timed as render_mesh_timed};
 mod plan;
+#[cfg(test)]
+mod ramp_tests;
 mod rect_stroke;
 mod shade;
 mod shade_smooth;
@@ -226,7 +228,9 @@ pub(crate) fn render_over(scene: &Scene, view: &View, base: &Image) -> Option<Im
     let scene = materialized.as_ref().unwrap_or(scene);
     let under = backdrop(&base.rgb);
     let plan = plan::prepare(scene, view, plan::BAND_HEIGHT).ok()?;
-    band::render_bands(scene, &plan, view, Some(&under)).ok()
+    let image = band::render_bands(scene, &plan, view, Some(&under)).ok()?;
+    // Con una imagen cortada dibuja la escena entera, que lo avisa.
+    stream_image::whole(scene).then_some(image)
 }
 
 /// Píxeles que convierte cada tarea de `backdrop`.
@@ -302,7 +306,7 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     if let Some(result) = mandelbrot::try_render(scene, view) {
         return result;
     }
-    let nested = nest::Model::build(scene);
+    let nested = nest::Model::build_at(scene, &view.page_to_pixel);
     if !nested.is_empty() {
         let plan = plan::prepare_with(scene, view, plan::BAND_HEIGHT, nested)?;
         return band::render_bands(scene, &plan, view, None);

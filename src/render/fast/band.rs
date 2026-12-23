@@ -98,6 +98,8 @@ pub(super) struct BandState {
     pub batch_points: Vec<crate::geom::Point>,
     pub batch_pixels: Vec<(i32, i32)>,
     pub batch_groups: Vec<(i32, i32, u32, u32)>,
+    /// Píxeles de un sombreado resueltos con un solo color.
+    pub batch_flat: Vec<(i32, i32, [f32; 3])>,
     pub batch_results: Vec<Option<[f32; 3]>>,
     pub mesh_colors: Vec<[f32; 3]>,
     pub mesh_cover: Vec<u8>,
@@ -125,6 +127,7 @@ impl Default for BandState {
             batch_points: Vec::new(),
             batch_pixels: Vec::new(),
             batch_groups: Vec::new(),
+            batch_flat: Vec::new(),
             batch_results: Vec::new(),
             mesh_colors: Vec::new(),
             mesh_cover: Vec::new(),

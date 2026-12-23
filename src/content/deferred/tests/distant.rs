@@ -3,7 +3,6 @@ use crate::content::build_scene_for;
 use crate::content::image_budget::Shrink;
 use crate::document::Document;
 use crate::pages::PageTree;
-use crate::scene::Scene;
 use crate::syntax::ObjRef;
 use crate::view::View;
 use std::sync::atomic::Ordering;
@@ -117,7 +116,8 @@ fn shared_masks_are_weighed_once_each() {
             (group, Some(Shrink::new((4.0, 4.0), 1.0)))
         })
         .collect();
-    let images = super::super::reading::read(&doc, &Scene::new(), &groups, true).unwrap();
+    let images = super::super::reading::read(&doc, &groups, true);
     assert_eq!(images.len(), MASKS * USES);
+    assert!(images.iter().flatten().all(Result::is_ok));
     assert_eq!(doc.image_masks.1.load(Ordering::Relaxed), MASKS);
 }

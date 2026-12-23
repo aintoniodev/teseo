@@ -31,5 +31,9 @@ pub(super) fn paint_tail(
     let (mut scene, _, _) = builder.into_parts();
     scene.nodes[0].ops = ops;
     crate::content::deferred::resolve(doc, &mut scene, Some(view)).ok()?;
+    // Aquí no se sabe qué hay pintado debajo: que decida la escena entera.
+    if scene.paints.contains(&crate::scene::Paint::Mark) {
+        return None;
+    }
     crate::render::fast::render_over(&scene, view, base)
 }

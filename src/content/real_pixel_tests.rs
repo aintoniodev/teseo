@@ -122,6 +122,11 @@ fn a_mask_without_image_mask_never_uncovers() {
     assert_eq!(at(&colour, 75, 50), RED);
 }
 
+/// La máscara incompleta queda en blanco: nada de lo que tapa se ve.
+fn assert_hidden(drawn: Result<Image, Error>) {
+    assert!(drawn.unwrap().rgb.iter().all(|&v| v == 255));
+}
+
 #[test]
 fn a_broken_image_in_a_mask_is_not_drawn_around() {
     let group = stream(
@@ -140,7 +145,7 @@ fn a_broken_image_in_a_mask_is_not_drawn_around() {
         resources,
         &[group, image],
     );
-    assert!(matches!(drawn, Err(Error::Invalid(_))));
+    assert_hidden(drawn);
 }
 
 #[test]
@@ -158,7 +163,7 @@ fn a_broken_piece_in_a_mask_is_not_drawn_around() {
     let whole = draw(content, resources, &[group(b"0 g 0 0 100 100 re f")]).unwrap();
     assert_eq!(at(&whole, 50, 50), WHITE);
     let broken = draw(content, resources, &[group(b"/S sh")]);
-    assert!(matches!(broken, Err(Error::Invalid(why)) if why.contains("máscara")));
+    assert_hidden(broken);
 }
 
 /// Grupo de una máscara de luminosidad en CMYK.
@@ -217,7 +222,7 @@ fn a_broken_image_in_text_painted_in_a_mask_is_not_drawn_around() {
     let resources = "<< /ExtGState << /M << /SMask << /S /Luminosity /G 5 0 R >> >> >> >>";
     let content = "/M gs 1 0 0 rg 0 0 100 100 re f";
     let drawn = draw(content, resources, &[group, cell, image]);
-    assert!(matches!(drawn, Err(Error::Invalid(_))));
+    assert_hidden(drawn);
 }
 
 #[test]

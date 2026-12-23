@@ -278,7 +278,7 @@ fn operator(word: &[u8], args: &Operands<'_>) -> Result<Option<Op>, Unsupported>
         b"q" => Op::Save,
         b"Q" => Op::Restore,
         b"cm" => Op::Concat(args.exact()?),
-        b"w" => Op::Width(args.exact::<1>()?[0]),
+        b"w" => Op::Width(args.exact::<1>()?[0].abs()),
         b"J" => match args.exact::<1>()?[0] {
             v @ (0.0 | 1.0 | 2.0) => Op::Cap(v as u8),
             _ => return Err(Unsupported),

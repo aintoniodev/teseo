@@ -190,7 +190,12 @@ fn degenerate_axis_and_bad_coords() {
         &[(50, 50, WHITE)],
     );
     let objects = [axial("/Coords [0 0 1]"), function];
-    let skipped = draw("/Shading << /Sh 5 0 R >>", "/Sh sh", &objects, Mode::Fast);
+    let skipped = draw(
+        "/Shading << /Sh 5 0 R >>",
+        "/Sh sh 0 0 1 1 re f",
+        &objects,
+        Mode::Fast,
+    );
     assert!(skipped.is_ok());
 }
 
