@@ -114,7 +114,8 @@ Teseo incluye material de terceros.
    (https://www.apache.org/licenses/LICENSE-2.0). Solo se usan en las pruebas.
 
 8. LiberationSerif 2.1.5 (assets/liberation-serif/TeseoSerif.ttf)
-   Versión modificada: un recorte de LiberationSerif-Regular sin instrucciones de
+   Versión modificada: un recorte de LiberationSerif-Regular, solo con lo que TeX
+   Gyre Termes no trae (cirílico, griego y algunos signos) y sin instrucciones de
    ajuste (assets/liberation-serif/recortar.py), que por eso no lleva el nombre
    reservado. Licencia SIL Open Font License 1.1; el texto completo y los avisos
    de copyright están en assets/liberation-serif/LICENSE.
@@ -173,3 +174,10 @@ Teseo incluye material de terceros.
    not be used in advertising or otherwise to promote the sale, use or other
    dealings in these Data Files or Software without prior written
    authorization of the copyright holder.
+
+10. TeX Gyre Termes, Heros Condensed y Heros Bold (assets/tex-gyre/*.otf.z)
+    Copyright 2006-2009 B. Jackowski y J. M. Nowacki (GUST), sobre las fuentes
+    de URW++. GUST Font License 1.0, que es la LaTeX Project Public License 1.3c
+    o posterior. Versiones modificadas y con otro nombre (TeseoTermes,
+    TeseoCondensed y TeseoSans); los cambios, el origen y las sumas están en
+    assets/tex-gyre/LEEME.md y la licencia en assets/tex-gyre/LICENCIA.txt.

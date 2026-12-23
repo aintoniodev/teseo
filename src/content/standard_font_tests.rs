@@ -72,24 +72,26 @@ fn standard_names_and_aliases_are_drawn() {
 
 #[test]
 fn bold_thickens_evenly_and_italic_leans() {
-    let (plain_width, plain) = glyph(&named("Arial"), b'l');
-    let (bold_width, bold) = glyph(&named("Arial,Bold"), b'l');
+    let (width, plain) = glyph(&named("Verdana"), b'l');
+    let (bold_width, bold) = glyph(&named("Verdana,Bold"), b'l');
     let italic = glyph(&named("Arial,Italic"), b'l').1;
-    // El asta crece igual a los dos lados: su centro solo se mueve lo que se
-    // estira el glifo hacia el avance de la negrita, como mucho 1,2 veces.
+    // La negrita sintética engorda el asta igual a los dos lados.
     assert!(bold.x1() - bold.x0() > plain.x1() - plain.x0() + 0.04);
-    assert!(bold_width > plain_width);
-    let stretch = (bold_width / plain_width).min(1.2);
-    assert!(((bold.x0() + bold.x1()) - stretch * (plain.x0() + plain.x1())).abs() < 0.005);
+    assert_eq!(bold_width, width);
+    assert!(((bold.x0() + bold.x1()) - (plain.x0() + plain.x1())).abs() < 0.005);
     assert!(italic.x1() - italic.x0() > plain.x1() - plain.x0() + 0.1);
+    // La de Arial es la de Heros Bold, con los avances de Helvetica-Bold.
+    let arial = glyph(&named("Arial"), b'l').0;
+    let (heavy_width, heavy) = glyph(&named("Arial,Bold"), b'l');
+    assert!(heavy.x1() - heavy.x0() > plain.x1() - plain.x0() + 0.04);
+    assert!(heavy_width > arial);
     let heavy = substitute(
         "/Subtype /TrueType /BaseFont /Verdana \
          /FontDescriptor << /Flags 32 /FontWeight 700 >>",
     );
-    // Verdana no es de las 14 y no trae anchuras: engorda igual, sin estirarse.
+    // El peso del descriptor engorda igual que el nombre.
     let heavy = glyph(&heavy, b'l').1;
-    let widths = stretch * (heavy.x1() - heavy.x0()) - (bold.x1() - bold.x0());
-    assert!(widths.abs() < 1e-9);
+    assert!(((heavy.x1() - heavy.x0()) - (bold.x1() - bold.x0())).abs() < 1e-9);
 }
 
 #[test]
@@ -265,4 +267,28 @@ fn a_width_beyond_the_stretch_limit_leaves_the_origin_in_place() {
     let (width, bbox) = glyph(&wide, b'H');
     assert_eq!(width, 5.0);
     assert!(bbox.x0() < 0.2 && bbox.x1() < 1.0, "{bbox:?}");
+}
+
+#[test]
+fn narrow_fonts_are_drawn_narrow_when_nothing_says_their_widths() {
+    let normal = glyph(&named("Arial"), b'O');
+    for base in ["ArialNarrow", "Impact", "HelveticaNeue-CondensedBold"] {
+        let narrow = glyph(&named(base), b'O');
+        assert!(narrow.0 < 0.9 * normal.0, "{base}");
+    }
+    let stretched = substitute(
+        "/Subtype /TrueType /BaseFont /Raro \
+         /FontDescriptor << /Flags 32 /FontStretch /ExtraCondensed >>",
+    );
+    assert!(glyph(&stretched, b'O').0 < 0.9 * normal.0);
+}
+
+#[test]
+fn times_has_real_italic_and_bold() {
+    // La «a» cursiva de Times es de un solo piso: no es la redonda inclinada.
+    let roman = glyph(&named("Times-Roman"), b'a');
+    let italic = glyph(&named("Times-Italic"), b'a');
+    assert!((italic.0 - 0.5).abs() < 1e-9 && (roman.0 - 0.444).abs() < 1e-9);
+    let height = |b: Rect| b.y1() - b.y0();
+    assert!((height(italic.1) - height(roman.1)).abs() < 0.02);
 }

@@ -10,6 +10,7 @@
 use super::model::{Cell, Slot};
 use super::pieces::{Piece, SCANNED};
 use super::raster::MIN_SPAN;
+use super::shapes::Trapezoid;
 
 /// Lado de huella, en celdas, a partir del cual se usa el color medio: acota
 /// las baldosas que toca un píxel.
@@ -23,18 +24,37 @@ const MAX_SKEW: f64 = 144.0;
 /// desplazados que parten cada trozo en cuatro dan `4^niveles` trozos. El
 /// recorrido es siempre el mismo, así que el color no depende de los hilos.
 pub(super) const PIXEL_WORK: u32 = 4096;
+/// El de un píxel de una celda con figuras, que la parten en muchos más trozos:
+/// con tres niveles la mediana ya pide 15.000 unidades, y con 16.384 el p99 del
+/// error era 14 niveles de 255; con 32.768 es 3.
+pub(super) const FIGURE_WORK: u32 = 8 * PIXEL_WORK;
+/// Ancho de los tramos de fila que comparten presupuesto en las celdas con
+/// figuras. Se calculan siempre enteros, así que el color no depende de cómo se
+/// repartan los hilos.
+pub(super) const SEGMENT: i32 = 64;
+/// Trabajo de una página entera en celdas con figuras, que se reparte a partes
+/// iguales entre sus píxeles: unos 60 s de CPU en el peor caso previsto. Gastado
+/// el de un tramo, lo que queda de él pesa su color medio.
+pub(super) const PAGE_WORK: usize = 3 << 27;
+/// Un tramo no baja de esto, cuatro veces lo que más gasta `babel` (7.840), ni
+/// pasa de 12.288 por píxel.
+pub(super) const SEGMENT_FLOOR: u32 = 1 << 15;
+pub(super) const SEGMENT_WORK: u32 = 3 << 18;
 /// Lo mismo para una textura entera, sumados sus téxeles. Agotado, la celda se
 /// queda sin textura: no se guarda un téxel a medias. Construir texturas va
 /// aparte de `PIXEL_WORK`: cada una se intenta una vez, pero un modelo hostil
 /// puede pedir cientos, y eso son segundos.
 pub(super) const TEXTURE_WORK: u32 = 1 << 19;
+/// La de una celda con figuras: se han medido 915.000 unidades, y sin textura
+/// cada píxel tiene que recortar todos sus niveles.
+pub(super) const FIGURE_TEXTURE_WORK: u32 = 4 * TEXTURE_WORK;
 /// Una textura recorre como mucho 1024 filas.
 const RASTER_WORK: u32 = 16;
 /// Celdas de distancia al origen a partir de las cuales las coordenadas ya no
 /// distinguen una baldosa de la siguiente.
 const MAX_TILES: f64 = 1e12;
-/// Vértices de una huella recortada. Cada nivel añade como mucho cuatro; antes
-/// de bajar a un hijo se mira que quepan.
+/// Vértices de una huella recortada. Cada nivel añade como mucho cuatro, o seis
+/// con casillas de rectas; antes de bajar a un hijo se mira que quepan.
 pub(super) const MAX_VERTICES: usize = 16;
 
 /// Si desde `from` se puede repartir el lado `side` de una huella sobre `cell`.
@@ -68,7 +88,7 @@ pub(super) struct Polygon {
 }
 
 /// Caja `[x0, y0, x1, y1]`.
-type Box4 = [f64; 4];
+pub(super) type Box4 = [f64; 4];
 
 impl Polygon {
     const EMPTY: Polygon = Polygon {
@@ -85,6 +105,17 @@ impl Polygon {
         out.points[2] = (x0 + a + c, y0 + b + d);
         out.points[3] = (x0 + c, y0 + d);
         out.len = 4;
+        out
+    }
+
+    /// Polígono regular de `corners` vértices.
+    #[cfg(test)]
+    pub fn regular((x, y): (f64, f64), radius: f64, corners: usize) -> Self {
+        let mut out = Self::EMPTY;
+        for i in 0..corners {
+            let (sin, cos) = (i as f64 / corners as f64 * std::f64::consts::TAU).sin_cos();
+            out.push((x + radius * cos, y + radius * sin));
+        }
         out
     }
 
@@ -110,6 +141,7 @@ impl Polygon {
 
     fn push(&mut self, point: (f64, f64)) -> bool {
         let fits = self.len < MAX_VERTICES;
+        debug_assert!(fits, "polígono de más de {MAX_VERTICES} vértices");
         if fits {
             self.points[self.len] = point;
             self.len += 1;
@@ -117,7 +149,7 @@ impl Polygon {
         fits
     }
 
-    fn bounds(&self) -> Box4 {
+    pub fn bounds(&self) -> Box4 {
         let start = [
             f64::INFINITY,
             f64::INFINITY,
@@ -148,11 +180,16 @@ impl Polygon {
 
     /// Recorta por el semiplano `side * (p[axis] - at) >= 0`.
     fn clip(&self, axis: usize, at: f64, side: f64) -> Polygon {
+        self.clip_by(|p| side * (if axis == 0 { p.0 } else { p.1 } - at))
+    }
+
+    /// Recorta por el semiplano `depth(p) >= 0`; `depth` es afín.
+    #[inline(always)]
+    fn clip_by(&self, depth: impl Fn((f64, f64)) -> f64) -> Polygon {
         let mut out = Self::EMPTY;
         let Some(&last) = self.points().last() else {
             return out;
         };
-        let depth = |p: (f64, f64)| side * (if axis == 0 { p.0 } else { p.1 } - at);
         let (mut from, mut inside) = (last, depth(last));
         for &to in self.points() {
             let next = depth(to);
@@ -185,6 +222,31 @@ impl Polygon {
             out = out.clip(1, to[3], -1.0);
         }
         out
+    }
+
+    /// La parte dentro del trapecio `shape`, desplazado a `off`.
+    /// `own` es su caja.
+    #[inline(always)]
+    pub fn within(&self, own: Box4, shape: &Trapezoid, off: (f64, f64)) -> Polygon {
+        let [x0, y0, x1, y1] = shape.rect;
+        let to = [x0 + off.0, y0 + off.1, x1 + off.0, y1 + off.1];
+        if !overlaps(own, to) {
+            return Self::EMPTY;
+        }
+        let mut out = self.clipped(own, to);
+        let line = |[at, slope]: [f64; 2], p: (f64, f64)| p.0 - off.0 - at - slope * (p.1 - off.1);
+        if let Some(left) = shape.left {
+            out = out.clip_by(|p| line(left, p));
+        }
+        if let Some(right) = shape.right {
+            out = out.clip_by(|p| -line(right, p));
+        }
+        out
+    }
+
+    /// Área, sin signo.
+    pub fn size(&self) -> f64 {
+        0.5 * self.twice_area().abs()
     }
 
     /// Si la caja entera cae dentro del polígono.
@@ -265,7 +327,7 @@ impl<'a> Coverage<'a> {
         let cells = self.cells;
         let cell = &cells[index as usize];
         // Una huella que la textura resuelve no recorre piezas. Pedirla puede
-        // pedir la del nieto y así hasta el fondo (`raster.rs`, `slot_color`):
+        // pedir la del nieto y así hasta el fondo (`raster.rs`, `child_color`):
         // los topes son 128 niveles y 384 texturas.
         let size = 0.5 * polygon.twice_area().abs();
         if size > MIN_SPAN * MIN_SPAN * cell.area
@@ -349,8 +411,14 @@ impl<'a> Coverage<'a> {
         ];
         // En una celda de muchas piezas, solo las de las casillas que toca.
         let mut near = Vec::new();
+        // Las de figuras tienen una pieza por casilla mixta: se buscan antes.
+        let scanned = if cell.ranges.is_empty() {
+            SCANNED
+        } else {
+            SCANNED / 8
+        };
         let pieces: &[Piece] =
-            if cell.pieces.len() > SCANNED && self.left > 0 && cell.near(local, &mut near) {
+            if cell.pieces.len() > scanned && self.left > 0 && cell.near(local, &mut near) {
                 &near
             } else {
                 &cell.pieces
@@ -396,15 +464,21 @@ impl<'a> Coverage<'a> {
         part: &Polygon,
         weight: f64,
     ) {
-        let size = 0.5 * part.twice_area().abs();
         let index = match slot {
-            Slot::Solid(color) => return self.add(color, weight * size),
+            Slot::Solid(color) => return self.add(color, weight * part.size()),
             Slot::Child(index) => index,
+            Slot::Mixed(mixed) => return self.mixed(cell, area, (mixed, off), part, weight),
         };
+        let size = part.size();
         let child = &cell.children[index as usize];
-        // Un nivel más añade como mucho cuatro vértices: si no caben, el trozo
-        // pesa su color medio.
-        if area > child.stop_area || part.len + 4 > MAX_VERTICES || !self.spend(1) {
+        // Un nivel más añade como mucho cuatro vértices, seis si sus casillas
+        // tienen rectas: si no caben, el trozo pesa su color medio.
+        let grows = if self.cells[child.cell as usize].ranges.is_empty() {
+            4
+        } else {
+            6
+        };
+        if area > child.stop_area || part.len + grows > MAX_VERTICES || !self.spend(1) {
             return self.add(child.mean, weight * size);
         }
         let inv = &child.inv;
@@ -419,6 +493,44 @@ impl<'a> Coverage<'a> {
             &down,
             weight / child.det_abs,
         );
+    }
+
+    /// Una casilla atravesada por bordes inclinados: cada uno de sus
+    /// trapecios es un contenido más.
+    #[inline(never)]
+    fn mixed(
+        &mut self,
+        cell: &Cell,
+        area: f64,
+        (index, off): (u32, (f64, f64)),
+        part: &Polygon,
+        weight: f64,
+    ) {
+        let shapes = cell.shapes(index);
+        // Recortar un trapecio cuesta mucho más que mirar una pieza.
+        if !self.spend(1 + (shapes.len() / 4) as u32) {
+            return self.add(cell.mean, weight * part.size());
+        }
+        let own = part.bounds();
+        let local = [
+            own[0] - off.0,
+            own[1] - off.1,
+            own[2] - off.0,
+            own[3] - off.1,
+        ];
+        for shape in shapes {
+            if shape.misses(local) {
+                continue;
+            }
+            // Si cae entera en un trapecio, no toca ningún otro.
+            if shape.holds(local) {
+                return self.piece(cell, area, (shape.slot, off), part, weight);
+            }
+            let inside = part.within(own, shape, off);
+            if inside.len >= 3 {
+                self.piece(cell, area, (shape.slot, off), &inside, weight);
+            }
+        }
     }
 
     #[inline(always)]

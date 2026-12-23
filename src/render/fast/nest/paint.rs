@@ -12,9 +12,6 @@ use crate::render::fast::mask::MaskData;
 use crate::scene::{Blend, TilingId};
 use std::sync::Arc;
 
-/// Ancho en píxeles de los bloques que se evalúan juntos.
-const BLOCK_WIDTH: i32 = 16;
-
 impl BandWorker<'_> {
     /// Pinta la cobertura de un relleno de mosaico: con el mosaico anidado si
     /// se compiló y, si no, celda a celda.
@@ -78,6 +75,7 @@ impl BandWorker<'_> {
         let Some(instance) = Instance::new(&plan.nest, root, &pattern_to_device) else {
             return Ok(true);
         };
+        let instance = instance.on_page(self.width * self.height);
         let key = (root, pattern_to_device_bits(&pattern_to_device));
         let colors = match instance.period(&pattern_to_device) {
             Some(period) => Colors::Periodic {
@@ -124,16 +122,16 @@ impl BandWorker<'_> {
     }
 
     /// Columnas de bloques que toca la cobertura.
-    fn needed_columns(&self, shape: &Coverage, region: &Region) -> Vec<bool> {
+    fn needed_columns(&self, shape: &Coverage, region: &Region, block: i32) -> Vec<bool> {
         let width = self.width;
-        let columns = width.div_ceil(BLOCK_WIDTH as usize);
+        let columns = width.div_ceil(block as usize);
         let mut needed = vec![false; columns];
         for span in shape.spans() {
             let col0 = (region.x0 + span.x as i32).max(0);
             let col1 = (region.x0 + (span.x + span.len) as i32).min(width as i32);
             if col1 > col0 {
-                let first = (col0 / BLOCK_WIDTH) as usize;
-                let last = ((col1 - 1) / BLOCK_WIDTH) as usize;
+                let first = (col0 / block) as usize;
+                let last = ((col1 - 1) / block) as usize;
                 needed[first..=last].fill(true);
             }
         }
@@ -143,16 +141,17 @@ impl BandWorker<'_> {
     /// Colores de los bloques de la banda que toca la cobertura.
     fn nest_colors(&self, instance: &Instance<'_>, shape: &Coverage, region: &Region) -> Vec<u8> {
         let width = self.width;
-        let needed = self.needed_columns(shape, region);
+        let wide = instance.block_width();
+        let needed = self.needed_columns(shape, region, wide);
         let mut colors = vec![0u8; width * self.band_h * 3];
         let mut block = Block::new(&mut colors, width, 0, self.band_top);
         let (y0, y1) = (self.band_top, self.band_top + self.band_h as i32);
         let mut column = 0;
         // Columnas seguidas van en un solo bloque: las filas avanzan de golpe.
         for run in needed.chunk_by(|a, b| a == b) {
-            let x0 = column as i32 * BLOCK_WIDTH;
+            let x0 = column as i32 * wide;
             column += run.len();
-            let x1 = (column as i32 * BLOCK_WIDTH).min(width as i32);
+            let x1 = (column as i32 * wide).min(width as i32);
             if run[0] {
                 instance.render_block(&mut block, x0, y0, x1, y1);
             }

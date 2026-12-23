@@ -12,6 +12,8 @@ mod model;
 mod paint;
 mod pieces;
 mod raster;
+mod scales;
+mod shapes;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -22,6 +24,8 @@ mod tests_footprint;
 mod tests_hostile;
 #[cfg(test)]
 mod tests_raster;
+#[cfg(test)]
+mod tests_shapes;
 #[cfg(test)]
 mod tests_texture;
 
