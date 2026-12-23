@@ -66,10 +66,12 @@ impl Straight {
         {
             return None;
         }
-        let code = program.flat_range(0..program.segment_count());
-        if code.len() < MIN_INSTRUCTIONS {
+        let segments = 0..program.segment_count();
+        let length: usize = segments.clone().map(|i| program.segment(i).len()).sum();
+        if length < MIN_INSTRUCTIONS {
             return None;
         }
+        let code = program.flat_range(segments);
         let end = code
             .iter()
             .position(|&i| !Compiler::knows(i))

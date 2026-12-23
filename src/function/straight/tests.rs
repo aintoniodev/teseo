@@ -162,3 +162,28 @@ fn programs_that_cannot_be_compiled_are_left_alone() {
     let short = function("{ cvi exch cvi exch add dup dup }", 1000.0);
     assert!(Straight::recognize(&short).is_none());
 }
+
+/// Unas rondas reconocidas con una rara en medio no dejan el resto al
+/// intérprete, y las que son todas reconocidas siguen en su núcleo.
+#[test]
+fn a_long_tail_after_the_rounds_goes_to_the_straight_path() {
+    let known = "dup dup mul 7 add 3 -1 roll add 4093 mod ";
+    let odd = "dup dup mul 9 add 3 -1 roll exch sub 4095 and ";
+    let source = format!(
+        "{{ cvi exch cvi exch {}{odd}{}exch 4095 div exch 4095 div dup }}",
+        known.repeat(100),
+        known.repeat(400),
+    );
+    let f = function(&source, 100.0);
+    let batch = f.batch();
+    assert!(batch.is_cell_cipher() && Straight::recognize(&f).is_some());
+    let flat = points(100);
+    let want = expected(&f, &flat);
+    let mut got = vec![None; want.len()];
+    batch.eval_flat(&flat, &mut got);
+    assert_eq!(got, want);
+    let uniform = source.replace(odd, known);
+    let f = function(&uniform, 100.0);
+    let rounds = super::super::rounds::Rounds::recognize(&f).expect("se reconoce");
+    assert!(rounds.tail_len() <= MAX_TAIL);
+}
