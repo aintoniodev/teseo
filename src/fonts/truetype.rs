@@ -273,7 +273,12 @@ impl TrueTypeFont {
         };
         let (start, end) = (offset(gid)?, offset(gid + 1)?);
         let glyf = slice(&self.data, self.glyf.0, self.glyf.1)?;
-        let end = end.min(glyf.len());
+        // Un `loca` desordenado no dice dónde acaba: el glifo trae su forma.
+        let end = if end < start {
+            glyf.len()
+        } else {
+            end.min(glyf.len())
+        };
         let data = glyf.get(start..end);
         data.ok_or_else(|| invalid("rango de glifo no válido"))
     }

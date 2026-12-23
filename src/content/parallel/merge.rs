@@ -5,7 +5,8 @@
 use crate::content::parallel::{ChunkKind, OutputChunk, TableBases, TableCounts};
 use crate::geom::Matrix;
 use crate::scene::{
-    Group, MatrixId, Node, NodeId, Op, PaintId, PathData, PathId, PathSpan, PathStore, Scene,
+    Group, LostText, MatrixId, Node, NodeId, Op, PaintId, PathData, PathId, PathSpan, PathStore,
+    Scene,
 };
 
 fn map_matrix(base: usize, id: MatrixId) -> MatrixId {
@@ -246,6 +247,15 @@ fn append_paths(out: &mut PathStore, paths: PathStore, override_data: Option<(Pa
     }
 }
 
+/// Junta el texto que no dibujó cada trozo.
+fn take_lost(chunks: &mut [OutputChunk]) -> LostText {
+    let mut lost = LostText::default();
+    for chunk in chunks {
+        lost.merge(&mut chunk.scene.lost_text);
+    }
+    lost
+}
+
 pub(crate) fn merge_outputs(
     outputs: Vec<OutputChunk>,
     counts: TableCounts,
@@ -294,6 +304,8 @@ pub(crate) fn merge_outputs(
     let mut images = Vec::with_capacity(counts.image);
     let mut tilings = Vec::with_capacity(counts.tiling);
     let mut child_nodes = Vec::with_capacity(counts.node.saturating_sub(1));
+    let alpha_is_shape = parts.chunks.iter().any(|c| c.scene.alpha_is_shape);
+    let lost_text = take_lost(&mut parts.chunks);
     for chunk in &mut parts.chunks {
         states.extend(std::mem::take(&mut chunk.scene.states));
         clips.extend(std::mem::take(&mut chunk.scene.clips));
@@ -329,6 +341,8 @@ pub(crate) fn merge_outputs(
         tilings,
         runs,
         glyphs,
+        alpha_is_shape,
+        lost_text,
     }
 }
 
@@ -373,7 +387,9 @@ impl IncrementalMerge {
     /// conservando las capacidades reservadas para reutilizarla.
     pub(crate) fn append(&mut self, mut chunk: OutputChunk) -> crate::scene::Scene {
         remap_chunk(&mut chunk);
+        self.scene.lost_text.merge(&mut chunk.scene.lost_text);
         self.append_paths(&mut chunk);
+        self.scene.alpha_is_shape |= chunk.scene.alpha_is_shape;
         append_growing(&mut self.scene.glyphs, &mut chunk.scene.glyphs);
         append_growing(&mut self.scene.runs, &mut chunk.scene.runs);
         append_growing(&mut self.scene.nodes[0].ops, &mut chunk.ops);

@@ -146,3 +146,40 @@ fn ciphered_cells_take_the_pixel_center_in_every_band() {
         }
     }
 }
+
+#[test]
+fn a_costly_loop_keeps_the_bands_of_a_probed_shading() {
+    use super::plan;
+    let loop_program = format!(
+        "{{ pop {}dup dup }}",
+        "dup 0.5 lt {0.01 add} if ".repeat(80)
+    );
+    let height = |programs: &[&str]| {
+        let mut scene = Scene::new();
+        for program in programs {
+            let domain = [[0.0, 1.0], [0.0, 1.0]];
+            let function = Function::from_type4(program.as_bytes(), &domain, &[[0.0, 1.0]; 3]);
+            scene.add_shading(Shading {
+                kind: ShadingKind::FunctionBased {
+                    domain: [0.0, 1.0, 0.0, 1.0],
+                    matrix: Matrix::identity(),
+                    function: std::sync::Arc::new(function.expect("programa válido")),
+                },
+                background: None,
+                bbox: None,
+            });
+        }
+        let view = View {
+            width: WIDTH,
+            height: HEIGHT,
+            page_to_pixel: Matrix::identity(),
+        };
+        let plan = plan::prepare(&scene, &view, plan::BAND_HEIGHT).expect("plan");
+        plan.band_height
+    };
+    assert!(height(&[&loop_program]) < plan::BAND_HEIGHT);
+    assert_eq!(
+        height(&[&loop_program, "{ pop dup dup }"]),
+        plan::BAND_HEIGHT
+    );
+}

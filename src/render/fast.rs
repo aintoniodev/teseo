@@ -33,6 +33,7 @@ mod layers;
 mod mandelbrot;
 mod mask;
 mod mesh;
+mod pair;
 pub use mesh::{MeshTimings, render_timed as render_mesh_timed};
 mod plan;
 mod rect_stroke;

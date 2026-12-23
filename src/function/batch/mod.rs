@@ -8,6 +8,9 @@
 
 pub(super) mod compile;
 mod eval;
+mod iterate;
+#[cfg(test)]
+mod iterate_tests;
 mod kernels;
 #[cfg(test)]
 mod tests;
@@ -91,7 +94,7 @@ impl BatchFunction {
     /// Cada punto cuesta miles de veces más que en una función corriente:
     /// quien reparte el trabajo debe hacerlo en trozos pequeños.
     pub(crate) fn is_costly(&self) -> bool {
-        self.rounds.is_some()
+        self.rounds.is_some() || self.compiled.as_ref().is_some_and(Compiled::is_costly)
     }
 
     /// Calcula de una vez las celdas de unas rondas reconocidas, si la página

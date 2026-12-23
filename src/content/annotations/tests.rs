@@ -248,44 +248,18 @@ fn malformed_annotations_are_skipped() {
     }
 }
 
-/// Apariencias que Teseo no sabe dibujar; las dos primeras pintan algo antes
-/// de fallar.
+/// Apariencias que Teseo no sabe dibujar.
 fn unsupported_appearances() -> Vec<(&'static str, Vec<u8>)> {
-    let with_font = |font: &str, text: &str| {
-        let entries = format!("/BBox [0 0 10 10] /Resources << /Font << /F {font} >> >>");
-        form(
-            &entries,
-            &format!("1 0 0 rg 0 0 10 10 re f BT /F 8 Tf {text} Tj ET"),
-        )
-    };
-    let dingbats = "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>";
-    let cid = "<< /Type /Font /Subtype /Type0 /BaseFont /Mincho /Encoding /Identity-H \
-               /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Mincho \
-               /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 0 >> >>] >>";
     let group = "/BBox [0 0 10 10] /Group << /S /Otro >>";
-    let jpx = "/BBox [0 0 10 10] /Resources << /XObject << /I 6 0 R >> >>";
-    vec![
-        ("código sin figura", with_font(dingbats, "(A)")),
-        ("CIDFont sin incrustar", with_font(cid, "<0001>")),
-        ("grupo desconocido", form(group, "1 0 0 rg 0 0 10 10 re f")),
-        (
-            "imagen JPX",
-            form(jpx, "1 0 0 rg 0 0 10 10 re f q 10 0 0 10 0 0 cm /I Do Q"),
-        ),
-    ]
+    vec![("grupo desconocido", form(group, "1 0 0 rg 0 0 10 10 re f"))]
 }
 
 #[test]
 fn what_is_not_supported_is_skipped_without_a_trace() {
-    let jpx = stream(
-        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /Filter /JPXDecode \
-         /ColorSpace /DeviceRGB /BitsPerComponent 8",
-        b"jp2",
-    );
     let good = annot("60 60 90 90", 5, "");
     let scene_of = |annots: &str, bad: &[u8]| {
         let page = format!("/Annots [{annots}]");
-        let objects = vec![bad.to_vec(), solid("0 0 1"), jpx.clone()];
+        let objects = vec![bad.to_vec(), solid("0 0 1")];
         let doc = document("", &page, objects);
         build_scene(&doc, &page_info(&doc)).unwrap()
     };
@@ -304,6 +278,23 @@ fn what_is_not_supported_is_skipped_without_a_trace() {
         assert_eq!(both.images.len(), 0, "{name}");
         assert_eq!(both.paths.spans.len(), alone.paths.spans.len(), "{name}");
     }
+}
+
+#[test]
+fn a_broken_image_in_an_appearance_leaves_the_rest() {
+    // Como en la página: la imagen rota se salta y lo demás se pinta.
+    let jpx = stream(
+        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /Filter /JPXDecode \
+         /ColorSpace /DeviceRGB /BitsPerComponent 8",
+        b"jp2",
+    );
+    let appearance = form(
+        "/BBox [0 0 10 10] /Resources << /XObject << /I 5 0 R >> >>",
+        "1 0 0 rg 0 0 10 10 re f q 10 0 0 10 0 0 cm /I Do Q",
+    );
+    let page = format!("/Annots [{}]", annot("10 10 90 90", 4, ""));
+    let doc = document("", &page, vec![appearance, jpx]);
+    assert_eq!(at(&draw(&doc).unwrap(), 50, 50), [255, 0, 0]);
 }
 
 #[test]
@@ -343,7 +334,6 @@ fn form_check_marks_are_drawn() {
         assert!(area(thin) < area(heavy), "{thin:#x}");
     }
     assert_eq!(ink(0x6c).1, BLACK);
-    assert_eq!(area(b'A'), 0);
 }
 
 #[test]

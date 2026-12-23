@@ -2,6 +2,7 @@
 
 use crate::color::Space;
 use crate::content::builder::Builder;
+use crate::content::damage;
 use crate::content::deferred::{self, Input};
 use crate::content::inline::{self, Inline};
 use crate::content::interp::{Exec, PaintMode, PathState};
@@ -27,6 +28,21 @@ impl Builder<'_> {
             return self.inline_image::<SPEC, B>(exec, lex);
         }
         self.handle_operator::<SPEC>(exec, word, offset)
+    }
+
+    /// Un XObject imagen. Si está roto (sin medidas, JPEG que no lo es) se
+    /// omite y la página sigue; los topes de tamaño siguen siendo un error.
+    pub(crate) fn image_xobject(
+        &mut self,
+        exec: &mut Exec<'_>,
+        reference: ObjRef,
+    ) -> Result<(), Error> {
+        match self.get_image_id(reference) {
+            Ok(image) => self.paint_image(exec, image),
+            Err(error) if damage::skippable(&error) => self.damage.skip(),
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
     pub(crate) fn is_stencil(&self, stream: &Stream) -> Result<bool, Error> {

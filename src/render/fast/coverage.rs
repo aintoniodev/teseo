@@ -1555,7 +1555,8 @@ impl Work {
                         inputs.reserve(normal_len);
                         for edge in active {
                             let poly = self.line_poly[edge.line as usize];
-                            if poly != u32::MAX && thin_set_aside[poly as usize] {
+                            if poly != u32::MAX && thin_set_aside.get(poly as usize) == Some(&true)
+                            {
                                 continue;
                             }
                             let ya = edge.ya as f32;

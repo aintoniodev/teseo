@@ -1,7 +1,7 @@
 use super::*;
 
 /// Flujo zlib sin comprimir, en bloques almacenados.
-fn zlib_stored(data: &[u8]) -> Vec<u8> {
+pub(super) fn zlib_stored(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0x78, 0x01];
     let mut chunks = data.chunks(0xffff).peekable();
     while let Some(chunk) = chunks.next() {
@@ -21,7 +21,7 @@ fn zlib_stored(data: &[u8]) -> Vec<u8> {
 }
 
 /// Imagen de 40×40 con un punto de usuario por píxel.
-fn view() -> View {
+pub(super) fn view() -> View {
     View {
         width: 40,
         height: 40,
@@ -62,13 +62,13 @@ fn content() -> String {
     text
 }
 
-fn pixel(image: &[u8], x: usize, y: usize) -> [u8; 3] {
+pub(super) fn pixel(image: &[u8], x: usize, y: usize) -> [u8; 3] {
     let at = (y * 40 + x) * 3;
     [image[at], image[at + 1], image[at + 2]]
 }
 
 /// Lo dibuja entregando los trozos de `size` bytes en el orden dado.
-fn draw_chunked(text: &str, size: usize, reverse: bool) -> Option<Vec<u8>> {
+pub(super) fn draw_chunked(text: &str, size: usize, reverse: bool) -> Option<Vec<u8>> {
     let canvas = Canvas::new(40, 40);
     let run = Run::new(&canvas, view().page_to_pixel);
     let mut chunks: Vec<(u64, &[u8])> = text
@@ -142,8 +142,8 @@ fn anything_it_cannot_draw_falls_back() {
     for odd in [
         "[2 1] 0 d 1 1 m 9 9 l S",
         "/GS0 gs",
-        "1 1 4 4 re f",
-        "0 J 1 1 m 9 9 l S",
+        "1 1 39 39 re B",
+        "0 J 0.01 w 1 1 m 9 9 l S",
         "2 0 0 1 0 0 cm 1 1 m 1 1 l S",
         "1 J 0 w 1 1 m 1 1 l S",
         "1 J 0.15 w 1 1 m 9 9 l S",
@@ -162,7 +162,13 @@ fn a_colour_space_starts_black() {
         let text = format!("/{space} CS 1 J 4 w\n{}", "10 10 m 10 10 l S\n".repeat(220));
         let raw = zlib_stored(text.as_bytes());
         let image = render(&[&raw], &view()).expect(space);
-        assert_eq!(pixel(&image.rgb, 10, 40 - 10), [0, 0, 0], "{space}");
+        // El negro de CMYK es solo tinta negra: no llega al negro de pantalla.
+        let black = if space == "DeviceCMYK" {
+            [35, 31, 32]
+        } else {
+            [0, 0, 0]
+        };
+        assert_eq!(pixel(&image.rgb, 10, 40 - 10), black, "{space}");
     }
 }
 
@@ -210,6 +216,66 @@ fn no_room_ahead_probe() {
     let tight = run.finish().expect("sin renuncias");
     let whole = render(&[&raw], &view()).unwrap();
     assert_eq!(tight, whole.rgb);
+}
+
+/// Contenidos que antes se dibujaban o no según por dónde cayeran los cortes:
+/// muchos operadores por trozo, y tramos de más de un megabyte sin ningún `S`.
+fn dense_contents() -> [String; 5] {
+    let dots = "10 10 m 10 10 l S\n".repeat(220);
+    let start = format!("1 J 4 w {dots}");
+    [
+        format!("{start}{}", "0 0 0 RG 10 10 m 10 10 l S\n".repeat(320_000)),
+        format!("{start}{}20 20 m 20 20 l S\n", "q Q ".repeat(1_500_000)),
+        format!(
+            "{start}{}20 20 m 20 20 l S\n",
+            "1 0 0 RG q 5 w Q\n".repeat(200_000)
+        ),
+        format!("{start}20{}20 m 20 20 l S\n", " ".repeat(3 << 20)),
+        // Cada figura de otra clase abre una racha, y detrás un operador.
+        format!(
+            "{start}{}20 20 m 20 20 l S\n",
+            "90 90 1 1 re f 90 90 m 91 90 l 90 91 l f\n".repeat(20_000) + "1 j "
+        ),
+    ]
+}
+
+#[test]
+fn dense_content_does_not_depend_on_the_thread_count() {
+    let exe = std::env::current_exe().expect("ruta de la prueba");
+    for threads in ["1", "2", "3", "4", "10", "24"] {
+        let output = std::process::Command::new(&exe)
+            .args(["--exact", "render::fast::dots::tests::dense_probe"])
+            .args(["--ignored", "--nocapture"])
+            .env("TESEO_THREADS", threads)
+            .output()
+            .expect("lanzar la sonda");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "con {threads} hilos: {text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+#[ignore = "la lanza `dense_content_does_not_depend_on_the_thread_count`"]
+fn dense_probe() {
+    for (n, text) in dense_contents().iter().enumerate() {
+        let raw = zlib_stored(text.as_bytes());
+        let image = render(&[&raw], &view()).unwrap_or_else(|| panic!("renuncia en {n}"));
+        assert_eq!(pixel(&image.rgb, 10, 40 - 10), [0; 3], "{n}");
+        // En el primero no hay segundo punto; en el tercero el color es rojo.
+        let second = [[255; 3], [0; 3], [255, 0, 0], [0; 3], [0; 3]][n];
+        assert_eq!(pixel(&image.rgb, 20, 40 - 20), second, "{n}");
+        // Entero de una vez, o en trozos de un tamaño cualquiera.
+        let size = 300_007 + n;
+        assert_eq!(
+            draw_chunked(text, size, false).as_ref(),
+            Some(&image.rgb),
+            "{n}"
+        );
+    }
 }
 
 #[test]

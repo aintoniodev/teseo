@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::color::{MAX_COMPONENTS, Space};
+use crate::color::{MAX_COMPONENTS, Space, cmyk};
 use crate::content::image_budget::{AreaReducer, MOST_SOURCE_PIXELS, Size};
 use crate::content::image_mask::Weights;
 use crate::content::resources::{ImageInput, get_optional, required};
@@ -21,6 +21,11 @@ const CACHE_LIMIT: usize = 1 << 16;
 
 /// Indica si el último filtro de la imagen es DCTDecode.
 pub fn is_dct(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+    last_filter_is(doc, dict, b"DCTDecode")
+}
+
+/// Indica si el último filtro de la imagen es `name`.
+pub(crate) fn last_filter_is(doc: &Document, dict: &Dict, name: &[u8]) -> Result<bool, Error> {
     let Some(filter) = get_optional(doc, dict, b"Filter")? else {
         return Ok(false);
     };
@@ -31,7 +36,33 @@ pub fn is_dct(doc: &Document, dict: &Dict) -> Result<bool, Error> {
         },
         _ => filter,
     };
-    Ok(matches!(last.as_name(), Some(b"DCTDecode" | b"DCT")))
+    Ok(last
+        .as_name()
+        .is_some_and(|n| filters::full_name(n) == name))
+}
+
+/// Bytes en los que se busca la cabecera de un JPEG con filtros delante.
+const JPEG_HEADER: usize = 1 << 20;
+
+/// Las medidas que dice la cabecera del JPEG, si la imagen es uno legible.
+pub(crate) fn jpeg_size(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+) -> Result<Option<(u32, u32)>, Error> {
+    if !is_dct(doc, dict)? {
+        return Ok(None);
+    }
+    // La cabecera está al principio: los filtros de delante no se deshacen
+    // enteros dos veces.
+    let Ok((data, _)) = coded_data(doc, dict, input, Cap::truncated(JPEG_HEADER)) else {
+        return Ok(None);
+    };
+    let Ok(decoder) = Decoder::new(&data) else {
+        return Ok(None);
+    };
+    let size = (decoder.width(), decoder.height());
+    Ok(u32::try_from(size.0).ok().zip(u32::try_from(size.1).ok()))
 }
 
 /// Lee una imagen de `width` x `height` a RGB; con `target`, reducida a ese
@@ -239,7 +270,7 @@ fn jpeg_rows(
     (components, (width, height)): (usize, (usize, usize)),
     row: &mut dyn FnMut(&[u16]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let (data, transform) = jpeg_data(doc, dict, input)?;
+    let (data, transform) = coded_data(doc, dict, input, Cap::strict(STREAM_LIMIT))?;
     let decoder = Decoder::new(&data)?;
     if decoder.width() != width || decoder.height() != height {
         return Err(Error::Invalid(
@@ -262,11 +293,13 @@ fn jpeg_rows(
     failure.map_or(Ok(()), Err)
 }
 
-/// Aplica los filtros anteriores a DCT y devuelve el JPEG y `/ColorTransform`.
-fn jpeg_data<'a>(
+/// Aplica los filtros anteriores al de imagen (DCT o JPX) y devuelve sus datos
+/// y `/ColorTransform`.
+pub(crate) fn coded_data<'a>(
     doc: &'a Document,
     dict: &Dict,
     input: &'a ImageInput<'_>,
+    cap: Cap,
 ) -> Result<(Cow<'a, [u8]>, Option<bool>), Error> {
     let filter = get_optional(doc, dict, b"Filter")?;
     let prefix: Vec<Obj> = match &filter {
@@ -288,17 +321,18 @@ fn jpeg_data<'a>(
             .map(|v| v != 0.0),
         _ => None,
     };
-    let data = apply_prefix(doc, dict, input.raw(doc)?, prefix, previous)?;
+    let data = apply_prefix(doc, dict, input.raw(doc)?, prefix, previous, cap)?;
     Ok((data, transform))
 }
 
-/// Quita a `raw` los filtros `prefix`, los de delante de DCT.
+/// Quita a `raw` los filtros `prefix`, los de delante del de imagen.
 fn apply_prefix<'a>(
     doc: &Document,
     dict: &Dict,
     raw: &'a [u8],
     prefix: Vec<Obj>,
     parameters: Obj,
+    cap: Cap,
 ) -> Result<Cow<'a, [u8]>, Error> {
     if prefix.is_empty() {
         return Ok(Cow::Borrowed(raw));
@@ -307,15 +341,13 @@ fn apply_prefix<'a>(
     partial.insert(&b"Filter"[..], Obj::Array(prefix.into()));
     partial.insert(&b"DecodeParms"[..], parameters);
     let chain = filters::parse(&partial, |obj| doc.deref(obj))?;
-    Ok(Cow::Owned(filters::decode(
-        &chain,
-        raw,
-        Cap::strict(STREAM_LIMIT),
-    )?))
+    Ok(Cow::Owned(filters::decode(&chain, raw, cap)?))
 }
 
 /// De muestras enteras a RGB pasando por `/Decode` y el espacio de color.
-struct Converter<'s> {
+pub(crate) struct Converter<'s> {
+    /// Las imágenes CMYK de 8 bits, que son grandes, van por su cuenta.
+    cmyk: Option<Box<cmyk::Bytes>>,
     space: &'s Space,
     decode: Vec<(f64, f64)>,
     max: f64,
@@ -327,7 +359,12 @@ struct Converter<'s> {
 }
 
 impl<'s> Converter<'s> {
-    fn new(doc: &Document, dict: &Dict, space: &'s Space, bits: u32) -> Result<Self, Error> {
+    pub(crate) fn new(
+        doc: &Document,
+        dict: &Dict,
+        space: &'s Space,
+        bits: u32,
+    ) -> Result<Self, Error> {
         let count = space.components();
         if count == 0 || count > MAX_COMPONENTS {
             return Err(Error::Invalid("componentes de imagen no válidas".into()));
@@ -347,10 +384,13 @@ impl<'s> Converter<'s> {
         } else {
             Vec::new()
         };
+        let cmyk = (bits == 8 && matches!(space, Space::Cmyk))
+            .then(|| Box::new(cmyk::Bytes::new(&decode)));
         let direct = bits == 8
             && matches!(space, Space::Gray | Space::Rgb)
             && decode.iter().all(|&range| range == (0.0, 1.0));
         Ok(Self {
+            cmyk,
             space,
             direct,
             decode,
@@ -360,7 +400,11 @@ impl<'s> Converter<'s> {
         })
     }
 
-    fn row(&mut self, samples: &[u16], out: &mut Vec<u8>) -> Result<(), Error> {
+    pub(crate) fn row(&mut self, samples: &[u16], out: &mut Vec<u8>) -> Result<(), Error> {
+        if let Some(cmyk) = &mut self.cmyk {
+            cmyk.row(samples, out);
+            return Ok(());
+        }
         if self.direct {
             match self.decode.len() {
                 1 => out.extend(samples.iter().flat_map(|&v| [v as u8; 3])),

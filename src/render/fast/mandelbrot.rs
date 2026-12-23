@@ -10,6 +10,7 @@
 //! byte a byte con uno o con todos los hilos.
 
 mod lanes;
+mod steps;
 mod tiles;
 
 use crate::error::Error;
