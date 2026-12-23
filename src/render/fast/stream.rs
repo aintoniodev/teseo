@@ -19,6 +19,7 @@ use crate::content::parallel::render::{OpenPath, Phase, ScenePool, add_phase, re
 use crate::content::parallel::{DirectEnd, DirectSource, OutputChunk, Tail};
 use crate::document::Document;
 use crate::error::Error;
+use crate::geom::Rect;
 use crate::handoff::Signal;
 use crate::image::Image;
 use crate::pages::PageInfo;
@@ -224,6 +225,7 @@ fn prepare_chunk(
     band_height: usize,
     pool: &ScenePool,
     mut prefix: Option<GridSpill>,
+    run_boxes: &[Option<Rect>],
 ) -> Option<PreparedChunk> {
     if !scene_is_simple(&scene) {
         return None;
@@ -283,7 +285,8 @@ fn prepare_chunk(
             }
             _ => return None,
         }
-        boxes.push(bbox::simple_op_box(glyph_bbox, &scene, op, view, ov));
+        let measured = bbox::simple_op_box(glyph_bbox, &scene, op, view, ov, run_boxes);
+        boxes.push(measured);
     }
     let (band_offsets, band_ops) = route_bands(&boxes, band_count, band_height)?;
     Some(PreparedChunk {
@@ -808,6 +811,7 @@ fn direct_source<'a>(
         fonts: &run.fonts,
         block: run.tuning.block,
         tail_after: run.tuning.tail_after,
+        run_boxes: run.glyph_bbox,
     }
 }
 
@@ -889,6 +893,7 @@ fn prepare_timed(
         layout.height,
         pool,
         prefix,
+        &chunk.run_boxes,
     );
     add_phase(Phase::Prepare, start);
     prepared

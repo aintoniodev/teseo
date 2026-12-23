@@ -235,6 +235,7 @@ impl Session {
             return false;
         };
         let accepted = OutputChunk {
+            run_boxes: Vec::new(),
             kind: ChunkKind::Spec,
             scene,
             ops,
