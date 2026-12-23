@@ -118,12 +118,12 @@ máquina cargada, los tiempos son orientativos):
 
 | Caso | `da1e78f` | Ahora |
 | --- | --- | --- |
-| periódico con 12 de 40 tiras de trama al azar | 1392 MB, 88 s | 140 MB, 1,8 s |
+| periódico con 12 de 40 tiras de trama al azar | 1392 MB, 88 s | 112 MB, 0,7 s |
 | dos tableros de 1 px, un hilo | unos 390 s | 2,4 s, 81 MB |
-| tramado de 1 px dibujado dos y cuatro veces | 347 y 319 MB | 30 y 31 MB |
+| tramado de 1 px dibujado dos y cuatro veces | 347 y 319 MB | 28 y 26 MB |
 | un tablero de 2000² pintado 8 veces | 429 MB, 20 s | 45 MB, 1,3 s |
 | imagen gris de 1 bit de 5900² | 247 MB, 22 800 M instr. | 22 MB, 5460 M |
-| `v_smask` | 433 MB (`8aac330`, 386) | 292 MB |
+| `v_smask` | 433 MB (`8aac330`, 386) | 293 MB |
 | 1000 imágenes con una `/SMask` común de 4000² | 230 MB, 8–20 s | 234 MB, 1,5–2,2 s (`8aac330`, 610 MB y 1,2–1,6 s) |
 
 La última, con un hilo, tarda unos 7 s: ejecuta 73 000 M de instrucciones
@@ -160,8 +160,8 @@ Diferencia por píxel con `8aac330`, a 1000 px (listón: media 0,5 y p99 8):
 | progresivo gris 100 Mpx | 0,22 | 6 | 13 |
 | progresivo color 4:2:0 100 Mpx | 0,47 | 6 | 13 |
 
-Frente a la media de área exacta, el periódico denso da media 0,04, p99 1 y
-máxima 1; los tableros, 0,49 y 0,5, como `8aac330`, del que se apartan 0,38 de
+Frente a la media de área exacta, el periódico denso da media 0,08, p99 1 y
+máxima 1; los tableros, 0,49 y 0,5, como `8aac330`, del que se apartan 0,46 de
 media (p99 1, máxima 14). Las tramas al azar que aún van a rectángulos salen
 unos 21 niveles más claras que la media de área: pasa igual en `8aac330`.
 
@@ -172,3 +172,8 @@ idénticos a `8aac330`. Con LTO y a 992 px, instrucciones entre 0,993 y 1,004
 de las de la base, salvo `enigma`, que oscila entre 10 000 y 14 000 M con
 cualquiera de los tres binarios. Conformidad 56/56, estabilidad 37/37, fuzzing 300/300. Los
 PDF con plantillas dan los mismos bytes con 1, 3 y 10 hilos.
+
+Tras traer `integra/gemelos` (`434108f`): 104 dibujos de arena iguales a los de
+`teseo_int8`; de 816 PDF reales cambian 3 respecto a `434108f`
+(`perf_codecs_ccitt`, `perf_codecs_jbig2`, `perf_images_scan_bilevel`), los
+tres sin ningún bloque distinto de sus jueces.
