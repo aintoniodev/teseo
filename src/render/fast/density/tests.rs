@@ -542,7 +542,12 @@ fn a_loop_with_a_spike_is_not_convex() {
 fn coordinates_out_of_reach_keep_the_general_path() {
     for far in [2e6, 1e39] {
         let mut triangles = needles(5000, spread);
-        triangles[7][1] = Point::new(far, 0.5 * far);
+        // Sigue siendo una aguja, del mismo sentido: solo la punta se va lejos.
+        triangles[7] = [
+            Point::new(200.0, 200.4),
+            Point::new(far, 200.0),
+            Point::new(200.0, 200.0),
+        ];
         let mut scene = scene(&triangles, FillRule::NonZero, false);
         assert!(recognize(&scene, &view()).is_none(), "{far}");
         scene.nodes[0].ops.clear();

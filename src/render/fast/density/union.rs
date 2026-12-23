@@ -27,7 +27,7 @@ const BAND: usize = 32;
 /// un millón de aristas en 4 Mpx gasta la mitad.
 const MAX_CUTS: u64 = 1 << 31;
 /// Triángulos como mucho: cada uno ocupa 40 bytes, más su sitio en las bandas.
-const MAX_TRIANGLES: usize = 1 << 20;
+const MAX_TRIANGLES: usize = 1 << 22;
 
 /// Cobertura de cada píxel, de 0 a `FULL`, por la unión de las agujas, escritas
 /// con la punta primero. `None` si pasan de los topes de memoria o de tiempo.
