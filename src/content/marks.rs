@@ -6,9 +6,9 @@
 use crate::content::builder::Builder;
 use crate::content::interp::Exec;
 use crate::content::interp::PaintMode;
-use crate::content::state::ColorValue;
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{FillRule, Op, Paint, PathBuilder, PathId, Scene, State, StateId, StrokeStyle};
+use std::collections::HashSet;
 
 /// Gris neutro de las marcas que se pintan.
 pub(crate) const GRAY: [f32; 3] = [0.75; 3];
@@ -81,7 +81,7 @@ impl Builder<'_> {
         self.push_mark(exec, rectangle(-FAR, -FAR, FAR, FAR), Matrix::identity());
     }
 
-    /// Las partes de un pintado cuyo patrón ha fallado.
+    /// Los lados de un pintado que ha fallado.
     pub(crate) fn mark_paint(
         &mut self,
         exec: &mut Exec<'_>,
@@ -90,17 +90,16 @@ impl Builder<'_> {
         to_node: Matrix,
         rule: FillRule,
     ) {
-        let pattern = |color| matches!(color, ColorValue::Pattern { .. });
-        if !matches!(mode, PaintMode::Stroke) && pattern(exec.state.fill_color) {
+        if mode != PaintMode::Stroke {
             self.mark_painted(exec, path, to_node, rule, None);
         }
-        if !matches!(mode, PaintMode::Fill) && pattern(exec.state.stroke_color) {
+        if mode != PaintMode::Fill {
             let style = exec.state.stroke_style();
             self.mark_painted(exec, path, to_node, rule, Some(style));
         }
     }
 
-    /// Un relleno o trazo con un patrón que no se puede pintar.
+    /// Un relleno o trazo que no se puede pintar.
     pub(crate) fn mark_painted(
         &mut self,
         exec: &mut Exec<'_>,
@@ -142,28 +141,32 @@ impl Builder<'_> {
         exec.ops.push(op);
     }
 
-    /// Un XObject que existe y no se puede pintar: la caja de un formulario, o
-    /// el cuadrado de una imagen.
+    /// Un XObject que existe y no se puede pintar: la caja de un formulario,
+    /// todo el recorte si no se sabe, o el cuadrado de una imagen.
     pub(crate) fn mark_xobject(&mut self, exec: &mut Exec<'_>, name: &[u8]) {
         let Ok(raw) = self.get_xobject_raw(exec.scope, name) else {
             return;
         };
         let ctm = exec.state.ctm;
-        let form = raw.as_ref().and_then(|r| self.get_form_def(r).ok());
         let is_form = self.doc.deref(&raw).is_ok_and(|obj| {
             let subtype = obj.as_stream().and_then(|s| s.dict.get(b"Subtype"));
             subtype.and_then(|s| s.as_name()) == Some(b"Form")
         });
-        match form.filter(|_| is_form) {
-            // Un formulario que se llama a sí mismo no oculta nada propio.
-            Some(def) if self.is_active(def.object) => {}
-            Some(def) => {
-                let placement = def.matrix.then(ctm);
-                let b = def.bbox.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
-                self.push_mark(exec, rectangle(b.x0(), b.y0(), b.x1(), b.y1()), placement);
-            }
-            None => self.mark_square(exec, ctm),
+        if !is_form {
+            return self.mark_square(exec, ctm);
         }
+        let Some(def) = raw.as_ref().and_then(|r| self.get_form_def(r).ok()) else {
+            return self.mark_clip(exec);
+        };
+        // Un formulario que se llama a sí mismo no oculta nada propio.
+        if self.is_active(def.object) {
+            return;
+        }
+        let Some(b) = def.bbox else {
+            return self.mark_clip(exec);
+        };
+        let placement = def.matrix.then(ctm);
+        self.push_mark(exec, rectangle(b.x0(), b.y0(), b.x1(), b.y1()), placement);
     }
 }
 
@@ -254,10 +257,10 @@ fn walk(scene: &Scene, page: Rect, visit: &mut dyn FnMut(Painted, &Op)) -> bool 
         let Some(op) = scene.nodes[node].ops.get(at) else {
             continue;
         };
-        if left == 0 {
+        let Some(rest) = left.checked_sub(cost(scene, op)) else {
             return false;
-        }
-        left -= 1;
+        };
+        left = rest;
         pending.push((node, at + 1, to_page, clip));
         let (Op::Fill { state, .. }
         | Op::Stroke { state, .. }
@@ -283,25 +286,51 @@ fn walk(scene: &Scene, page: Rect, visit: &mut dyn FnMut(Painted, &Op)) -> bool 
         };
         let area = intersect(area.transform_bbox(&to_page), clip);
         visit(Painted { area }, op);
-        cell_marks(scene, op, area, visit);
+        if !cell_marks(scene, op, area, &mut left, visit) {
+            return false;
+        }
     }
     true
 }
 
+/// Lo que cuesta mirar `op`: uno, o un punto por glifo.
+fn cost(scene: &Scene, op: &Op) -> usize {
+    match op {
+        Op::Glyphs { run, .. } => scene
+            .runs
+            .get(run.index())
+            .map_or(1, |run| run.glyphs.len().max(1)),
+        _ => 1,
+    }
+}
+
 /// Las marcas de la celda de un patrón ocupan todo lo que el patrón rellena.
-fn cell_marks(scene: &Scene, op: &Op, area: Rect, visit: &mut dyn FnMut(Painted, &Op)) {
+/// `false` si no queda presupuesto para mirar la celda.
+fn cell_marks(
+    scene: &Scene,
+    op: &Op,
+    area: Rect,
+    left: &mut usize,
+    visit: &mut dyn FnMut(Painted, &Op),
+) -> bool {
     let (Op::Fill { paint, .. } | Op::Stroke { paint, .. }) = *op else {
-        return;
+        return true;
     };
     let Some(Paint::Tiling(id)) = scene.paints.get(paint.index()) else {
-        return;
+        return true;
     };
     let node = scene.tilings[id.index()].cell.index();
-    for inner in &scene.nodes[node].ops {
+    let ops = &scene.nodes[node].ops;
+    let Some(rest) = left.checked_sub(ops.len()) else {
+        return false;
+    };
+    *left = rest;
+    for inner in ops {
         if is_mark(scene, inner) {
             visit(Painted { area }, inner);
         }
     }
+    true
 }
 
 fn clipped(
@@ -356,7 +385,14 @@ fn touched(scene: &Scene, page: Rect) -> Option<Vec<usize>> {
             mark.2 |= overlaps(&mark.1, &painted.area);
         }
     });
-    Some(marks.iter().filter(|m| m.2).map(|m| m.0).collect())
+    // Las que el recorrido no alcanza, como las de un formulario dentro de una
+    // celda, se pintan: no se sabe qué tienen debajo.
+    let seen: HashSet<usize> = marks.iter().map(|m| m.0).collect();
+    let unseen = scene.paints.iter().enumerate();
+    let unseen =
+        unseen.filter_map(|(i, p)| (matches!(p, Paint::Mark) && !seen.contains(&i)).then_some(i));
+    let hiding = marks.iter().filter(|m| m.2).map(|m| m.0);
+    Some(hiding.chain(unseen).collect())
 }
 
 /// Pinta de gris las marcas que tapaban algo y quita las demás. Sin marcas no

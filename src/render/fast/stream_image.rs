@@ -7,7 +7,10 @@
 //! del orden de llegada de los trozos ni del número de hilos.
 
 use crate::error::Error;
-use crate::filters::{Predictor, inflate_predicted};
+use crate::filters::{Predictor, inflate_predicted, salvage_predicted};
+
+/// El de las marcas: lo que no se ha podido leer no destapa nada.
+const DAMAGED_GRAY: u8 = 191;
 use crate::geom::Matrix;
 use crate::image::Image;
 use crate::scene::{Blend, ImageData, ImageSource, Op, Scene};
@@ -1059,19 +1062,40 @@ fn run_reduction(
     let input = source
         .get(range)
         .ok_or_else(|| Error::Invalid("rango de imagen no válido".into()))?;
-    let reducer = Reducer::new(
-        src_w,
-        src_h,
-        out_w,
-        out_h,
-        transposed,
-        ax,
-        cx,
-        ay,
-        cy,
-        pixel_area,
-        expected_bytes,
-    )?;
+    let new = || {
+        Reducer::new(
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            transposed,
+            ax,
+            cx,
+            ay,
+            cy,
+            pixel_area,
+            expected_bytes,
+        )
+    };
+    let reducer = new()?;
+    let Err(error) = feed_whole(&reducer, input, predictor, expected_bytes) else {
+        return Ok(reducer);
+    };
+    // Dañada: otra vez, con lo que se pueda leer y el resto en gris.
+    let expected = usize::try_from(expected_bytes).unwrap_or(usize::MAX);
+    let bytes = salvage_predicted(input, predictor, expected).ok_or(error)?;
+    let reducer = new()?;
+    feed_salvaged(&reducer, &bytes, expected_bytes);
+    Ok(reducer)
+}
+
+/// Pasa al reductor la imagen descomprimida; error si no llega entera.
+fn feed_whole(
+    reducer: &Reducer,
+    input: &[u8],
+    predictor: Option<Predictor>,
+    expected_bytes: u64,
+) -> Result<(), Error> {
     let feed = |pos: u64, bytes: &[u8]| reducer.feed_bytes(pos, bytes);
     let enough = match predictor {
         Some(predictor) => inflate_predicted(input, predictor, expected_bytes, &feed)?,
@@ -1082,17 +1106,24 @@ fn run_reduction(
             "imagen RGB truncada: el flujo Flate termina antes que la imagen".into(),
         ));
     }
-    if !reducer
-        .pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty()
-    {
+    let pending = reducer.pending.lock().unwrap_or_else(|e| e.into_inner());
+    if !pending.is_empty() {
         return Err(Error::Invalid(
             "imagen RGB incompleta al terminar el flujo Flate".into(),
         ));
     }
-    Ok(reducer)
+    Ok(())
+}
+
+fn feed_salvaged(reducer: &Reducer, bytes: &[u8], expected_bytes: u64) {
+    reducer.feed_bytes(0, bytes);
+    let gray = [DAMAGED_GRAY; 1 << 16];
+    let mut at = bytes.len() as u64;
+    while at < expected_bytes {
+        let len = (expected_bytes - at).min(gray.len() as u64);
+        reducer.feed_bytes(at, &gray[..len as usize]);
+        at += len;
+    }
 }
 
 /// Trabajo de reducción reconocido para la primera imagen de la página.
@@ -1306,7 +1337,25 @@ fn used_images(scene: &Scene) -> Vec<usize> {
         .collect()
 }
 
+/// Las muestras de la imagen. De una dañada, las que se puedan leer y el resto
+/// en gris.
 fn decode_in_memory(
+    expected: usize,
+    source: &Source,
+    range: Range<usize>,
+    predictor: Option<Predictor>,
+) -> Result<Vec<u8>, Error> {
+    decode_whole(expected, source, range.clone(), predictor).or_else(|error| {
+        let salvaged = source
+            .get(range)
+            .and_then(|input| salvage_predicted(input, predictor, expected));
+        let mut bytes = salvaged.ok_or(error)?;
+        bytes.resize(expected, DAMAGED_GRAY);
+        Ok(bytes)
+    })
+}
+
+fn decode_whole(
     expected: usize,
     source: &Source,
     range: Range<usize>,
@@ -1810,16 +1859,15 @@ mod tests {
         assert!(max_diff(&got, &expected) <= 1);
 
         let short = image_scene(2, 2, flate_data(&pixels[..11]), matrix, false);
-        let err = fast(&short, 2, 2).unwrap_err();
-        assert!(
-            matches!(&err, Error::Invalid(message) if message.contains("truncada")),
-            "{err}"
-        );
-        let err = exact(&short, 2, 2, 1).unwrap_err();
-        assert!(
-            matches!(&err, Error::Invalid(message) if message.contains("truncada")),
-            "{err}"
-        );
+        // Se dibuja lo que se ha leído; lo que falta, en gris.
+        for image in [fast(&short, 2, 2), exact(&short, 2, 2, 1)] {
+            let image = image.unwrap();
+            assert_eq!(
+                image.rgb[..11],
+                [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110]
+            );
+            assert_eq!(image.rgb[11], DAMAGED_GRAY);
+        }
     }
 
     #[test]

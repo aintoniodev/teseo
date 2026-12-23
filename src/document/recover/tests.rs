@@ -278,3 +278,51 @@ fn an_object_freed_by_the_xref_stays_free() {
     let obj = repaired.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap();
     assert!(matches!(obj, Obj::Null));
 }
+
+#[test]
+fn an_end_of_stream_is_not_searched_far_away() {
+    let ends = |data: &str| super::ends_stream(data.as_bytes(), 0);
+    assert!(ends("endstream") && ends("\r\n endstream\n"));
+    assert!(!ends(&format!("{}endstream", " ".repeat(200))));
+    assert!(!ends("% nota\nendstream"));
+}
+
+/// Un adjunto sin `/Length` que valga, al final de una página roja.
+fn with_attached(inner: &str) -> Vec<u8> {
+    let length = format!("/Length {}", RED_PAGE.len());
+    let body = stream(&length, RED_PAGE, "endstream");
+    let attached = stream("/Length 9 0 R", inner, "endstream");
+    let (text, _) = bodies(&[CATALOG, PAGES, PAGE, &body, &attached]);
+    text.into_bytes()
+}
+
+#[test]
+fn an_attached_pdf_of_indirect_length_does_not_replace_objects() {
+    let black = "0 g 0 0 100 100 re f";
+    let content = stream("/Length 20", black, "endstream");
+    let inner = format!("%PDF-1.4\n1 0 obj\n<< >>\nendobj\n4 0 obj\n{content}\nendobj\n%%EOF");
+    assert_eq!(center(&open(with_attached(&inner))), RED);
+    // Sin ser un PDF entero: la cabecera está dentro de un flujo que se cierra.
+    let inner = "x\n4 0 obj\nnull\nendobj";
+    assert_eq!(center(&open(with_attached(inner))), RED);
+}
+
+#[test]
+fn an_update_that_frees_object_one_is_not_renumbered() {
+    let (mut out, offsets) = bodies(&["(uno)", "(dos)", "<< /Type /Catalog >>"]);
+    let base = out.len();
+    out += "xref\n0 4\n0000000000 65535 f \n";
+    for offset in offsets {
+        out += &format!("{offset:010} 00000 n \n");
+    }
+    out += &format!("trailer\n<< /Root 3 0 R >>\nstartxref\n{base}\n%%EOF\n");
+    let new = out.len();
+    out += "2 0 obj\n(nuevo)\nendobj\n";
+    let update = out.len();
+    out += &format!("xref\n1 2\n0000000000 65535 f \n{new:010} 00000 n \n");
+    out += &format!("trailer\n<< /Root 3 0 R /Prev {base} >>\nstartxref\n{update}\n%%EOF\n");
+    let doc = open(out.into_bytes());
+    let get = |num| doc.resolve(ObjRef { num, r#gen: 0 }).unwrap();
+    assert_eq!(get(1), Obj::Null);
+    assert!(matches!(get(2), Obj::Str(s) if s.as_ref() == b"nuevo"));
+}

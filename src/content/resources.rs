@@ -767,7 +767,12 @@ pub(crate) fn lazy_rgb(
 
 /// Un flujo de fichero que solo lleva Flate, sin predictor.
 fn is_lazy(doc: &Document, dict: &Dict, input: &ImageInput<'_>) -> Result<bool, Error> {
-    Ok(matches!(input, ImageInput::Stream(_)) && is_single_flate_without_predictor(doc, dict)?)
+    let ImageInput::Stream(stream) = input else {
+        return Ok(false);
+    };
+    // Con la cabecera rota se lee ya, para omitirla a tiempo.
+    Ok(is_single_flate_without_predictor(doc, dict)?
+        && crate::flate::starts_well(doc.raw_stream(stream)?))
 }
 
 /// Gris o RGB sin conversión de color. Un flujo RGB que solo lleva Flate se

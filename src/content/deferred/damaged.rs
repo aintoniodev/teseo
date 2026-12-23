@@ -6,8 +6,12 @@ use crate::content::lenient::{is_broken_piece, is_damage};
 use crate::content::marks::{is_mark, mark_op, unit_square};
 use crate::error::Error;
 use crate::geom::Matrix;
-use crate::scene::{Node, Op, Paint, Scene, SoftMask};
+use crate::scene::{ImageData, Node, Op, Paint, Scene, SoftMask};
 use std::collections::HashSet;
+use std::sync::Arc;
+
+/// Lo que se descomprime como mucho para mirar una imagen de una máscara.
+const MASK_IMAGE_BYTES: u64 = 1 << 28;
 
 /// Las imágenes que no se han podido leer, o solo a medias.
 #[derive(Default)]
@@ -58,7 +62,8 @@ impl Failures {
 
     /// Con todas leídas: máscaras incompletas en blanco, una marca en el sitio
     /// de cada omitida y, si no queda nada dibujado, el error.
-    pub(super) fn settle(self, scene: &mut Scene) -> Result<(), Error> {
+    pub(super) fn settle(mut self, scene: &mut Scene) -> Result<(), Error> {
+        self.read_mask_images(scene);
         let missing = self.ids.len() + self.partial.len();
         if missing == 0 {
             return Ok(());
@@ -71,6 +76,35 @@ impl Failures {
         match self.first {
             Some(error) if nothing => Err(error),
             _ => Ok(()),
+        }
+    }
+
+    /// Una imagen de una máscara que se descomprimiría al pintar se lee ya:
+    /// si está rota, la máscara tiene que quedar en blanco.
+    fn read_mask_images(&mut self, scene: &mut Scene) {
+        for id in images_in_masks(scene) {
+            let image = &mut scene.images[id];
+            let ImageData::Flate {
+                source,
+                range,
+                predictor: None,
+            } = &image.data
+            else {
+                continue;
+            };
+            let expected = u64::from(image.width) * u64::from(image.height) * 3;
+            if expected > MASK_IMAGE_BYTES {
+                continue;
+            }
+            let expected = expected as usize;
+            let input = source.get(range.clone()).unwrap_or_default();
+            match crate::flate::inflate_limited(input, Some(expected), expected) {
+                Ok(mut rgb) if rgb.len() >= expected => {
+                    rgb.truncate(expected);
+                    image.data = ImageData::Rgb(Arc::from(rgb));
+                }
+                _ => self.cut(&[id]),
+            }
         }
     }
 
@@ -135,6 +169,40 @@ impl Failures {
                 if self.ids.contains(&image.index()) || self.partial.contains(&image.index()))
         })
     }
+}
+
+/// Las imágenes que pintan los grupos de las máscaras, también desde sus
+/// hijos y celdas.
+fn images_in_masks(scene: &Scene) -> HashSet<usize> {
+    let masks = scene.states.iter().filter_map(|s| s.soft_mask.as_ref());
+    let mut pending: Vec<usize> = masks.map(|mask| mask.node.index()).collect();
+    let mut seen = HashSet::new();
+    let mut images = HashSet::new();
+    let cell = |paint: usize| match scene.paints.get(paint) {
+        Some(Paint::Tiling(tiling)) => Some(scene.tilings[tiling.0 as usize].cell.index()),
+        _ => None,
+    };
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        for op in &scene.nodes[node].ops {
+            match *op {
+                Op::Image { image, .. } => {
+                    images.insert(image.index());
+                }
+                Op::Child { node, .. } => pending.push(node.index()),
+                Op::Fill { paint, .. } | Op::Stroke { paint, .. } => {
+                    pending.extend(cell(paint.0 as usize));
+                }
+                Op::Glyphs { run, .. } => {
+                    pending.extend(cell(scene.runs[run.0 as usize].paint.0 as usize));
+                }
+                Op::Shade { .. } => {}
+            }
+        }
+    }
+    images
 }
 
 /// Si `op` pinta con un nodo incompleto: hijo, celda de patrón o máscara.

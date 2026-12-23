@@ -71,6 +71,9 @@ pub enum PatternInfo {
         matrix: Matrix,
         paint_type: PaintType,
         effective_scope: ResourceScopeId,
+        /// Los recursos de ese ámbito: al rehacer un trozo en paralelo, la
+        /// celda la construye quien no los ha visto.
+        resources: Option<Arc<Dict>>,
     },
     Shading {
         ext_gstate: Option<Arc<ExtGStateDef>>,
@@ -774,6 +777,10 @@ impl<'d> Builder<'d> {
                     matrix: header.matrix,
                     paint_type: header.paint_type,
                     effective_scope,
+                    resources: self
+                        .resource_tables
+                        .get(&effective_scope)
+                        .map(|table| table.dict.clone()),
                 });
                 id
             }
@@ -885,7 +892,7 @@ impl<'d> Builder<'d> {
         color: Option<PatternColor>,
         depth: usize,
     ) -> Result<NodeId, Error> {
-        let (object, stream, bbox, paint_type, effective_scope) =
+        let (object, stream, bbox, paint_type, effective_scope, resources) =
             match self.pattern_info(def_id).clone() {
                 PatternInfo::Tiling {
                     object,
@@ -893,14 +900,18 @@ impl<'d> Builder<'d> {
                     bbox,
                     paint_type,
                     effective_scope,
+                    resources,
                     ..
-                } => (object, stream, bbox, paint_type, effective_scope),
+                } => (object, stream, bbox, paint_type, effective_scope, resources),
                 PatternInfo::Shading { .. } => {
                     return Err(Error::Invalid(
                         "un patrón de sombreado no tiene celda".into(),
                     ));
                 }
             };
+        if let Some(dict) = resources {
+            self.ensure_scope(effective_scope, dict);
+        }
         let color_key = match paint_type {
             PaintType::Colored => None,
             PaintType::Uncolored => {
