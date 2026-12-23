@@ -331,11 +331,7 @@ pub(super) fn disc(canvas: &Canvas, layer: &Layer, clip: SampleRect, c: [f64; 2]
     let rows = first_sample(c[1] - r).max(clip.y0)..end_sample(c[1] + r).min(clip.y1);
     let left = first_sample(c[0] - r).max(clip.x0);
     let right = end_sample(c[0] + r).min(clip.x1);
-    // Un disco finísimo puede tener que apuntar su píxel aunque la caja esté
-    // entera: saltarlo según lo pintado por otros haría que las teselas
-    // gastadas, y con ellas la renuncia, dependieran del orden.
-    if r >= MIN_RADIUS
-        && left < right
+    if left < right
         && rows.start < rows.end
         && layer.holds(SampleRect {
             x0: left,
@@ -462,6 +458,15 @@ mod tests {
                 assert_eq!(got, want, "muestra {i},{j}");
             }
         }
+    }
+
+    #[test]
+    fn a_speck_over_a_solid_box_is_skipped() {
+        let canvas = Canvas::new(8, 8);
+        let layer = canvas.layer([0.0; 3]);
+        disc(&canvas, &layer, canvas.bounds(), [16.0, 16.0], 12.0);
+        disc(&canvas, &layer, canvas.bounds(), [16.0, 16.0], 0.6);
+        assert!(layer.dust[0].get().is_none(), "sin apunte de polvo");
     }
 
     /// Las teselas gastadas no pueden depender de qué se pintó antes.

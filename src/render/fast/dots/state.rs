@@ -1,7 +1,7 @@
 //! Estado gráfico de la ruta de trazos sueltos: se aplica en el orden del
 //! contenido y convierte cada racha de trazos en un encargo de pintado.
 
-use super::fill::{cover, polygon, rect};
+use super::fill::{Rough, cover, polygon, rect, rough};
 use super::paint::{Canvas, Layer, MIN_RADIUS, SAMPLES, SampleRect, capsule, disc};
 use super::parse::{Item, Kind, Op, Parsed, Unsupported};
 use super::shapes::{MAX_VERTICES, as_box};
@@ -21,6 +21,8 @@ const TINY: f64 = 2.0;
 const MAX_LAYERS: usize = 64;
 /// Anidamiento de `q`.
 const MAX_SAVED: usize = 256;
+/// Lados de recorte distintos que caen fuera de la rejilla.
+const MAX_CLIP_SIDES: usize = 1024;
 /// Puntos de un trazado abierto.
 const MAX_PATH: usize = 4096;
 
@@ -60,6 +62,8 @@ pub(super) struct State {
     path: Vec<Subpath>,
     path_points: usize,
     clip_pending: bool,
+    /// Lados de recorte visibles que no van por el borde de un píxel.
+    pub(super) clip_sides: Vec<Rough>,
     pub(super) layers: Vec<Arc<Layer>>,
 }
 
@@ -202,6 +206,7 @@ impl State {
             path: Vec::new(),
             path_points: 0,
             clip_pending: false,
+            clip_sides: Vec::new(),
             layers: Vec::new(),
         }
     }
@@ -455,7 +460,8 @@ impl State {
     /// Fin del trazado, con el recorte pendiente si lo hay.
     fn end_path(&mut self) -> Result<(), Unsupported> {
         if std::mem::take(&mut self.clip_pending) {
-            let rect = self.path_rect().ok_or(Unsupported)?;
+            let (rect, [a, b]) = self.path_rect().ok_or(Unsupported)?;
+            self.note_clip([a, [b[0], a[1]], b, [a[0], b[1]]])?;
             self.now.clip = self.now.clip.intersect(rect);
         }
         self.path.clear();
@@ -463,8 +469,25 @@ impl State {
         Ok(())
     }
 
-    /// El trazado, si es un rectángulo recto en la imagen, en muestras.
-    fn path_rect(&self) -> Option<SampleRect> {
+    /// Apunta los lados imprecisos de un recorte nuevo, sin repetirlos: se
+    /// cobran al final, donde haya algo pintado junto a ellos.
+    fn note_clip(&mut self, corners: [[f64; 2]; 4]) -> Result<(), Unsupported> {
+        for (i, &from) in corners.iter().enumerate() {
+            if let Some(side) = rough(self.now.clip, from, corners[(i + 1) % 4])
+                && !self.clip_sides.contains(&side)
+            {
+                if self.clip_sides.len() >= MAX_CLIP_SIDES {
+                    return Err(Unsupported);
+                }
+                self.clip_sides.push(side);
+            }
+        }
+        Ok(())
+    }
+
+    /// El trazado, si es un rectángulo recto en la imagen: en muestras, las
+    /// que quedan dentro y dos esquinas opuestas sin redondear.
+    fn path_rect(&self) -> Option<(SampleRect, [[f64; 2]; 2])> {
         let [sub] = &self.path[..] else {
             return None;
         };
@@ -496,11 +519,12 @@ impl State {
         // Dentro, las muestras con el centro en [lo, hi).
         let first = |v: f64| (v - 0.5).ceil() as i64;
         let (a, b) = (at[0], at[2]);
-        Some(SampleRect {
+        let inside = SampleRect {
             x0: first(a.x.min(b.x)),
             y0: first(a.y.min(b.y)),
             x1: first(a.x.max(b.x)),
             y1: first(a.y.max(b.y)),
-        })
+        };
+        Some((inside, [[a.x, a.y], [b.x, b.y]]))
     }
 }

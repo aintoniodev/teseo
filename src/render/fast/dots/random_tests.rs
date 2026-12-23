@@ -8,7 +8,10 @@ use crate::document::Document;
 use crate::pages::PageTree;
 use crate::render::{self, Mode, Options};
 
-const SIDE: u32 = 200;
+/// Píxeles de lado: el triple que la página, que es de 200 puntos. Con menos,
+/// los lados casi rectos de alguna semilla agotan el presupuesto y se renuncia.
+const SIDE: u32 = 600;
+const PAGE: u32 = 200;
 
 /// Generador xorshift: la misma semilla da siempre el mismo dibujo.
 struct Random(u64);
@@ -115,7 +118,7 @@ fn exact(content: &str) -> Vec<u8> {
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {SIDE} {SIDE}] /Contents 4 0 R >>"),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE} {PAGE}] /Contents 4 0 R >>"),
         format!(
             "<< /Length {} >>\nstream\n{content}\nendstream",
             content.len()
@@ -152,10 +155,10 @@ fn random_figures_stay_close_to_the_exact_drawing() {
         width: SIDE,
         height: SIDE,
         page_to_pixel: Matrix {
-            a: 1.0,
+            a: 3.0,
             b: 0.0,
             c: 0.0,
-            d: -1.0,
+            d: -3.0,
             e: 0.0,
             f: f64::from(SIDE),
         },

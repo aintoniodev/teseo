@@ -384,7 +384,16 @@ impl<'c> Run<'c> {
             .ordered
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        Some(compose(self.canvas, &ordered.state.layers))
+        let state = ordered.state;
+        let clipped: usize = state
+            .clip_sides
+            .iter()
+            .map(|side| side.seen(self.canvas, &state.layers))
+            .sum();
+        if !self.canvas.charge_edges(clipped as f64) {
+            return None;
+        }
+        Some(compose(self.canvas, &state.layers))
     }
 }
 

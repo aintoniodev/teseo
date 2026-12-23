@@ -4,12 +4,13 @@
 
 use super::paint::{Canvas, Layer, SAMPLES, SampleRect, Writer, end_sample, first_sample};
 use super::shapes::MAX_VERTICES;
+use std::sync::Arc;
 
 /// Hasta aquí una figura es un punto: se admite aunque no llegue a la rejilla.
 const TINY: f64 = 2.0;
-/// Largo, en muestras (2 píxeles), hasta el que una figura no cuenta sus
-/// lados: es un punto y se amontona con los demás.
-const DOT: f64 = 16.0;
+/// Largo, en muestras (medio píxel), hasta el que una figura no cuenta sus
+/// lados: su área es tan poca que el error de borde casi no se ve.
+const DOT: f64 = 4.0;
 
 /// Más fina que una muestra y larga: saldría a trozos.
 #[inline(always)]
@@ -17,28 +18,64 @@ fn broken(long: f64, short: f64) -> bool {
     short < 1.0 && long > TINY
 }
 
-/// Píxeles del lado de `a` a `b` que se ven, si es casi horizontal o vertical
-/// y no cae en el borde de un píxel. Ahí 8×8 muestras yerran hasta 16 niveles
-/// en toda la fila; en un lado inclinado el error se promedia.
-fn rough(clip: SampleRect, a: [f64; 2], b: [f64; 2]) -> f64 {
-    let along = if (a[1] - b[1]).abs() < 1.0 {
+/// Parte visible de un lado casi recto que no cae en el borde de un píxel.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Rough {
+    /// Eje a lo largo del que va: 0 horizontal, 1 vertical.
+    axis: usize,
+    /// En el otro eje, y tramo que ocupa en el suyo, en muestras.
+    at: f64,
+    from: f64,
+    to: f64,
+}
+
+/// El lado de `a` a `b`, si es casi horizontal o vertical (hasta una subida de
+/// uno en ocho), se ve y no va por el borde de un píxel. Ahí 8×8 muestras
+/// yerran hasta 16 niveles en tramos largos; más inclinado, se promedia.
+pub(super) fn rough(clip: SampleRect, a: [f64; 2], b: [f64; 2]) -> Option<Rough> {
+    let d = [(b[0] - a[0]).abs(), (b[1] - a[1]).abs()];
+    let axis = if d[1] <= (d[0] / 8.0).max(1.0) {
         0
-    } else if (a[0] - b[0]).abs() < 1.0 {
+    } else if d[0] <= (d[1] / 8.0).max(1.0) {
         1
     } else {
-        return 0.0;
+        return None;
     };
+    let other = 1 - axis;
     let lo = [clip.x0 as f64, clip.y0 as f64];
     let hi = [clip.x1 as f64, clip.y1 as f64];
-    let at = a[1 - along];
     let pixel = SAMPLES as f64;
-    let aligned = (at - (at / pixel).round() * pixel).abs() < 0.5;
-    if aligned || at <= lo[1 - along] || at >= hi[1 - along] {
-        return 0.0;
+    let on_grid = |v: f64| (v - (v / pixel).round() * pixel).abs() < 0.5;
+    // Los dos extremos en el mismo borde: un lado inclinado no se libra.
+    let aligned = on_grid(a[other]) && on_grid(b[other]) && d[other] < 1.0;
+    let outside = a[other].max(b[other]) <= lo[other] || a[other].min(b[other]) >= hi[other];
+    let from = a[axis].min(b[axis]).max(lo[axis]);
+    let to = a[axis].max(b[axis]).min(hi[axis]);
+    (!aligned && !outside && from < to).then_some(Rough {
+        axis,
+        at: (a[other] + b[other]) * 0.5,
+        from,
+        to,
+    })
+}
+
+impl Rough {
+    /// Píxeles del lado donde quedó algo a medio pintar: en los demás el
+    /// error no se ve. Se mira con todo pintado.
+    pub(super) fn seen(&self, canvas: &Canvas, layers: &[Arc<Layer>]) -> usize {
+        let pixel = SAMPLES as f64;
+        let size = [canvas.width, canvas.height];
+        let row = ((self.at / pixel).max(0.0) as usize).min(size[1 - self.axis] - 1);
+        let first = (self.from / pixel).max(0.0) as usize;
+        let end = ((self.to / pixel).ceil() as usize).min(size[self.axis]);
+        (first..end)
+            .filter(|&i| {
+                let (x, y) = if self.axis == 0 { (i, row) } else { (row, i) };
+                let union = layers.iter().fold(0, |all, l| all | l.coverage(x, y));
+                union != 0 && union != u64::MAX
+            })
+            .count()
     }
-    let from = a[along].min(b[along]).max(lo[along]);
-    let to = a[along].max(b[along]).min(hi[along]);
-    (to - from).max(0.0) / pixel
 }
 
 /// Apunta los lados casi rectos de una figura que no es un punto; `false` si
@@ -49,7 +86,8 @@ fn edges_fit(canvas: &Canvas, clip: SampleRect, points: &[[f64; 2]], long: f64) 
         return true;
     }
     let sum: f64 = (0..points.len())
-        .map(|i| rough(clip, points[i], points[(i + 1) % points.len()]))
+        .filter_map(|i| rough(clip, points[i], points[(i + 1) % points.len()]))
+        .map(|side| (side.to - side.from) / SAMPLES as f64)
         .sum();
     canvas.charge_edges(sum)
 }
@@ -205,7 +243,14 @@ pub(super) fn cover(
     let mut writer = Writer::new(canvas, layer);
     let mut hit = false;
     let mut cuts = [(0.0, 0); MAX_VERTICES];
-    for j in within.y0..within.y1 {
+    // Una figura a un lado del lienzo no tiene filas que recorrer, por altas
+    // que sean: no cobran área y no tendrían tope.
+    let rows = if within.x0 < within.x1 {
+        within.y0..within.y1
+    } else {
+        0..0
+    };
+    for j in rows {
         let count = crossings(points, j as f64 + 0.5, &mut cuts);
         let (mut winding, mut from) = (0, 0.0);
         for &(x, way) in &cuts[..count] {

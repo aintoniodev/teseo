@@ -76,7 +76,7 @@ fn mixed_figures_do_not_depend_on_the_chunks() {
         let (x, y) = (i % 37, i % 31);
         text.push_str(&match i % 3 {
             0 => format!("{x} {y} m {x} {y} l S\n"),
-            1 => format!("{x} {y} 1.2 1.2 re f\n"),
+            1 => format!("{x} {y} .4 .4 re f\n"),
             _ => format!("{x} {y} m {x} {y}.9 l {x}.9 {y} l f\n"),
         });
     }
@@ -147,7 +147,50 @@ fn many_straight_edges_off_the_pixel_grid_go_to_the_general_path() {
     assert!(draw("1.3 w 0 J 1 5.3 m 30 5.3 l S\n").is_none(), "trazo");
     assert!(draw("1 5 36 2 re f\n").is_some(), "en la rejilla");
     assert!(
-        draw(&"1.3 5.3 1.5 1.5 re f\n".repeat(400)).is_some(),
+        draw(&"1.3 5.3 .4 .4 re f\n".repeat(400)).is_some(),
         "puntos"
     );
+}
+
+#[test]
+fn small_squares_off_the_grid_are_charged_too() {
+    let grid: String = (0..100)
+        .map(|i| format!("{}.3 {}.3 1.5 1.5 re f\n", 2 + i % 10 * 3, 2 + i / 10 * 3))
+        .collect();
+    assert!(draw(&grid).is_none());
+}
+
+#[test]
+fn a_slightly_slanted_side_is_still_a_straight_one() {
+    assert!(draw("1 5.3 m 37 5.5 l 37 7.5 l 1 7.3 l h f\n").is_none());
+    // Con un extremo en la rejilla tampoco se libra.
+    assert!(draw("1 5 m 37 5.4 l 37 7.4 l 1 7 l h f\n").is_none());
+}
+
+#[test]
+fn clip_sides_are_charged_only_where_something_is_painted() {
+    assert!(draw("q 1.3 5.3 36 2 re W n 0 0 40 40 re f Q\n").is_none());
+    let empty = "q 1.3 1.3 37.4 37.4 re W n 10 10 8 8 re f Q\n".repeat(20);
+    assert!(draw(&empty).is_some(), "lados sin nada junto a ellos");
+}
+
+#[test]
+fn polygons_beside_the_canvas_cost_no_rows() {
+    use std::time::Instant;
+    let canvas = Canvas::new(8, MAX_SIDE);
+    let layer = canvas.layer([0.0; 3]);
+    let tall = |x: f64| [[x, -800.0], [x + 80.0, 800_000.0], [x + 160.0, -800.0]];
+    let start = Instant::now();
+    for _ in 0..20_000 {
+        for x in [-800.0, 800.0] {
+            assert!(super::fill::polygon(
+                &canvas,
+                &layer,
+                canvas.bounds(),
+                &tall(x),
+                false
+            ));
+        }
+    }
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
