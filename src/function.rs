@@ -12,12 +12,15 @@
 pub mod batch;
 mod bounds;
 mod canon;
+mod cuts;
 mod extended;
 mod program;
 mod rounds;
 mod straight;
 
 pub use batch::BatchFunction;
+#[cfg(test)]
+pub(crate) use batch::EVALUATED;
 pub(crate) use bounds::Axis;
 
 use crate::color::{MAX_COMPONENTS, Space, cmyk};

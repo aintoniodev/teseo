@@ -39,6 +39,12 @@ pub struct BatchFunction {
     fast_trig: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Puntos evaluados por `eval_flat` en este hilo.
+    pub(crate) static EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Function {
     /// Prepara esta función para evaluar muchos puntos por lotes.
     pub fn batch(&self) -> BatchFunction {
@@ -197,6 +203,8 @@ impl BatchFunction {
 
     /// Evalúa una lista plana de coordenadas (stride = entradas de la función).
     pub(crate) fn eval_flat(&self, flat: &[f64], out: &mut [Option<[f32; 3]>]) {
+        #[cfg(test)]
+        EVALUATED.with(|n| n.set(n.get() + out.len()));
         let stride = self.input_count();
         assert!(
             flat.len() >= out.len() * stride,

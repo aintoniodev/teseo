@@ -7,7 +7,8 @@
 
 use super::{Shading, ShadingKind};
 use crate::function::BatchFunction;
-use crate::geom::Point;
+use crate::geom::{Matrix, Point};
+use std::sync::OnceLock;
 
 /// Tramos de la tabla, y los de la fina para las funciones con muchos tramos
 /// que no se pueden interpolar (muestreadas con más muestras que tramos).
@@ -24,26 +25,92 @@ pub(crate) struct Ramp {
     scale: f64,
     nodes: Vec<[f32; 3]>,
     smooth: Vec<bool>,
+    /// La función tiene partes de las que no se conocen los cortes.
+    opaque: Option<Opaque>,
+}
+
+/// Lo que hace falta para afinar después la tabla de una función opaca.
+struct Opaque {
+    cuts: Vec<f64>,
+    /// La de `FINE_STEPS`, si algún píxel la pide.
+    fine: OnceLock<Box<Ramp>>,
 }
 
 impl Ramp {
     /// La tabla de un sombreado axial o radial; `None` en los demás o si el
     /// dominio de `t` es un punto.
     pub(crate) fn new(shade: &Shading, batch: &BatchFunction) -> Option<Self> {
-        let domain = match &shade.kind {
-            ShadingKind::Axial { domain, .. } | ShadingKind::Radial { domain, .. } => *domain,
+        let (domain, function) = match &shade.kind {
+            ShadingKind::Axial {
+                domain, function, ..
+            }
+            | ShadingKind::Radial {
+                domain, function, ..
+            } => (*domain, function),
             ShadingKind::FunctionBased { .. } | ShadingKind::LatticeMesh { .. } => return None,
         };
         let (low, high) = (domain[0].min(domain[1]), domain[0].max(domain[1]));
         if high <= low || !(high - low).is_finite() {
             return None;
         }
-        let ramp = Self::sample(batch, low, high, STEPS);
-        let rough = ramp.smooth.iter().filter(|&&smooth| !smooth).count();
-        Some(if rough > STEPS / 8 {
-            Self::sample(batch, low, high, FINE_STEPS)
-        } else {
+        // Con más cortes que tramos la tabla no serviría.
+        let cuts = function.cuts(low, high, FINE_STEPS)?;
+        let at = |steps: usize| {
+            let mut ramp = Self::sample(batch, low, high, steps);
+            ramp.probe(batch, &cuts.at);
             ramp
+        };
+        let mut ramp = at(STEPS);
+        let rough = ramp.smooth.iter().filter(|&&smooth| !smooth).count();
+        if rough > STEPS / 8 {
+            ramp = at(FINE_STEPS);
+        }
+        ramp.opaque = cuts.opaque.then(|| Opaque {
+            cuts: cuts.at,
+            fine: OnceLock::new(),
+        });
+        Some(ramp)
+    }
+
+    /// Prueba la función a los dos lados de cada corte: una franja más
+    /// estrecha que medio tramo no toca ningún nodo ni punto medio.
+    fn probe(&mut self, batch: &BatchFunction, cuts: &[f64]) {
+        let before = 1e-9 / self.scale;
+        let ts: Vec<f64> = cuts.iter().flat_map(|&c| [c - before, c]).collect();
+        let mut colors = vec![None; ts.len()];
+        batch.eval_flat(&ts, &mut colors);
+        for (&t, color) in ts.iter().zip(colors) {
+            let x = ((t - self.low) * self.scale).max(0.0);
+            let i = (x as usize).min(self.smooth.len() - 1);
+            let f = (x - i as f64) as f32;
+            let (a, b) = (self.nodes[i], self.nodes[i + 1]);
+            let straight = color.is_some_and(|c| {
+                (0..3).all(|k| (a[k] + (b[k] - a[k]) * f - c[k]).abs() <= TOLERANCE)
+            });
+            self.smooth[i] &= straight;
+        }
+    }
+
+    /// La tabla que vale donde un píxel abarca al menos `step` en `t`, si
+    /// hay alguna. De una función opaca no se sabe qué hay entre muestras, así
+    /// que un tramo no puede medir más de un píxel. Solo depende de `step`: el
+    /// dibujo no cambia con el orden de las bandas.
+    pub(crate) fn select(&self, batch: &BatchFunction, step: f64) -> Option<&Self> {
+        let Some(opaque) = &self.opaque else {
+            return Some(self);
+        };
+        if step * self.scale >= 1.0 {
+            return Some(self);
+        }
+        let steps = self.smooth.len();
+        let resolved = step * self.scale * (FINE_STEPS / steps) as f64 >= 1.0;
+        (steps < FINE_STEPS && resolved).then(|| {
+            &**opaque.fine.get_or_init(|| {
+                let high = self.low + steps as f64 / self.scale;
+                let mut fine = Self::sample(batch, self.low, high, FINE_STEPS);
+                fine.probe(batch, &opaque.cuts);
+                Box::new(fine)
+            })
         })
     }
 
@@ -72,6 +139,7 @@ impl Ramp {
             scale: steps as f64 / (high - low),
             nodes,
             smooth,
+            opaque: None,
         }
     }
 
@@ -133,6 +201,27 @@ impl Ramp {
 }
 
 impl Shading {
+    /// Cuánto cambia `t` como poco de un píxel al siguiente en la dirección
+    /// en que más cambia, con `inverse` del dispositivo al sombreado.
+    pub(crate) fn pixel_step(&self, inverse: &Matrix) -> f64 {
+        let Matrix { a, b, c, d, .. } = *inverse;
+        match &self.kind {
+            ShadingKind::Axial { coords, domain, .. } => {
+                let (dx, dy) = (coords[2] - coords[0], coords[3] - coords[1]);
+                let gradient = (a * dx + b * dy).hypot(c * dx + d * dy);
+                gradient / (dx * dx + dy * dy) * (domain[1] - domain[0]).abs()
+            }
+            ShadingKind::Radial { coords, domain, .. } => {
+                let reach = (coords[3] - coords[0]).hypot(coords[4] - coords[1])
+                    + (coords[5] - coords[2]).abs();
+                // Cota inferior del menor estiramiento de la matriz.
+                let pixel = (a * d - b * c).abs() / (a * a + b * b + c * c + d * d).sqrt();
+                pixel / reach * (domain[1] - domain[0]).abs()
+            }
+            ShadingKind::FunctionBased { .. } | ShadingKind::LatticeMesh { .. } => 0.0,
+        }
+    }
+
     /// El color del píxel de esquinas y centro `points`, si basta uno.
     pub(crate) fn ramp_pixel(&self, ramp: &Ramp, points: [Point; 5]) -> Option<[f32; 3]> {
         let mut t = [0.0; 5];
