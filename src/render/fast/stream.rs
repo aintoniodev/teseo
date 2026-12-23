@@ -6,7 +6,6 @@
 //! con la de la escena completa. Si algo no encaja, se abandona y el llamador
 //! sigue por el camino general.
 
-use super::bbox;
 use super::flatten::Region;
 use super::font_glyphs::FontStore;
 use super::glyphs::GlyphBBoxes;
@@ -19,14 +18,16 @@ use crate::content::parallel::render::{OpenPath, Phase, ScenePool, add_phase, re
 use crate::content::parallel::{DirectEnd, DirectSource, OutputChunk, Tail};
 use crate::document::Document;
 use crate::error::Error;
-use crate::geom::Rect;
 use crate::handoff::Signal;
 use crate::image::Image;
 use crate::pages::PageInfo;
 use crate::pauses::{Point, pause_at};
 use crate::scene::{Blend, Op, Paint, PathData, PathId, Scene, VERB_CUBIC, VERB_MOVE};
 use crate::view::View;
+pub(crate) use measure::Measured;
+use measure::Measurer;
 use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,6 +36,7 @@ use std::time::{Duration, Instant};
 mod direct_tests;
 #[cfg(test)]
 mod embedded_tests;
+mod measure;
 mod tail;
 
 const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
@@ -166,23 +168,28 @@ fn scene_is_simple(scene: &Scene) -> bool {
     !scene.paints.iter().any(|p| !matches!(p, Paint::Rgb(_)))
 }
 
+/// Bandas que toca una caja.
+fn band_span(b: &Region, count: usize, height: usize) -> Option<RangeInclusive<usize>> {
+    if b.is_empty() {
+        return None;
+    }
+    let height = height.max(1);
+    let first = (b.y0.max(0) as usize) / height;
+    let last = (((b.y1.max(1) as usize) - 1) / height).min(count - 1);
+    (first <= last && first < count).then_some(first..=last)
+}
+
 fn route_bands(
     boxes: &[Region],
     band_count: usize,
     band_height: usize,
 ) -> Option<(Vec<u32>, Vec<u32>)> {
-    let bh = band_height.max(1);
     let mut counts = vec![0usize; band_count];
     for b in boxes {
-        if b.is_empty() {
+        let Some(span) = band_span(b, band_count, band_height) else {
             continue;
-        }
-        let b0 = (b.y0.max(0) as usize) / bh;
-        let b1 = (((b.y1.max(1) as usize) - 1) / bh).min(band_count - 1);
-        if b0 > b1 || b0 >= band_count {
-            continue;
-        }
-        for count in &mut counts[b0..=b1] {
+        };
+        for count in &mut counts[span] {
             *count += 1;
         }
     }
@@ -197,16 +204,11 @@ fn route_bands(
     let mut band_ops = vec![0u32; total];
     let mut cursor: Vec<usize> = offsets[..band_count].iter().map(|&v| v as usize).collect();
     for (i, b) in boxes.iter().enumerate() {
-        if b.is_empty() {
+        let Some(span) = band_span(b, band_count, band_height) else {
             continue;
-        }
-        let b0 = (b.y0.max(0) as usize) / bh;
-        let b1 = (((b.y1.max(1) as usize) - 1) / bh).min(band_count - 1);
-        if b0 > b1 || b0 >= band_count {
-            continue;
-        }
+        };
         let index = u32::try_from(i).ok()?;
-        for slot in &mut cursor[b0..=b1] {
+        for slot in &mut cursor[span] {
             band_ops[*slot] = index;
             *slot += 1;
         }
@@ -214,89 +216,30 @@ fn route_bands(
     Some((offsets, band_ops))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Deja un bloque listo para las bandas. Con `measured` solo calcula lo que
+/// no se pudo al interpretarlo.
 fn prepare_chunk(
     scene: Scene,
     ops: Vec<Op>,
     path_override: Option<(PathId, PathData)>,
-    glyph_bbox: &GlyphBBoxes,
-    view: &View,
-    band_count: usize,
-    band_height: usize,
+    measurer: Measurer<'_>,
     pool: &ScenePool,
-    mut prefix: Option<GridSpill>,
-    run_boxes: &[Option<Rect>],
+    prefix: Option<GridSpill>,
+    measured: Option<Measured>,
 ) -> Option<PreparedChunk> {
-    if !scene_is_simple(&scene) {
-        return None;
-    }
     let ov = path_override.as_ref().map(|(pid, data)| (*pid, data));
-    let mut boxes = Vec::with_capacity(ops.len());
-    let mut strokes = Vec::with_capacity(ops.len());
-    for op in &ops {
-        match *op {
-            Op::Fill { path, to_node, .. } => {
-                if !invertible(&scene.matrices[to_node.index()]) {
-                    return None;
-                }
-                if prefix.is_some() && ov.is_some_and(|(pid, _)| pid == path) {
-                    return None;
-                }
-                let data = match ov {
-                    Some((pid, data)) if pid == path => data.path_ref(),
-                    _ => scene.paths.get(path)?,
-                };
-                // Cada banda recorre el trazado entero: un relleno enorme
-                // cuesta mucho más aquí que en el camino general.
-                if data.segments().next().is_none() || data.point_count() > MAX_FILL_POINTS {
-                    return None;
-                }
-                strokes.push(None);
-            }
-            Op::Stroke { to_node, .. } => {
-                if !invertible(&scene.matrices[to_node.index()]) {
-                    return None;
-                }
-                let layout = BandLayout {
-                    height: band_height,
-                    count: band_count,
-                };
-                let (fast, whole_page) =
-                    prepare_stroke_any(&scene, op, view, ov, &mut prefix, layout)?;
-                strokes.push(fast);
-                if whole_page {
-                    // Los rectángulos ya leídos no están en el trazado: la
-                    // caja es la página entera y cada banda mira los suyos.
-                    boxes.push(Region {
-                        x0: 0,
-                        y0: 0,
-                        x1: view.width as i32,
-                        y1: view.height as i32,
-                    });
-                    continue;
-                }
-            }
-            Op::Glyphs { run, .. } => {
-                let glyph_run = scene.runs.get(run.index())?;
-                if !invertible(&glyph_run.to_node) {
-                    return None;
-                }
-                strokes.push(None);
-            }
-            _ => return None,
-        }
-        let measured = bbox::simple_op_box(glyph_bbox, &scene, op, view, ov, run_boxes);
-        boxes.push(measured);
-    }
-    let (band_offsets, band_ops) = route_bands(&boxes, band_count, band_height)?;
+    let layout = match measured.filter(|m| m.fits(ops.len())) {
+        Some(measured) => measurer.complete(measured, &scene, &ops, ov, prefix)?,
+        None => measurer.plan_all(&scene, &ops, ov, prefix)?,
+    };
     Some(PreparedChunk {
         scene: Some(scene),
         pool: pool.clone(),
         ops,
-        boxes,
-        strokes,
-        band_offsets,
-        band_ops,
+        boxes: layout.boxes,
+        strokes: layout.strokes,
+        band_offsets: layout.band_offsets,
+        band_ops: layout.band_ops,
         path_override,
     })
 }
@@ -746,6 +689,11 @@ pub(crate) fn render_streaming_tuned(
             layout,
             glyph_bbox,
             fonts,
+            measurer: Measurer {
+                view,
+                glyph_bbox,
+                layout,
+            },
         };
         let attempt = if tuning.threads < 2 {
             render_serial(doc, page, raws, view, &run)
@@ -768,6 +716,7 @@ struct Run<'g> {
     layout: BandLayout,
     glyph_bbox: &'g GlyphBBoxes,
     fonts: Arc<FontStore>,
+    measurer: Measurer<'g>,
 }
 
 /// Intérprete con el que se lee el contenido en flujo.
@@ -816,7 +765,7 @@ fn direct_source<'a>(
         fonts: &run.fonts,
         block: run.tuning.block,
         tail_after: run.tuning.tail_after,
-        run_boxes: run.glyph_bbox,
+        measure: &run.measurer,
     }
 }
 
@@ -881,9 +830,7 @@ impl Progress {
 /// Prepara un bloque aceptado, midiendo el tiempo.
 fn prepare_timed(
     chunk: crate::content::parallel::OutputChunk,
-    glyph_bbox: &GlyphBBoxes,
-    view: &View,
-    layout: BandLayout,
+    measurer: Measurer<'_>,
     pool: &ScenePool,
     prefix: Option<GridSpill>,
 ) -> Option<PreparedChunk> {
@@ -892,13 +839,10 @@ fn prepare_timed(
         chunk.scene,
         chunk.ops,
         chunk.path_override,
-        glyph_bbox,
-        view,
-        layout.count,
-        layout.height,
+        measurer,
         pool,
         prefix,
-        &chunk.run_boxes,
+        chunk.measured,
     );
     add_phase(Phase::Prepare, start);
     prepared
@@ -923,7 +867,7 @@ fn render_serial(
         let Some(prefix) = spill.ended(&chunk, &open) else {
             return false;
         };
-        let Some(prepared) = prepare_timed(chunk, glyph_bbox, view, layout, &pool, prefix) else {
+        let Some(prepared) = prepare_timed(chunk, run.measurer, &pool, prefix) else {
             return false;
         };
         if !progress.add(prepared.ops.len()) || !spill.absorb(open, view) {
@@ -1014,8 +958,7 @@ fn render_parallel(
                 let Some(prefix) = spill.ended(&chunk, &open) else {
                     return false;
                 };
-                let Some(prepared) = prepare_timed(chunk, glyph_bbox, view, layout, &pool, prefix)
-                else {
+                let Some(prepared) = prepare_timed(chunk, run.measurer, &pool, prefix) else {
                     return false;
                 };
                 let ok = progress.add(prepared.ops.len()) && spill.absorb(open, view);

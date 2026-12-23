@@ -737,7 +737,7 @@ fn consume_results(
                     return false;
                 };
                 let empty = merger.append(OutputChunk {
-                    run_boxes: Vec::new(),
+                    measured: None,
                     kind: ChunkKind::Spec,
                     scene,
                     ops,

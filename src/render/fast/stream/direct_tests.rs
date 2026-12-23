@@ -8,8 +8,8 @@
 //! ser idéntico byte a byte al del lector general, con 1, 4 y 10 hilos.
 
 use super::{
-    GlyphBBoxes, SIMPLE_BAND_HEIGHT, StreamBands, StreamTuning, assemble_bands, draw_prepared,
-    prepare_chunk, render_streaming_tuned,
+    BandLayout, GlyphBBoxes, Measurer, SIMPLE_BAND_HEIGHT, StreamBands, StreamTuning,
+    assemble_bands, draw_prepared, prepare_chunk, render_streaming_tuned,
 };
 use crate::content::parallel::last_stream_phases;
 use crate::document::Document;
@@ -538,18 +538,15 @@ fn reference_image(doc: &Document, page: &PageInfo, view: &View) -> Result<Optio
     let glyph_bbox = GlyphBBoxes::all_winansi(true).unwrap();
     let count = (view.height as usize).div_ceil(SIMPLE_BAND_HEIGHT);
     let pool = crate::content::parallel::render::new_scene_pool();
-    let Some(prepared) = prepare_chunk(
-        scene,
-        ops,
-        None,
-        &glyph_bbox,
+    let measurer = Measurer {
         view,
-        count,
-        SIMPLE_BAND_HEIGHT,
-        &pool,
-        None,
-        &[],
-    ) else {
+        glyph_bbox: &glyph_bbox,
+        layout: BandLayout {
+            height: SIMPLE_BAND_HEIGHT,
+            count,
+        },
+    };
+    let Some(prepared) = prepare_chunk(scene, ops, None, measurer, &pool, None, None) else {
         return Ok(None);
     };
     let mut bands = StreamBands::new(view, 0, count, 1, SIMPLE_BAND_HEIGHT);
