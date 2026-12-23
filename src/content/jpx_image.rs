@@ -1,0 +1,392 @@
+//! Imágenes `JPXDecode` (ISO 32000-1, 7.4.9 y tabla 89): el espacio de color,
+//! la precisión y a veces la máscara salen del propio JPEG 2000.
+
+use std::sync::Arc;
+
+use crate::color::Space;
+use crate::content::image_mask;
+use crate::content::pixels::{self, Converter};
+use crate::content::resources::{ImageInput, get_optional};
+use crate::document::Document;
+use crate::error::Error;
+use crate::jpx::{self, ColourSpec, Decoded, Plane};
+use crate::scene::{ImageAlpha, ImageData, ImageSource};
+use crate::syntax::{Dict, Obj};
+
+/// Indica si el último filtro de la imagen es JPXDecode.
+pub(crate) fn is_jpx(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+    pixels::last_filter_is(doc, dict, b"JPXDecode")
+}
+
+/// Un canal de salida: de qué componente sale y, si pasa por la paleta, por
+/// qué columna.
+#[derive(Debug, Clone, Copy)]
+struct Channel {
+    component: usize,
+    column: Option<usize>,
+}
+
+/// Los canales de color y el de opacidad.
+struct Channels {
+    colour: Vec<Channel>,
+    /// El canal y si el color viene multiplicado por él.
+    opacity: Option<(Channel, bool)>,
+}
+
+/// Un canal ya listo para leer: su plano, su tabla y su profundidad.
+struct Source<'a> {
+    plane: &'a Plane,
+    palette: Option<(&'a [i64], usize, usize)>,
+    depth: u8,
+    signed: bool,
+}
+
+impl<'a> Source<'a> {
+    fn new(image: &'a Decoded, channel: Channel) -> Option<Self> {
+        let plane = image.components.get(channel.component)?;
+        let mut source = Self {
+            plane,
+            palette: None,
+            depth: plane.depth.min(16),
+            signed: false,
+        };
+        if let Some(column) = channel.column {
+            let palette = image.header.palette.as_ref()?;
+            let &(depth, signed) = palette.depths.get(column)?;
+            source.palette = Some((&palette.values, column, palette.depths.len()));
+            source.depth = depth;
+            source.signed = signed;
+        }
+        Some(source)
+    }
+
+    /// Fila de la imagen `y` en muestras de `bits` bits.
+    fn row(&self, image: &Decoded, y: usize, bits: u8, out: &mut [u16], stride: usize) {
+        let plane = self.plane;
+        if plane.width == 0 || plane.height == 0 {
+            return;
+        }
+        let at = |position: usize, step: u32, origin: usize, len: usize| {
+            (position / step as usize)
+                .saturating_sub(origin)
+                .min(len - 1)
+        };
+        let row = at(image.origin.1 + y, plane.dy, plane.origin.1, plane.height);
+        let line = &plane.data[row * plane.width..][..plane.width];
+        let max = (1u64 << bits) - 1;
+        let from = (1u64 << self.depth.min(38)) - 1;
+        for (x, slot) in out.iter_mut().step_by(stride).enumerate() {
+            let mut value =
+                u64::from(line[at(image.origin.0 + x, plane.dx, plane.origin.0, plane.width)]);
+            if let Some((values, column, columns)) = self.palette {
+                let entries = values.len() / columns;
+                let index = (value as usize).min(entries - 1);
+                let offset = if self.signed {
+                    1i64 << (self.depth - 1)
+                } else {
+                    0
+                };
+                value = (values[index * columns + column] + offset).max(0) as u64;
+            }
+            *slot = if from == max {
+                value.min(max) as u16
+            } else {
+                ((value.min(from) * max + from / 2) / from) as u16
+            };
+        }
+    }
+}
+
+/// Los canales tras la paleta (`cmap`), antes de `cdef`.
+fn all_channels(image: &Decoded, indexed: bool) -> Vec<Channel> {
+    // Con `Indexed` en el PDF las muestras son los índices (7.4.9).
+    if !indexed && image.header.palette.is_some() && !image.header.mapping.is_empty() {
+        return image
+            .header
+            .mapping
+            .iter()
+            .map(|m| Channel {
+                component: m.component,
+                column: m.column,
+            })
+            .collect();
+    }
+    (0..image.components.len())
+        .map(|component| Channel {
+            component,
+            column: None,
+        })
+        .collect()
+}
+
+/// Canales que da el fichero, con la paleta ya aplicada.
+fn image_channels(image: &Decoded) -> usize {
+    all_channels(image, false).len()
+}
+
+/// Separa color y opacidad según `cdef` y ordena el color (I.5.3.6).
+fn channels(image: &Decoded, indexed: bool, colours: Option<usize>) -> Channels {
+    let all = all_channels(image, indexed);
+    let mut colour: Vec<(usize, Channel)> = Vec::new();
+    let mut opacity = None;
+    for (index, &channel) in all.iter().enumerate() {
+        let definition = image.header.definitions.iter().find(|d| d.channel == index);
+        match definition {
+            Some(d) if d.kind == 1 || d.kind == 2 => {
+                opacity.get_or_insert((channel, d.kind == 2));
+            }
+            Some(d) if d.kind == 0 && d.association > 0 && d.association < u16::MAX => {
+                colour.push((usize::from(d.association) - 1, channel));
+            }
+            _ => colour.push((index, channel)),
+        }
+    }
+    colour.sort_by_key(|&(order, _)| order);
+    let mut colour: Vec<Channel> = colour.into_iter().map(|(_, c)| c).collect();
+    let wanted = colours.unwrap_or_else(|| default_colours(image, colour.len()));
+    // Sin `cdef`, el canal que sobra es la opacidad.
+    if opacity.is_none() && image.header.definitions.is_empty() && colour.len() == wanted + 1 {
+        opacity = colour.pop().map(|c| (c, false));
+    }
+    colour.truncate(wanted);
+    Channels { colour, opacity }
+}
+
+/// Canales de color cuando el PDF no da espacio.
+fn default_colours(image: &Decoded, available: usize) -> usize {
+    let wanted = match image.header.colour {
+        Some(ColourSpec::Enumerated(12)) => 4,
+        Some(ColourSpec::Enumerated(17)) => 1,
+        Some(ColourSpec::Enumerated(16 | 18)) => 3,
+        Some(ColourSpec::Icc(components)) => usize::from(components),
+        _ => match available {
+            0..=2 => 1,
+            3 => 3,
+            _ => 4,
+        },
+    };
+    wanted.min(available).max(1)
+}
+
+struct Picture {
+    image: Decoded,
+    channels: Channels,
+    space: Space,
+    /// El PDF trae su propio `/ColorSpace`.
+    declared: bool,
+}
+
+fn load(doc: &Document, dict: &Dict, input: &ImageInput<'_>) -> Result<Picture, Error> {
+    let (data, _) = pixels::coded_data(doc, dict, input)?;
+    let image = jpx::decode(&data)?;
+    let declared = match get_optional(doc, dict, b"ColorSpace")? {
+        Some(raw) => Some(Space::parse(doc, &raw)?),
+        None => None,
+    };
+    // Un espacio que pide más canales de los que trae el fichero no sirve:
+    // vale el color del propio JPX.
+    let declared = declared.filter(|s| s.components() <= image_channels(&image));
+    let indexed = matches!(declared, Some(Space::Indexed(_)));
+    let channels = channels(&image, indexed, declared.as_ref().map(Space::components));
+    let has_space = declared.is_some();
+    let space = match declared {
+        Some(space) => space,
+        None => match channels.colour.len() {
+            3 => Space::Rgb,
+            4 => Space::Cmyk,
+            _ => Space::Gray,
+        },
+    };
+    if channels.colour.len() != space.components() {
+        return Err(Error::Invalid(
+            "el JPX no tiene las componentes de su ColorSpace".into(),
+        ));
+    }
+    Ok(Picture {
+        image,
+        channels,
+        space,
+        declared: has_space,
+    })
+}
+
+/// sYCC a RGB sobre muestras de `bits` bits (IEC 61966-2-1, anexo G).
+fn ycc_to_rgb(row: &mut [u16], bits: u8) {
+    let max = f32::from(u16::MAX >> (16 - bits));
+    let half = f32::from(1u16 << (bits - 1));
+    for pixel in row.as_chunks_mut::<3>().0 {
+        let [y, cb, cr] = pixel.map(f32::from);
+        let (cb, cr) = (cb - half, cr - half);
+        let rgb = [
+            y + 1.402 * cr,
+            y - 0.344_136 * cb - 0.714_136 * cr,
+            y + 1.772 * cb,
+        ];
+        *pixel = rgb.map(|v| v.clamp(0.0, max).round() as u16);
+    }
+}
+
+/// Deshace la mezcla previa del color con el fondo `matte` (0 si no hay):
+/// `c = m + (c' - m) / a` (11.6.5.3).
+fn unblend(row: &mut [u16], alpha: &[u16], matte: &[u16], max: u16) {
+    for (pixel, &a) in row.chunks_exact_mut(matte.len()).zip(alpha) {
+        if a == 0 {
+            continue;
+        }
+        for (v, &m) in pixel.iter_mut().zip(matte) {
+            let diff = f32::from(*v) - f32::from(m);
+            let out = f32::from(m) + diff * f32::from(max) / f32::from(a);
+            *v = out.round().clamp(0.0, f32::from(max)) as u16;
+        }
+    }
+}
+
+/// `/Matte` en muestras de `bits` bits, con el `/Decode` por omisión.
+fn matte_samples(doc: &Document, dict: &Dict, space: &Space, bits: u8) -> Result<Vec<u16>, Error> {
+    let count = space.components();
+    let values = match get_optional(doc, dict, b"Matte")? {
+        Some(Obj::Array(items)) if items.len() == count => items
+            .iter()
+            .map(|v| Ok(doc.deref(v)?.as_f64().unwrap_or(0.0)))
+            .collect::<Result<Vec<_>, Error>>()?,
+        _ => return Ok(vec![0; count]),
+    };
+    let max = f64::from(u16::MAX >> (16 - bits));
+    Ok(values
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let (low, high) = space.default_decode(i, u32::from(bits));
+            ((v - low) / (high - low) * max).clamp(0.0, max).round() as u16
+        })
+        .collect())
+}
+
+/// Muestras de 8 bits, grises o RGB, a RGB.
+fn append_bytes(row: &[u16], components: usize, rgb: &mut Vec<u8>) {
+    if components == 3 {
+        rgb.extend(row.iter().map(|&v| v as u8));
+    } else {
+        for &v in row {
+            rgb.extend_from_slice(&[v as u8; 3]);
+        }
+    }
+}
+
+/// Las muestras en RGB y, con `/SMaskInData`, la opacidad del fichero.
+fn convert(
+    doc: &Document,
+    dict: &Dict,
+    picture: &Picture,
+    mask_in_data: i64,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
+    let image = &picture.image;
+    let sources: Vec<Source<'_>> = picture
+        .channels
+        .colour
+        .iter()
+        .filter_map(|&c| Source::new(image, c))
+        .collect();
+    let components = sources.len();
+    if components == 0 || components != picture.channels.colour.len() {
+        return Err(Error::Invalid("JPX: canales no válidos".into()));
+    }
+    let bits = sources.iter().map(|s| s.depth).max().unwrap_or(8).min(16);
+    let opacity = picture
+        .channels
+        .opacity
+        .filter(|_| mask_in_data > 0)
+        .and_then(|(c, premultiplied)| {
+            Some((Source::new(image, c)?, premultiplied || mask_in_data == 2))
+        });
+    // Sin `/ColorSpace` en el PDF, `/Decode` no cuenta.
+    let empty = Dict::default();
+    let decode_dict = if picture.declared { dict } else { &empty };
+    let mut converter = Converter::new(doc, decode_dict, &picture.space, u32::from(bits))?;
+    let ycc = !picture.declared
+        && components == 3
+        && image.header.colour == Some(ColourSpec::Enumerated(18));
+    // Gris y RGB de 8 bits sin `/Decode` ya son lo que se dibuja.
+    let direct = bits == 8
+        && matches!(picture.space, Space::Gray | Space::Rgb)
+        && get_optional(doc, decode_dict, b"Decode")?.is_none();
+    let pixels = image.width * image.height;
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let mut alpha = opacity.as_ref().map(|_| Vec::with_capacity(pixels));
+    let mut row = vec![0u16; image.width * components];
+    let mut plane = vec![0u16; image.width];
+    let matte = matte_samples(doc, dict, &picture.space, bits)?;
+    for y in 0..image.height {
+        for (c, source) in sources.iter().enumerate() {
+            source.row(image, y, bits, &mut row[c..], components);
+        }
+        if ycc {
+            ycc_to_rgb(&mut row, bits);
+        }
+        if let (Some((source, premultiplied)), Some(alpha)) = (&opacity, alpha.as_mut()) {
+            source.row(image, y, 8, &mut plane, 1);
+            alpha.extend(plane.iter().map(|&a| a as u8));
+            if *premultiplied {
+                source.row(image, y, bits, &mut plane, 1);
+                unblend(&mut row, &plane, &matte, u16::MAX >> (16 - bits));
+            }
+        }
+        if direct {
+            append_bytes(&row, components, &mut rgb);
+        } else {
+            converter.row(&row, &mut rgb)?;
+        }
+    }
+    Ok((rgb, alpha))
+}
+
+/// La imagen `dict`, comprimida con JPXDecode.
+pub(crate) fn image(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    interpolate: bool,
+) -> Result<ImageSource, Error> {
+    let mask_in_data = match get_optional(doc, dict, b"SMaskInData")? {
+        Some(Obj::Int(v)) => v,
+        _ => 0,
+    };
+    let picture = load(doc, dict, input)?;
+    let (rgb, own) = convert(doc, dict, &picture, mask_in_data)?;
+    let (width, height) = (picture.image.width as u32, picture.image.height as u32);
+    let alpha = match own {
+        Some(data) => Some(ImageAlpha {
+            width,
+            height,
+            interpolate,
+            replaces_soft_mask: true,
+            data: Arc::from(data),
+        }),
+        None => image_mask::parse(doc, dict, input, (width, height), 8)?,
+    };
+    let rgb = Arc::from(rgb);
+    Ok(ImageSource {
+        width,
+        height,
+        interpolate,
+        data: match alpha {
+            Some(alpha) => ImageData::Masked { rgb, alpha },
+            None => ImageData::Rgb(rgb),
+        },
+    })
+}
+
+/// Una `/SMask` comprimida con JPXDecode: tamaño y plano de alfa.
+pub(crate) fn mask(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+) -> Result<((u32, u32), Arc<[u8]>), Error> {
+    let picture = load(doc, dict, input)?;
+    let (rgb, _) = convert(doc, dict, &picture, 0)?;
+    let size = (picture.image.width as u32, picture.image.height as u32);
+    Ok((size, rgb.iter().step_by(3).copied().collect()))
+}
+
+#[cfg(test)]
+mod tests;

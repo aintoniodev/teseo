@@ -4,6 +4,7 @@
 use super::soft_mask::{TransferTables, parse_soft_mask};
 use crate::color::Space;
 use crate::content::image_mask;
+use crate::content::jpx_image;
 use crate::content::pixels;
 use crate::content::state::{
     ColorSpace, DeviceSpace, SharedSpace, clamp_unit, parse_blend_name, parse_line_cap,
@@ -752,12 +753,15 @@ pub(crate) fn parse_image_source(
     if crate::content::stencil::is_mask(doc, dict)? {
         return Err(Error::Unsupported("Image /ImageMask".into()));
     }
+    let interpolate = parse_interpolate(doc, dict)?;
+    if jpx_image::is_jpx(doc, dict)? {
+        return jpx_image::image(doc, dict, &input, interpolate);
+    }
     let (width, height) = image_size(doc, dict)?;
     let bits = match get_optional(doc, dict, b"BitsPerComponent")? {
         None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
         Some(v) => as_integer(&v, "BitsPerComponent")?,
     };
-    let interpolate = parse_interpolate(doc, dict)?;
     let size = (width, height);
     let data = match image_mask::parse(doc, dict, &input, size, bits)? {
         Some(alpha) => masked_data(doc, dict, &input, size, bits, alpha)?,

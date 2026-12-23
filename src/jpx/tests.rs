@@ -1,0 +1,420 @@
+//! Flujos construidos por un codificador mínimo: ondícula 5/3, una capa, un
+//! recinto por resolución, con teselas y transformada de color.
+
+use super::block::tests::{encode, samples};
+use super::block::{BandKind, Segment};
+use super::decode;
+
+/// Coeficientes de una señal cuya primera muestra está en `origin` (F.4).
+fn forward(x: &mut [i32], origin: usize) {
+    let len = x.len();
+    if len == 1 {
+        if origin % 2 == 1 {
+            x[0] *= 2;
+        }
+        return;
+    }
+    let source = x.to_vec();
+    let at = |i: isize| {
+        let period = 2 * (len as isize - 1);
+        let m = i.rem_euclid(period);
+        source[m.min(period - m) as usize]
+    };
+    let odd = |i: isize| (i + origin as isize) & 1 == 1;
+    let high = |i: isize| at(i) - ((at(i - 1) + at(i + 1)) >> 1);
+    for (i, out) in x.iter_mut().enumerate() {
+        let i = i as isize;
+        *out = if odd(i) {
+            high(i)
+        } else {
+            at(i) + ((high(i - 1) + high(i + 1) + 2) >> 2)
+        };
+    }
+}
+
+type Rect = [usize; 4];
+
+fn half(r: Rect) -> Rect {
+    r.map(|v| v.div_ceil(2))
+}
+
+/// Un nivel: transforma `data` (el rectángulo `r`) y devuelve LL, HL, LH, HH.
+fn split(data: &mut [i32], r: Rect) -> [(Rect, Vec<i32>); 4] {
+    let (w, h) = (r[2] - r[0], r[3] - r[1]);
+    for x in 0..w {
+        let mut column: Vec<i32> = (0..h).map(|y| data[y * w + x]).collect();
+        forward(&mut column, r[1]);
+        (0..h).for_each(|y| data[y * w + x] = column[y]);
+    }
+    for row in data.chunks_exact_mut(w) {
+        forward(row, r[0]);
+    }
+    [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(ox, oy)| {
+        let rect = [
+            (r[0] + 1 - ox) / 2,
+            (r[1] + 1 - oy) / 2,
+            (r[2] + 1 - ox) / 2,
+            (r[3] + 1 - oy) / 2,
+        ];
+        let mut out = Vec::new();
+        for y in rect[1]..rect[3] {
+            for x in rect[0]..rect[2] {
+                out.push(data[(2 * y + oy - r[1]) * w + 2 * x + ox - r[0]]);
+            }
+        }
+        (rect, out)
+    })
+}
+
+#[derive(Default)]
+struct Bits {
+    out: Vec<u8>,
+    used: u32,
+    room: u32,
+}
+
+impl Bits {
+    fn put(&mut self, value: u32, count: u32) {
+        for i in (0..count).rev() {
+            if self.used == self.room {
+                self.room = if self.out.last() == Some(&0xFF) { 7 } else { 8 };
+                self.out.push(0);
+                self.used = 0;
+            }
+            self.used += 1;
+            *self.out.last_mut().unwrap() |= (((value >> i) & 1) as u8) << (self.room - self.used);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.out.last() == Some(&0xFF) {
+            self.out.push(0);
+        }
+        self.out
+    }
+}
+
+fn put_passes(bits: &mut Bits, n: u32) {
+    match n {
+        1 => bits.put(0, 1),
+        2 => bits.put(2, 2),
+        3..=5 => bits.put(0b1100 | (n - 3), 4),
+        6..=36 => bits.put((0b1111 << 5) | (n - 6), 9),
+        _ => bits.put((0x1FF << 7) | (n - 37), 16),
+    }
+}
+
+/// Lo que un bloque pone en la cabecera y en el cuerpo del paquete.
+fn put_block(bits: &mut Bits, body: &mut Vec<u8>, coded: Option<(u32, Vec<Segment>)>, mb: u32) {
+    let Some((planes, segments)) = coded else {
+        bits.put(0, 1);
+        return;
+    };
+    bits.put(1, 1);
+    bits.put(0, mb - planes);
+    bits.put(1, 1);
+    put_passes(bits, segments.iter().map(|s| s.passes).sum());
+    let needed = segments
+        .iter()
+        .map(|s| {
+            let size = usize::BITS - s.data.len().leading_zeros();
+            size.saturating_sub(s.passes.ilog2())
+        })
+        .max()
+        .unwrap();
+    let length_bits = needed.max(3);
+    for _ in 3..length_bits {
+        bits.put(1, 1);
+    }
+    bits.put(0, 1);
+    for s in &segments {
+        bits.put(s.data.len() as u32, length_bits + s.passes.ilog2());
+        body.extend_from_slice(&s.data);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Setup {
+    pub(crate) size: (usize, usize),
+    pub(crate) tile: usize,
+    pub(crate) levels: usize,
+    pub(crate) components: usize,
+    pub(crate) colour: bool,
+    pub(crate) modes: u8,
+    /// 0 LRCP, 4 CPRL.
+    pub(crate) order: u8,
+}
+
+const MB: u32 = 14;
+
+/// Las sub-bandas de un componente de una tesela, por resolución.
+fn bands(mut data: Vec<i32>, mut r: Rect, levels: usize) -> Vec<Vec<(BandKind, Rect, Vec<i32>)>> {
+    let mut out = Vec::new();
+    for _ in 0..levels {
+        let [ll, hl, lh, hh] = split(&mut data, r);
+        out.push(vec![
+            (BandKind::Hl, hl.0, hl.1),
+            (BandKind::Lh, lh.0, lh.1),
+            (BandKind::Hh, hh.0, hh.1),
+        ]);
+        r = half(r);
+        data = ll.1;
+    }
+    out.push(vec![(BandKind::Ll, r, data)]);
+    out.reverse();
+    out
+}
+
+fn packet(setup: &Setup, bands: &[(BandKind, Rect, Vec<i32>)]) -> Vec<u8> {
+    let mut bits = Bits::default();
+    let mut body = Vec::new();
+    bits.put(1, 1);
+    for (kind, r, values) in bands {
+        let (w, h) = (r[2] - r[0], r[3] - r[1]);
+        if values.is_empty() {
+            continue;
+        }
+        // Un solo bloque: la sub-banda cabe en una celda de 64.
+        assert!(r[0] / 64 == (r[2] - 1) / 64 && r[1] / 64 == (r[3] - 1) / 64);
+        let coded = values
+            .iter()
+            .any(|&v| v != 0)
+            .then(|| encode(values, (w, h), *kind, setup.modes));
+        put_block(&mut bits, &mut body, coded, MB);
+    }
+    let mut out = bits.finish();
+    out.extend(body);
+    out
+}
+
+fn tile_data(setup: &Setup, image: &[Vec<i32>], rect: Rect) -> Vec<u8> {
+    let width = setup.size.0;
+    let mut planes: Vec<Vec<i32>> = image
+        .iter()
+        .map(|plane| {
+            (rect[1]..rect[3])
+                .flat_map(|y| plane[y * width + rect[0]..y * width + rect[2]].to_vec())
+                .map(|v| v - 128)
+                .collect()
+        })
+        .collect();
+    if setup.colour {
+        let [r, g, b, ..] = planes.as_mut_slice() else {
+            panic!("faltan componentes");
+        };
+        for ((r, g), b) in r.iter_mut().zip(g).zip(b) {
+            let y = (*r + 2 * *g + *b) >> 2;
+            (*r, *g, *b) = (y, *b - *g, *r - *g);
+        }
+    }
+    let split: Vec<_> = planes
+        .into_iter()
+        .map(|p| bands(p, rect, setup.levels))
+        .collect();
+    let mut order: Vec<(usize, usize)> = (0..=setup.levels)
+        .flat_map(|r| (0..setup.components).map(move |c| (r, c)))
+        .collect();
+    if setup.order == 4 {
+        order.sort_by_key(|&(r, c)| (c, r));
+    }
+    // Una resolución sin muestras no tiene recintos ni paquetes (B.6).
+    order.retain(|&(r, _)| {
+        let low = (0..setup.levels - r).fold(rect, |rect, _| half(rect));
+        low[2] > low[0] && low[3] > low[1]
+    });
+    order
+        .into_iter()
+        .flat_map(|(r, c)| packet(setup, &split[c][r]))
+        .collect()
+}
+
+fn marker(out: &mut Vec<u8>, code: u16, body: &[u8]) {
+    out.extend(code.to_be_bytes());
+    out.extend((body.len() as u16 + 2).to_be_bytes());
+    out.extend(body);
+}
+
+pub(crate) fn codestream(setup: &Setup, image: &[Vec<i32>]) -> Vec<u8> {
+    let (w, h) = setup.size;
+    let mut out = vec![0xFF, 0x4F];
+    let mut siz = vec![0, 0];
+    for v in [w, h, 0, 0, setup.tile, setup.tile, 0, 0] {
+        siz.extend((v as u32).to_be_bytes());
+    }
+    siz.extend((setup.components as u16).to_be_bytes());
+    for _ in 0..setup.components {
+        siz.extend([7, 1, 1]);
+    }
+    marker(&mut out, 0xFF51, &siz);
+    let cod = [0, setup.order, 0, 1, u8::from(setup.colour)];
+    let style = [setup.levels as u8, 4, 4, setup.modes, 1];
+    marker(&mut out, 0xFF52, &[cod, style].concat());
+    let mut qcd = vec![0x40];
+    qcd.extend(std::iter::repeat_n(
+        ((MB - 1) as u8) << 3,
+        1 + 3 * setup.levels,
+    ));
+    marker(&mut out, 0xFF5C, &qcd);
+    let across = w.div_ceil(setup.tile);
+    for index in 0..across * h.div_ceil(setup.tile) {
+        let (x, y) = (index % across * setup.tile, index / across * setup.tile);
+        let rect = [x, y, (x + setup.tile).min(w), (y + setup.tile).min(h)];
+        let data = tile_data(setup, image, rect);
+        let mut sot = (index as u16).to_be_bytes().to_vec();
+        sot.extend((data.len() as u32 + 14).to_be_bytes());
+        sot.extend([0, 1]);
+        marker(&mut out, 0xFF90, &sot);
+        out.extend([0xFF, 0x93]);
+        out.extend(data);
+    }
+    out.extend([0xFF, 0xD9]);
+    out
+}
+
+fn picture(setup: &Setup) -> Vec<Vec<i32>> {
+    (0..setup.components)
+        .map(|c| {
+            let noise = samples(setup.size.0 * setup.size.1, 9 + c as u32);
+            noise
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (((i % setup.size.0) * 5 + c * 40) as i32 + v / 8).rem_euclid(256))
+                .collect()
+        })
+        .collect()
+}
+
+pub(crate) const BASE: Setup = Setup {
+    size: (37, 29),
+    tile: 64,
+    levels: 3,
+    components: 3,
+    colour: true,
+    modes: 0,
+    order: 0,
+};
+
+#[test]
+fn lossless_streams_round_trip() {
+    let cases = [
+        BASE,
+        Setup { tile: 13, ..BASE },
+        Setup {
+            order: 4,
+            modes: 0x3F,
+            ..BASE
+        },
+        Setup {
+            levels: 0,
+            components: 1,
+            colour: false,
+            ..BASE
+        },
+        Setup {
+            size: (1, 1),
+            levels: 2,
+            ..BASE
+        },
+        Setup {
+            size: (64, 3),
+            levels: 5,
+            components: 2,
+            colour: false,
+            ..BASE
+        },
+    ];
+    for (case, setup) in cases.iter().enumerate() {
+        let image = picture(setup);
+        let got = decode(&codestream(setup, &image)).unwrap();
+        assert_eq!((got.width, got.height), setup.size);
+        for (plane, want) in got.components.iter().zip(&image) {
+            let got: Vec<i32> = plane.data.iter().map(|&v| i32::from(v)).collect();
+            let wrong: Vec<(usize, usize)> = (0..want.len())
+                .filter(|&i| got[i] != want[i])
+                .map(|i| (i % setup.size.0, i / setup.size.0))
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "caso {case}: {} distintos, {:?}",
+                wrong.len(),
+                &wrong[..1]
+            );
+        }
+    }
+}
+
+#[test]
+fn jp2_boxes_wrap_the_codestream() {
+    let image = picture(&BASE);
+    let stream = codestream(&BASE, &image);
+    let mut file = vec![0, 0, 0, 12];
+    file.extend(b"jP  \r\n\x87\n");
+    file.extend([0, 0, 0, 23]);
+    file.extend(b"jp2h");
+    file.extend([0, 0, 0, 15]);
+    file.extend(b"colr\x01\0\0\0\0\0\x10");
+    file.extend([0, 0, 0, 0]);
+    file.extend(b"jp2c");
+    file.extend(&stream);
+    let got = decode(&file).unwrap();
+    assert_eq!(got.header.colour, Some(super::ColourSpec::Enumerated(16)));
+    assert_eq!(got.components.len(), 3);
+}
+
+/// Cortado o con bytes cambiados: se dibuja lo que se pueda, sin pánicos.
+#[test]
+fn damaged_streams_never_panic() {
+    let setup = Setup {
+        tile: 16,
+        modes: 0x3F,
+        ..BASE
+    };
+    let stream = codestream(&setup, &picture(&setup));
+    for cut in (0..stream.len()).step_by(37) {
+        if let Ok(got) = decode(&stream[..cut]) {
+            assert_eq!(got.width, 37);
+        }
+    }
+    let half = decode(&stream[..stream.len() / 2]).unwrap();
+    assert_eq!(half.components.len(), 3);
+    let mut state = 12345u32;
+    for _ in 0..3000 {
+        let mut broken = stream.clone();
+        for _ in 0..3 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let at = (state >> 7) as usize % broken.len();
+            // Casi siempre en las cabeceras, que es donde está el peligro.
+            let at = if state & 1 == 0 { at % 120 } else { at };
+            broken[at] = (state >> 24) as u8;
+        }
+        if let Ok(got) = decode(&broken) {
+            assert_eq!(got.components.is_empty(), got.width == 0);
+        }
+    }
+}
+
+#[test]
+fn absurd_sizes_are_refused() {
+    let mut stream = codestream(&BASE, &picture(&BASE));
+    // Xsiz e Ysiz de 4 000 millones.
+    stream[8..16].copy_from_slice(&[0xEE; 8]);
+    assert!(decode(&stream).is_err());
+    assert!(decode(b"\xFF\x4F").is_err());
+    assert!(decode(b"no es un JPEG 2000").is_err());
+}
+
+/// Una imagen enorme se reconstruye a la resolución que basta.
+#[test]
+fn huge_images_drop_a_level() {
+    let setup = Setup {
+        size: (4096, 2049),
+        components: 1,
+        colour: false,
+        levels: 1,
+        ..BASE
+    };
+    let flat = vec![vec![128; 4096 * 2049]];
+    let got = decode(&codestream(&setup, &flat)).unwrap();
+    assert_eq!((got.width, got.height), (2048, 1025));
+    assert!(got.components[0].data.iter().all(|&v| v == 128));
+}

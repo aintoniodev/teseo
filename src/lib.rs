@@ -16,6 +16,7 @@ pub mod geom;
 pub(crate) mod handoff;
 pub mod image;
 pub mod jpeg;
+mod jpx;
 pub mod pages;
 pub(crate) mod pauses;
 pub mod pool;

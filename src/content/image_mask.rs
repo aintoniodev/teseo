@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::color::{MAX_COMPONENTS, Space};
+use crate::content::jpx_image;
 use crate::content::pixels;
 use crate::content::resources::{
     ImageInput, as_integer, get_optional, image_size, parse_interpolate, required,
@@ -100,6 +101,17 @@ fn soft_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
     if get_optional(doc, dict, b"Matte")?.is_some() {
         return Err(Error::Unsupported("Image /SMask con /Matte".into()));
     }
+    if jpx_image::is_jpx(doc, dict)? {
+        let input = ImageInput::Stream(stream);
+        let ((width, height), data) = jpx_image::mask(doc, dict, &input)?;
+        return Ok(ImageAlpha {
+            width,
+            height,
+            interpolate: parse_interpolate(doc, dict)?,
+            replaces_soft_mask: true,
+            data,
+        });
+    }
     let space = required(doc, dict, b"ColorSpace", "SMask /ColorSpace")?;
     if space.as_name() != Some(b"DeviceGray") {
         return Err(Error::Unsupported(
@@ -109,18 +121,42 @@ fn soft_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
     let (width, height) = image_size(doc, dict)?;
     let bits = required(doc, dict, b"BitsPerComponent", "SMask /BitsPerComponent")?;
     let bits = as_integer(&bits, "BitsPerComponent")?;
-    let input = ImageInput::Stream(stream);
-    let data = pixels::decode_image(doc, dict, &input, (width, height), bits)?;
-    let ImageData::Rgb(gray) = data else {
-        return Err(Error::Unsupported("Image /SMask sin muestras".into()));
-    };
     Ok(ImageAlpha {
         width,
         height,
         interpolate: parse_interpolate(doc, dict)?,
         replaces_soft_mask: true,
-        data: gray.iter().step_by(3).copied().collect(),
+        data: gray_plane(doc, stream, (width, height), bits)?,
     })
+}
+
+/// Las muestras de una máscara gris como un byte por píxel. De 8 bits y sin
+/// `/Decode` ya lo son: no hace falta pasar por RGB.
+fn gray_plane(
+    doc: &Document,
+    stream: &Stream,
+    (width, height): (u32, u32),
+    bits: i64,
+) -> Result<Arc<[u8]>, Error> {
+    let dict = &stream.dict;
+    let input = ImageInput::Stream(stream);
+    let count = u64::from(width) * u64::from(height);
+    let plain = bits == 8
+        && count <= crate::jpeg::MAX_PIXELS
+        && get_optional(doc, dict, b"Decode")?.is_none()
+        && !pixels::is_dct(doc, dict)?;
+    if plain {
+        let data = input.samples(doc, dict, count as usize)?;
+        if data.len() < count as usize {
+            return Err(Error::Invalid("imagen truncada".into()));
+        }
+        return Ok(Arc::from(data));
+    }
+    let data = pixels::decode_image(doc, dict, &input, (width, height), bits)?;
+    let ImageData::Rgb(gray) = data else {
+        return Err(Error::Unsupported("Image /SMask sin muestras".into()));
+    };
+    Ok(gray.iter().step_by(3).copied().collect())
 }
 
 /// Un píxel cuyas muestras, sin decodificar, caen todas en su rango no pinta.
