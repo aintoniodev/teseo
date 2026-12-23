@@ -1933,7 +1933,10 @@ impl<'d> Builder<'d> {
         }
         let shading = match self.get_shading(exec.scope, name.as_ref()) {
             // Un sombreado roto no pinta nada; el resto de la página, sí.
-            Err(Error::Invalid(_) | Error::Missing(_)) => return Ok(()),
+            Err(Error::Invalid(_) | Error::Missing(_)) => {
+                self.damage.skip();
+                return Ok(());
+            }
             found => found?,
         };
         let state = self.intern_state(exec.state.scene_state());

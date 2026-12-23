@@ -1,6 +1,7 @@
 //! Construcción de la `Scene`, deduplicación de nodos y estado, y caché de
 //! recursos.
 
+use crate::content::damage;
 use crate::content::optional::{self, OptionalContent};
 use crate::content::resources::{
     ExtGStateDef, FontDef, FormDef, FormResources, PaintType, ParsedPattern, ResourceScopeId,
@@ -70,6 +71,9 @@ pub enum PatternInfo {
         ext_gstate: Option<Arc<ExtGStateDef>>,
         shading: ShadingId,
         matrix: Matrix,
+        /// El `/Background` del sombreado: al rehacer un trozo en paralelo,
+        /// `shading` puede no estar en la escena que se construye.
+        background: Option<[f32; 3]>,
     },
 }
 
@@ -213,7 +217,8 @@ pub struct Builder<'d> {
     font_refs: HashMap<ObjRef, FontDefId>,
     patterns: Vec<PatternInfo>,
     shading_refs: HashMap<ObjRef, ShadingId>,
-    image_refs: HashMap<ObjRef, ImageId>,
+    image_refs: HashMap<ObjRef, Option<ImageId>>,
+    pub(crate) damage: damage::Damage,
     prefetched_streams: HashMap<ObjRef, Vec<u8>>,
     prefetched_headers: HashMap<ObjRef, crate::content::resources::PatternHeader>,
     /// Bytes de contenido descomprimido que se están ejecutando.
@@ -259,6 +264,7 @@ impl<'d> Builder<'d> {
             patterns,
             shading_refs: HashMap::new(),
             image_refs: HashMap::new(),
+            damage: damage::Damage::default(),
             prefetched_streams: HashMap::new(),
             prefetched_headers: HashMap::new(),
             live_content: 0,
@@ -604,8 +610,18 @@ impl<'d> Builder<'d> {
 
     pub fn get_image_id(&mut self, reference: ObjRef) -> Result<ImageId, Error> {
         if let Some(&id) = self.image_refs.get(&reference) {
-            return Ok(id);
+            // `None`: ya se intentó y está rota; no se vuelve a decodificar.
+            return id.ok_or(Error::Missing("XObject Image roto"));
         }
+        let loaded = self.load_image_id(reference);
+        if loaded.as_ref().map_err(damage::skippable).err() != Some(false) {
+            self.image_refs
+                .insert(reference, loaded.as_ref().ok().copied());
+        }
+        loaded
+    }
+
+    fn load_image_id(&mut self, reference: ObjRef) -> Result<ImageId, Error> {
         let resolved = self.doc.resolve(reference)?;
         let stream = resolved
             .as_stream()
@@ -613,9 +629,7 @@ impl<'d> Builder<'d> {
             .map(Arc::new)
             .ok_or_else(|| Error::Invalid("XObject Image no es un flujo".into()))?;
         let image: ImageSource = parse_image(self.doc, reference, stream)?;
-        let id = self.scene.add_image(image);
-        self.image_refs.insert(reference, id);
-        Ok(id)
+        Ok(self.scene.add_image(image))
     }
 
     pub fn get_pattern_def(
@@ -701,8 +715,10 @@ impl<'d> Builder<'d> {
             )?)),
             None => None,
         };
+        let background = self.scene.shadings[shading.index()].background;
         let id = PatternDefId(self.patterns.len() as u32);
         self.patterns.push(PatternInfo::Shading {
+            background,
             shading,
             matrix,
             ext_gstate,
@@ -731,6 +747,7 @@ impl<'d> Builder<'d> {
         };
         let (key, initial) = form_inputs(def, effective_scope, parent_state, placement);
         if let Some(&id) = self.node_cache.get(&key) {
+            self.damage.recall(id);
             return Ok(id);
         }
         if depth > MAX_DEPTH {
@@ -749,9 +766,11 @@ impl<'d> Builder<'d> {
             ops: Vec::new(),
         });
         self.active.push(def.object);
+        let before = self.damage.count();
         let result = self.execute_stream(&def.stream, None, effective_scope, initial, depth);
         self.active.pop();
         let ops = result?;
+        self.damage.mark(before, node_id);
         self.scene.nodes[node_id.index()].ops = ops;
         self.node_cache.insert(key, node_id);
         Ok(node_id)
@@ -793,6 +812,7 @@ impl<'d> Builder<'d> {
             color: color_key,
         });
         if let Some(&id) = self.node_cache.get(&key) {
+            self.damage.recall(id);
             return Ok(id);
         }
         if depth > MAX_DEPTH {
@@ -820,9 +840,11 @@ impl<'d> Builder<'d> {
         }
         self.active.push(object);
         let decoded = self.prefetched_streams.remove(&object);
+        let before = self.damage.count();
         let result = self.execute_stream(&stream, decoded, effective_scope, initial, depth);
         self.active.pop();
         let ops = result?;
+        self.damage.mark(before, node_id);
         self.scene.nodes[node_id.index()].ops = ops;
         self.node_cache.insert(key, node_id);
         Ok(node_id)
@@ -1042,7 +1064,9 @@ impl<'d> Builder<'d> {
             SoftMaskAction::Mask { form, params } => {
                 let def = self.get_form_def(*form)?;
                 let placement = def.matrix.then(ctm);
+                let before = self.damage.count();
                 let node = self.build_form_node(&def, scope, state, placement, depth)?;
+                self.damage.require_whole(before)?;
                 state.soft_mask = Some(SoftMask {
                     node,
                     to_node: placement,

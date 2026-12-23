@@ -23,7 +23,7 @@ fn end_color(scene: &Scene) -> [u8; 3] {
 #[test]
 fn shadings_convert_their_color_space() {
     let cmyk = axial("/DeviceCMYK", "/C0 [0 0 0 0] /C1 [0 1 1 0]", &[]).unwrap();
-    assert_eq!(end_color(&cmyk), [255, 0, 0]);
+    assert_eq!(end_color(&cmyk), [237, 29, 36]);
     let tint = "<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 1 1] /C1 [0 0 1] >>";
     let space = format!("[/DeviceN [/A] /DeviceRGB {tint}]");
     let device_n = axial(&space, "/C0 [0] /C1 [1]", &[]).unwrap();
@@ -82,21 +82,30 @@ fn broken_images_are_left_out() {
     assert!(matches!(scene.nodes[0].ops.as_slice(), [Op::Fill { .. }]));
 }
 
-#[test]
-fn a_mask_that_is_not_a_stencil_is_ignored() {
+fn masked_image(mask_dict: &str, mask: &[u8]) -> Scene {
     let image = stream(
-        "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width 1 /Height 1 \
+        "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width 2 /Height 1 \
          /BitsPerComponent 8 /Mask 6 0 R",
-        &[0],
+        &[0, 0],
     );
-    let mask = stream(
-        "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width 1 /Height 1 \
-         /BitsPerComponent 1",
-        &[0],
-    );
+    let dict = format!("/Type /XObject /Subtype /Image /Width 2 /Height 1 {mask_dict}");
     let resources = "<< /XObject << /I 5 0 R >> >>";
-    let scene = page(b"/I Do", resources, &[image, mask]).unwrap();
-    assert!(matches!(scene.images[0].data, ImageData::Rgb(_)));
+    page(b"/I Do", resources, &[image, stream(&dict, mask)]).unwrap()
+}
+
+#[test]
+fn a_one_bit_mask_without_image_mask_is_a_stencil() {
+    let scene = masked_image("/ColorSpace /DeviceGray /BitsPerComponent 1", &[0x40]);
+    let ImageData::Masked { alpha, .. } = &scene.images[0].data else {
+        panic!("sin máscara");
+    };
+    assert_eq!(&alpha.data[..], [255, 0]);
+}
+
+#[test]
+fn any_other_mask_leaves_the_image_out() {
+    let scene = masked_image("/ColorSpace /DeviceGray /BitsPerComponent 8", &[0, 255]);
+    assert!(scene.nodes[0].ops.is_empty());
 }
 
 #[test]

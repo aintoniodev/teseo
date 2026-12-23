@@ -87,9 +87,11 @@ pub(crate) fn parse(
             let stream = mask
                 .as_stream()
                 .ok_or_else(|| Error::Invalid("Image /Mask no válida".into()))?;
-            // Una `/Mask` que no es plantilla no es una máscara: se ignora.
-            if !stencil::is_mask(doc, &stream.dict)? {
-                return Ok(None);
+            // Sin `/ImageMask`, solo un flujo de 1 bit y una componente se
+            // puede leer como plantilla. Con otro no se sabe qué tapa y la
+            // imagen se omite: pintarla opaca destaparía lo de debajo.
+            if !stencil::is_mask(doc, &stream.dict)? && !is_one_bit_gray(doc, &stream.dict)? {
+                return Err(Error::Invalid("Image /Mask que no es plantilla".into()));
             }
             let masks = &doc.image_masks;
             masks
@@ -97,6 +99,14 @@ pub(crate) fn parse(
                 .map(Some)
         }
     }
+}
+
+fn is_one_bit_gray(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+    let bits = get_optional(doc, dict, b"BitsPerComponent")?;
+    let Some(space) = get_optional(doc, dict, b"ColorSpace")? else {
+        return Ok(false);
+    };
+    Ok(bits.and_then(|b| b.as_i64()) == Some(1) && Space::parse(doc, &space)?.components() == 1)
 }
 
 /// Una imagen `DeviceGray` cuyo valor, tras `/Decode`, es el alfa.

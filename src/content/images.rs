@@ -2,6 +2,7 @@
 
 use crate::color::Space;
 use crate::content::builder::Builder;
+use crate::content::damage;
 use crate::content::inline::{self, Inline};
 use crate::content::interp::{Exec, PaintMode, PathState};
 use crate::content::lexer::Lexer;
@@ -35,8 +36,7 @@ impl Builder<'_> {
     ) -> Result<(), Error> {
         match self.get_image_id(reference) {
             Ok(image) => self.paint_image(exec, image),
-            Err(Error::Missing(_)) => {}
-            Err(Error::Invalid(why)) if !why.contains("demasiado") => {}
+            Err(error) if damage::skippable(&error) => self.damage.skip(),
             Err(error) => return Err(error),
         }
         Ok(())

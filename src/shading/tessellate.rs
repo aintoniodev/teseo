@@ -82,6 +82,12 @@ impl Strips<Arc<Function>> {
 
     /// Color RGB de unas componentes del espacio de la malla.
     fn direct(&self, color: [f64; COLORS]) -> Result<[f64; 3], Error> {
+        // Gris y RGB sin pasar por `f32`, que puede mover un nivel.
+        match self.space {
+            Space::Gray => return Ok([color[0].clamp(0.0, 1.0); 3]),
+            Space::Rgb => return Ok([0, 1, 2].map(|i| color[i].clamp(0.0, 1.0))),
+            _ => {}
+        }
         let n = self.space.components().min(COLORS);
         let rgb = self.space.to_rgb(&color[..n])?;
         Ok(rgb.map_or([1.0; 3], |rgb| rgb.map(f64::from)))

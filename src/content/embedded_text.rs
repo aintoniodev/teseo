@@ -204,7 +204,8 @@ impl Builder<'_> {
         outline: PathData,
     ) -> Result<(), Error> {
         let placed = self.scene.add_path_slice(&outline.verbs, &outline.points);
-        let bbox = self.painted_box(placed, exec.state.ctm, exec.state.stroke_style());
+        let style = exec.state.stroke_style();
+        let bbox = self.painted_box(placed, exec.state.ctm, style, exec.depth);
         self.push_knockout_group(exec, bbox, |builder, exec| {
             builder.fill_glyph(exec, id, to_node)?;
             builder.stroke_glyph(exec, outline)

@@ -32,6 +32,9 @@ pub fn is_dct(doc: &Document, dict: &Dict) -> Result<bool, Error> {
     Ok(matches!(last.as_name(), Some(b"DCTDecode" | b"DCT")))
 }
 
+/// Bytes en los que se busca la cabecera de un JPEG con filtros delante.
+const JPEG_HEADER: usize = 1 << 20;
+
 /// Las medidas que dice la cabecera del JPEG, si la imagen es uno legible.
 pub(crate) fn jpeg_size(
     doc: &Document,
@@ -41,7 +44,11 @@ pub(crate) fn jpeg_size(
     if !is_dct(doc, dict)? {
         return Ok(None);
     }
-    let (data, _) = jpeg_data(doc, dict, input)?;
+    // La cabecera está al principio: los filtros de delante no se deshacen
+    // enteros dos veces.
+    let Ok((data, _)) = jpeg_data(doc, dict, input, Cap::truncated(JPEG_HEADER)) else {
+        return Ok(None);
+    };
     let Ok(decoder) = Decoder::new(&data) else {
         return Ok(None);
     };
@@ -159,7 +166,7 @@ fn jpeg_rows(
     (components, (width, height)): (usize, (usize, usize)),
     row: &mut dyn FnMut(&[u16]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let (data, transform) = jpeg_data(doc, dict, input)?;
+    let (data, transform) = jpeg_data(doc, dict, input, Cap::strict(STREAM_LIMIT))?;
     let decoder = Decoder::new(&data)?;
     if decoder.width() != width || decoder.height() != height {
         return Err(Error::Invalid(
@@ -187,6 +194,7 @@ fn jpeg_data<'a>(
     doc: &'a Document,
     dict: &Dict,
     input: &'a ImageInput<'_>,
+    cap: Cap,
 ) -> Result<(Cow<'a, [u8]>, Option<bool>), Error> {
     let filter = get_optional(doc, dict, b"Filter")?;
     let prefix: Vec<Obj> = match &filter {
@@ -208,7 +216,7 @@ fn jpeg_data<'a>(
             .map(|v| v != 0.0),
         _ => None,
     };
-    let data = apply_prefix(doc, dict, input.raw(doc)?, prefix, previous)?;
+    let data = apply_prefix(doc, dict, input.raw(doc)?, prefix, previous, cap)?;
     Ok((data, transform))
 }
 
@@ -219,6 +227,7 @@ fn apply_prefix<'a>(
     raw: &'a [u8],
     prefix: Vec<Obj>,
     parameters: Obj,
+    cap: Cap,
 ) -> Result<Cow<'a, [u8]>, Error> {
     if prefix.is_empty() {
         return Ok(Cow::Borrowed(raw));
@@ -227,11 +236,7 @@ fn apply_prefix<'a>(
     partial.insert(&b"Filter"[..], Obj::Array(prefix.into()));
     partial.insert(&b"DecodeParms"[..], parameters);
     let chain = filters::parse(&partial, |obj| doc.deref(obj))?;
-    Ok(Cow::Owned(filters::decode(
-        &chain,
-        raw,
-        Cap::strict(STREAM_LIMIT),
-    )?))
+    Ok(Cow::Owned(filters::decode(&chain, raw, cap)?))
 }
 
 /// De muestras enteras a RGB pasando por `/Decode` y el espacio de color.
@@ -252,7 +257,7 @@ impl<'s> Converter<'s> {
         if count == 0 || count > MAX_COMPONENTS {
             return Err(Error::Invalid("componentes de imagen no válidas".into()));
         }
-        let decode = match get_optional(doc, dict, b"Decode")? {
+        let decode: Vec<(f64, f64)> = match get_optional(doc, dict, b"Decode")? {
             None => (0..count).map(|i| space.default_decode(i, bits)).collect(),
             Some(Obj::Array(items)) if items.len() == count * 2 => items
                 .as_chunks::<2>()

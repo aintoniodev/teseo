@@ -3,6 +3,7 @@
 mod annotations;
 pub(crate) mod builder;
 pub mod compare;
+mod damage;
 mod embedded_text;
 pub(crate) mod image_mask;
 mod images;
@@ -100,3 +101,6 @@ const MIN_SHRINK_STREAM_BYTES: usize = 4 << 20;
 
 #[cfg(test)]
 mod real_color_tests;
+
+#[cfg(test)]
+mod real_pixel_tests;

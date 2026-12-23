@@ -235,6 +235,18 @@ fn free_triangle_interpolates_the_colors() {
 }
 
 #[test]
+fn an_indexed_mesh_interpolates_in_its_base_space() {
+    // Paleta rojo, verde, azul: entre los índices 0 y 2 no asoma el verde.
+    let data = [[0u8, 0, 0, 0], [0, 100, 0, 2], [0, 0, 100, 0]].concat();
+    let shading = stream(
+        "/ShadingType 4 /ColorSpace [/Indexed /DeviceRGB 2 <FF0000 00FF00 0000FF>] \
+         /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 255]",
+        &data,
+    );
+    check_shade(shading, &[], &[(50, 10, [126, 0, 129])]);
+}
+
+#[test]
 fn truncated_mesh_paints_what_is_complete() {
     let mut data = [
         vertex(0, 0, 0, RED),

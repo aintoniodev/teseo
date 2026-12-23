@@ -1,0 +1,57 @@
+//! Las piezas rotas que se omiten. En la página se sigue sin ellas; en una
+//! máscara no, porque al faltar la pieza podría aclararse y destapar lo que
+//! ocultaba.
+
+use crate::error::Error;
+use crate::scene::NodeId;
+use std::collections::HashSet;
+
+/// Si el error es de una imagen rota, que se puede omitir. Los topes de
+/// tamaño no lo son.
+pub(crate) fn skippable(error: &Error) -> bool {
+    match error {
+        Error::Missing(_) => true,
+        Error::Invalid(why) => !why.contains("demasiado"),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Damage {
+    skipped: usize,
+    /// Nodos a los que les falta algo: quien los reutiliza también lo omite.
+    nodes: HashSet<NodeId>,
+}
+
+impl Damage {
+    pub(crate) fn skip(&mut self) {
+        self.skipped += 1;
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.skipped
+    }
+
+    /// Apunta `node` si desde `before` se omitió algo al construirlo.
+    pub(crate) fn mark(&mut self, before: usize, node: NodeId) {
+        if self.skipped != before {
+            self.nodes.insert(node);
+        }
+    }
+
+    /// Un nodo ya construido que se vuelve a usar.
+    pub(crate) fn recall(&mut self, node: NodeId) {
+        if self.nodes.contains(&node) {
+            self.skip();
+        }
+    }
+
+    /// Error si desde `before` se omitió algo.
+    pub(crate) fn require_whole(&self, before: usize) -> Result<(), Error> {
+        if self.skipped == before {
+            Ok(())
+        } else {
+            Err(Error::Invalid("máscara con una pieza rota".into()))
+        }
+    }
+}

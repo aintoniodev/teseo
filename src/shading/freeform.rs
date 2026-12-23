@@ -9,7 +9,7 @@
 use super::color::parse_function;
 use super::tessellate::{self, COLORS, Patch, Strips, Vertex};
 use super::{BitReader, ShadingKind, decode_value, field_int, optional, parse_decode};
-use crate::color::Space;
+use crate::color::{Indexed, Space};
 use crate::document::Document;
 use crate::error::Error;
 use crate::function::Function;
@@ -51,6 +51,8 @@ struct Records<'a> {
     components: usize,
     /// Pares (mínimo, máximo) para x, y y cada componente.
     decode: Vec<(f64, f64)>,
+    /// Paleta de una malla `Indexed`: los colores se interpolan en su base.
+    palette: Option<Box<Indexed>>,
 }
 
 impl Records<'_> {
@@ -74,6 +76,9 @@ impl Records<'_> {
         for (i, slot) in out.iter_mut().enumerate().take(self.components) {
             let raw = self.bits.read(self.bits_component).ok()?;
             *slot = decode_value(raw, self.bits_component, self.decode[2 + i]);
+        }
+        if let Some(palette) = &self.palette {
+            out = palette_color(palette, out[0].round().max(0.0) as usize)?;
         }
         Some(out)
     }
@@ -132,6 +137,35 @@ impl Records<'_> {
     }
 }
 
+/// El color de una entrada de la paleta, en el espacio de [`vertex_space`].
+fn palette_color(palette: &Indexed, index: usize) -> Option<[f64; COLORS]> {
+    let mut out = [0.0; COLORS];
+    let n = palette.base.components();
+    if n <= COLORS {
+        out[..n].copy_from_slice(&palette.base_values(index)[..n]);
+    } else {
+        let rgb = palette.lookup(index).ok()?.unwrap_or([1.0; 3]);
+        out[..3].copy_from_slice(&rgb.map(f64::from));
+    }
+    Some(out)
+}
+
+/// Espacio en el que se interpolan los vértices y, si hace falta, su paleta:
+/// un índice no se puede interpolar (ISO 32000, 8.7.4).
+fn vertex_space(space: &Space, has_function: bool) -> (Space, Option<Box<Indexed>>) {
+    match space {
+        Space::Indexed(palette) if !has_function => {
+            let base = if palette.base.components() <= COLORS {
+                palette.base.clone()
+            } else {
+                Space::Rgb
+            };
+            (base, Some(palette.clone()))
+        }
+        _ => (space.clone(), None),
+    }
+}
+
 /// Parche tal como viene en el flujo.
 #[derive(Clone, Copy)]
 struct StreamPatch {
@@ -184,8 +218,10 @@ pub(super) fn parse(
     };
     let data = doc.stream_data_vec(stream)?;
     let components = components_of(space, function.is_some())?;
-    let records = open_records(doc, dict, &data, components)?;
-    let strips = Strips::new(space, function, &records.decode);
+    let mut records = open_records(doc, dict, &data, components)?;
+    let (space, palette) = vertex_space(space, function.is_some());
+    records.palette = palette;
+    let strips = Strips::new(&space, function, &records.decode);
     let strips = if shading_type == 4 {
         read_triangles(records, strips)?
     } else {
@@ -227,6 +263,7 @@ fn open_records<'a>(
         bits_component: bits(doc, dict, "BitsPerComponent", 16)?,
         components,
         decode: parse_decode(doc, dict, components)?,
+        palette: None,
     })
 }
 
@@ -259,10 +296,12 @@ pub(super) fn parse_lattice(
         bits_component: bits(doc, dict, "BitsPerComponent", 16)?,
         components,
         decode: parse_decode(doc, dict, components)?,
+        palette: None,
     };
-    let strips = Strips::new(space, function, &records.decode);
+    let (space, palette) = vertex_space(space, function.is_some());
+    records.palette = palette;
+    let mut strips = Strips::new(&space, function, &records.decode);
     let triangles = lattice_triangles(&mut records, columns)?;
-    let mut strips = strips;
     strips.triangles(&triangles)?;
     strips.into_mesh()
 }
