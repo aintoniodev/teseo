@@ -79,7 +79,13 @@ fn broken_images_are_left_out() {
     );
     let resources = "<< /XObject << /I 5 0 R >> >>";
     let scene = page(b"/I Do 0 0 5 5 re f", resources, &[image]).unwrap();
-    assert!(matches!(scene.nodes[0].ops.as_slice(), [Op::Fill { .. }]));
+    assert!(is_unseen(&scene));
+    assert!(matches!(scene.nodes[0].ops.last(), Some(Op::Fill { .. })));
+}
+
+/// La imagen rota queda en un píxel que no se ve.
+fn is_unseen(scene: &Scene) -> bool {
+    matches!(&scene.images[0].data, ImageData::Masked { alpha, .. } if alpha.data[..] == [0])
 }
 
 fn masked_image(mask_dict: &str, mask: &[u8]) -> Scene {
@@ -105,7 +111,7 @@ fn a_one_bit_mask_without_image_mask_is_a_stencil() {
 #[test]
 fn any_other_mask_leaves_the_image_out() {
     let scene = masked_image("/ColorSpace /DeviceGray /BitsPerComponent 8", &[0, 255]);
-    assert!(scene.nodes[0].ops.is_empty());
+    assert!(is_unseen(&scene));
 }
 
 #[test]

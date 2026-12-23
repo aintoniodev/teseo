@@ -116,6 +116,27 @@ fn a_mask_without_image_mask_never_uncovers() {
 }
 
 #[test]
+fn a_broken_image_in_a_mask_is_not_drawn_around() {
+    let group = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency \
+         /CS /DeviceGray >> /Resources << /XObject << /I 6 0 R >> >>",
+        b"q 100 0 0 100 0 0 cm /I Do Q",
+    );
+    let image = stream(
+        "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width 2 /Height 2 \
+         /BitsPerComponent 8 /Filter /DCTDecode",
+        b"1234",
+    );
+    let resources = "<< /ExtGState << /M << /SMask << /S /Luminosity /G 5 0 R /BC [1] >> >> >> >>";
+    let drawn = draw(
+        "/M gs 1 0 0 rg 0 0 100 100 re f",
+        resources,
+        &[group, image],
+    );
+    assert!(matches!(drawn, Err(Error::Invalid(_))));
+}
+
+#[test]
 fn a_broken_piece_in_a_mask_is_not_drawn_around() {
     // La máscara tendría que ser negra; sin el `sh`, el `/BC` claro destaparía.
     let group = |content: &[u8]| {

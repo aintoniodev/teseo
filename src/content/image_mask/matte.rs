@@ -2,10 +2,11 @@
 //! vienen ya mezclados con un color de fondo y hay que deshacer la mezcla.
 
 use crate::color::Space;
+use crate::content::image_budget::{AreaReducer, Size};
 use crate::content::resources::{get_optional, parse_number_array};
 use crate::document::Document;
 use crate::error::Error;
-use crate::scene::ImageAlpha;
+use crate::scene::{ImageAlpha, ImageData, ImageSource};
 use crate::syntax::Dict;
 use std::sync::Arc;
 
@@ -31,6 +32,50 @@ pub(crate) fn undo(
     }
     *rgb = Arc::from(out);
     Ok(())
+}
+
+/// Si la `/SMask` de la imagen trae `/Matte`.
+pub(crate) fn present(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+    let Some(soft) = get_optional(doc, dict, b"SMask")? else {
+        return Ok(false);
+    };
+    match soft.as_stream() {
+        Some(stream) => Ok(get_optional(doc, &stream.dict, b"Matte")?.is_some()),
+        None => Ok(false),
+    }
+}
+
+/// La imagen, ya sin la mezcla, reducida a `target` con su alfa.
+pub(crate) fn reduced(image: ImageSource, target: Size) -> ImageSource {
+    let size = (image.width, image.height);
+    let ImageData::Masked { rgb, alpha } = &image.data else {
+        return image;
+    };
+    if (alpha.width, alpha.height) != size {
+        return image;
+    }
+    let shrink = |plane: &[u8], channels: usize| {
+        let mut reducer = AreaReducer::new(size, target, channels);
+        for row in plane.chunks_exact(size.0 as usize * channels) {
+            reducer.push(row);
+        }
+        reducer.finish()
+    };
+    let data = ImageData::Masked {
+        rgb: shrink(rgb, 3),
+        alpha: ImageAlpha {
+            width: target.0,
+            height: target.1,
+            data: shrink(&alpha.data, 1),
+            ..alpha.clone()
+        },
+    };
+    ImageSource {
+        width: target.0,
+        height: target.1,
+        data,
+        ..image
+    }
 }
 
 /// `c = m + (c' - m) / α`. Donde no hay alfa el color no se ve.

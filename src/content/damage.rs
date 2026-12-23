@@ -3,7 +3,7 @@
 //! ocultaba.
 
 use crate::error::Error;
-use crate::scene::NodeId;
+use crate::scene::{NodeId, Op, Paint, Scene};
 use std::collections::HashSet;
 
 /// Si el error es de una imagen rota, que se puede omitir. Los topes de
@@ -14,6 +14,37 @@ pub(crate) fn skippable(error: &Error) -> bool {
         Error::Invalid(why) => !why.contains("demasiado"),
         _ => false,
     }
+}
+
+/// Si alguna de las imágenes `ids` se pinta dentro de una máscara.
+pub(crate) fn in_mask(scene: &Scene, ids: &[usize]) -> bool {
+    let masks = scene
+        .states
+        .iter()
+        .filter_map(|state| state.soft_mask.as_ref());
+    let mut pending: Vec<NodeId> = masks.map(|mask| mask.node).collect();
+    let mut seen = HashSet::new();
+    while let Some(id) = pending.pop() {
+        let Some(node) = scene.nodes.get(id.index()) else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        for op in &node.ops {
+            match *op {
+                Op::Image { image, .. } if ids.contains(&image.index()) => return true,
+                Op::Child { node, .. } => pending.push(node),
+                Op::Fill { paint, .. } | Op::Stroke { paint, .. } => {
+                    if let Some(Paint::Tiling(tiling)) = scene.paints.get(paint.index()) {
+                        pending.extend(scene.tilings.get(tiling.index()).map(|t| t.cell));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Default)]

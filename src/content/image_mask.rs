@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::color::{MAX_COMPONENTS, Space};
+use crate::content::image_budget::{AreaReducer, MOST_SOURCE_PIXELS, Shrink, Size};
 use crate::content::pixels;
 use crate::content::resources::{
     ImageInput, as_integer, get_optional, image_size, parse_interpolate, required,
@@ -13,16 +14,25 @@ use crate::content::resources::{
 use crate::content::stencil;
 use crate::document::Document;
 use crate::error::Error;
-use crate::scene::{ImageAlpha, ImageData};
+use crate::scene::ImageAlpha;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 
 pub(crate) mod matte;
+mod weights;
+pub(crate) use weights::{Weights, weights};
 
 /// Máscaras ya decodificadas de un documento, mientras alguna imagen las use:
 /// muchas imágenes pequeñas pueden compartir una máscara enorme. El plano va
 /// aparte, en débil; el booleano distingue `/SMask` de `/Mask`.
 #[derive(Default)]
-pub(crate) struct MaskCache(Mutex<HashMap<(ObjRef, bool), CachedMask>>);
+pub(crate) struct MaskCache {
+    masks: Mutex<HashMap<MaskKey, CachedMask>>,
+    /// Los pesos de la última máscara, mientras se leen las que la comparten.
+    weights: Mutex<Option<(ObjRef, bool, Weights)>>,
+}
+
+/// La máscara, si es `/SMask` y a qué tamaño se leyó.
+type MaskKey = (ObjRef, bool, Option<Size>);
 
 type CachedMask = (ImageAlpha, Weak<[u8]>);
 
@@ -31,10 +41,10 @@ impl MaskCache {
     /// decodifica sin el cerrojo: varios hilos pueden repetirla, no esperarse.
     fn get(
         &self,
-        (stream, soft): (&Stream, bool),
+        (stream, soft, target): (&Stream, bool, Option<Size>),
         decode: impl FnOnce() -> Result<ImageAlpha, Error>,
     ) -> Result<ImageAlpha, Error> {
-        let key = (stream.id, soft);
+        let key = (stream.id, soft, target);
         let live = |cached: &CachedMask| {
             let data = cached.1.upgrade()?;
             Some(ImageAlpha {
@@ -42,7 +52,7 @@ impl MaskCache {
                 ..cached.0.clone()
             })
         };
-        let lock = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let lock = || self.masks.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(alpha) = lock().get(&key).and_then(live) {
             return Ok(alpha);
         }
@@ -58,6 +68,28 @@ impl MaskCache {
         cache.insert(key, (empty, Arc::downgrade(&alpha.data)));
         Ok(alpha)
     }
+
+    /// Los pesos de la máscara `stream`, calculados con `compute` si la última
+    /// pedida era otra.
+    fn weights(
+        &self,
+        (stream, soft): (&Stream, bool),
+        compute: impl FnOnce() -> Result<Weights, Error>,
+    ) -> Result<Weights, Error> {
+        let mut last = self.weights.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((id, kind, weights)) = last.as_ref()
+            && (*id, *kind) == (stream.id, soft)
+        {
+            return Ok(weights.clone());
+        }
+        let weights = compute()?;
+        *last = Some((stream.id, soft, weights.clone()));
+        Ok(weights)
+    }
+
+    pub(crate) fn forget_weights(&self) {
+        *self.weights.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 /// El alfa propio de la imagen `dict`, de `size` píxeles, si tiene alguno.
@@ -66,8 +98,8 @@ pub(crate) fn parse(
     doc: &Document,
     dict: &Dict,
     input: &ImageInput<'_>,
-    size: (u32, u32),
-    bits: i64,
+    (size, bits): (Size, i64),
+    shrink: Option<Shrink>,
 ) -> Result<Option<ImageAlpha>, Error> {
     if let Some(soft) = get_optional(doc, dict, b"SMask")?
         && soft.as_name() != Some(b"None")
@@ -75,14 +107,18 @@ pub(crate) fn parse(
         let stream = soft
             .as_stream()
             .ok_or_else(|| Error::Invalid("Image /SMask no es un flujo".into()))?;
+        let target = target_of(doc, &stream.dict, shrink)?;
         let masks = &doc.image_masks;
         return masks
-            .get((stream, true), || soft_mask(doc, stream))
+            .get((stream, true, target), || soft_mask(doc, stream, target))
             .map(Some);
     }
     match get_optional(doc, dict, b"Mask")? {
         None => Ok(None),
-        Some(Obj::Array(ranges)) => color_key(doc, dict, input, &ranges, size, bits).map(Some),
+        Some(Obj::Array(ranges)) => {
+            let target = shrink.and_then(|shrink| shrink.target(size));
+            color_key(doc, dict, input, &ranges, (size, bits, target)).map(Some)
+        }
         Some(mask) => {
             let stream = mask
                 .as_stream()
@@ -93,9 +129,12 @@ pub(crate) fn parse(
             if !stencil::is_mask(doc, &stream.dict)? && !is_one_bit_gray(doc, &stream.dict)? {
                 return Err(Error::Invalid("Image /Mask que no es plantilla".into()));
             }
+            let target = target_of(doc, &stream.dict, shrink)?;
             let masks = &doc.image_masks;
             masks
-                .get((stream, false), || explicit_mask(doc, stream))
+                .get((stream, false, target), || {
+                    explicit_mask(doc, stream, target)
+                })
                 .map(Some)
         }
     }
@@ -109,8 +148,17 @@ fn is_one_bit_gray(doc: &Document, dict: &Dict) -> Result<bool, Error> {
     Ok(bits.and_then(|b| b.as_i64()) == Some(1) && Space::parse(doc, &space)?.components() == 1)
 }
 
+/// El tamaño al que se lee la máscara de diccionario `dict`.
+fn target_of(doc: &Document, dict: &Dict, shrink: Option<Shrink>) -> Result<Option<Size>, Error> {
+    let Some(shrink) = shrink else {
+        return Ok(None);
+    };
+    let drawn = shrink.shared.unwrap_or(shrink.drawn);
+    Ok(Shrink { drawn, ..shrink }.target(image_size(doc, dict)?))
+}
+
 /// Una imagen `DeviceGray` cuyo valor, tras `/Decode`, es el alfa.
-fn soft_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
+fn soft_mask(doc: &Document, stream: &Stream, target: Option<Size>) -> Result<ImageAlpha, Error> {
     let dict = &stream.dict;
     let space = required(doc, dict, b"ColorSpace", "SMask /ColorSpace")?;
     if space.as_name() != Some(b"DeviceGray") {
@@ -122,16 +170,14 @@ fn soft_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
     let bits = required(doc, dict, b"BitsPerComponent", "SMask /BitsPerComponent")?;
     let bits = as_integer(&bits, "BitsPerComponent")?;
     let input = ImageInput::Stream(stream);
-    let data = pixels::decode_image(doc, dict, &input, (width, height), bits)?;
-    let ImageData::Rgb(gray) = data else {
-        return Err(Error::Unsupported("Image /SMask sin muestras".into()));
-    };
+    let data = pixels::decode_plane(doc, dict, &input, ((width, height), bits, target), 1)?;
+    let (width, height) = target.unwrap_or((width, height));
     Ok(ImageAlpha {
         width,
         height,
         interpolate: parse_interpolate(doc, dict)?,
         replaces_soft_mask: true,
-        data: gray.iter().step_by(3).copied().collect(),
+        data,
     })
 }
 
@@ -141,12 +187,29 @@ fn color_key(
     dict: &Dict,
     input: &ImageInput<'_>,
     ranges: &[Obj],
-    (width, height): (u32, u32),
-    bits: i64,
+    ((width, height), bits, target): (Size, i64, Option<Size>),
 ) -> Result<ImageAlpha, Error> {
-    if u64::from(width) * u64::from(height) > crate::jpeg::MAX_PIXELS {
+    let most = target.map_or(crate::jpeg::MAX_PIXELS, |_| MOST_SOURCE_PIXELS);
+    if u64::from(width) * u64::from(height) > most {
         return Err(Error::Invalid("imagen demasiado grande".into()));
     }
+    let mut plane = Plane::new((width, height), target);
+    let shape = ((width, height), bits, target.is_some());
+    keyed_rows(doc, dict, input, ranges, shape, &mut |line| {
+        plane.push(line)
+    })?;
+    Ok(plane.alpha(false, false))
+}
+
+/// El alfa de una clave de color, fila a fila.
+fn keyed_rows(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    ranges: &[Obj],
+    ((width, height), bits, streamed): (Size, i64, bool),
+    sink: &mut dyn FnMut(&[u8]),
+) -> Result<(), Error> {
     let space = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
     let components = Space::parse(doc, &space)?.components();
     if components == 0 || components > MAX_COMPONENTS || ranges.len() != components * 2 {
@@ -162,50 +225,93 @@ fn color_key(
         pixels::checked_bits(bits)?
     };
     let size = (width as usize, height as usize);
-    let mut data = Vec::new();
-    pixels::sample_rows(doc, dict, input, (components, size, bits), &mut |row| {
-        data.extend(row.chunks_exact(components).map(|pixel| {
+    let mut line = Vec::new();
+    let row = &mut |row: &[u16]| {
+        line.clear();
+        line.extend(row.chunks_exact(components).map(|pixel| {
             let keyed = pixel
                 .iter()
                 .zip(bounds.as_chunks::<2>().0)
                 .all(|(&v, &[low, high])| (low..=high).contains(&i64::from(v)));
             if keyed { 0 } else { 255 }
         }));
+        sink(&line);
         Ok(())
-    })?;
-    Ok(ImageAlpha {
-        width,
-        height,
-        interpolate: false,
-        replaces_soft_mask: false,
-        data: Arc::from(data),
-    })
+    };
+    let shape = (components, size, bits);
+    if streamed {
+        pixels::reduced_rows(doc, dict, input, shape, row)
+    } else {
+        pixels::sample_rows(doc, dict, input, shape, row)
+    }
 }
 
-/// Una plantilla de 1 bit: pinta donde ella pintaría. Las muestras que falten
-/// no pintan.
-fn explicit_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
+/// El alfa de una plantilla, fila a fila. Las muestras que falten no pintan.
+fn stencil_rows(doc: &Document, stream: &Stream, sink: &mut dyn FnMut(&[u8])) -> Result<(), Error> {
     let dict = &stream.dict;
     let (width, height) = stencil::size(doc, dict)?;
     let painted = stencil::painted_bit(doc, dict)?;
     let samples = stencil::stream_samples(doc, stream)?;
     let row_bytes = width.div_ceil(8);
-    let mut data = vec![0u8; width * height];
-    for (y, row) in data.chunks_exact_mut(width).enumerate() {
-        for (x, alpha) in row.iter_mut().enumerate() {
+    let mut line = vec![0u8; width];
+    for y in 0..height {
+        for (x, alpha) in line.iter_mut().enumerate() {
             let byte = samples.get(y * row_bytes + x / 8);
-            if byte.is_some_and(|b| (b & (0x80 >> (x % 8)) != 0) == painted) {
-                *alpha = 255;
-            }
+            let paints = byte.is_some_and(|b| (b & (0x80 >> (x % 8)) != 0) == painted);
+            *alpha = if paints { 255 } else { 0 };
+        }
+        sink(&line);
+    }
+    Ok(())
+}
+
+/// Un plano de alfa que se llena fila a fila, entero o reducido.
+struct Plane {
+    size: Size,
+    reducer: Option<AreaReducer>,
+    data: Vec<u8>,
+}
+
+impl Plane {
+    fn new(size: Size, target: Option<Size>) -> Self {
+        Self {
+            size: target.unwrap_or(size),
+            reducer: target.map(|target| AreaReducer::new(size, target, 1)),
+            data: Vec::new(),
         }
     }
-    Ok(ImageAlpha {
-        width: width as u32,
-        height: height as u32,
-        interpolate: parse_interpolate(doc, dict)?,
-        replaces_soft_mask: false,
-        data: Arc::from(data),
-    })
+
+    fn push(&mut self, row: &[u8]) {
+        match &mut self.reducer {
+            Some(reducer) => reducer.push(row),
+            None => self.data.extend_from_slice(row),
+        }
+    }
+
+    fn alpha(self, interpolate: bool, replaces_soft_mask: bool) -> ImageAlpha {
+        let data = self
+            .reducer
+            .map_or_else(|| Arc::from(self.data), AreaReducer::finish);
+        ImageAlpha {
+            width: self.size.0,
+            height: self.size.1,
+            interpolate,
+            replaces_soft_mask,
+            data,
+        }
+    }
+}
+
+/// Una plantilla de 1 bit: pinta donde ella pintaría.
+fn explicit_mask(
+    doc: &Document,
+    stream: &Stream,
+    target: Option<Size>,
+) -> Result<ImageAlpha, Error> {
+    let (width, height) = stencil::size(doc, &stream.dict)?;
+    let mut plane = Plane::new((width as u32, height as u32), target);
+    stencil_rows(doc, stream, &mut |line| plane.push(line))?;
+    Ok(plane.alpha(parse_interpolate(doc, &stream.dict)?, false))
 }
 
 #[cfg(test)]

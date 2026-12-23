@@ -1,6 +1,7 @@
 //! Tipos de la página ya entendida, sin lógica de dibujo.
 
 use crate::error::Error;
+use crate::filters::Predictor;
 use crate::geom::{Matrix, Point, Rect};
 use crate::shading::Shading;
 use crate::soft_mask::MaskParams;
@@ -594,7 +595,11 @@ pub enum ImageData {
     Flate {
         source: Source,
         range: Range<usize>,
+        /// El predictor que hay que deshacer tras inflar.
+        predictor: Option<Predictor>,
     },
+    /// Todavía sin leer: la construcción de la escena la sustituye al acabar.
+    Pending(Arc<crate::content::deferred::PendingImage>),
     /// RGB ya decodificado con la máscara propia de la imagen.
     Masked {
         rgb: Arc<[u8]>,
@@ -642,7 +647,7 @@ impl ImageSource {
         let (rgb, alpha) = match &self.data {
             ImageData::Rgb(rgb) => (rgb, None),
             ImageData::Masked { rgb, alpha } => (rgb, Some(alpha)),
-            ImageData::Flate { .. } => {
+            ImageData::Flate { .. } | ImageData::Pending(_) => {
                 return Err(Error::Unsupported("imagen con datos Flate".into()));
             }
         };
@@ -676,6 +681,45 @@ pub struct Scene {
     /// Algún `/ExtGState` puso `/AIS true`: el alfa y las máscaras son forma.
     /// Solo se distingue de la opacidad dentro de un grupo knockout.
     pub alpha_is_shape: bool,
+    /// Texto que no se pudo dibujar al construirla.
+    pub lost_text: LostText,
+}
+
+/// Fuentes que se nombran en un aviso como mucho, y bytes de cada nombre.
+const MAX_WARNED_FONTS: usize = 8;
+const MAX_WARNED_NAME: usize = 64;
+
+/// Caracteres que se dejaron en hueco por no haber con qué dibujarlos.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LostText {
+    pub chars: u64,
+    pub fonts: std::collections::BTreeSet<String>,
+}
+
+impl LostText {
+    /// Cuenta un carácter de la fuente `name`, que viene del fichero.
+    pub fn add(&mut self, name: &[u8]) {
+        self.chars = self.chars.saturating_add(1);
+        let name = &name[..name.len().min(MAX_WARNED_NAME)];
+        let name = String::from_utf8_lossy(name);
+        // Sin caracteres de control: el aviso acaba en una terminal.
+        let mut name: String = name.chars().filter(|c| !c.is_control()).collect();
+        if name.is_empty() {
+            name.push_str("sin nombre");
+        }
+        if self.fonts.len() < MAX_WARNED_FONTS {
+            self.fonts.insert(name);
+        }
+    }
+
+    pub fn merge(&mut self, other: &mut Self) {
+        self.chars = self.chars.saturating_add(other.chars);
+        other.chars = 0;
+        self.fonts.append(&mut other.fonts);
+        while self.fonts.len() > MAX_WARNED_FONTS {
+            self.fonts.pop_last();
+        }
+    }
 }
 
 impl Default for Scene {
@@ -702,7 +746,27 @@ impl Scene {
             runs: Vec::new(),
             glyphs: Vec::new(),
             alpha_is_shape: false,
+            lost_text: LostText::default(),
         }
+    }
+
+    /// Lo que la página no ha podido dibujar tal cual, para quien la muestre.
+    pub fn warnings(&self) -> Vec<String> {
+        let lost = &self.lost_text;
+        if lost.chars == 0 {
+            return Vec::new();
+        }
+        let fonts: Vec<&str> = lost.fonts.iter().map(String::as_str).collect();
+        let what = if lost.chars == 1 {
+            "carácter"
+        } else {
+            "caracteres"
+        };
+        vec![format!(
+            "{} {what} sin letra que dibujar: fuentes {}",
+            lost.chars,
+            fonts.join(", ")
+        )]
     }
 
     pub fn add_node(&mut self, node: Node) -> NodeId {

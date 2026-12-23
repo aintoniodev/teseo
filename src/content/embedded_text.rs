@@ -121,6 +121,13 @@ impl Builder<'_> {
         while !bytes.is_empty() {
             let shown = style.show(bytes);
             bytes = &bytes[shown.len.clamp(1, bytes.len())..];
+            let font = style.font.embedded.as_ref();
+            if !matches!(style.mode, 3 | 7)
+                && !exec.hidden()
+                && let Some(font) = font.filter(|f| f.lost(shown.glyph))
+            {
+                self.scene.lost_text.add(&font.name);
+            }
             if let Some(glyph) = shown.glyph {
                 self.paint_glyph(exec, &style, &shown, glyph)?;
             }

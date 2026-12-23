@@ -116,8 +116,10 @@ fn encodings_and_differences_choose_the_glyph() {
     assert_eq!(glyph(&win, b'A').1, glyph(&win, 0xe9).1);
     assert_eq!(standard.show(&[0x80]).glyph, None);
     let unknown = text("/Encoding << /Differences [65 /g123] >>");
+    // Sin saber qué carácter es, queda el hueco con su anchura.
     let code = unknown.show(b"A").glyph.unwrap();
-    assert!(matches!(unknown.outline(code), Err(Error::Unsupported(_))));
+    assert!(unknown.outline(code).unwrap().unwrap().is_empty());
+    assert!(unknown.show(b"A").width > 0.0);
 }
 
 #[test]
@@ -129,18 +131,83 @@ fn symbol_fonts_never_borrow_a_latin_glyph() {
     // Las marcas de formulario tienen figura propia y el ancho de su AFM.
     assert!(glyph(&dingbats, b'3').1.width() > 0.6);
     assert_eq!(dingbats.show(b"4").width, 0.846);
-    // La avioneta no está.
+    // La avioneta no es de las propias: sale del sistema o queda en hueco.
     let plane = dingbats.show(b"(").glyph.unwrap();
-    assert!(matches!(
-        dingbats.outline(plane),
-        Err(Error::Unsupported(_))
-    ));
-    for font in [
-        "<< /Subtype /TrueType /BaseFont /Wingdings >>",
-        "<< /Subtype /TrueType /BaseFont /Raro /FontDescriptor << /Flags 4 >> >>",
+    assert!(dingbats.outline(plane).is_ok());
+    assert_eq!(dingbats.show(b"(").width, 0.791);
+    // Sin fuentes del sistema, las de dibujos quedan en hueco: nunca en latín.
+    for rest in [
+        "/BaseFont /Wingdings",
+        "/BaseFont /Wingdings#202",
+        "/BaseFont /Marlett",
+        "/BaseFont /Raro /FontDescriptor << /Flags 4 >>",
+        "/BaseFont /CMSY10 /FontDescriptor << /Flags 4 >>",
+        "/BaseFont /Otrodings /Encoding /WinAnsiEncoding",
     ] {
-        assert!(matches!(parse(font), Err(Error::Unsupported(_))), "{font}");
+        let font = substitute(&format!("/Subtype /TrueType {rest}"));
+        for code in *b"Aa3" {
+            assert!(points(&font, code).is_empty(), "{rest} {code}");
+        }
     }
+}
+
+/// Puntos del contorno de un código; vacío si no se pinta.
+fn points(font: &PdfFont, code: u8) -> Vec<crate::geom::Point> {
+    let path = font
+        .show(&[code])
+        .glyph
+        .map(|g| font.outline(g).unwrap().unwrap());
+    path.map_or_else(Vec::new, |p| p.points.clone())
+}
+
+#[test]
+fn itc_dingbats_use_the_dingbats_table() {
+    let reference = named("ZapfDingbats");
+    for base in [
+        "ITCZapfDingbats",
+        "ZapfDingbatsITC-Medium",
+        "ABCDEF+ZapfDingbatsStd",
+    ] {
+        let font = substitute(&format!(
+            "/Subtype /Type1 /BaseFont /{base} /FontDescriptor << /Flags 4 >>"
+        ));
+        assert!(!points(&font, b'3').is_empty(), "{base}");
+        assert_eq!(points(&font, b'3'), points(&reference, b'3'), "{base}");
+    }
+}
+
+#[test]
+fn serif_substitutes_resolve_names_only_the_sans_one_has() {
+    let font = substitute(
+        "/Subtype /Type1 /BaseFont /Times-Roman \
+         /Encoding << /Differences [65 /aogonek /uni0105 /a] >>",
+    );
+    // Mismo contorno, salvo un estirado de milésimas por la anchura declarada.
+    let same = |a: u8, b: u8| {
+        let (a, b) = (points(&font, a), points(&font, b));
+        a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| (p.x - q.x).abs() < 0.002)
+    };
+    assert!(!points(&font, b'A').is_empty());
+    assert!(same(b'A', b'B'));
+    assert!(!same(b'A', b'C'));
+}
+
+#[test]
+fn serif_fonts_are_drawn_with_serifs() {
+    let l = |rest: &str| glyph(&substitute(rest), b'I').1;
+    let sans = l("/Subtype /TrueType /BaseFont /Arial");
+    let times = l("/Subtype /TrueType /BaseFont /TimesNewRoman");
+    let flagged = l("/Subtype /TrueType /BaseFont /Libro /FontDescriptor << /Flags 34 >>");
+    // La `I` con remates es bastante más ancha que el palo de la de palo seco.
+    assert!(times.width() > 2.0 * sans.width(), "{times:?} {sans:?}");
+    assert!(flagged.width() > 2.0 * sans.width());
+}
+
+#[test]
+fn an_unknown_encoding_name_is_ignored() {
+    let font = |e: &str| substitute(&format!("/Subtype /Type1 /BaseFont /Arial {e}"));
+    let null = font("/Encoding /NULL");
+    assert_eq!(glyph(&null, b'A').1, glyph(&font(""), b'A').1);
 }
 
 #[test]
@@ -175,7 +242,7 @@ fn unknown_symbolic_fonts_only_draw_their_differences() {
     );
     assert!(glyph(&font, b'A').0 > 0.0);
     let other = font.show(b"B").glyph.unwrap();
-    assert!(matches!(font.outline(other), Err(Error::Unsupported(_))));
+    assert!(font.outline(other).unwrap().unwrap().is_empty());
 }
 
 #[test]

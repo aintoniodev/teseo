@@ -172,7 +172,7 @@ struct Queue {
 /// Lo que la precarga retiene como mucho, por patrón y en total. Si no cabe,
 /// se sigue por el camino general, que descomprime de uno en uno.
 const PREFETCH_STREAM_LIMIT: usize = 16 << 20;
-const PREFETCH_TOTAL_LIMIT: usize = 256 << 20;
+const PREFETCH_TOTAL_LIMIT: usize = 128 << 20;
 
 impl Queue {
     fn decode(&self, doc: &Document, stream: &Stream) -> Option<Vec<u8>> {
