@@ -4,7 +4,7 @@
 //! orden entre colores lo dan las capas.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Muestras por lado de píxel.
 pub(super) const SAMPLES: i64 = 8;
@@ -13,7 +13,8 @@ pub(super) const SAMPLES: i64 = 8;
 pub(super) const MIN_RADIUS: f64 = 0.71;
 /// Lado de una tesela, en píxeles.
 const TILE: usize = 64;
-/// Tope de teselas entre todas las capas (32 KiB cada una).
+/// Tope de teselas entre todas las capas (32 KiB cada una, y 4 KiB más si
+/// tiene polvo).
 const MAX_TILES: usize = 8192;
 
 /// Rectángulo de muestras, con los extremos altos sin incluir.
@@ -45,6 +46,9 @@ pub(super) struct Canvas {
 }
 
 type Tile = Box<[AtomicU64]>;
+/// Por píxel, la muestra más baja que se apuntó, o `NO_DUST`.
+type Dust = Box<[AtomicU8]>;
+const NO_DUST: u8 = u8::MAX;
 
 /// Muestras cubiertas por un color.
 pub(super) struct Layer {
@@ -53,7 +57,11 @@ pub(super) struct Layer {
     tiles: Vec<OnceLock<Option<Tile>>>,
     /// Por tesela, la muestra de cada píxel tocado por un disco que no cubrió
     /// ningún centro. Solo cuenta si el píxel queda sin nada más.
-    dust: Vec<OnceLock<Option<Tile>>>,
+    dust: Vec<OnceLock<Option<Dust>>>,
+    /// Qué teselas han gastado ya presupuesto: una por sitio, la pida antes
+    /// la cobertura o el polvo. Así la cuenta no depende del orden: el atajo
+    /// de `disc` solo se salta un apunte donde ya hay cobertura.
+    charged: Vec<AtomicBool>,
 }
 
 impl Canvas {
@@ -83,15 +91,21 @@ impl Canvas {
             across,
             tiles: (0..count).map(|_| OnceLock::new()).collect(),
             dust: (0..count).map(|_| OnceLock::new()).collect(),
+            charged: (0..count).map(|_| AtomicBool::new(false)).collect(),
         }
     }
 
-    fn new_tile(&self) -> Option<Tile> {
-        if self.used.fetch_add(1, Ordering::Relaxed) >= MAX_TILES {
+    /// Cobra la tesela de `charged` si aún no lo estaba; `false` si ya no
+    /// queda presupuesto.
+    fn charge(&self, charged: &AtomicBool) -> bool {
+        // Relaxed: solo se cuentan sitios distintos, y al renunciar no
+        // importa quién lo vea antes.
+        if !charged.swap(true, Ordering::Relaxed)
+            && self.used.fetch_add(1, Ordering::Relaxed) >= MAX_TILES
+        {
             self.failed.store(true, Ordering::Relaxed);
-            return None;
         }
-        Some((0..TILE * TILE).map(|_| AtomicU64::new(0)).collect())
+        !self.failed.load(Ordering::Relaxed)
     }
 }
 
@@ -99,8 +113,14 @@ impl Layer {
     /// Añade `mask` al píxel `(x, y)`, que está dentro del lienzo.
     #[inline(always)]
     fn or(&self, canvas: &Canvas, x: usize, y: usize, mask: u64) {
-        let slot = &self.tiles[y / TILE * self.across + x / TILE];
-        let Some(tile) = slot.get_or_init(|| canvas.new_tile()) else {
+        let index = y / TILE * self.across + x / TILE;
+        let slot = &self.tiles[index];
+        let new = || {
+            canvas
+                .charge(&self.charged[index])
+                .then(|| (0..TILE * TILE).map(|_| AtomicU64::new(0)).collect())
+        };
+        let Some(tile) = slot.get_or_init(new) else {
             return;
         };
         let word = &tile[(y % TILE) * TILE + x % TILE];
@@ -142,10 +162,15 @@ impl Layer {
     /// Apunta la muestra `(i, j)` de un disco que no cubrió ningún centro.
     fn touch(&self, canvas: &Canvas, i: i64, j: i64) {
         let (x, y) = ((i / SAMPLES) as usize, (j / SAMPLES) as usize);
-        let slot = &self.dust[y / TILE * self.across + x / TILE];
-        if let Some(tile) = slot.get_or_init(|| canvas.new_tile()) {
-            let bit = 1u64 << (j % SAMPLES * SAMPLES + i % SAMPLES);
-            tile[(y % TILE) * TILE + x % TILE].fetch_or(bit, Ordering::Relaxed);
+        let index = y / TILE * self.across + x / TILE;
+        let new = || {
+            canvas
+                .charge(&self.charged[index])
+                .then(|| (0..TILE * TILE).map(|_| AtomicU8::new(NO_DUST)).collect())
+        };
+        if let Some(tile) = self.dust[index].get_or_init(new) {
+            let sample = (j % SAMPLES * SAMPLES + i % SAMPLES) as u8;
+            tile[(y % TILE) * TILE + x % TILE].fetch_min(sample, Ordering::Relaxed);
         }
     }
 
@@ -168,9 +193,9 @@ impl Layer {
         }
         match self.dust[y / TILE * self.across + x / TILE].get() {
             Some(Some(tile)) => {
-                let marks = tile[(y % TILE) * TILE + x % TILE].load(Ordering::Relaxed);
-                // La más baja, o ninguna.
-                1u64.checked_shl(marks.trailing_zeros()).unwrap_or(0)
+                let lowest = tile[(y % TILE) * TILE + x % TILE].load(Ordering::Relaxed);
+                // Con `NO_DUST`, ninguna.
+                1u64.checked_shl(u32::from(lowest)).unwrap_or(0)
             }
             _ => 0,
         }
@@ -355,6 +380,23 @@ mod tests {
                 assert_eq!(got, want, "muestra {i},{j}");
             }
         }
+    }
+
+    /// Las teselas gastadas no pueden depender de qué se pintó antes.
+    #[test]
+    fn tiles_spent_do_not_depend_on_the_painting_order() {
+        let spent = |discs: [([f64; 2], f64); 2]| {
+            let canvas = Canvas::new(8, 8);
+            let layer = canvas.layer([0.0; 3]);
+            for (c, r) in discs {
+                disc(&canvas, &layer, canvas.bounds(), c, r);
+            }
+            canvas.used.load(Ordering::Relaxed)
+        };
+        // Uno macizo y uno que cae entre cuatro centros sin cubrir ninguno.
+        let (big, speck) = (([16.0, 16.0], 12.0), ([16.0, 16.0], 0.6));
+        assert_eq!(spent([big, speck]), 1);
+        assert_eq!(spent([speck, big]), 1);
     }
 
     #[test]
