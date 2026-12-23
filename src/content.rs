@@ -19,6 +19,7 @@ pub(crate) mod optional;
 pub(crate) mod parallel;
 mod pixels;
 mod prefetch;
+mod room;
 pub use parallel::{ParallelOptions, ParallelStats};
 pub use parallel::{StreamPhases, last_stream_phases};
 pub(crate) mod resources;

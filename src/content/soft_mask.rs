@@ -136,10 +136,7 @@ fn backdrop_rgb(doc: &Document, form: &Dict, bc: &Obj) -> Result<[f32; 3], Error
     if components.len() > 32 {
         return Err(Error::Invalid("SMask /BC demasiado largo".into()));
     }
-    if matches!(space, Space::Cmyk) {
-        let ink = |i: usize| components.get(i).copied().unwrap_or(0.0) as f32;
-        return Ok(cmyk::backdrop([ink(0), ink(1), ink(2), ink(3)]));
-    }
+    let _formula = cmyk::use_device_formula(true);
     space
         .to_rgb(&components)?
         .ok_or_else(|| Error::Unsupported("SMask /BC en un color que no pinta".into()))

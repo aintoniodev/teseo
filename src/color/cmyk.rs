@@ -6,6 +6,35 @@
 //! la mediana, canal a canal, de lo que pintan PDFium, Poppler y PDFKit con
 //! parches propios. El 0 % es blanco puro y el 400 %, negro puro.
 
+use std::cell::Cell;
+
+thread_local! {
+    /// Si este hilo está construyendo el grupo de una máscara de luminosidad.
+    static DEVICE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Si ahora `to_rgb` usa la fórmula de dispositivo de `backdrop`. Lo que se
+/// guarde convertido debe distinguirlo.
+pub(crate) fn device_formula() -> bool {
+    DEVICE.get()
+}
+
+/// Devuelve el modo que había al soltarse.
+pub(crate) struct Formula(bool);
+
+impl Drop for Formula {
+    fn drop(&mut self) {
+        DEVICE.set(self.0);
+    }
+}
+
+/// En una máscara de luminosidad manda la norma (ISO 32000-1, 11.5.3): el
+/// negro puro vale cero, y con los colores medidos no.
+#[must_use]
+pub(crate) fn use_device_formula(on: bool) -> Formula {
+    Formula(DEVICE.replace(on))
+}
+
 /// El color de cada esquina; el bit 0 del índice es el cian, el 1 el magenta,
 /// el 2 el amarillo y el 3 el negro.
 const MEASURED: [[u8; 3]; 16] = [
@@ -50,6 +79,9 @@ fn mix(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 /// Interpolación multilineal; las tintas se recortan a 0..1.
 #[inline]
 pub(crate) fn to_rgb(inks: [f32; 4]) -> [f32; 3] {
+    if device_formula() {
+        return backdrop(inks);
+    }
     let [c, m, y, k] = inks.map(|v| v.clamp(0.0, 1.0));
     let cyan: [[f32; 4]; 8] = std::array::from_fn(|i| mix(CORNERS[2 * i], CORNERS[2 * i + 1], c));
     let magenta: [[f32; 4]; 4] = std::array::from_fn(|i| mix(cyan[2 * i], cyan[2 * i + 1], m));
@@ -58,8 +90,7 @@ pub(crate) fn to_rgb(inks: [f32; 4]) -> [f32; 3] {
     [r, g, b]
 }
 
-/// El `/BC` de una máscara de luminosidad va con la fórmula de dispositivo: así
-/// el negro de fondo sigue valiendo luminancia cero (ISO 32000-1, 11.5.3).
+/// La fórmula de dispositivo: con ella el negro vale luminancia cero.
 pub(crate) fn backdrop([c, m, y, k]: [f32; 4]) -> [f32; 3] {
     [c, m, y].map(|ink| 1.0 - (ink.clamp(0.0, 1.0) + k.clamp(0.0, 1.0)).min(1.0))
 }

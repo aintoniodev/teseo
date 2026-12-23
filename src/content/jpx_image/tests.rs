@@ -50,7 +50,7 @@ fn colour_space_comes_from_the_file() {
 #[test]
 fn declared_colour_space_wins_unless_it_asks_for_missing_channels() {
     let cmyk = object("/ColorSpace /DeviceCMYK", &flat(&[0, 255, 255, 0]));
-    assert_eq!(first_pixel(&[cmyk]).0, [255, 0, 0]);
+    assert_eq!(first_pixel(&[cmyk]).0, [237, 29, 36]);
     let short = object("/ColorSpace /DeviceCMYK", &flat(&[200, 100, 50]));
     assert_eq!(first_pixel(&[short]).0, [200, 100, 50]);
 }

@@ -1,12 +1,15 @@
 //! Piezas que se omiten o se recortan, comprobadas en los píxeles.
 
 use crate::content::build_scene;
-use crate::content::images::tests::stream;
+use crate::content::image_budget::Shrink;
+use crate::content::images::tests::{file, stream};
+use crate::content::resources::{ImageInput, parse_image_source};
 use crate::document::Document;
 use crate::error::Error;
 use crate::image::Image;
 use crate::pages::PageTree;
 use crate::render::{Mode, Options, render};
+use crate::syntax::ObjRef;
 use crate::view::View;
 
 const WHITE: [u8; 3] = [255, 255, 255];
@@ -156,4 +159,104 @@ fn a_broken_piece_in_a_mask_is_not_drawn_around() {
     assert_eq!(at(&whole, 50, 50), WHITE);
     let broken = draw(content, resources, &[group(b"/S sh")]);
     assert!(matches!(broken, Err(Error::Invalid(why)) if why.contains("máscara")));
+}
+
+/// Grupo de una máscara de luminosidad en CMYK.
+fn cmyk_group(resources: &str, content: &str) -> Vec<u8> {
+    let dict = format!(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency \
+         /CS /DeviceCMYK >> /Resources << {resources} >>"
+    );
+    stream(&dict, content.as_bytes())
+}
+
+#[test]
+fn cmyk_black_in_a_luminosity_mask_hides_everything() {
+    let image = stream(
+        "/Type /XObject /Subtype /Image /ColorSpace /DeviceCMYK /Width 1 /Height 1 \
+         /BitsPerComponent 8",
+        &[0, 0, 0, 255],
+    );
+    let shading = b"<< /ShadingType 2 /ColorSpace /DeviceCMYK /Coords [0 0 100 0] \
+                    /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] \
+                    /C0 [0 0 0 1] /C1 [0 0 0 1] /N 1 >> >>"
+        .to_vec();
+    let resources = "<< /ExtGState << /M << /SMask << /S /Luminosity /G 5 0 R >> >> >> \
+                     /XObject << /I 6 0 R >> /Shading << /S 7 0 R >> >>";
+    let used = "/XObject << /I 6 0 R >> /Shading << /S 7 0 R >>";
+    for paint in [
+        "0 0 0 1 k 0 0 100 100 re f",
+        "100 0 0 100 0 0 cm /I Do",
+        "/S sh",
+    ] {
+        let extras = [cmyk_group(used, paint), image.clone(), shading.clone()];
+        // Lo mismo, antes en la página: allí el negro sigue siendo el medido.
+        let content = format!("q {paint} Q /M gs 1 0 0 rg 0 0 100 100 re f");
+        let page = draw(&content, resources, &extras).unwrap();
+        assert_eq!(at(&page, 50, 50), [35, 31, 32], "{paint}");
+    }
+}
+
+#[test]
+fn a_broken_image_in_text_painted_in_a_mask_is_not_drawn_around() {
+    let group = cmyk_group(
+        "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> \
+         /Pattern << /P 6 0 R >>",
+        "/Pattern cs /P scn BT /F 80 Tf 10 10 Td (M) Tj ET",
+    );
+    let cell = stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 \
+         /Resources << /XObject << /I 7 0 R >> >>",
+        b"q 10 0 0 10 0 0 cm /I Do Q",
+    );
+    let image = stream(
+        "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width 2 /Height 2 \
+         /BitsPerComponent 8 /Filter /DCTDecode",
+        b"1234",
+    );
+    let resources = "<< /ExtGState << /M << /SMask << /S /Luminosity /G 5 0 R >> >> >> >>";
+    let content = "/M gs 1 0 0 rg 0 0 100 100 re f";
+    let drawn = draw(content, resources, &[group, cell, image]);
+    assert!(matches!(drawn, Err(Error::Invalid(_))));
+}
+
+#[test]
+fn a_matte_of_another_size_does_not_stop_the_reduction() {
+    let image = stream(
+        "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width 64 /Height 64 \
+         /BitsPerComponent 8 /SMask 6 0 R",
+        &[9; 64 * 64],
+    );
+    let mask = stream(
+        "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width 2 /Height 2 \
+         /BitsPerComponent 8 /Matte [0]",
+        &[255; 4],
+    );
+    let resources = "<< /XObject << /I 5 0 R >> >>";
+    let pdf = file("", b"", resources, &[image, mask]);
+    let doc = Document::from_bytes(pdf).unwrap();
+    let object = doc.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap();
+    let data = object.as_stream().unwrap();
+    let shrink = Shrink::new((4.0, 4.0), 1.0);
+    let input = ImageInput::Stream(data);
+    let read = parse_image_source(&doc, &data.dict, input, Some(shrink)).unwrap();
+    assert!(read.width < 64, "{}", read.width);
+}
+
+#[test]
+fn many_blended_fill_and_strokes_in_a_form_do_not_walk_the_page() {
+    let mut content = String::from("/G gs 1 0 0 rg 0 0 1 RG 1 w ");
+    for i in 0..4000 {
+        content.push_str(&format!("{} {} 1 1 re B ", i % 63, i / 63));
+    }
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ExtGState << \
+         /G << /BM /Multiply >> >> >>",
+        content.as_bytes(),
+    );
+    let start = std::time::Instant::now();
+    let page = draw("/F Do", "<< /XObject << /F 5 0 R >> >>", &[form]).unwrap();
+    assert_eq!(at(&page, 90, 90), WHITE);
+    let spent = start.elapsed();
+    assert!(spent.as_secs() < 20, "{spent:?}");
 }

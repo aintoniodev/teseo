@@ -19,7 +19,7 @@ mod rounds;
 pub use batch::BatchFunction;
 pub(crate) use bounds::Axis;
 
-use crate::color::{MAX_COMPONENTS, Space};
+use crate::color::{MAX_COMPONENTS, Space, cmyk};
 use crate::document::Document;
 use crate::error::Error;
 use crate::filters::Cap;
@@ -132,6 +132,8 @@ pub(crate) enum FunctionKind {
     Converted {
         inner: Box<Function>,
         space: Arc<Space>,
+        /// Leída dentro de una máscara de luminosidad (ver `cmyk`).
+        device_formula: bool,
     },
     /// Tipos 0 y 3.
     Extended(Arc<extended::Extended>),
@@ -322,6 +324,7 @@ impl Function {
             kind: FunctionKind::Converted {
                 inner: Box::new(self),
                 space: Arc::new(space.clone()),
+                device_formula: cmyk::device_formula(),
             },
         }
     }
@@ -354,7 +357,15 @@ impl Function {
     pub fn eval(&self, input: &[f64], output: &mut [f64]) -> Result<(), Error> {
         match &self.kind {
             FunctionKind::Extended(inner) => inner.eval(input, output),
-            FunctionKind::Converted { inner, space } => eval_converted(inner, space, input, output),
+            FunctionKind::Converted {
+                inner,
+                space,
+                device_formula,
+            } => {
+                // Se evalúa al pintar: el modo de ahora no es el de la lectura.
+                let _formula = cmyk::use_device_formula(*device_formula);
+                eval_converted(inner, space, input, output)
+            }
             FunctionKind::Type2 {
                 domain,
                 c0,

@@ -3,7 +3,7 @@
 //! ocultaba.
 
 use crate::error::Error;
-use crate::scene::{NodeId, Op, Paint, Scene};
+use crate::scene::{NodeId, Op, Paint, PaintId, Scene};
 use std::collections::HashSet;
 
 /// Si el error es de una imagen rota, que se puede omitir. Los topes de
@@ -36,15 +36,25 @@ pub(crate) fn in_mask(scene: &Scene, ids: &[usize]) -> bool {
                 Op::Image { image, .. } if ids.contains(&image.index()) => return true,
                 Op::Child { node, .. } => pending.push(node),
                 Op::Fill { paint, .. } | Op::Stroke { paint, .. } => {
-                    if let Some(Paint::Tiling(tiling)) = scene.paints.get(paint.index()) {
-                        pending.extend(scene.tilings.get(tiling.index()).map(|t| t.cell));
-                    }
+                    pending.extend(cell(scene, paint));
+                }
+                Op::Glyphs { run, .. } => {
+                    let paint = scene.runs.get(run.index()).map(|run| run.paint);
+                    pending.extend(paint.and_then(|paint| cell(scene, paint)));
                 }
                 _ => {}
             }
         }
     }
     false
+}
+
+/// La celda de `paint`, si es un mosaico.
+fn cell(scene: &Scene, paint: PaintId) -> Option<NodeId> {
+    let Some(Paint::Tiling(tiling)) = scene.paints.get(paint.index()) else {
+        return None;
+    };
+    scene.tilings.get(tiling.index()).map(|t| t.cell)
 }
 
 #[derive(Debug, Default)]

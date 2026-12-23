@@ -35,7 +35,7 @@ impl Builder<'_> {
     ) -> Result<(), Error> {
         let fill = self.resolve_paint(exec.state.fill_color, exec.depth)?;
         let stroke = self.resolve_paint(exec.state.stroke_color, exec.depth)?;
-        let bbox = self.painted_box(path, path_ctm, exec.state.stroke_style(), exec.depth);
+        let bbox = self.painted_box(path, path_ctm, exec.state.stroke_style());
         self.push_knockout_group(exec, bbox, |builder, exec| {
             builder.push_fill(exec, path, path_ctm, rule, fill)?;
             builder.push_stroke(exec, path, path_ctm, stroke)
@@ -79,18 +79,14 @@ impl Builder<'_> {
     }
 
     /// Caja, con holgura, de lo que pintan el relleno y el trazo de `path`.
-    /// Dentro de un formulario (`depth > 0`) no la hay: allí las unidades no
-    /// son las de la página y la holgura podría quedarse en nada.
+    /// En una celda de patrón no la hay.
     pub(crate) fn painted_box(
-        &self,
+        &mut self,
         path: PathId,
         ctm: Matrix,
         stroke: StrokeStyle,
-        depth: usize,
     ) -> Option<Rect> {
-        if depth > 0 {
-            return None;
-        }
+        let room = HAIRLINE_ROOM * self.room.unit()?;
         let local = self.scene.paths.get(path)?.bbox()?;
         // Una punta en inglete llega a `miter_limit` medios anchos; un extremo
         // cuadrado, a raíz de dos.
@@ -104,10 +100,10 @@ impl Builder<'_> {
         let placed = grown.transform_bbox(&ctm);
         // Los trazos finos ocupan al menos un píxel, mida lo que mida.
         Some(Rect::new(
-            placed.x0() - HAIRLINE_ROOM,
-            placed.y0() - HAIRLINE_ROOM,
-            placed.x1() + HAIRLINE_ROOM,
-            placed.y1() + HAIRLINE_ROOM,
+            placed.x0() - room,
+            placed.y0() - room,
+            placed.x1() + room,
+            placed.y1() + room,
         ))
     }
 }

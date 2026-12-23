@@ -735,7 +735,10 @@ fn masked_data(
     };
     match data {
         ImageData::Rgb(mut rgb) => {
-            image_mask::matte::undo(doc, dict, size, &mut rgb, &alpha)?;
+            // Reducidas, las medidas ya no son las del `/Matte`.
+            if target.is_none() {
+                image_mask::matte::undo(doc, dict, size, &mut rgb, &alpha)?;
+            }
             Ok(ImageData::Masked { rgb, alpha })
         }
         _ => Err(Error::Unsupported("Image con máscara sin muestras".into())),
@@ -753,7 +756,7 @@ pub(crate) fn parse_image_source(
     let size = (width, height);
     let interpolate = parse_interpolate(doc, dict)?;
     // `/Matte` se deshace con las muestras enteras; se reduce después.
-    let matte = image_mask::matte::present(doc, dict)?;
+    let matte = image_mask::matte::applies(doc, dict, size)?;
     let wanted = shrink.filter(|_| matte);
     let shrink = shrink.filter(|_| !matte);
     if jpx_image::is_jpx(doc, dict)? {

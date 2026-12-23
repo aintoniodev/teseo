@@ -2,8 +2,9 @@
 //! vienen ya mezclados con un color de fondo y hay que deshacer la mezcla.
 
 use crate::color::Space;
-use crate::content::image_budget::{AreaReducer, Shrink, Size};
-use crate::content::resources::{get_optional, parse_number_array};
+use crate::content::image_budget::{AreaReducer, Shrink};
+use crate::content::image_mask::Weights;
+use crate::content::resources::{get_optional, image_size, parse_number_array};
 use crate::document::Document;
 use crate::error::Error;
 use crate::scene::{ImageAlpha, ImageData, ImageSource};
@@ -26,23 +27,25 @@ pub(crate) fn undo(
     let Some(matte) = matte_color(doc, dict)? else {
         return Ok(());
     };
-    let mut out = rgb.to_vec();
-    for (pixel, &a) in out.chunks_exact_mut(3).zip(alpha.data.iter()) {
+    // Sin copia si nadie más tiene los píxeles: pueden ser gigas.
+    let (pixels, _) = Arc::make_mut(rgb).as_chunks_mut::<3>();
+    for (pixel, &a) in pixels.iter_mut().zip(alpha.data.iter()) {
         unblend(pixel, matte, a);
     }
-    *rgb = Arc::from(out);
     Ok(())
 }
 
-/// Si la `/SMask` de la imagen trae `/Matte`.
-pub(crate) fn present(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+/// Si hay que deshacer un `/Matte`: la `/SMask` lo trae y mide lo que la
+/// imagen, de `size` píxeles, como exige la norma.
+pub(crate) fn applies(doc: &Document, dict: &Dict, size: (u32, u32)) -> Result<bool, Error> {
     let Some(soft) = get_optional(doc, dict, b"SMask")? else {
         return Ok(false);
     };
-    match soft.as_stream() {
-        Some(stream) => Ok(get_optional(doc, &stream.dict, b"Matte")?.is_some()),
-        None => Ok(false),
-    }
+    let Some(stream) = soft.as_stream() else {
+        return Ok(false);
+    };
+    Ok(get_optional(doc, &stream.dict, b"Matte")?.is_some()
+        && image_size(doc, &stream.dict).is_ok_and(|mask| mask == size))
 }
 
 /// Deshace la mezcla de una imagen ya leída entera (las JPX) y la reduce.
@@ -71,19 +74,21 @@ pub(crate) fn shrunk(image: ImageSource, wanted: Option<Shrink>) -> ImageSource 
     if (alpha.width, alpha.height) != size {
         return image;
     }
-    let shrink = |plane: &[u8], channels: usize| {
-        let mut reducer = AreaReducer::new(size, target, channels);
+    // Lo escondido guarda el color del fondo: sin peso, para que no tiña.
+    let weights = Weights::of(size, &alpha.data).ok();
+    let shrink = |plane: &[u8], channels: usize, weights: Option<Weights>| {
+        let mut reducer = AreaReducer::new(size, target, channels).weighted(weights);
         for row in plane.chunks_exact(size.0 as usize * channels) {
             reducer.push(row);
         }
         reducer.finish()
     };
     let data = ImageData::Masked {
-        rgb: shrink(rgb, 3),
+        rgb: shrink(rgb, 3, weights),
         alpha: ImageAlpha {
             width: target.0,
             height: target.1,
-            data: shrink(&alpha.data, 1),
+            data: shrink(&alpha.data, 1, None),
             ..alpha.clone()
         },
     };
@@ -143,7 +148,44 @@ fn matte_color(doc: &Document, dict: &Dict) -> Result<Option<[f32; 3]>, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::unblend;
+    use super::{shrunk, unblend};
+    use crate::content::image_budget::Shrink;
+    use crate::scene::{ImageAlpha, ImageData, ImageSource};
+    use std::sync::Arc;
+
+    #[test]
+    fn lo_escondido_no_tiñe_al_reducir() {
+        // La mitad izquierda no se ve y guarda el blanco del fondo.
+        let rgb: Vec<u8> = (0..64).flat_map(|x| [255, edge(x), edge(x)]).collect();
+        let alpha: Vec<u8> = (0..64).map(|x| if x < 33 { 0 } else { 255 }).collect();
+        let image = ImageSource {
+            width: 64,
+            height: 1,
+            interpolate: false,
+            data: ImageData::Masked {
+                rgb: Arc::from(rgb),
+                alpha: ImageAlpha {
+                    width: 64,
+                    height: 1,
+                    interpolate: false,
+                    replaces_soft_mask: true,
+                    data: Arc::from(alpha),
+                },
+            },
+        };
+        let small = shrunk(image, Some(Shrink::new((2.0, 1.0), 1.0)));
+        let ImageData::Masked { rgb, alpha } = small.data else {
+            panic!("sin máscara");
+        };
+        assert!(small.width < 64);
+        for (pixel, &a) in rgb.chunks(3).zip(alpha.data.iter()) {
+            assert!(a == 0 || pixel == [255, 0, 0], "{pixel:?} {a}");
+        }
+    }
+
+    fn edge(x: usize) -> u8 {
+        if x < 33 { 255 } else { 0 }
+    }
 
     #[test]
     fn deshace_la_mezcla_con_el_fondo() {

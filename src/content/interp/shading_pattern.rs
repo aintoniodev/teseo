@@ -123,7 +123,7 @@ impl Builder<'_> {
         if let Some(color) = background {
             self.push_background(exec, path, path_ctm, target, color, state.clone());
         }
-        let state = self.shape_state(path, path_ctm, target, state, exec.depth);
+        let state = self.shape_state(path, path_ctm, target, state);
         self.push_shade(exec, shading, matrix, state);
         Ok(())
     }
@@ -197,7 +197,6 @@ impl Builder<'_> {
         path_ctm: Matrix,
         target: Target,
         mut state: State,
-        depth: usize,
     ) -> State {
         match target {
             Target::Fill(rule) => {
@@ -205,7 +204,7 @@ impl Builder<'_> {
             }
             Target::Stroke(style) => {
                 // Sin este recorte, cada trazo sombrea y enmascara la página.
-                state.clip = self.stroke_box_clip(state.clip, path, path_ctm, style, depth);
+                state.clip = self.stroke_box_clip(state.clip, path, path_ctm, style);
                 state.soft_mask =
                     Some(self.stroke_mask(path, path_ctm, style, state.soft_mask.take()));
             }
@@ -219,10 +218,9 @@ impl Builder<'_> {
         path: PathId,
         path_ctm: Matrix,
         style: StrokeId,
-        depth: usize,
     ) -> Option<ClipId> {
         let style = self.scene.strokes[style.index()].clone();
-        let Some(area) = self.painted_box(path, path_ctm, style, depth) else {
+        let Some(area) = self.painted_box(path, path_ctm, style) else {
             return parent;
         };
         let mut outline = PathBuilder::new();
