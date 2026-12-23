@@ -261,14 +261,11 @@ impl Canvas {
         (self.knockout, self.track_shape) = (false, false);
     }
 
-    fn init_non_isolated(&mut self, len: usize, parent: &Canvas, parent_offset: usize) {
+    /// `backdrop` es el RGBA del padre desde `offset` muestras.
+    fn init_non_isolated(&mut self, len: usize, backdrop: &[f32], offset: usize) {
         self.rgba.clear();
-        self.rgba.resize(len * 4, 0.0);
-        for i in 0..len {
-            let src = (parent_offset + i) * 4;
-            let dst = i * 4;
-            self.rgba[dst..dst + 4].copy_from_slice(&parent.rgba[src..src + 4]);
-        }
+        self.rgba
+            .extend_from_slice(&backdrop[offset * 4..(offset + len) * 4]);
         self.own_alpha.clear();
         self.own_alpha.resize(len, 0.0);
         self.track_own = true;
@@ -2225,7 +2222,7 @@ impl<'a> Renderer<'a> {
                     let (left, right) = canvases.split_at_mut(ctx.canvas_depth + 1);
                     let parent = &left[ctx.canvas_depth];
                     let group_canvas = &mut right[0];
-                    group_canvas.init_non_isolated(lr, parent, ctx.offset + range.start);
+                    group_canvas.init_non_isolated(lr, &parent.rgba, ctx.offset + range.start);
                 }
                 self.enter(ctx.depth, &to_node);
                 self.eval_node(
@@ -2397,12 +2394,20 @@ fn filter_active(
     out: &mut Vec<Range<usize>>,
 ) {
     out.clear();
+    let active = |start: usize| start == usize::MAX || start <= op_index;
     for r in ranges {
+        // Sin nada tapado, el caso normal, el tramo pasa entero. Sin salida
+        // temprana, para que se compare de varias en varias.
+        if start_op[r.clone()]
+            .iter()
+            .fold(true, |all, &start| all & active(start))
+        {
+            out.push(r.clone());
+            continue;
+        }
         let mut active_start: Option<usize> = None;
         for idx in r.clone() {
-            let start = start_op[idx];
-            let active = start == usize::MAX || start <= op_index;
-            match (active, active_start) {
+            match (active(start_op[idx]), active_start) {
                 (true, None) => active_start = Some(idx),
                 (false, Some(s)) => {
                     out.push(s..idx);
@@ -2458,6 +2463,19 @@ fn sample_range_in_rect(run: &Run<'_>, rect: &Rect) -> Option<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// El atajo del tramo entero no se salta las muestras tapadas.
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn filter_active_splits_around_occluded_samples() {
+        let free = usize::MAX;
+        let start_op = [free, 3, 9, 2, free, free];
+        let mut out = Vec::new();
+        filter_active(&start_op, 3, &[0..6], &mut out);
+        assert_eq!(out, vec![0..2, 3..6]);
+        filter_active(&start_op, 9, &[1..4, 4..6], &mut out);
+        assert_eq!(out, vec![1..4, 4..6]);
+    }
     use crate::geom::{Matrix, Point, Rect};
     use crate::image::Image;
     use crate::render::Mode;

@@ -62,8 +62,8 @@ impl<'a> Run<'a> {
 /// Memoria de trabajo reutilizable, una por hilo.
 #[derive(Default)]
 pub struct Scratch {
-    /// Vector de diferencias para el número de vueltas del relleno.
-    diffs: Vec<i32>,
+    /// Cruces del relleno por muestra; a cero fuera de `FillShape::cover`.
+    crossings: Vec<i32>,
     /// Intervalos de `t` del trazo sólido.
     intervals: Vec<(f64, f64)>,
     /// Marcas por muestra del trazo con guiones.
