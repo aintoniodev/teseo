@@ -221,8 +221,10 @@ pub(super) enum Cut {
 }
 
 impl Marks {
-    /// Cruza cada lado con los tramos `[lo, hi]` de alturas `ys`, sin saltos
-    /// para que el bucle vaya en vectores.
+    /// Cruza cada lado con los tramos `[lo, hi]` de alturas `ys`, que van en
+    /// orden: cada lado solo recorre los de sus alturas, así que muchos lados
+    /// cortos no cuestan por cada tramo. El bucle no tiene saltos y va en
+    /// vectores.
     pub fn scan(&mut self, edges: &[Edge], ys: &[f32], lo: &[f32], hi: &[f32]) {
         let n = ys.len();
         for values in [&mut self.winding, &mut self.cuts, &mut self.dir] {
@@ -233,16 +235,18 @@ impl Marks {
         self.at.resize(n, 0.0);
         let (lo, hi) = (&lo[..n], &hi[..n]);
         for edge in edges {
-            let winding = &mut self.winding[..n];
-            let cuts = &mut self.cuts[..n];
-            let at = &mut self.at[..n];
-            let dir = &mut self.dir[..n];
-            for i in 0..n {
-                let y = ys[i];
-                let x = edge.x0 + (y - edge.y0) * edge.slope;
-                let active = (y >= edge.y0) & (y < edge.y1);
-                let before = active & (x <= lo[i]);
-                let within = active & (x > lo[i]) & (x < hi[i]);
+            let first = ys.partition_point(|&y| y < edge.y0);
+            let end = first + ys[first..].partition_point(|&y| y < edge.y1);
+            let ys = &ys[first..end];
+            let (lo, hi) = (&lo[first..end], &hi[first..end]);
+            let winding = &mut self.winding[first..end];
+            let cuts = &mut self.cuts[first..end];
+            let at = &mut self.at[first..end];
+            let dir = &mut self.dir[first..end];
+            for i in 0..ys.len() {
+                let x = edge.x0 + (ys[i] - edge.y0) * edge.slope;
+                let before = x <= lo[i];
+                let within = (x > lo[i]) & (x < hi[i]);
                 winding[i] += if before { edge.dir } else { 0 };
                 cuts[i] += i32::from(within);
                 at[i] = if within { x } else { at[i] };

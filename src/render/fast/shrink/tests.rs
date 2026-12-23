@@ -9,14 +9,6 @@ use crate::view::View;
 
 const SIDE: u32 = 64;
 
-fn view() -> View {
-    View {
-        width: SIDE,
-        height: SIDE,
-        page_to_pixel: Matrix::identity(),
-    }
-}
-
 fn polygon(scene: &mut Scene, points: &[(f64, f64)]) -> PathId {
     let mut builder = PathBuilder::new();
     builder.move_to(Point::new(points[0].0, points[0].1));
@@ -218,6 +210,9 @@ fn clips_crossing_the_right_edge() {
             &mut scene,
             &[(5.0, 3.0), (120.0, 10.0), (100.0, 61.0), (8.0, 55.0)],
         );
+        // Un relleno parcial obliga a seguir por filas, el otro camino.
+        let patch = rect(&mut scene, 1.0, 1.0, 9.0, 9.0);
+        fill(&mut scene, patch, None, [0.0, 0.0, 0.0], 0.5);
         let a = clip(&mut scene, None, star, rule);
         fill(&mut scene, page, Some(a), [0.8, 0.2, 0.2], 1.0);
         let b = clip(&mut scene, Some(a), slant, rule);
