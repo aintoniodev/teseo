@@ -936,3 +936,26 @@ fn brotli_takes_the_flate_predictors() {
     let parms = [("Predictor", 12), ("Columns", 2)];
     assert_eq!(run("BrotliDecode", &parms, &packed).unwrap(), [1, 2, 2, 3]);
 }
+
+/// JBIG2 junta en una tira todos los símbolos de una altura: pasa del millón
+/// de columnas que admite un `CCITTFaxDecode`.
+#[test]
+fn a_jbig2_strip_can_be_wider_than_a_fax() {
+    // Modo horizontal: blanco 0, negro 600 × 2560 + 0, y `V0` hasta el final.
+    let codes = format!(
+        "001{}{}{}1",
+        "00110101",
+        "000000011111".repeat(600),
+        "0000110111"
+    );
+    let bytes: Vec<u8> = codes
+        .as_bytes()
+        .chunks(8)
+        .map(|c| (0..8).fold(0, |b, i| b << 1 | u8::from(c.get(i) == Some(&b'1'))))
+        .collect();
+    let black = 600 * 2560;
+    let (out, used) = super::ccitt::decode_mmr(&bytes, black + 80, 1).unwrap();
+    assert_eq!(used, bytes.len());
+    assert!(out[..black / 8].iter().all(|&b| b == 0xff));
+    assert_eq!(out[black / 8..], [0; 10]);
+}
