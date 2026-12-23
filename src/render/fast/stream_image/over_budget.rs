@@ -19,10 +19,8 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn shrink(&self, index: usize) -> Shrink {
-        Shrink {
-            drawn: self.drawn.get(index).copied().unwrap_or_default(),
-            factor: self.factor,
-        }
+        let drawn = self.drawn.get(index).copied().unwrap_or_default();
+        Shrink::new(drawn, self.factor)
     }
 }
 

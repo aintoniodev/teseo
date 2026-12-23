@@ -2,16 +2,15 @@
 //! dibuja cada una: el resultado no depende del orden de pintado ni de cuántos
 //! hilos la hayan construido.
 
-use crate::content::image_budget::{self, BUDGET, Shrink, Size};
+use crate::content::image_budget::Shrink;
 use crate::content::stencil;
 use crate::content::resources::{
-    ImageInput, get_optional, image_header, image_size, lazy_rgb, parse_image_source,
-    parse_interpolate,
+    ImageInput, get_optional, image_header, parse_image_source, parse_interpolate,
 };
 use crate::document::Document;
 use crate::error::Error;
 use crate::scene::{ImageData, ImageSource, Scene};
-use crate::syntax::{Dict, Obj, ObjRef, Stream};
+use crate::syntax::{Dict, ObjRef, Stream};
 use crate::view::View;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,6 +18,7 @@ use std::sync::Arc;
 /// Bytes que las anotaciones de una página leen al momento.
 const EAGER: usize = 64 << 20;
 
+mod budget;
 mod footprint;
 mod stencils;
 pub(crate) use footprint::drawn_sizes;
@@ -147,6 +147,9 @@ struct Group {
     pending: Arc<PendingImage>,
     ids: Vec<usize>,
     drawn: (f64, f64),
+    mask: Option<budget::MaskRef>,
+    /// El mayor tamaño al que se dibuja cualquiera de las que usan `mask`.
+    shared: Option<(f64, f64)>,
 }
 
 /// Lee las imágenes pendientes de `scene`. Sin `view`, todas enteras.
@@ -163,15 +166,15 @@ pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) ->
         };
         drawn_sizes(scene, view, &opaque)
     });
-    let groups = group(scene, drawn.as_deref());
+    let mut groups = group(scene, drawn.as_deref());
     let factor = match drawn {
-        Some(_) => factor_of(doc, &groups)?,
+        Some(_) => budget::plan(doc, &mut groups)?,
         None => None,
     };
     for group in groups {
         let shrink = factor.map(|factor| Shrink {
-            drawn: group.drawn,
-            factor,
+            shared: group.shared,
+            ..Shrink::new(group.drawn, factor)
         });
         if group.pending.stencil.is_some() {
             stencils::masks(doc, scene, &group, shrink)?;
@@ -187,6 +190,7 @@ pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) ->
             scene.images[id] = image.clone();
         }
     }
+    doc.image_masks.forget_weights();
     Ok(())
 }
 
@@ -214,58 +218,13 @@ fn group(scene: &Scene, drawn: Option<&[(f64, f64)]>) -> Vec<Group> {
                     pending: pending.clone(),
                     ids: vec![id],
                     drawn: own,
+                    mask: None,
+                    shared: None,
                 });
             }
         }
     }
     groups
-}
-
-/// `None` si todas caben enteras; si no, cuánto reducir.
-fn factor_of(doc: &Document, groups: &[Group]) -> Result<Option<f64>, Error> {
-    let (mut full, mut least) = (0usize, 0usize);
-    for group in groups {
-        let shrink = Shrink {
-            drawn: group.drawn,
-            factor: 1.0,
-        };
-        for (size, bytes) in planes(doc, &group.pending)? {
-            let bytes_of = |(w, h): Size| (w as usize).saturating_mul(h as usize);
-            full = full.saturating_add(bytes_of(size).saturating_mul(bytes));
-            least = least.saturating_add(bytes_of(shrink.least(size)).saturating_mul(bytes));
-        }
-    }
-    Ok((full > BUDGET).then(|| image_budget::factor(least)))
-}
-
-/// Los planos que la imagen dejará en memoria: tamaño y bytes por píxel. Lo que
-/// no se pueda saber aquí se cuenta al leerla.
-fn planes(doc: &Document, pending: &PendingImage) -> Result<Vec<(Size, usize)>, Error> {
-    let (dict, input) = pending.input.parts();
-    if pending.stencil.is_some() {
-        let (width, height) = stencil::size(doc, dict)?;
-        return Ok(vec![((width as u32, height as u32), 1)]);
-    }
-    let Ok((size, bits)) = image_header(doc, dict) else {
-        return Ok(Vec::new());
-    };
-    let mut planes = Vec::with_capacity(2);
-    if !(pending.opaque && lazy_rgb(doc, dict, &input, bits).unwrap_or(false)) {
-        planes.push((size, 3));
-    }
-    for key in [&b"SMask"[..], b"Mask"] {
-        match get_optional(doc, dict, key)? {
-            Some(Obj::Array(_)) => planes.push((size, 1)),
-            Some(mask) => {
-                if let Some(Ok(size)) = mask.as_stream().map(|s| image_size(doc, &s.dict)) {
-                    planes.push((size, 1));
-                }
-            }
-            None => continue,
-        }
-        break;
-    }
-    Ok(planes)
 }
 
 /// Un píxel transparente.

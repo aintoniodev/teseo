@@ -322,6 +322,8 @@ struct Converter<'s> {
     /// Con un componente, el RGB de cada valor posible ya visto.
     table: Vec<Option<[u8; 3]>>,
     cache: HashMap<Vec<u16>, [u8; 3]>,
+    /// Gris o RGB de 8 bits sin `/Decode` propio: cada muestra ya es su byte.
+    direct: bool,
 }
 
 impl<'s> Converter<'s> {
@@ -330,7 +332,7 @@ impl<'s> Converter<'s> {
         if count == 0 || count > MAX_COMPONENTS {
             return Err(Error::Invalid("componentes de imagen no válidas".into()));
         }
-        let decode = match get_optional(doc, dict, b"Decode")? {
+        let decode: Vec<(f64, f64)> = match get_optional(doc, dict, b"Decode")? {
             None => (0..count).map(|i| space.default_decode(i, bits)).collect(),
             Some(Obj::Array(items)) if items.len() == count * 2 => items
                 .as_chunks::<2>()
@@ -345,8 +347,12 @@ impl<'s> Converter<'s> {
         } else {
             Vec::new()
         };
+        let direct = bits == 8
+            && matches!(space, Space::Gray | Space::Rgb)
+            && decode.iter().all(|&range| range == (0.0, 1.0));
         Ok(Self {
             space,
+            direct,
             decode,
             max: f64::from((1u32 << bits) - 1),
             table,
@@ -355,6 +361,13 @@ impl<'s> Converter<'s> {
     }
 
     fn row(&mut self, samples: &[u16], out: &mut Vec<u8>) -> Result<(), Error> {
+        if self.direct {
+            match self.decode.len() {
+                1 => out.extend(samples.iter().flat_map(|&v| [v as u8; 3])),
+                _ => out.extend(samples.iter().map(|&v| v as u8)),
+            }
+            return Ok(());
+        }
         for pixel in samples.chunks_exact(self.decode.len()) {
             let rgb = self.pixel(pixel)?;
             out.extend_from_slice(&rgb);

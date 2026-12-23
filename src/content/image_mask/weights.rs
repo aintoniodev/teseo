@@ -9,12 +9,14 @@ use crate::content::resources::{ImageInput, as_integer, get_optional, image_size
 use crate::document::Document;
 use crate::error::Error;
 use crate::syntax::{Dict, Obj};
+use std::sync::Arc;
 
 /// Dos pesos por byte; solo es cero el de un píxel que no se ve.
+#[derive(Clone)]
 pub(crate) struct Weights {
     width: usize,
     height: usize,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     filled: usize,
 }
 
@@ -35,17 +37,19 @@ impl Weights {
         Ok(Self {
             width: width as usize,
             height: height as usize,
-            data: vec![0; (pixels as usize).div_ceil(2)],
+            data: Arc::new(vec![0; (pixels as usize).div_ceil(2)]),
             filled: 0,
         })
     }
 
     fn push(&mut self, row: &[u8]) {
         let room = (self.width * self.height).saturating_sub(self.filled);
+        // Se llena antes de compartirlos: no copia nada.
+        let data = Arc::make_mut(&mut self.data);
         for (i, &alpha) in row.iter().take(room.min(self.width)).enumerate() {
             let weight = if alpha == 0 { 0 } else { (alpha >> 4).max(1) };
             let at = self.filled + i;
-            self.data[at / 2] |= weight << (at % 2 * 4);
+            data[at / 2] |= weight << (at % 2 * 4);
         }
         self.filled += self.width.min(room);
     }
@@ -85,10 +89,13 @@ pub(crate) fn weights(
         let size = image_size(doc, dict)?;
         let bits = required(doc, dict, b"BitsPerComponent", "SMask /BitsPerComponent")?;
         let bits = as_integer(&bits, "BitsPerComponent")?;
-        let mut weights = Weights::new(size)?;
         let input = ImageInput::Stream(stream);
-        pixels::plane_rows(doc, dict, &input, (size, bits, true), 1, &mut |line| {
-            weights.push(line)
+        let weights = doc.image_masks.weights((stream, true), || {
+            let mut weights = Weights::new(size)?;
+            pixels::plane_rows(doc, dict, &input, (size, bits, true), 1, &mut |line| {
+                weights.push(line)
+            })?;
+            Ok(weights)
         })?;
         return Ok(Some(weights));
     }
@@ -106,8 +113,11 @@ pub(crate) fn weights(
             let Some(stream) = mask.as_stream() else {
                 return Ok(None);
             };
-            let mut weights = Weights::new(image_size(doc, &stream.dict)?)?;
-            stencil_rows(doc, stream, &mut |line| weights.push(line))?;
+            let weights = doc.image_masks.weights((stream, false), || {
+                let mut weights = Weights::new(image_size(doc, &stream.dict)?)?;
+                stencil_rows(doc, stream, &mut |line| weights.push(line))?;
+                Ok(weights)
+            })?;
             Ok(Some(weights))
         }
     }

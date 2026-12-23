@@ -82,10 +82,7 @@ fn reducer_matches_the_direct_average() {
 
 #[test]
 fn a_shrunk_image_keeps_twice_what_is_drawn() {
-    let shrink = |drawn, factor| Shrink {
-        drawn: (drawn, drawn),
-        factor,
-    };
+    let shrink = |drawn, factor| Shrink::new((drawn, drawn), factor);
     assert_eq!(shrink(100.0, 1.0).target((1000, 1000)), Some((200, 200)));
     assert_eq!(shrink(100.0, 3.0).target((1000, 1000)), Some((600, 600)));
     // Ahorrando menos de un cuarto, entera.
@@ -157,10 +154,7 @@ fn parsed(objects: &[Vec<u8>], drawn: Option<f64>) -> ImageSource {
     let doc = document(objects);
     let object = doc.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap();
     let stream = object.as_stream().unwrap();
-    let shrink = drawn.map(|drawn| Shrink {
-        drawn: (drawn, drawn),
-        factor: 1.0,
-    });
+    let shrink = drawn.map(|drawn| Shrink::new((drawn, drawn), 1.0));
     parse_image_source(&doc, &stream.dict, ImageInput::Stream(stream), shrink).unwrap()
 }
 
@@ -221,10 +215,7 @@ fn a_reduced_mask_is_not_reused_at_full_size() {
         };
         (alpha.width, image)
     };
-    let small = Shrink {
-        drawn: (100.0, 100.0),
-        factor: 1.0,
-    };
+    let small = Shrink::new((100.0, 100.0), 1.0);
     let (width, held) = mask_width(Some(small));
     assert_eq!(width, 200);
     assert_eq!(mask_width(None).0, 1500);

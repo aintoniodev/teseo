@@ -383,3 +383,29 @@ fn a_pattern_cell_is_measured_with_its_matrix() {
     let drawn = super::drawn_sizes(&scene, &View::new(&page, 1000), &|_| false);
     assert_eq!(drawn, [(800.0, 800.0)]);
 }
+
+/// Una máscara que comparten imágenes de distinto tamaño se lee una vez, al
+/// mayor, y se cuenta una vez: la grande no pierde nada por las demás.
+#[test]
+fn a_shared_soft_mask_is_read_once() {
+    let soft = "/BitsPerComponent 8 /ColorSpace /DeviceGray /SMask 5 0 R";
+    let mask = "/BitsPerComponent 8 /ColorSpace /DeviceGray";
+    let side = 2000;
+    let samples = vec![128u8; side * side];
+    let mut extras = vec![image(side, side, mask, &samples)];
+    let images = 40;
+    extras.extend((0..images).map(|_| image(side, side, soft, &samples)));
+    let mut content = draw(1, 100, 0);
+    for i in 1..images {
+        content += &draw(i + 1, 10, i as u32);
+    }
+    let scene = scene(&pdf(&content, images + 1, &extras));
+    let alpha = |at: usize| match &scene.images[at].data {
+        ImageData::Masked { alpha, .. } => alpha.clone(),
+        _ => panic!("sin máscara"),
+    };
+    assert!(alpha(0).width == side as u32, "{}", alpha(0).width);
+    for at in 1..images {
+        assert!(std::sync::Arc::ptr_eq(&alpha(0).data, &alpha(at).data));
+    }
+}

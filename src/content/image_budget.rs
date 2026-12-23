@@ -25,9 +25,19 @@ pub(crate) struct Shrink {
     pub drawn: (f64, f64),
     /// Cuánto más que el doble de lo dibujado, o menos si no hay otra.
     pub factor: f64,
+    /// A cuánto se dibuja su máscara, si la comparte con imágenes mayores.
+    pub shared: Option<(f64, f64)>,
 }
 
 impl Shrink {
+    pub(crate) fn new(drawn: (f64, f64), factor: f64) -> Self {
+        Self {
+            drawn,
+            factor,
+            shared: None,
+        }
+    }
+
     /// El tamaño al que se lee una imagen de `size`; `None` si se guarda
     /// entera, también cuando reducirla apenas ahorraría.
     pub(crate) fn target(&self, (width, height): Size) -> Option<Size> {
