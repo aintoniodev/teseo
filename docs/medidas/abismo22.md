@@ -70,3 +70,42 @@ La mediana mejora en las nueve (de 4 a 26 %). Las esperas suben de un 15 a un
    (`prepare_stroke_any`), absorber el trazado abierto enorme y repartir.
 2. Dibujar e interpretar suman unos 2 s de CPU: hay que gastar menos.
 3. Bandas que cualquier hilo pueda tomar, en vez de fijas.
+
+## Segunda parte: preparar fuera de la entrega
+
+La entrega gastaba, en CPU de hilo (binario sin LTO, `outg7`, 3 vueltas):
+
+| Parte | Antes | Después |
+|---|---|---|
+| Total del hilo | 166 a 180 ms | 86 a 96 ms |
+| Preparar (de ello repartir, unos 25) | 91 a 94 | 6 a 8 |
+| Absorber el trazado abierto | 30 a 32 | 32 a 35 |
+| Mandar a las colas | 10 a 16 | 14 a 16 |
+| Casar el estado y aceptar | 5 a 6 | 6 a 7 |
+
+De preparar, solo dependen de los bloques anteriores los trazos (su estilo
+puede ser heredado) y la operación que continúa el trazado abierto. El resto lo
+mide el intérprete (`render/fast/stream/measure.rs`) y la entrega inserta esas
+operaciones en el reparto por bandas. Sustituye a las cajas de series de la
+primera parte.
+
+**El hilo más cargado casi no baja.** Ahora son las bandas, 180 a 187 ms (antes
+178 a 194). Los intérpretes suben de 149-168 a 170-171. Las ocho bandas están
+equilibradas (la mayor, un 3 % sobre la media), así que no se han hecho bandas
+sin dueño fijo.
+
+Comprobado sobre `34dffa2a`: 753 pruebas de `render::fast`, `content` y `flate`;
+clippy `--all-targets`; 64 de 64 y 100 de 100 (`bytes4.py`, `outg7` y `outg8`)
+con los mismos bytes; 100 vueltas con una huella. Con LTO, instrucciones de
+37,41 / 32,33 G a 37,30 / 32,52 G (`outg7` / `outn5`) y memoria máxima de
+193 / 194 a 201 / 208 MB.
+
+**La pared no mejora con carga.** `wakecmp.py` contra `8209f9d3`, carga 39 a 65:
+en 9 combinaciones de semilla y retraso (0, 300 y 2000 µs, 9 turnos) la mediana
+va de -7 a +13 %. Repetidos los casos sin retraso con 15 turnos, en los dos
+órdenes, la mediana de la rama sale igual o peor (0 a +14 %) y el mínimo no se
+decide. Falta medirlo con la máquina en reposo.
+
+Lo siguiente en la entrega es absorber el trazado abierto (unos 33 ms) y mandar
+(15 ms). Para bajar el hilo más cargado hay que gastar menos al dibujar o
+repartir las bandas entre más hilos.
