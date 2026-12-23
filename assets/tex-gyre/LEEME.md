@@ -1,7 +1,8 @@
 # Recortes de TeX Gyre
 
 Sustituyen a Times (TeX Gyre Termes) y a las letras estrechas (TeX Gyre Heros
-Condensed) cuando el PDF no incrusta la fuente. TeX Gyre es obra de B. Jackowski
+Condensed) cuando el PDF no incrusta la fuente, y ponen la negrita de Helvetica
+y Arial (TeX Gyre Heros Bold). TeX Gyre es obra de B. Jackowski
 y J. M. Nowacki (GUST), sobre las fuentes de URW++.
 
 **Licencia:** GUST Font License 1.0, que es la LaTeX Project Public License 1.3c
@@ -23,3 +24,4 @@ Originales, de <https://mirrors.ctan.org/fonts/tex-gyre/opentype/>:
 | `TeseoTermes-BoldItalic` | `texgyretermes-bolditalic.otf` | `1bf6af99cb0e26c12951317032d79b96ae009551e59ccf02a5b24f325ecfec87` |
 | `TeseoCondensed-Regular` | `texgyreheroscn-regular.otf` | `1ecf653e4245d8e95e913fa43e3cf7cc8f25e2ff03ba16df7db1a9e83a401a7a` |
 | `TeseoCondensed-Bold` | `texgyreheroscn-bold.otf` | `ba3b1a5915994b4186d0debe81ed0a45f482fde1750a7bc59b4649f505e4c627` |
+| `TeseoSans-Bold` | `texgyreheros-bold.otf` | `b170162835f4efc288886dd4231406dc47e19b614cf4416836635599d44a7d60` |

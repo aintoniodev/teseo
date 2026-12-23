@@ -3,7 +3,11 @@
 use super::*;
 
 fn all_faces() -> Vec<Faces> {
-    let mut faces = vec![Faces::condensed(false), Faces::condensed(true)];
+    let mut faces = vec![
+        Faces::sans_bold(),
+        Faces::condensed(false),
+        Faces::condensed(true),
+    ];
     for bold in [false, true] {
         faces.extend([Faces::serif(bold, false), Faces::serif(bold, true)]);
     }

@@ -175,9 +175,9 @@ Teseo incluye material de terceros.
    dealings in these Data Files or Software without prior written
    authorization of the copyright holder.
 
-10. TeX Gyre Termes y TeX Gyre Heros Condensed (assets/tex-gyre/*.otf.z)
+10. TeX Gyre Termes, Heros Condensed y Heros Bold (assets/tex-gyre/*.otf.z)
     Copyright 2006-2009 B. Jackowski y J. M. Nowacki (GUST), sobre las fuentes
     de URW++. GUST Font License 1.0, que es la LaTeX Project Public License 1.3c
-    o posterior. Versiones modificadas y con otro nombre (TeseoTermes y
-    TeseoCondensed); los cambios, el origen y las sumas están en
+    o posterior. Versiones modificadas y con otro nombre (TeseoTermes,
+    TeseoCondensed y TeseoSans); los cambios, el origen y las sumas están en
     assets/tex-gyre/LEEME.md y la licencia en assets/tex-gyre/LICENCIA.txt.

@@ -113,6 +113,16 @@ impl Faces {
         })
     }
 
+    /// TeX Gyre Heros Bold, la negrita de Helvetica y Arial.
+    pub fn sans_bold() -> Result<Self, Error> {
+        Ok(Self {
+            main: Main::Cff(packed!("TeseoSans-Bold")?),
+            spare: Some(sans()?),
+            bold: true,
+            italic: false,
+        })
+    }
+
     /// TeX Gyre Heros Condensed, para las estrechas. Su cursiva es sintética.
     pub fn condensed(bold: bool) -> Result<Self, Error> {
         let main = if bold {

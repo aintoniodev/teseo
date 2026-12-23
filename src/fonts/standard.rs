@@ -1,7 +1,7 @@
 //! Fuentes sin incrustar (ISO 32000, 9.6.2.2 y 9.6.6): las 14 estándar y las
 //! demás se sustituyen por LiberationSans, con negrita y cursiva sintéticas;
-//! por TeX Gyre Termes si tienen remates, y por TeX Gyre Heros Condensed si son
-//! estrechas (`included`). El glifo se ajusta a su anchura. Courier y Symbol se
+//! por TeX Gyre Termes si tienen remates, por TeX Gyre Heros Condensed si son
+//! estrechas y por Heros Bold si son Helvetica o Arial en negra (`included`). El glifo se ajusta a su anchura. Courier y Symbol se
 //! dibujan con el diseño de LiberationSans y sus propios avances.
 
 use super::dingbats;
@@ -132,6 +132,8 @@ struct Face {
     serif: bool,
     /// Estrecha y sin remates: Arial Narrow, las «Condensed» e Impact.
     narrow: bool,
+    /// Helvetica o Arial en negra.
+    heavy_sans: bool,
     /// Anchos sin `/Widths`, si no son los de la fuente incluida.
     widths: Option<&'static [u16; 315]>,
 }
@@ -201,6 +203,8 @@ impl Face {
             Faces::serif(self.bold, self.italic)
         } else if self.narrow {
             Faces::condensed(self.bold)
+        } else if self.heavy_sans {
+            Faces::sans_bold()
         } else {
             Faces::plain()
         }
@@ -249,6 +253,10 @@ fn face(doc: &Document, dict: &Dict) -> Result<Face, Error> {
         italic,
         serif,
         narrow,
+        heavy_sans: bold
+            && !serif
+            && !narrow
+            && (stem.starts_with("helvetica") || stem.starts_with("arial")),
         // Las métricas estándar no son las de una estrecha.
         widths: latin_widths(stem, bold, italic).filter(|_| !narrow),
     })

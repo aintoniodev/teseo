@@ -72,24 +72,26 @@ fn standard_names_and_aliases_are_drawn() {
 
 #[test]
 fn bold_thickens_evenly_and_italic_leans() {
-    let (plain_width, plain) = glyph(&named("Arial"), b'l');
-    let (bold_width, bold) = glyph(&named("Arial,Bold"), b'l');
+    let (width, plain) = glyph(&named("Verdana"), b'l');
+    let (bold_width, bold) = glyph(&named("Verdana,Bold"), b'l');
     let italic = glyph(&named("Arial,Italic"), b'l').1;
-    // El asta crece igual a los dos lados: su centro solo se mueve lo que se
-    // estira el glifo hacia el avance de la negrita, como mucho 1,2 veces.
+    // La negrita sintética engorda el asta igual a los dos lados.
     assert!(bold.x1() - bold.x0() > plain.x1() - plain.x0() + 0.04);
-    assert!(bold_width > plain_width);
-    let stretch = (bold_width / plain_width).min(1.2);
-    assert!(((bold.x0() + bold.x1()) - stretch * (plain.x0() + plain.x1())).abs() < 0.005);
+    assert_eq!(bold_width, width);
+    assert!(((bold.x0() + bold.x1()) - (plain.x0() + plain.x1())).abs() < 0.005);
     assert!(italic.x1() - italic.x0() > plain.x1() - plain.x0() + 0.1);
+    // La de Arial es la de Heros Bold, con los avances de Helvetica-Bold.
+    let arial = glyph(&named("Arial"), b'l').0;
+    let (heavy_width, heavy) = glyph(&named("Arial,Bold"), b'l');
+    assert!(heavy.x1() - heavy.x0() > plain.x1() - plain.x0() + 0.04);
+    assert!(heavy_width > arial);
     let heavy = substitute(
         "/Subtype /TrueType /BaseFont /Verdana \
          /FontDescriptor << /Flags 32 /FontWeight 700 >>",
     );
-    // Verdana no es de las 14 y no trae anchuras: engorda igual, sin estirarse.
+    // El peso del descriptor engorda igual que el nombre.
     let heavy = glyph(&heavy, b'l').1;
-    let widths = stretch * (heavy.x1() - heavy.x0()) - (bold.x1() - bold.x0());
-    assert!(widths.abs() < 1e-9);
+    assert!(((heavy.x1() - heavy.x0()) - (bold.x1() - bold.x0())).abs() < 1e-9);
 }
 
 #[test]

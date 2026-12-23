@@ -21,7 +21,8 @@ FACES = [("texgyretermes-regular", "TeseoTermes-Regular"),
          ("texgyretermes-italic", "TeseoTermes-Italic"),
          ("texgyretermes-bolditalic", "TeseoTermes-BoldItalic"),
          ("texgyreheroscn-regular", "TeseoCondensed-Regular"),
-         ("texgyreheroscn-bold", "TeseoCondensed-Bold")]
+         ("texgyreheroscn-bold", "TeseoCondensed-Bold"),
+         ("texgyreheros-bold", "TeseoSans-Bold")]
 
 
 def u16(data, at):
