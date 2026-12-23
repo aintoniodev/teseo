@@ -10,7 +10,7 @@ pub(crate) const MAX_PAGE_VERTICES: usize = 1 << 25;
 /// A lo que se diezma: unos dos por píxel de una página de 1000 px.
 const MOST_THINNED: usize = 1 << 21;
 /// Lo que conserva cada retícula aunque la página ya haya gastado los suyos.
-const LEAST_THINNED: usize = 1 << 16;
+pub(super) const LEAST_THINNED: usize = 1 << 16;
 /// Vértices de una fila como mucho.
 const MAX_COLUMNS: usize = 1 << 22;
 
@@ -44,7 +44,7 @@ pub(super) fn thin(
     let mut out: Vec<u8> = Vec::new();
     let mut rows = 0usize;
     let mut last_kept = true;
-    while read_row(&mut reader, &mut row)? {
+    while read_row(&mut reader, &mut row, size)? {
         last_kept = rows.is_multiple_of(step);
         if last_kept {
             take(&row, &columns, size, &mut out);
@@ -87,12 +87,13 @@ fn halve(out: &[u8], (columns, wider): (&[usize], &[usize]), size: usize) -> Vec
     halved
 }
 
-/// La fila siguiente; `false` al final del flujo.
-fn read_row(reader: &mut impl Read, row: &mut [u8]) -> Result<bool, Error> {
+/// La fila siguiente; `false` al final del flujo. Los bytes que sobran sin
+/// llegar a un vértice de `size` no cuentan.
+fn read_row(reader: &mut impl Read, row: &mut [u8], size: usize) -> Result<bool, Error> {
     let mut filled = 0;
     while filled < row.len() {
         match reader.read(&mut row[filled..]) {
-            Ok(0) if filled == 0 => return Ok(false),
+            Ok(0) if filled < size => return Ok(false),
             Ok(0) => return Err(Error::Invalid("filas incompletas en malla tipo 5".into())),
             Ok(n) => filled += n,
             Err(error) => return Err(Error::Invalid(format!("malla truncada: {error}"))),
@@ -169,5 +170,47 @@ mod tests {
         };
         assert_eq!(size(width as usize * height as usize), width * height);
         assert!(size(1000) <= 1 << 16, "{}", size(1000));
+    }
+
+    /// Sin filtro, con dos filtros, con bytes de sobra al final o cuando la
+    /// página ya gastó su tope: se dibuja como antes.
+    #[test]
+    fn any_filter_is_thinned_and_a_small_lattice_is_left_whole() {
+        use crate::content::deferred::tests::{file, stream, zlib};
+        use crate::shading::{Shading, ShadingKind};
+        let data: Vec<u8> = (0..300u32 * 400)
+            .flat_map(|i| [(i % 300 % 256) as u8, (i / 300 % 256) as u8, 128])
+            .collect();
+        let hex: String = zlib(&data).iter().map(|b| format!("{b:02x}")).collect();
+        let tail = [&data[..], b"\n"].concat();
+        let cases = [
+            ("", data.clone()),
+            ("", tail),
+            ("/Filter [/ASCIIHexDecode /FlateDecode]", hex.into_bytes()),
+        ];
+        for (filter, body) in cases {
+            let dict = format!(
+                "/ShadingType 5 /ColorSpace /DeviceGray /BitsPerCoordinate 8 \
+                 /BitsPerComponent 8 /Decode [0 255 0 255 0 1] /VerticesPerRow 300 {filter}"
+            );
+            let pdf = file("", b"", "<< >>", &[stream(&dict, &body)]);
+            let doc = crate::document::Document::from_bytes(pdf).unwrap();
+            let object = crate::syntax::Obj::Ref(crate::syntax::ObjRef { num: 5, r#gen: 0 });
+            let size = |room| match Shading::parse_within(&doc, &object, room).unwrap().kind {
+                ShadingKind::LatticeMesh { columns, rows, .. } => columns * rows,
+                _ => panic!("no es una retícula"),
+            };
+            assert_eq!(size(1 << 20), 120_000, "{filter}");
+            assert!(size(0) <= 1 << 16, "{filter}: {}", size(0));
+        }
+        let small = stream(
+            "/ShadingType 5 /ColorSpace /DeviceGray /BitsPerCoordinate 8 \
+             /BitsPerComponent 8 /Decode [0 255 0 255 0 1] /VerticesPerRow 2",
+            &[0; 12],
+        );
+        let pdf = file("", b"", "<< >>", &[small]);
+        let doc = crate::document::Document::from_bytes(pdf).unwrap();
+        let object = crate::syntax::Obj::Ref(crate::syntax::ObjRef { num: 5, r#gen: 0 });
+        assert!(Shading::parse_within(&doc, &object, 0).is_ok());
     }
 }

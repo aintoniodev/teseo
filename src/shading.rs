@@ -428,6 +428,8 @@ fn lattice(
     let vertex_bits = params.bits_per_coordinate as usize * 2
         + params.bits_per_component as usize * params.components;
     let size = vertex_bits.div_ceil(8);
+    // Una malla pequeña entra entera aunque la página haya gastado las suyas.
+    let room = room.max(thin::LEAST_THINNED);
     let most = room.saturating_mul(size);
     match decode_flate_stream(doc, stream, &params, most)? {
         Some(Flate::Mesh(mesh)) => return Ok(mesh),
@@ -443,7 +445,8 @@ fn lattice(
     thinned(doc, stream, params, thin::budget(room))
 }
 
-/// Lee por filas una retícula que no cabe. Solo de un flujo Flate sin más.
+/// Lee por filas una retícula que no cabe: un flujo Flate sin más, sin tenerlo
+/// descomprimido; los demás, desde sus datos.
 fn thinned(
     doc: &Document,
     stream: &crate::syntax::Stream,
@@ -452,12 +455,17 @@ fn thinned(
 ) -> Result<LatticeMesh, Error> {
     let bits = params.bits_per_coordinate as usize * 2
         + params.bits_per_component as usize * params.components;
-    if !bits.is_multiple_of(8) || !plain_flate(doc, &stream.dict) {
-        return Err(Error::Unsupported("retícula demasiado grande".into()));
+    if !bits.is_multiple_of(8) {
+        // `decode` da el error de siempre.
+        return LatticeMesh::decode(&[], &params);
     }
-    let decoder = crate::flate::Decoder::new(doc.raw_stream(stream)?)?;
     let shape = (params.vertices_per_row as usize, bits / 8);
-    let (data, columns) = thin::thin(decoder, shape, most)?;
+    let (data, columns) = if plain_flate(doc, &stream.dict) {
+        let decoder = crate::flate::Decoder::new(doc.raw_stream(stream)?)?;
+        thin::thin(decoder, shape, most)?
+    } else {
+        thin::thin(&doc.stream_data_vec(stream)?[..], shape, most)?
+    };
     params.vertices_per_row = columns as u32;
     LatticeMesh::decode(&data, &params)
 }
