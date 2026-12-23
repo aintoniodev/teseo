@@ -167,14 +167,49 @@ fn a_colour_space_starts_black() {
 }
 
 #[test]
-fn a_chunk_that_never_arrives_stops_the_reading() {
+fn a_chunk_that_never_arrives_gives_the_page_up() {
     let text = content();
     let canvas = Canvas::new(40, 40);
-    let mut run = Run::new(&canvas, view().page_to_pixel);
-    run.max_pending = 1000;
-    run.stall = std::time::Duration::from_millis(20);
+    let run = Run::new(&canvas, view().page_to_pixel);
     run.chunk(100_000, text.as_bytes());
-    assert!(run.failed());
+    assert!(run.finish().is_none());
+}
+
+/// Sin margen por delante del turno solo se entrega el trozo más viejo: con
+/// las entregas partidas en varios trozos y varios hilos, ninguno puede
+/// quedarse esperando a otro que no llega.
+#[test]
+fn with_no_room_ahead_the_reading_still_ends() {
+    // El número de hilos va por entorno: con dos no se llegaba a bloquear.
+    let exe = std::env::current_exe().expect("ruta de la prueba");
+    for threads in ["2", "4", "10"] {
+        let output = std::process::Command::new(&exe)
+            .args(["--exact", "render::fast::dots::tests::no_room_ahead_probe"])
+            .args(["--ignored", "--nocapture"])
+            .env("TESEO_THREADS", threads)
+            .output()
+            .expect("lanzar la sonda");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "con {threads} hilos: {text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+#[ignore = "la lanza `with_no_room_ahead_the_reading_still_ends`"]
+fn no_room_ahead_probe() {
+    let text = format!("{}{}", content(), grid(0.0, 0.0, 40).repeat(300));
+    let raw = zlib_stored(text.as_bytes());
+    let canvas = Canvas::new(40, 40);
+    let mut run = Run::new(&canvas, view().page_to_pixel);
+    run.max_ahead = 0;
+    assert!(read_all(&run, &[&raw]));
+    let tight = run.finish().expect("sin renuncias");
+    let whole = render(&[&raw], &view()).unwrap();
+    assert_eq!(tight, whole.rgb);
 }
 
 #[test]

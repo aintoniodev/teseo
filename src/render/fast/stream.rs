@@ -22,6 +22,7 @@ use crate::error::Error;
 use crate::handoff::Signal;
 use crate::image::Image;
 use crate::pages::PageInfo;
+use crate::pauses::{Point, pause_at};
 use crate::scene::{Blend, Op, Paint, PathData, PathId, Scene, VERB_CUBIC, VERB_MOVE};
 use crate::view::View;
 use std::collections::VecDeque;
@@ -97,6 +98,7 @@ impl Inbox {
 
 fn push_all(inboxes: &[Arc<Inbox>], chunk: &Arc<PreparedChunk>) -> bool {
     for inbox in inboxes {
+        pause_at(Point::Publish);
         let mut st = inbox.state.lock().unwrap();
         while st.queue.len() >= QUEUE_PER_WORKER && !st.aborted {
             st = inbox.space.wait(&inbox.state, st, SPIN);
@@ -456,6 +458,7 @@ fn run_band_worker(
         let Some(chunk) = chunk else {
             return Some(finish_bands(bands));
         };
+        pause_at(Point::Start);
         let start = Instant::now();
         let ok = draw_prepared(&mut bands, &chunk, glyph_bbox, view);
         add_phase(Phase::Draw, start);
@@ -530,6 +533,11 @@ fn assemble_bands(
 type BandResults = Vec<(usize, Vec<u8>)>;
 
 /// Espera a todos los hilos de bandas y junta sus resultados si todo fue bien.
+///
+/// Un hilo que entró en pánico cuenta como uno que no pudo dibujar: la página
+/// se redibuja por el camino general, a propósito, porque una página lenta es
+/// mejor que ninguna. El mensaje del pánico ya salió por stderr. El intento
+/// fallido no deja nada a medias: sus colas y sus bandas son solo suyas.
 fn join_band_workers(
     handles: Vec<thread::ScopedJoinHandle<'_, Option<BandResults>>>,
     mut ok: bool,

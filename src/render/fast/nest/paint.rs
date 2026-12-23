@@ -146,11 +146,16 @@ impl BandWorker<'_> {
         let needed = self.needed_columns(shape, region);
         let mut colors = vec![0u8; width * self.band_h * 3];
         let mut block = Block::new(&mut colors, width, 0, self.band_top);
-        for (column, _) in needed.iter().enumerate().filter(|(_, need)| **need) {
+        let (y0, y1) = (self.band_top, self.band_top + self.band_h as i32);
+        let mut column = 0;
+        // Columnas seguidas van en un solo bloque: las filas avanzan de golpe.
+        for run in needed.chunk_by(|a, b| a == b) {
             let x0 = column as i32 * BLOCK_WIDTH;
-            let x1 = (x0 + BLOCK_WIDTH).min(width as i32);
-            let (y0, y1) = (self.band_top, self.band_top + self.band_h as i32);
-            instance.render_block(&mut block, x0, y0, x1, y1);
+            column += run.len();
+            let x1 = (column as i32 * BLOCK_WIDTH).min(width as i32);
+            if run[0] {
+                instance.render_block(&mut block, x0, y0, x1, y1);
+            }
         }
         colors
     }
@@ -213,10 +218,7 @@ fn strip_of<'s>(instance: &Instance<'_>, strips: &'s Strips, ty: usize) -> &'s [
         let y1 = (y0 + STRIP_ROWS as i32).min(py as i32);
         let mut out = vec![0u8; px * (y1 - y0) as usize * 3];
         let mut block = Block::new(&mut out, px, 0, y0);
-        for x0 in (0..px as i32).step_by(BLOCK_WIDTH as usize) {
-            let x1 = (x0 + BLOCK_WIDTH).min(px as i32);
-            instance.render_block(&mut block, x0, y0, x1, y1);
-        }
+        instance.render_block(&mut block, 0, y0, px as i32, y1);
         out
     })
 }

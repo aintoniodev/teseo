@@ -11,8 +11,8 @@ use std::io::Read;
 mod parallel;
 pub(crate) use parallel::clear_pools;
 pub use parallel::{
-    OrderedReader, inflate_chunks, inflate_chunks_bounded, inflate_ordered,
-    inflate_ordered_with_ahead, inflate_parallel, inflate_parallel_limited,
+    OrderedReader, inflate_chunks, inflate_chunks_bounded, inflate_chunks_windowed,
+    inflate_ordered, inflate_ordered_with_ahead, inflate_parallel, inflate_parallel_limited,
 };
 
 /// Ventana de historia que exige DEFLATE.

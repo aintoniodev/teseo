@@ -1,8 +1,8 @@
 //! Pruebas del Flate especulativo en paralelo.
 
 use super::chain::{
-    adler32_combine, inflate_chunks_with_config, inflate_chunks_with_config_stats,
-    inflate_parallel_with_config,
+    adler32_combine, inflate_chunks_ahead, inflate_chunks_with_config,
+    inflate_chunks_with_config_stats, inflate_parallel_with_config,
 };
 use super::{
     Config, IN_FLIGHT_BUDGET, SERIAL_THRESHOLD, default_max_output, inflate_chunks,
@@ -1569,4 +1569,83 @@ fn whole_bad_flow_bounds_speculative_attempts() {
         attempts * 4 < segments,
         "los intentos especulativos no quedan acotados: {stats:?}"
     );
+}
+
+/// Bytes ya entregados seguidos desde el principio, según quien los recibe.
+#[derive(Default)]
+struct Prefix {
+    done: u64,
+    later: std::collections::BTreeMap<u64, u64>,
+    /// Lo más que ha empezado un trozo por delante de `done`.
+    farthest: u64,
+}
+
+impl Prefix {
+    fn arrive(&mut self, at: u64) {
+        self.farthest = self.farthest.max(at.saturating_sub(self.done));
+    }
+
+    fn keep(&mut self, at: u64, len: u64) {
+        assert!(self.later.insert(at, len).is_none(), "trozo repetido");
+        while let Some(len) = self.later.remove(&self.done) {
+            self.done += len;
+        }
+    }
+}
+
+/// Infla con el tope `ahead` y el primer trozo retenido hasta que otro llegue
+/// a `until` o pasen `hold` ms; comprueba que cada byte llega una vez y
+/// devuelve lo más lejos que se ha adelantado uno.
+fn farthest_ahead(stream: Vec<u8>, cfg: Config, ahead: u64, until: u64, hold: u64) -> u64 {
+    with_timeout("tope por delante", move || {
+        let seen = Mutex::new(Prefix::default());
+        let (total, _) = inflate_chunks_ahead(&stream, cfg, ahead, &|at, bytes| {
+            seen.lock().unwrap().arrive(at);
+            let start = std::time::Instant::now();
+            while at == 0
+                && start.elapsed().as_millis() < u128::from(hold)
+                && seen.lock().unwrap().farthest < until
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            seen.lock().unwrap().keep(at, bytes.len() as u64);
+        })
+        .unwrap_or_else(|e| panic!("tope por delante: {e}"));
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.done, total);
+        seen.farthest
+    })
+}
+
+#[test]
+fn a_slow_piece_holds_back_those_far_ahead() {
+    let (stream, len) = stored_blocks_stream(40_000);
+    let cfg = config_with_cap(4, 512, 256);
+    let ahead = 2048;
+    // Sin tope, los demás hilos entregan todo el flujo mientras el primero
+    // no vuelve.
+    let half = len.len() as u64 / 2;
+    assert!(farthest_ahead(stream.clone(), cfg, u64::MAX, half, 8_000) >= half);
+    // Con él, como mucho una entrega más: el tope de salida y su último bloque.
+    assert!(farthest_ahead(stream, cfg, ahead, u64::MAX, 200) <= ahead + 2048);
+}
+
+#[test]
+fn with_no_room_ahead_every_byte_still_arrives() {
+    let (stored, _) = stored_blocks_stream(3000);
+    let (redone, _) = false_candidate_stream();
+    let (zeros, _) = zeros_64mb_stream();
+    for threads in [2, 3, 8] {
+        for _ in 0..20 {
+            farthest_ahead(stored.clone(), config_with_cap(threads, 700, 50), 0, 0, 0);
+            farthest_ahead(redone.clone(), config_with_cap(threads, 20, 16), 0, 0, 0);
+        }
+        farthest_ahead(
+            zeros.clone(),
+            config_with_cap(threads, 2048, 256 << 10),
+            0,
+            u64::MAX,
+            5,
+        );
+    }
 }
