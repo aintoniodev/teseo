@@ -217,29 +217,30 @@ impl Straight {
         let cells = width * height;
         self.table.get_or_init(|| {
             let mut colors = vec![None; cells];
-            let queue = Mutex::new(colors.chunks_mut(LANES).enumerate());
-            let job = |_: usize| {
-                let mut registers = vec![[0; LANES]; self.registers];
-                loop {
-                    let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
-                    let Some((block, out)) = next else {
-                        return;
-                    };
-                    let at = |lane: usize| block * LANES + lane;
-                    let pair = [
-                        std::array::from_fn(|i| low_a + (at(i) % width) as i32),
-                        std::array::from_fn(|i| low_b + (at(i) / width) as i32),
-                    ];
-                    self.cells(&mut registers, &pair, out);
-                }
-            };
-            sys::threads::scoped(
-                threads.saturating_sub(1),
-                sys::threads::Latecomers::Revoke,
-                &job,
-                || job(0),
-            );
-            drop(queue);
+            {
+                let queue = Mutex::new(colors.chunks_mut(LANES).enumerate());
+                let job = |_: usize| {
+                    let mut registers = vec![[0; LANES]; self.registers];
+                    loop {
+                        let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                        let Some((block, out)) = next else {
+                            return;
+                        };
+                        let at = |lane: usize| block * LANES + lane;
+                        let pair = [
+                            std::array::from_fn(|i| low_a + (at(i) % width) as i32),
+                            std::array::from_fn(|i| low_b + (at(i) / width) as i32),
+                        ];
+                        self.cells(&mut registers, &pair, out);
+                    }
+                };
+                sys::threads::scoped(
+                    threads.saturating_sub(1),
+                    sys::threads::Latecomers::Revoke,
+                    &job,
+                    || job(0),
+                );
+            }
             Table {
                 low: [low_a, low_b],
                 width,
