@@ -839,7 +839,12 @@ fn band_for(scene: &Scene, batches: &[Option<BatchFunction>], band_height: usize
 }
 
 pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<Plan, Error> {
-    prepare_with(scene, view, band_height, super::nest::Model::build(scene))
+    prepare_with(
+        scene,
+        view,
+        band_height,
+        super::nest::Model::build_at(scene, &view.page_to_pixel),
+    )
 }
 
 /// Como `prepare`, con los mosaicos anidados ya compilados.

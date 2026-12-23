@@ -304,7 +304,7 @@ pub fn render(scene: &Scene, view: &View, _options: &Options) -> Result<Image, E
     if let Some(result) = mandelbrot::try_render(scene, view) {
         return result;
     }
-    let nested = nest::Model::build(scene);
+    let nested = nest::Model::build_at(scene, &view.page_to_pixel);
     if !nested.is_empty() {
         let plan = plan::prepare_with(scene, view, plan::BAND_HEIGHT, nested)?;
         return band::render_bands(scene, &plan, view, None);
