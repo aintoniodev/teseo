@@ -14,6 +14,9 @@ const MAX_SCANS: usize = 256;
 /// Bloques de coeficientes como máximo (512 MiB), además del límite que
 /// imponen los datos.
 const MAX_BLOCKS: u64 = 1 << 22;
+/// Bloques de coeficientes que se guardan a la vez (96 MiB). Con más, los
+/// barridos se recorren una vez por cada banda de filas de MCU.
+const BAND_BLOCKS: u64 = 3 << 18;
 /// Mayor desplazamiento de la aproximación sucesiva (T.81, tabla B.3).
 const MAX_SHIFT: u8 = 13;
 /// Coeficiente que ningún barrido ha traído todavía.
@@ -24,6 +27,12 @@ struct Coefficients {
     blocks: Vec<[i16; 64]>,
     /// Bloques por fila, contando los de relleno de los MCU.
     stride: usize,
+    /// Filas de bloques de la banda: `blocks` guarda solo estas.
+    first: usize,
+    end: usize,
+    /// De los bloques de las filas anteriores, qué coeficientes no son cero:
+    /// es lo que pide decodificar los refinamientos.
+    nonzero: Vec<u64>,
     /// Por coeficiente, el `Al` del último barrido que lo trajo.
     shift: [u8; 64],
     /// Tabla vigente en el primer barrido del componente.
@@ -44,36 +53,54 @@ impl Decoder<'_> {
         transform: bool,
         sink: &mut dyn FnMut(usize, &[u8]),
     ) -> Result<(), Error> {
-        let mut coefficients = self.coefficients()?;
+        let rows = self.band_rows()?;
+        if rows >= self.frame.mcus_high {
+            return self.decode_band((0, rows), transform, sink);
+        }
+        let (pos, tables) = (self.pos, self.tables.clone());
+        for first in (0..self.frame.mcus_high).step_by(rows) {
+            (self.pos, self.tables) = (pos, tables.clone());
+            self.decode_band((first, rows), transform, sink)?;
+        }
+        Ok(())
+    }
+
+    /// Recorre los barridos y entrega las filas de MCU `first..first + rows`.
+    pub(super) fn decode_band(
+        &mut self,
+        (first, rows): (usize, usize),
+        transform: bool,
+        sink: &mut dyn FnMut(usize, &[u8]),
+    ) -> Result<(), Error> {
+        let end = self.frame.mcus_high.min(first.saturating_add(rows));
+        let mut coefficients = self.coefficients(first, end);
         let mut header = parse_scan_header(&self.frame, self.data, self.pos)?;
         for _ in 0..MAX_SCANS {
             self.admit(&header, &mut coefficients)?;
-            let end = self.progressive_scan(&header, &mut coefficients)?;
-            match self.next_progressive_scan(end) {
+            let at = self.progressive_scan(&header, &mut coefficients)?;
+            match self.next_progressive_scan(at) {
                 Ok(Some(next)) => header = next,
-                Ok(None) => return self.render(&coefficients, transform, sink),
+                Ok(None) => return self.render(&coefficients, (first, end), transform, sink),
                 // Sin EOI solo vale si no quedaba nada por llegar.
                 Err(error) => {
                     let complete = coefficients.iter().all(|c| c.shift == [0; 64]);
                     if !complete {
                         return Err(error);
                     }
-                    return self.render(&coefficients, transform, sink);
+                    return self.render(&coefficients, (first, end), transform, sink);
                 }
             }
         }
         Err(bad("demasiados barridos"))
     }
 
-    /// Reserva los coeficientes, si los datos justifican las dimensiones.
-    fn coefficients(&self) -> Result<Vec<Coefficients>, Error> {
+    /// Filas de MCU por banda, si los datos justifican las dimensiones.
+    fn band_rows(&self) -> Result<usize, Error> {
         let frame = &self.frame;
         let components = &frame.components[..frame.count];
-        let size = |h: usize, v: usize| (frame.mcus_wide * h, frame.mcus_high * v);
         let total: u64 = components
             .iter()
-            .map(|c| size(c.h, c.v))
-            .map(|(wide, high)| wide as u64 * high as u64)
+            .map(|c| (frame.mcus_wide * c.h) as u64 * (frame.mcus_high * c.v) as u64)
             .sum();
         // El primer barrido DC gasta al menos un bit por bloque visible.
         let visible: u64 = components
@@ -88,18 +115,32 @@ impl Decoder<'_> {
                 "JPEG progresivo demasiado grande".into(),
             ));
         }
-        Ok(components
+        let per_row = total / frame.mcus_high.max(1) as u64;
+        Ok(if total <= BAND_BLOCKS {
+            frame.mcus_high
+        } else {
+            (BAND_BLOCKS / per_row.max(1)).max(1) as usize
+        })
+    }
+
+    /// Los coeficientes de las filas de MCU `first..end`, a cero.
+    fn coefficients(&self, first: usize, end: usize) -> Vec<Coefficients> {
+        let frame = &self.frame;
+        frame.components[..frame.count]
             .iter()
             .map(|c| {
-                let (wide, high) = size(c.h, c.v);
+                let wide = frame.mcus_wide * c.h;
                 Coefficients {
-                    blocks: vec![[0; 64]; wide * high],
+                    blocks: vec![[0; 64]; wide * (end - first) * c.v],
                     stride: wide,
+                    first: first * c.v,
+                    end: end * c.v,
+                    nonzero: vec![0; wide * first * c.v],
                     shift: [UNSEEN; 64],
                     quant: None,
                 }
             })
-            .collect())
+            .collect()
     }
 
     /// Comprueba que el barrido sigue la progresión (T.81 §G.1.1.1) y la anota.
@@ -177,8 +218,30 @@ impl Decoder<'_> {
                 for block in 0..h * v {
                     let x = mcu_col * h + block % h;
                     let y = mcu_row * v + block / h;
-                    let block = &mut target.blocks[y * target.stride + x];
-                    self.progressive_block(&mut reader, header, part, &mut run, block)?;
+                    // Lo de debajo de la banda no hace falta: el barrido
+                    // siguiente se busca por su marcador.
+                    if y >= target.end {
+                        if single {
+                            return Ok(header.start);
+                        }
+                        continue;
+                    }
+                    if y >= target.first {
+                        let at = (y - target.first) * target.stride + x;
+                        let block = &mut target.blocks[at];
+                        self.progressive_block(&mut reader, header, part, &mut run, block)?;
+                        continue;
+                    }
+                    let mask = &mut target.nonzero[y * target.stride + x];
+                    let mut block = [0i16; 64];
+                    for (k, value) in block.iter_mut().enumerate() {
+                        *value = i16::from(*mask >> k & 1 != 0);
+                    }
+                    self.progressive_block(&mut reader, header, part, &mut run, &mut block)?;
+                    *mask = block
+                        .iter()
+                        .enumerate()
+                        .fold(0, |mask, (k, &v)| mask | u64::from(v != 0) << k);
                 }
             }
         }
@@ -222,6 +285,7 @@ impl Decoder<'_> {
     fn render(
         &self,
         all: &[Coefficients],
+        (first, end): (usize, usize),
         transform: bool,
         sink: &mut dyn FnMut(usize, &[u8]),
     ) -> Result<(), Error> {
@@ -232,8 +296,8 @@ impl Decoder<'_> {
         }
         let mut planes = self.planes(true);
         let mut row = vec![0u8; frame.width * frame.count];
-        let mut emitted = 0;
-        for mcu_row in 0..frame.mcus_high {
+        let mut emitted = first * frame.v_max * 8;
+        for mcu_row in first..end {
             for ((c, source), plane) in frame.components.iter().zip(all).zip(&mut planes) {
                 render_row(source, plane, mcu_row * c.v, c.v);
             }
@@ -254,7 +318,7 @@ fn render_row(source: &Coefficients, plane: &mut Plane, first: usize, count: usi
         return;
     };
     for y in first..first + count {
-        let blocks = &source.blocks[y * source.stride..][..source.stride];
+        let blocks = &source.blocks[(y - source.first) * source.stride..][..source.stride];
         for (x, coefficients) in blocks.iter().enumerate() {
             let mut block = [0i32; 64];
             for ((&position, &value), &step) in ZIGZAG.iter().zip(coefficients).zip(quant) {

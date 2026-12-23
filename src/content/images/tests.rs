@@ -23,6 +23,13 @@ fn page_in(
     resources: &str,
     extras: &[Vec<u8>],
 ) -> Result<Scene, Error> {
+    let doc = Document::from_bytes(file(catalog, content, resources, extras))?;
+    let first = PageTree::open(&doc)?.page(&doc, 1)?;
+    build_scene(&doc, &first)
+}
+
+/// El PDF de `page`, sin abrir.
+pub(crate) fn file(catalog: &str, content: &[u8], resources: &str, extras: &[Vec<u8>]) -> Vec<u8> {
     let mut objects = vec![
         format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>").into_bytes(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -50,9 +57,7 @@ fn page_in(
     }
     let trailer = format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
     pdf.extend_from_slice(trailer.as_bytes());
-    let doc = Document::from_bytes(pdf)?;
-    let first = PageTree::open(&doc)?.page(&doc, 1)?;
-    build_scene(&doc, &first)
+    pdf
 }
 
 fn rgb(scene: &Scene, index: usize) -> &[u8] {

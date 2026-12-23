@@ -1,5 +1,6 @@
 //! Teseo, lector de PDF sin dependencias para pdf-arena.
 
+pub mod brotli;
 pub mod color;
 pub mod content;
 mod crypt;
@@ -15,7 +16,9 @@ pub mod function;
 pub mod geom;
 pub(crate) mod handoff;
 pub mod image;
+pub mod jbig2;
 pub mod jpeg;
+mod jpx;
 pub mod pages;
 pub(crate) mod pauses;
 pub mod pool;

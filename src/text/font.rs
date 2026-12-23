@@ -370,7 +370,7 @@ impl TextFont {
             let cmaps = match &font.program {
                 Program::TrueType(f) => &f.cmaps,
                 Program::Cff(_, cmaps) => cmaps,
-                Program::Type1(_) | Program::Substitute(_) => return out,
+                Program::Type1(_) | Program::Substitute(_) | Program::Fallback(_) => return out,
             };
             for (&unicode, &gid) in cmaps.unicode.iter().flatten() {
                 let slot = out.entry(u32::from(gid)).or_insert(unicode);
