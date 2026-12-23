@@ -1623,7 +1623,7 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    fn paint_tiling(&mut self, ctx: OpCtx<'_, '_>, paint: &TilingPaint) -> Result<(), Error> {
+    fn tile_cells(&mut self, ctx: OpCtx<'_, '_>, paint: &TilingPaint) -> Result<(), Error> {
         let Some(inv) = paint.to_node.invert() else {
             return Ok(());
         };
@@ -1631,7 +1631,6 @@ impl<'a> Renderer<'a> {
             return Err(Error::Invalid("el paso del patrón es cero".into()));
         }
         let run_pat = ctx.run.transform(&inv);
-        self.reject_shaped_tiling(ctx.canvas_depth)?;
         {
             let frame = &mut self.worker.frames[ctx.depth];
             let Frame {
@@ -1736,7 +1735,7 @@ impl<'a> Renderer<'a> {
                                 return Err(Error::Unsupported("grupo knockout".into()));
                             }
                             self.ensure_canvases(ctx.canvas_depth + 1);
-                            self.worker.canvases[ctx.canvas_depth + 1].init_isolated(1);
+                            self.init_cell(ctx.canvas_depth, 1);
                             self.enter(ctx.depth, &paint.to_node);
                             self.eval_node(
                                 ctx.depth + 1,
@@ -1763,7 +1762,7 @@ impl<'a> Renderer<'a> {
                             ];
                             let ca = cell_canvas.rgba[3];
                             let alpha = ca * paint.alpha * mask;
-                            if alpha > 0.0 {
+                            if alpha > 0.0 || cell_canvas.marked(0) {
                                 parent.composite(ctx.offset + idx, cs, alpha, paint.blend);
                             }
                         }
@@ -1818,7 +1817,7 @@ impl<'a> Renderer<'a> {
                     }
                     let cell_len = ei - si;
                     self.ensure_canvases(ctx.canvas_depth + 1);
-                    self.worker.canvases[ctx.canvas_depth + 1].init_isolated(cell_len);
+                    self.init_cell(ctx.canvas_depth, cell_len);
                     self.enter(ctx.depth, &paint.to_node);
                     self.eval_node(
                         ctx.depth + 1,
@@ -1851,7 +1850,7 @@ impl<'a> Renderer<'a> {
                         let idx = si + j;
                         let m = mask_slice.map_or(1.0, |values| values[idx]);
                         let alpha = ca * paint.alpha * m;
-                        if alpha > 0.0 {
+                        if alpha > 0.0 || cell_canvas.marked(j) {
                             parent.composite(ctx.offset + idx, cs, alpha, paint.blend);
                         }
                     }

@@ -2,7 +2,7 @@
 
 use crate::color::{MAX_COMPONENTS, Space};
 use crate::content::builder::{Builder, PatternInfo};
-use crate::content::lenient::is_damage;
+use crate::content::lenient::{LOST_PATTERN, is_damage, is_piece};
 use crate::content::lexer::{Lexer, StringKind, TokenKind, decode_name, decode_string};
 use crate::content::operands::{ArrayItem, Operand, OperandStack, parse_array, skip_dict};
 use crate::content::optional::MarkedContent;
@@ -723,7 +723,7 @@ impl<'d> Builder<'d> {
         word: &[u8],
         error: Error,
     ) -> Result<(), Error> {
-        if word == b"sh" || word == b"Do" && self.draws_image(exec) {
+        if is_piece(word, &error) || word == b"Do" && self.draws_image(exec) {
             self.forgive_piece(error)?;
         } else {
             self.forgive(error)?;
@@ -2228,7 +2228,7 @@ impl<'d> Builder<'d> {
                 Err(Error::Invalid("color de patrón sin seleccionar".into()))
             }
             ColorValue::Pattern { def, .. } if def.0 == u32::MAX => {
-                Err(Error::Invalid("patrón que no se pudo leer".into()))
+                Err(Error::Invalid(LOST_PATTERN.into()))
             }
             ColorValue::Pattern { def, color } => match self.pattern_info(def).clone() {
                 PatternInfo::Tiling {

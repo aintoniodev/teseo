@@ -34,6 +34,8 @@ pub(crate) mod text;
 #[cfg(test)]
 mod damage_tests;
 #[cfg(test)]
+mod leftovers_tests;
+#[cfg(test)]
 mod omitted_tests;
 #[cfg(test)]
 mod standard_font_tests;
