@@ -406,6 +406,11 @@ struct Splits {
     band_workers: usize,
 }
 
+/// Reparte los hilos entre interpretar y dibujar. Hay más hilos que
+/// procesadores a propósito: cada etapa espera a las otras buena parte del
+/// tiempo, y lo que fija la pared es el hilo que más tarda en acabar lo suyo.
+/// Cada hilo de bandas tiene sus bandas fijas, así que con pocos el dibujo
+/// entero se reparte entre pocos.
 fn split_threads(threads: usize) -> Splits {
     if threads <= 3 {
         return Splits {
@@ -414,8 +419,8 @@ fn split_threads(threads: usize) -> Splits {
         };
     }
     let work = threads - 2;
-    let interpreters = (work / 2).max(1);
-    let band_workers = (work - interpreters).max(1);
+    let interpreters = (work * 3 / 4).max(1);
+    let band_workers = work;
     Splits {
         interpreters,
         band_workers,
@@ -1073,6 +1078,25 @@ mod inbox_tests {
             } else {
                 st = inbox.work.wait(&inbox.state, st, SPIN);
             }
+        }
+    }
+
+    #[test]
+    fn drawing_gets_every_thread_but_the_reader_and_the_delivery() {
+        for (threads, interpreters, band_workers) in [
+            (1, 1, 1),
+            (3, 1, 1),
+            (4, 1, 2),
+            (6, 3, 4),
+            (10, 6, 8),
+            (16, 10, 14),
+        ] {
+            let split = split_threads(threads);
+            assert_eq!(
+                (split.interpreters, split.band_workers),
+                (interpreters, band_workers),
+                "{threads} hilos"
+            );
         }
     }
 
