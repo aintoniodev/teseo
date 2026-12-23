@@ -1,3 +1,4 @@
+use crate::color::cmyk;
 use crate::content::image_budget::Shrink;
 use crate::content::images::tests::{file, page, stream};
 use crate::content::resources::{ImageInput, parse_image_source};
@@ -50,7 +51,7 @@ fn colour_space_comes_from_the_file() {
 #[test]
 fn declared_colour_space_wins_unless_it_asks_for_missing_channels() {
     let cmyk = object("/ColorSpace /DeviceCMYK", &flat(&[0, 255, 255, 0]));
-    assert_eq!(first_pixel(&[cmyk]).0, [255, 0, 0]);
+    assert_eq!(first_pixel(&[cmyk]).0, [237, 29, 36]);
     let short = object("/ColorSpace /DeviceCMYK", &flat(&[200, 100, 50]));
     assert_eq!(first_pixel(&[short]).0, [200, 100, 50]);
 }
@@ -70,6 +71,28 @@ fn opacity_in_the_data_is_used_only_when_asked() {
         &data,
     );
     assert_eq!(first_pixel(&[matte]), ([255, 0, 0], Some(128)));
+}
+
+#[test]
+fn a_mask_without_image_mask_may_be_jpx() {
+    let image = object("/ColorSpace /DeviceRGB /Mask 6 0 R", &flat(&[9, 8, 7]));
+    let mask = object("", &flat(&[64]));
+    assert_eq!(first_pixel(&[image, mask]), ([9, 8, 7], Some(64)));
+}
+
+#[test]
+fn the_matte_of_a_soft_mask_is_undone_in_a_jpx() {
+    // Rojo 200 al 50 % sobre fondo blanco quedó guardado como 227.
+    let data = flat(&[227, 127, 127]);
+    let mask = object(
+        "/ColorSpace /DeviceGray /BitsPerComponent 8 /Matte [1 1 1]",
+        &flat(&[128]),
+    );
+    for space in ["/ColorSpace /DeviceRGB /SMask 6 0 R", "/SMask 6 0 R"] {
+        let image = object(space, &data);
+        let pixel = first_pixel(&[image, mask.clone()]);
+        assert_eq!(pixel, ([199, 0, 0], Some(128)));
+    }
 }
 
 #[test]
@@ -248,6 +271,36 @@ fn striped(extra: &str, values: [i32; 2], data: impl Fn(Vec<u8>) -> Vec<u8>) -> 
     });
     let input = ImageInput::Stream(stream);
     parse_image_source(&doc, &stream.dict, input, shrink).unwrap()
+}
+
+/// En una máscara de luminosidad el negro CMYK vale cero, también en las filas
+/// que convierten otros hilos.
+#[test]
+fn every_thread_converts_cmyk_as_the_caller_asks() {
+    let (width, height) = (64, 4096);
+    let setup = Setup {
+        size: (width, height),
+        levels: 1,
+        components: 4,
+        colour: false,
+        ..BASE
+    };
+    let planes: Vec<Vec<i32>> = [0, 0, 0, 255].map(|v| vec![v; width * height]).into();
+    let dict = format!(
+        "/Type /XObject /Subtype /Image /Width {width} /Height {height} \
+         /Filter /JPXDecode /ColorSpace /DeviceCMYK"
+    );
+    let image = stream(&dict, &codestream(&setup, &planes));
+    let doc = Document::from_bytes(file("", b"", "<< >>", &[image])).unwrap();
+    let object = doc.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap();
+    let stream = object.as_stream().unwrap();
+    for (formula, black) in [(true, [0; 3]), (false, [35, 31, 32])] {
+        let _formula = cmyk::use_device_formula(formula);
+        let input = ImageInput::Stream(stream);
+        let image = parse_image_source(&doc, &stream.dict, input, None).unwrap();
+        let (rgb, _) = image.decoded().unwrap();
+        assert!(rgb.as_chunks::<3>().0.iter().all(|p| *p == black));
+    }
 }
 
 /// Entrada 0 negra, la 200 blanca y las demás rojas.

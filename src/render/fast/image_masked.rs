@@ -5,6 +5,8 @@ use super::image::{Footprint, ImagePixel, cells, clipped_area, footprint};
 use crate::geom::{Matrix, Point};
 use crate::scene::ImageAlpha;
 
+mod levels;
+
 /// Recortes de huella contra celda como mucho por píxel; más allá, puntos.
 const MAX_PIECES: usize = 4096;
 /// Puntos por lado cuando un píxel cubre demasiadas celdas.
@@ -59,6 +61,12 @@ pub(super) fn sample_masked(
     let columns = span(cells(min_u, max_u, width)) + span(cells(min_u, max_u, mw));
     let rows = span(cells(min_y, max_y, height)) + span(cells(min_y, max_y, mh));
     if columns.saturating_mul(rows) > MAX_PIECES {
+        // De un solo color, como una plantilla: un nivel promediado de la
+        // máscara se integra entero.
+        if (width, height) == (1, 1) {
+            let mask = levels::level(mask, (max_u - min_u, max_y - min_y));
+            return integrate(&print, bytes, (1, 1), mask);
+        }
         return sample_points(inv, bytes, (width, height), mask, (col, row_abs));
     }
     integrate(&print, bytes, (width, height), mask)

@@ -1,10 +1,12 @@
 //! Espacios de color del ISO 32000 §8.6 y su conversión a sRGB.
 //!
-//! Los espacios de dispositivo se convierten como hasta ahora (CMYK por resta
-//! del negro). `CalGray`, `CalRGB` e `ICCBased` se tratan como el espacio de
+//! Gris y RGB de dispositivo pasan tal cual; CMYK, sin perfil, como lo pintan
+//! los lectores maduros (ver [`cmyk`]). `CalGray`, `CalRGB` e `ICCBased` se tratan como el espacio de
 //! dispositivo con sus mismas componentes (o su `/Alternate`). `Lab` pasa a XYZ
 //! con su punto blanco, se adapta a D65 con la matriz de Bradford y se codifica
 //! con la curva de sRGB.
+
+pub(crate) mod cmyk;
 
 use crate::document::Document;
 use crate::error::Error;
@@ -68,6 +70,33 @@ impl Space {
         parse_nested(doc, raw, 0)
     }
 
+    /// Si convertir a RGB pasa por `DeviceCMYK`.
+    fn uses_cmyk(&self) -> bool {
+        match self {
+            Space::Cmyk => true,
+            Space::Indexed(indexed) => indexed.base.uses_cmyk(),
+            Space::Tint(tint) => match &tint.kind {
+                TintKind::Alternate { space, .. } => space.uses_cmyk(),
+                TintKind::Nothing | TintKind::All => false,
+            },
+            Space::Gray | Space::Rgb | Space::Lab(_) => false,
+        }
+    }
+
+    /// Si lo que se lea ahora de `dict`, una imagen o un sombreado, depende de
+    /// estar en una máscara de luminosidad. Lo que no convierte CMYK se lee
+    /// una sola vez para la página y la máscara.
+    pub(crate) fn formula_matters(doc: &Document, dict: &Dict) -> bool {
+        if !cmyk::device_formula() {
+            return false;
+        }
+        match dict.get(b"ColorSpace") {
+            Some(raw) => Space::parse(doc, raw).map_or(true, |space| space.uses_cmyk()),
+            // Las plantillas no tienen colores; una JPX puede traer CMYK.
+            None => dict.get(b"ImageMask").is_none(),
+        }
+    }
+
     pub fn components(&self) -> usize {
         match self {
             Space::Gray | Space::Indexed(_) => 1,
@@ -123,11 +152,7 @@ impl Space {
         Ok(match self {
             Space::Gray => Some([unit(0); 3]),
             Space::Rgb => Some([unit(0), unit(1), unit(2)]),
-            Space::Cmyk => {
-                let k = unit(3);
-                let channel = |i| 1.0 - (unit(i) + k).min(1.0);
-                Some([channel(0), channel(1), channel(2)])
-            }
+            Space::Cmyk => Some(cmyk::to_rgb([unit(0), unit(1), unit(2), unit(3)])),
             Space::Lab(lab) => Some(lab_to_rgb(lab.white, [at(0), at(1), at(2)])),
             Space::Indexed(indexed) => indexed.lookup(at(0).round() as usize)?,
             Space::Tint(tint) => tint.to_rgb(components)?,
@@ -136,7 +161,13 @@ impl Space {
 }
 
 impl Indexed {
-    fn lookup(&self, index: usize) -> Result<Option<[f32; 3]>, Error> {
+    pub(crate) fn lookup(&self, index: usize) -> Result<Option<[f32; 3]>, Error> {
+        let values = self.base_values(index);
+        self.base.to_rgb(&values[..self.base.components()])
+    }
+
+    /// Componentes en el espacio base de la entrada `index` de la tabla.
+    pub(crate) fn base_values(&self, index: usize) -> [f64; MAX_COMPONENTS] {
         let n = self.base.components();
         let start = index.min(usize::from(self.hival)) * n;
         let mut values = [0.0f64; MAX_COMPONENTS];
@@ -145,7 +176,7 @@ impl Indexed {
             let (low, high) = self.base.bounds(i);
             *value = low + f64::from(byte) / 255.0 * (high - low);
         }
-        self.base.to_rgb(&values[..n])
+        values
     }
 }
 
@@ -288,10 +319,16 @@ fn parse_icc(doc: &Document, raw: &Obj, depth: usize) -> Result<Space, Error> {
         None => None,
     };
     if let Some(alternate) = dict.get(b"Alternate") {
-        let space = parse_nested(doc, alternate, depth + 1)?;
-        let fits = n.is_none_or(|n| n == space.components() as i64);
-        if fits && !matches!(space, Space::Indexed(_) | Space::Tint(_)) {
-            return Ok(space);
+        match parse_nested(doc, alternate, depth + 1) {
+            Ok(space)
+                if n.is_none_or(|n| n == space.components() as i64)
+                    && !matches!(space, Space::Indexed(_) | Space::Tint(_)) =>
+            {
+                return Ok(space);
+            }
+            // Un `/Alternate` roto no estorba si `/N` basta.
+            Err(e) if !matches!(n, Some(1 | 3 | 4)) => return Err(e),
+            _ => {}
         }
     }
     match n {

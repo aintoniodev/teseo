@@ -14,8 +14,11 @@ const MAX_PIXELS: u64 = 1 << 28;
 /// Rectángulos de una plantilla como mucho: acota la escena.
 pub(crate) const MAX_RECTS: usize = 1 << 21;
 /// Rectángulos que suman las de color liso de la página; las que no quepan se
-/// pintan como máscara.
-pub(crate) const PAGE_RECTS: usize = 3 << 20;
+/// pintan como máscara. Unos 400 MB al dibujar.
+pub(crate) const PAGE_RECTS: usize = 1 << 20;
+/// Los que suman las densas, con más de un rectángulo por píxel dibujado: ahí
+/// la máscara pesa menos y se acerca más al área.
+pub(crate) const DENSE_RECTS: usize = 1 << 17;
 
 pub(crate) fn is_mask(doc: &Document, dict: &Dict) -> Result<bool, Error> {
     Ok(get_optional(doc, dict, b"ImageMask")?.is_some_and(|v| v.as_bool() == Some(true)))

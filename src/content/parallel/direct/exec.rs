@@ -240,7 +240,13 @@ impl<'a, 'r, 'd> Exec<'a, 'r, 'd> {
                     .collect();
                 (start.state.clone(), saved, INH_ALL)
             }
-            None => (GraphicsState::default(), Vec::new(), 0),
+            None => {
+                let state = GraphicsState {
+                    ctm: res.ctm_hint(),
+                    ..GraphicsState::default()
+                };
+                (state, Vec::new(), 0)
+            }
         };
         Self {
             res,

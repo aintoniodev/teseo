@@ -2,6 +2,7 @@
 
 use crate::color::Space;
 use crate::content::builder::Builder;
+use crate::content::damage;
 use crate::content::deferred::{self, Input};
 use crate::content::inline::{self, Inline};
 use crate::content::interp::{Exec, PaintMode, PathState};
@@ -27,6 +28,21 @@ impl Builder<'_> {
             return self.inline_image::<SPEC, B>(exec, lex);
         }
         self.handle_operator::<SPEC>(exec, word, offset)
+    }
+
+    /// Un XObject imagen. Si está roto (sin medidas, JPEG que no lo es) se
+    /// omite y la página sigue; los topes de tamaño siguen siendo un error.
+    pub(crate) fn image_xobject(
+        &mut self,
+        exec: &mut Exec<'_>,
+        reference: ObjRef,
+    ) -> Result<(), Error> {
+        match self.get_image_id(reference) {
+            Ok(image) => self.paint_image(exec, image),
+            Err(error) if damage::skippable(&error) => self.damage.skip(),
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
     pub(crate) fn is_stencil(&self, stream: &Stream) -> Result<bool, Error> {
@@ -119,8 +135,7 @@ impl Builder<'_> {
             return Ok(());
         }
         let ColorValue::Rgb(color) = exec.state.fill_color else {
-            let samples = stencil::stream_samples(self.doc, stream)?;
-            return self.fill_stencil(exec, &stream.dict, &samples);
+            return self.fill_shared_stencil(exec, reference, stream);
         };
         let key = reference.map(|r| (r, color.map(f32::to_bits)));
         let image = match key.and_then(|k| self.stencil_refs.get(&k)) {
@@ -137,6 +152,35 @@ impl Builder<'_> {
         };
         self.paint_image(exec, image);
         Ok(())
+    }
+
+    /// Con patrón o degradado: el trazado de cada objeto se hace una vez, y
+    /// pintarlo mil veces no suma rectángulos.
+    fn fill_shared_stencil(
+        &mut self,
+        exec: &mut Exec<'_>,
+        reference: Option<ObjRef>,
+        stream: &Stream,
+    ) -> Result<(), Error> {
+        let known = reference.and_then(|r| self.stencil_paths.get(&r).copied());
+        let path = match known {
+            Some(path) => path,
+            None => {
+                let samples = stencil::stream_samples(self.doc, stream)?;
+                let builder = stencil::path(self.doc, &stream.dict, &samples)?;
+                let empty = builder.verbs.is_empty();
+                let path =
+                    (!empty).then(|| self.scene.add_path_slice(&builder.verbs, &builder.points));
+                self.stencil_paths.extend(reference.map(|r| (r, path)));
+                path
+            }
+        };
+        let Some(path) = path else {
+            return Ok(());
+        };
+        let resolved = self.resolve_paint(exec.state.fill_color, exec.depth)?;
+        let ctm = exec.graphics().ctm;
+        self.push_fill(exec, path, ctm, FillRule::NonZero, resolved)
     }
 
     fn inline_stencil(

@@ -259,3 +259,19 @@ fn a_translucent_pattern_background_is_unsupported_in_knockout() {
     let opaque = "/Pattern cs /P0 scn 0 0 20 20 re f";
     assert_color(&both(pdf("", PAGE, &[(&group, opaque)])), 8, 8, [255, 0, 0]);
 }
+
+#[test]
+fn translucent_fill_and_stroke_by_bands_match_the_exact_renderer() {
+    let back = ".8 .6 .4 rg 0 0 20 20 re f";
+    let square = format!("{back} /Half gs 1 0 0 rg 0 0 1 RG 4 w 4 4 12 12 re B");
+    let image = both(pdf("", &square, &[]));
+    assert_color(&image, 10, 10, [230, 77, 51]);
+    // Dentro del relleno y del trazo: el trazo sustituye al relleno.
+    assert_color(&image, 5, 10, [102, 77, 179]);
+    assert_color(&image, 0, 0, BACK);
+    let shapes = format!(
+        "{back} /Half gs 1 0 0 rg 0 1 0 RG 1.5 w 2.5 2.5 m 2 19 12 19 17.3 11 c b \
+         q 3 3 11 13 re W n 0 0 1 rg 6.4 1.3 11.2 13.8 re B Q /Scr gs 6 6 8 8 re B"
+    );
+    both(pdf("", &shapes, &[]));
+}

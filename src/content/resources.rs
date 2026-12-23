@@ -734,7 +734,13 @@ fn masked_data(
         _ => pixels::decode_image(doc, dict, input, (size, bits, target), weights)?,
     };
     match data {
-        ImageData::Rgb(rgb) => Ok(ImageData::Masked { rgb, alpha }),
+        ImageData::Rgb(mut rgb) => {
+            // Reducidas, las medidas ya no son las del `/Matte`.
+            if target.is_none() {
+                image_mask::matte::undo(doc, dict, size, &mut rgb, &alpha)?;
+            }
+            Ok(ImageData::Masked { rgb, alpha })
+        }
         _ => Err(Error::Unsupported("Image con máscara sin muestras".into())),
     }
 }
@@ -746,11 +752,27 @@ pub(crate) fn parse_image_source(
     input: ImageInput<'_>,
     shrink: Option<Shrink>,
 ) -> Result<ImageSource, Error> {
-    let (size, bits) = image_header(doc, dict)?;
-    let (width, height) = size;
+    parse_image_sharing(doc, dict, input, shrink, &Default::default())
+}
+
+/// Como `parse_image_source`, reutilizando los pesos de máscara de `last`.
+pub(crate) fn parse_image_sharing(
+    doc: &Document,
+    dict: &Dict,
+    input: ImageInput<'_>,
+    shrink: Option<Shrink>,
+    last: &image_mask::LastWeights,
+) -> Result<ImageSource, Error> {
+    let ((width, height), bits) = image_dims(doc, dict, &input)?;
+    let size = (width, height);
     let interpolate = parse_interpolate(doc, dict)?;
+    // `/Matte` se deshace con las muestras enteras; se reduce después.
+    let matte = image_mask::matte::applies(doc, dict, size)?;
+    let wanted = shrink.filter(|_| matte);
+    let shrink = shrink.filter(|_| !matte);
     if jpx_image::is_jpx(doc, dict)? {
-        return jpx_image::image(doc, dict, &input, interpolate, shrink);
+        let image = jpx_image::image(doc, dict, &input, interpolate, shrink, last)?;
+        return image_mask::matte::finish(doc, dict, image, wanted);
     }
     let alpha = image_mask::parse(doc, dict, &input, (size, bits), shrink)?;
     // Un flujo que se descomprime al dibujar no guarda nada ahora.
@@ -761,7 +783,7 @@ pub(crate) fn parse_image_source(
     let data = match alpha {
         Some(alpha) => {
             let weights = match target {
-                Some(_) => image_mask::weights(doc, dict, &input, (size, bits))?,
+                Some(_) => image_mask::weights(doc, dict, &input, (size, bits), last)?,
                 None => None,
             };
             let shape = (size, bits, target);
@@ -775,12 +797,13 @@ pub(crate) fn parse_image_source(
         },
     };
     let (width, height) = target.unwrap_or((width, height));
-    Ok(ImageSource {
+    let image = ImageSource {
         width,
         height,
         interpolate,
         data,
-    })
+    };
+    Ok(image_mask::matte::shrunk(image, wanted))
 }
 
 /// Tamaño y bits de una imagen que no es una plantilla.
@@ -797,6 +820,18 @@ pub(crate) fn image_header(doc: &Document, dict: &Dict) -> Result<((u32, u32), i
         None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
         Some(v) => as_integer(&v, "BitsPerComponent")?,
     };
+    Ok((size, bits))
+}
+
+/// Como `image_header`, pero si la imagen es un JPEG mandan sus medidas: son
+/// las de sus muestras.
+pub(crate) fn image_dims(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+) -> Result<((u32, u32), i64), Error> {
+    let (declared, bits) = image_header(doc, dict)?;
+    let size = pixels::jpeg_size(doc, dict, input)?.unwrap_or(declared);
     Ok((size, bits))
 }
 
@@ -931,11 +966,19 @@ fn load_image(
     if bits != 8 {
         decoded = unpack_gray(&decoded, width, row, bits as usize);
     }
-    let mut rgb = Vec::with_capacity(pixels * 3);
-    for &g in &decoded[..pixels] {
-        rgb.extend_from_slice(&[g, g, g]);
+    // Directo en el `Arc`: montarlo en un `Vec` y copiarlo doblaba el pico.
+    let mut rgb: Arc<[u8]> = std::iter::repeat_n(0, pixels * 3).collect();
+    if let Some(rgb) = Arc::get_mut(&mut rgb) {
+        for (out, &g) in rgb
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(&decoded[..pixels])
+        {
+            out.fill(g);
+        }
     }
-    Ok(ImageData::Rgb(Arc::from(rgb)))
+    Ok(ImageData::Rgb(rgb))
 }
 
 /// Muestras de 1, 2 o 4 bits escaladas a 8; cada fila empieza en un byte.

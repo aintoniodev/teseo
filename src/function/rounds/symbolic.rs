@@ -133,7 +133,7 @@ impl Rest {
 }
 
 /// Qué va en cada hueco de la pila tras las rondas.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Exit {
     /// El penúltimo resultado.
     First,

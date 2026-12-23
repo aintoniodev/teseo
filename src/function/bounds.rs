@@ -400,7 +400,9 @@ impl Function {
                 .iter()
                 .try_fold(0.0f64, |bend, f| Some(bend.max(f.bend_bound(inputs)?))),
             FunctionKind::GrayToRgb { inner } => inner.bend_bound(inputs),
-            FunctionKind::Type2 { .. } | FunctionKind::Extended(_) => None,
+            FunctionKind::Type2 { .. }
+            | FunctionKind::Extended(_)
+            | FunctionKind::Converted { .. } => None,
         }
     }
 }

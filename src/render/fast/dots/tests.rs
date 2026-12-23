@@ -162,7 +162,13 @@ fn a_colour_space_starts_black() {
         let text = format!("/{space} CS 1 J 4 w\n{}", "10 10 m 10 10 l S\n".repeat(220));
         let raw = zlib_stored(text.as_bytes());
         let image = render(&[&raw], &view()).expect(space);
-        assert_eq!(pixel(&image.rgb, 10, 40 - 10), [0, 0, 0], "{space}");
+        // El negro de CMYK es solo tinta negra: no llega al negro de pantalla.
+        let black = if space == "DeviceCMYK" {
+            [35, 31, 32]
+        } else {
+            [0, 0, 0]
+        };
+        assert_eq!(pixel(&image.rgb, 10, 40 - 10), black, "{space}");
     }
 }
 

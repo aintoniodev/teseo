@@ -33,6 +33,7 @@ mod layers;
 mod mandelbrot;
 mod mask;
 mod mesh;
+mod pair;
 pub use mesh::{MeshTimings, render_timed as render_mesh_timed};
 mod plan;
 mod rect_stroke;
@@ -41,6 +42,7 @@ mod shade_smooth;
 #[cfg(test)]
 mod shade_tests;
 mod stream;
+mod tables;
 mod tiling;
 mod tiny;
 

@@ -86,10 +86,16 @@ fn soft_mask_decode_inverts_and_state_alpha_multiplies() {
 }
 
 #[test]
-fn soft_mask_with_matte_is_unsupported() {
+fn soft_mask_with_matte_undoes_the_blend() {
+    // Rojo al 50 % sobre fondo negro se guarda como 128.
+    let extra = "/ColorSpace /DeviceRGB /SMask 6 0 R";
+    let image = xobject(2, 2, 8, extra, &[128, 0, 0].repeat(4));
     let mask = gray(2, 2, 8, "/Matte [0 0 0]", &[128; 4]);
-    let result = scene(FULL, red("/SMask 6 0 R"), mask);
-    assert!(matches!(result, Err(Error::Unsupported(what)) if what.contains("Matte")));
+    let built = scene(FULL, image, mask).unwrap();
+    let ImageData::Masked { rgb, .. } = &built.images[0].data else {
+        panic!("sin máscara")
+    };
+    assert_eq!(rgb[..3], [255, 0, 0]);
 }
 
 #[test]

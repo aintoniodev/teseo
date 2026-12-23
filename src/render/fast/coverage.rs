@@ -7,7 +7,12 @@
 
 use super::flatten::clip_line_raw;
 pub use super::flatten::{Line, Region};
-use crate::scene::FillRule;
+use crate::geom::Matrix;
+use crate::scene::{FillRule, PathRef};
+mod open;
+#[cfg(test)]
+mod open_tests;
+mod sublines;
 
 /// Cobertura total de un píxel.
 pub const FULL_ALPHA: u16 = 65_535;
@@ -478,6 +483,22 @@ impl Rasterizer {
             .rasterize(lines, rule, width as usize, height as usize, out);
     }
 
+    /// Como `fill` con la regla de giro no nulo, para el contorno del trazo de
+    /// `path`. Si el trazado es corto y pequeño, sus filas densas van por
+    /// sublíneas (`sublines::applies`).
+    pub fn fill_stroke(
+        &mut self,
+        path: PathRef<'_>,
+        to_device: &Matrix,
+        lines: &[Line],
+        region: &Region,
+        out: &mut Coverage,
+    ) {
+        self.work.stroke = sublines::applies(path, to_device);
+        self.fill(lines, FillRule::NonZero, region, out);
+        self.work.stroke = false;
+    }
+
     /// Como `fill`, pero las figuras con bastantes tramos van por la
     /// acumulación de áreas (`accum.rs`), mucho más barata. Solo para rellenos.
     pub fn fill_shape(
@@ -828,6 +849,11 @@ const KEY_SCALE: f64 = ((1u64 << (RADIX_BITS * RADIX_PASSES)) - 1) as f64;
 
 #[derive(Default)]
 struct Work {
+    /// El contorno es de un trazo: sus filas densas van por sublíneas.
+    stroke: bool,
+    sublines: sublines::Sublines,
+    /// Alturas donde cambia el giro de una fila densa.
+    events: Vec<(f64, i32)>,
     edges: Vec<Edge>,
     active: Vec<ActiveEdge>,
     pos: Vec<u32>,
@@ -1186,7 +1212,7 @@ impl Work {
                 });
             }
             if !active.is_empty() {
-                if active.len() <= 64 {
+                if active.len() <= 64 || self.stroke {
                     self.row_edges.clear();
                     for edge in &active {
                         let ya = edge.ya;
@@ -1206,7 +1232,7 @@ impl Work {
                             line: edge.line,
                         });
                     }
-                    self.process_row_small(row, rule, width as i64, out);
+                    self.process_stroke_row(row, rule, width, out);
                 } else {
                     self.process_row_dense(lines, &active, row, rule, width, out);
                 }
@@ -1218,6 +1244,16 @@ impl Work {
         }
         active.clear();
         self.active = active;
+    }
+
+    /// Fila de `row_edges`: la de muchas aristas de un trazo, por sublíneas.
+    fn process_stroke_row(&mut self, row: u32, rule: FillRule, width: usize, out: &mut Coverage) {
+        if self.row_edges.len() <= 64 {
+            self.process_row_small(row, rule, width as i64, out);
+        } else {
+            let edges = &self.row_edges;
+            self.sublines.row(edges, row, rule, width, out);
+        }
     }
 
     fn advance_active(&mut self, active: &mut [ActiveEdge], more_rows: bool) {
@@ -1289,8 +1325,8 @@ impl Work {
                 let edge = &self.edges[self.row_entries[slot] as usize];
                 push_row_edge(&mut self.row_edges, edge, row_f);
             }
-            if self.row_edges.len() <= 64 {
-                self.process_row_small(row, rule, width as i64, out);
+            if self.row_edges.len() <= 64 || self.stroke {
+                self.process_stroke_row(row, rule, width, out);
             } else {
                 self.dense_active.clear();
                 for re in &self.row_edges {
@@ -1351,7 +1387,11 @@ impl Work {
         }
         let (offset, ncols) = if small_active {
             let lo = (min_x.floor() as i64).clamp(0, width as i64) as usize;
-            let hi = (max_x.ceil() as i64).clamp(0, width as i64) as usize;
+            let mut hi = (max_x.ceil() as i64).clamp(0, width as i64) as usize;
+            let spans = active.iter().map(|e| (e.ya, e.yb(), e.dir()));
+            if hi < width && open::right_open(&mut self.events, spans) {
+                hi = width;
+            }
             if hi > lo { (lo, hi - lo) } else { (0, width) }
         } else {
             (0, width)
@@ -1524,7 +1564,8 @@ impl Work {
                         inputs.reserve(normal_len);
                         for edge in active {
                             let poly = self.line_poly[edge.line as usize];
-                            if poly != u32::MAX && thin_set_aside[poly as usize] {
+                            if poly != u32::MAX && thin_set_aside.get(poly as usize) == Some(&true)
+                            {
                                 continue;
                             }
                             let ya = edge.ya as f32;

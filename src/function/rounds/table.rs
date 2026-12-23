@@ -115,16 +115,24 @@ impl Rounds {
         (lo as i32, (hi as i32 - lo as i32) as usize + 1)
     }
 
-    /// Calcula la tabla si la página, de `pixels` píxeles, es comparable al
+    /// Celdas de la tabla, si la página, de `pixels` píxeles, es comparable al
     /// número de celdas y el trabajo lo merece.
-    pub(crate) fn precompute(&self, pixels: usize, threads: usize) {
-        let (low_a, width) = self.span(self.start[0]);
-        let (low_b, height) = self.span(self.start[1]);
-        let cells = width.saturating_mul(height);
+    pub(crate) fn wanted(&self, pixels: usize) -> Option<usize> {
+        let cells = self
+            .span(self.start[0])
+            .1
+            .saturating_mul(self.span(self.start[1]).1);
         let work = (cells as u64).saturating_mul(self.count as u64);
-        if cells > MAX_CELLS.min(pixels.saturating_mul(2)) || work < MIN_WORK {
+        (cells <= MAX_CELLS.min(pixels.saturating_mul(2)) && work >= MIN_WORK).then_some(cells)
+    }
+
+    /// Calcula la tabla si [`Self::wanted`] la quiere.
+    pub(crate) fn precompute(&self, pixels: usize, threads: usize) {
+        let Some(cells) = self.wanted(pixels) else {
             return;
-        }
+        };
+        let (low_a, width) = self.span(self.start[0]);
+        let low_b = self.span(self.start[1]).0;
         self.states.get_or_init(|| {
             let padded = cells.next_multiple_of(CPU_CELLS);
             let mut a = vec![0; padded];

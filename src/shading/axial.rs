@@ -1,15 +1,14 @@
 //! Sombreado de tipo 2: el color varía a lo largo de un eje.
 
-use super::{
-    ColorSpace, ShadingKind, parse_domain2, parse_extend, parse_numbers, parse_shading_function,
-    required,
-};
+use super::color::parse_function;
+use super::{ShadingKind, parse_domain2, parse_extend, parse_numbers, required};
+use crate::color::Space;
 use crate::document::Document;
 use crate::error::Error;
 use crate::geom::Point;
 use crate::syntax::Dict;
 
-pub(super) fn parse(doc: &Document, dict: &Dict, cs: ColorSpace) -> Result<ShadingKind, Error> {
+pub(super) fn parse(doc: &Document, dict: &Dict, space: &Space) -> Result<ShadingKind, Error> {
     let obj = required(doc, dict, b"Coords", "Coords")?;
     let coords: [f64; 4] = parse_numbers(doc, &obj, "Coords")?
         .try_into()
@@ -18,7 +17,7 @@ pub(super) fn parse(doc: &Document, dict: &Dict, cs: ColorSpace) -> Result<Shadi
     Ok(ShadingKind::Axial {
         coords,
         domain: parse_domain2(doc, dict)?,
-        function: parse_shading_function(doc, &f_obj, 1, cs)?,
+        function: parse_function(doc, &f_obj, 1, space)?,
         extend: parse_extend(doc, dict)?,
     })
 }
