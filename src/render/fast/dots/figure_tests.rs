@@ -54,9 +54,15 @@ fn figures_finer_than_a_sample_still_show() {
 
 #[test]
 fn a_fill_built_by_operators_matches_the_loose_one() {
-    let loose = draw("3 3 m 30 3 l 18 30 l h f\n").unwrap();
-    let ops = draw("3 3 m 30 3 l 18 30 l h 0 j f\n").unwrap();
-    assert_eq!(loose, ops);
+    for figure in [
+        "3 3 m 30 3 l 18 30 l h",
+        "3.3 3.3 2.4 1.3 re",
+        "3.3 3.3 m 5.7 3.3 l 5.7 4.6 l 3.3 4.6 l",
+    ] {
+        let loose = draw(&format!("{figure} f\n")).unwrap();
+        let ops = draw(&format!("{figure} 0 j f\n")).unwrap();
+        assert_eq!(loose, ops, "{figure}");
+    }
 }
 
 #[test]
@@ -83,7 +89,7 @@ fn mixed_figures_do_not_depend_on_the_chunks() {
 #[test]
 fn what_is_not_a_small_loose_figure_falls_back() {
     for odd in [
-        "0 0 100 100 re f",
+        "1 1 30 0.6 re f",
         "1 1 4 4 re 2 2 2 2 re f",
         "1 1 4 4 re 2 2 m 3 2 l 3 3 l f",
         "1 1 30 0.05 re f",
@@ -93,4 +99,55 @@ fn what_is_not_a_small_loose_figure_falls_back() {
     ] {
         assert!(draw(&format!("{odd}\n")).is_none(), "{odd}");
     }
+}
+
+#[test]
+fn a_big_background_and_a_big_polygon_are_filled() {
+    let rgb = draw(
+        "0 1 0 rg -50 -50 500 500 re f\n\
+         1 0 0 rg 0 0 m 39 0 l 20 39 l h f\n",
+    )
+    .expect("fondo y polígono grandes");
+    assert_eq!(pixel(&rgb, 1, 2), [0, 255, 0]);
+    assert_eq!(pixel(&rgb, 20, 30), [255, 0, 0]);
+}
+
+#[test]
+fn large_fills_have_an_area_budget() {
+    let background = "0 0 40 40 re f\n";
+    assert!(draw(&background.repeat(60)).is_some());
+    assert!(draw(&background.repeat(70)).is_none());
+}
+
+#[test]
+fn a_short_wide_stroke_is_a_sliver_not_a_reason_to_give_up() {
+    let rgb = draw("8 w 0 J 5 5 m 5.01 5 l S\n2 J 0.4 w 20 20 m 20.01 20 l S\n");
+    assert!(rgb.is_some());
+}
+
+#[test]
+fn alternating_colours_give_up_before_reading_everything() {
+    let body = "1 0 0 RG 1 1 m 2 2 l S 0 0 1 rg 3 3 1 1 re f\n".repeat(2000);
+    let raw = zlib_stored(format!("1 w {body}").as_bytes());
+    let canvas = Canvas::new(40, 40);
+    assert!(!prefix_fits(&[&raw], &canvas, view().page_to_pixel));
+}
+
+#[test]
+fn a_matrix_that_overflows_paints_nothing_here() {
+    let huge = "1000000000000000 0 0 1000000000000000 0 0 cm\n".repeat(25);
+    for figure in ["1 1 4 4 re f", "0 0 m 1 0 l 0 1 l f", "1 1 m 2 2 l S"] {
+        assert!(draw(&format!("{huge}{figure}\n")).is_none(), "{figure}");
+    }
+}
+
+#[test]
+fn many_straight_edges_off_the_pixel_grid_go_to_the_general_path() {
+    assert!(draw("1.3 5.3 36 2 re f\n").is_none(), "relleno");
+    assert!(draw("1.3 w 0 J 1 5.3 m 30 5.3 l S\n").is_none(), "trazo");
+    assert!(draw("1 5 36 2 re f\n").is_some(), "en la rejilla");
+    assert!(
+        draw(&"1.3 5.3 1.5 1.5 re f\n".repeat(400)).is_some(),
+        "puntos"
+    );
 }

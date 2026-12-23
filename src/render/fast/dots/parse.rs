@@ -9,7 +9,9 @@ use crate::content::state::DeviceSpace;
 /// Cifras que caben exactas en un `f64`; con más, el número no se lee aquí.
 const MAX_DIGITS: usize = 15;
 /// Rachas y operadores por trozo: cada uno ocupa mucho más que su texto.
-const MAX_ITEMS: usize = 1 << 14;
+pub(super) const MAX_ITEMS: usize = 1 << 14;
+/// Largo máximo de un nombre (ISO 32000, anexo C).
+const MAX_NAME: usize = 127;
 const POW10: [f64; 16] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
 ];
@@ -335,7 +337,13 @@ fn operator(word: &[u8], args: &Operands<'_>) -> Result<Option<Op>, Unsupported>
 /// Las figuras sueltas que empiecen en `pos`: una, o la racha entera de las
 /// que vienen como las escriben los productores. Devuelve dónde sigue.
 #[inline(always)]
-fn figures(data: &[u8], mut pos: usize, out: &mut Parsed, runs: &mut Runs) -> Option<usize> {
+fn figures(
+    data: &[u8],
+    mut pos: usize,
+    out: &mut Parsed,
+    runs: &mut Runs,
+    max_items: usize,
+) -> Option<usize> {
     if let Some((seg, end)) = quick::segment(data, pos) {
         runs.switch(out, Kind::Segment);
         out.segments.push(seg);
@@ -347,7 +355,10 @@ fn figures(data: &[u8], mut pos: usize, out: &mut Parsed, runs: &mut Runs) -> Op
         return Some(pos);
     }
     if let Some(mut pos) = shapes::quick_fill(data, pos, out, runs) {
-        while let Some(end) = shapes::quick_fill(data, pos, out, runs) {
+        // Alternar cajas y polígonos abre rachas: también cuentan.
+        while out.items.len() < max_items
+            && let Some(end) = shapes::quick_fill(data, pos, out, runs)
+        {
             pos = end;
         }
         return Some(pos);
@@ -360,8 +371,16 @@ fn figures(data: &[u8], mut pos: usize, out: &mut Parsed, runs: &mut Runs) -> Op
     shapes::any_fill(data, pos, out, runs)
 }
 
-/// Lee un trozo que empieza y acaba en frontera de operador.
+/// Lee un texto que empieza y acaba en frontera de operador.
 pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
+    let (parsed, used) = parse_up_to(data, usize::MAX)?;
+    (used == data.len()).then_some(parsed).ok_or(Unsupported)
+}
+
+/// Lee el principio de `data` hasta juntar `max_items` elementos o acabarlo.
+/// Devuelve también hasta dónde llegan los operadores completos: lo que
+/// sigue se lee en otra llamada, sin haber perdido nada.
+pub(super) fn parse_up_to(data: &[u8], max_items: usize) -> Result<(Parsed, usize), Unsupported> {
     let mut out = Parsed {
         segments: Vec::with_capacity(data.len() / 24),
         ..Parsed::default()
@@ -369,11 +388,13 @@ pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
     let mut args = Operands::default();
     let mut runs = Runs::default();
     let mut pos = skip_white(data, 0);
-    while pos < data.len() {
+    let mut used = pos;
+    while pos < data.len() && out.items.len() < max_items {
         if args.is_empty()
-            && let Some(end) = figures(data, pos, &mut out, &mut runs)
+            && let Some(end) = figures(data, pos, &mut out, &mut runs, max_items)
         {
             pos = end;
+            used = pos;
             continue;
         }
         let start = pos;
@@ -388,7 +409,8 @@ pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
                 while pos < data.len() && !is_delimiter(data[pos]) {
                     pos += 1;
                 }
-                if args.name.replace(&data[start + 1..pos]).is_some() {
+                let name = &data[start + 1..pos];
+                if name.len() > MAX_NAME || args.name.replace(name).is_some() {
                     return Err(Unsupported);
                 }
             }
@@ -410,20 +432,17 @@ pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
                 if let Some(op) = operator(&data[start..pos], &args)? {
                     runs.close(&mut out);
                     out.items.push(Item::Op(op));
-                    if out.items.len() > MAX_ITEMS {
-                        return Err(Unsupported);
-                    }
                 }
                 args = Operands::default();
             }
         }
         pos = skip_white(data, pos);
-    }
-    if !args.is_empty() {
-        return Err(Unsupported);
+        if args.is_empty() {
+            used = pos;
+        }
     }
     runs.close(&mut out);
-    Ok(out)
+    Ok((out, used))
 }
 
 /// Posiciones justo después del primer y del último operador que pinta (`S`,
@@ -465,9 +484,23 @@ mod tests {
     }
 
     #[test]
-    fn too_many_operators_in_one_chunk_are_rejected() {
-        assert!(parse("q Q ".repeat(MAX_ITEMS / 2).as_bytes()).is_ok());
-        assert!(parse("q Q ".repeat(MAX_ITEMS / 2 + 1).as_bytes()).is_err());
+    fn reading_by_parts_loses_nothing() {
+        let text = "q Q 1 2 m 1 2 l S 3 w ".repeat(50);
+        let whole = parse(text.as_bytes()).unwrap();
+        for max in [1, 2, 7, 1000] {
+            let (mut at, mut segments, mut items) = (0, 0, 0);
+            while at < text.len() {
+                let (part, used) = parse_up_to(&text.as_bytes()[at..], max).unwrap();
+                // Los trazos sueltos cierran cada parte con un elemento más.
+                assert!(part.items.len() <= max + 1 && used > 0, "{max}");
+                (at, segments) = (at + used, segments + part.segments.len());
+                items += part.items.len();
+            }
+            assert_eq!(segments, whole.segments.len(), "{max}");
+            assert!(items >= whole.items.len(), "{max}");
+        }
+        let long = format!("/{} CS", "a".repeat(MAX_NAME + 1));
+        assert!(parse(long.as_bytes()).is_err());
     }
 
     #[test]

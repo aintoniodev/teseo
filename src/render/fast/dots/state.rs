@@ -1,10 +1,10 @@
 //! Estado gráfico de la ruta de trazos sueltos: se aplica en el orden del
 //! contenido y convierte cada racha de trazos en un encargo de pintado.
 
-use super::fill::{polygon, rect};
+use super::fill::{cover, polygon, rect};
 use super::paint::{Canvas, Layer, MIN_RADIUS, SAMPLES, SampleRect, capsule, disc};
 use super::parse::{Item, Kind, Op, Parsed, Unsupported};
-use super::shapes::MAX_VERTICES;
+use super::shapes::{MAX_VERTICES, as_box};
 use crate::content::state::DeviceSpace;
 use crate::geom::{Matrix, Point};
 use std::ops::Range;
@@ -137,7 +137,9 @@ impl Spec {
             [b[0] - nx, b[1] - ny],
             [a[0] - nx, a[1] - ny],
         ];
-        polygon(canvas, &self.layer, self.clip, &corners, false)
+        // Un trazo muy corto y ancho queda en una astilla: su cobertura o, sin
+        // ningún centro dentro, polvo. Las líneas finas ya se descartaron.
+        cover(canvas, &self.layer, self.clip, &corners, false, true)
     }
 
     fn boxes(&self, canvas: &Canvas, boxes: &[[f64; 4]]) -> bool {
@@ -146,7 +148,10 @@ impl Spec {
         let upright = (m.b == 0.0 && m.c == 0.0) || (m.a == 0.0 && m.d == 0.0);
         boxes.iter().all(|&[x0, y0, x1, y1]| {
             let (p, q) = (self.map(x0, y0), self.map(x1, y1));
-            if upright {
+            // `min` y `max` callan un valor que no es un número.
+            if !p.iter().chain(&q).all(|v| v.is_finite()) {
+                false
+            } else if upright {
                 let lo = [p[0].min(q[0]), p[1].min(q[1])];
                 let hi = [p[0].max(q[0]), p[1].max(q[1])];
                 rect(canvas, &self.layer, self.clip, lo, hi)
@@ -231,7 +236,7 @@ impl State {
         let m = self.to_sample();
         let (u, v) = (m.a * m.a + m.b * m.b, m.c * m.c + m.d * m.d);
         // Solo semejanzas: con otra matriz el extremo redondo es una elipse.
-        if u.is_nan()
+        if !(u.is_finite() && m.e.is_finite() && m.f.is_finite())
             || u <= 0.0
             || (u - v).abs() > u * 1e-9
             || (m.a * m.c + m.b * m.d).abs() > u * 1e-9
@@ -254,8 +259,12 @@ impl State {
 
     /// El encargo para rellenar: vale cualquier matriz.
     fn fill_spec(&mut self, canvas: &Canvas) -> Result<Spec, Unsupported> {
+        let m = self.to_sample();
+        if ![m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|v| v.is_finite()) {
+            return Err(Unsupported);
+        }
         Ok(Spec {
-            to_sample: self.to_sample(),
+            to_sample: m,
             radius: 0.0,
             cap: 0,
             clip: self.now.clip,
@@ -323,12 +332,16 @@ impl State {
             [sub] if (3..=MAX_VERTICES).contains(&sub.points.len()) => self.fill_spec(canvas)?,
             _ => return Err(Unsupported),
         };
-        let points: Vec<[f64; 2]> = self.path[0]
-            .points
-            .iter()
-            .map(|p| spec.map(p[0], p[1]))
-            .collect();
-        polygon(canvas, &spec.layer, spec.clip, &points, even_odd)
+        let sub = &self.path[0].points;
+        // La misma figura se pinta igual leída suelta o por operadores, que
+        // es lo que toca si el texto se cortó en medio de ella.
+        let drawn = if let Some(found) = as_box(sub) {
+            spec.boxes(canvas, &[found])
+        } else {
+            let points: Vec<[f64; 2]> = sub.iter().map(|p| spec.map(p[0], p[1])).collect();
+            polygon(canvas, &spec.layer, spec.clip, &points, even_odd)
+        };
+        (drawn && !canvas.failed.load(Ordering::Relaxed))
             .then_some(())
             .ok_or(Unsupported)
     }

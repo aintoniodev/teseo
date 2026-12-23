@@ -29,7 +29,7 @@ fn paint(data: &[u8], pos: usize) -> Option<(bool, usize)> {
 }
 
 /// La caja de cuatro vértices si forman un rectángulo de lados rectos.
-fn as_box(points: &[[f64; 2]]) -> Option<[f64; 4]> {
+pub(super) fn as_box(points: &[[f64; 2]]) -> Option<[f64; 4]> {
     let &[a, b, c, d] = points else {
         return None;
     };
