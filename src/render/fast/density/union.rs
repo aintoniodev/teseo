@@ -66,12 +66,17 @@ pub(super) fn cover<'a>(
     Some(levels)
 }
 
+/// Cuánto más vertical que horizontal va el eje de una aguja empinada. No es 1
+/// para que una diagonal exacta, tan corriente, no se reparta entre las dos
+/// familias según el redondeo de cada aguja.
+const STEEPNESS: f32 = 1.02;
+
 /// El eje, de la base a la punta (el primer vértice), va más en vertical que en
 /// horizontal.
 fn is_steep(v: &[[f32; 2]; 3]) -> bool {
     let dx = v[0][0] - 0.5 * (v[1][0] + v[2][0]);
     let dy = v[0][1] - 0.5 * (v[1][1] + v[2][1]);
-    dy.abs() > dx.abs()
+    dy.abs() > STEEPNESS * dx.abs()
 }
 
 /// Un triángulo listo para cortarlo con las líneas `k`, de centro en

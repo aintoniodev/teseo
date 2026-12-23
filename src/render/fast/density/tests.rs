@@ -379,10 +379,15 @@ fn ordered_needles_match_the_exact_drawing() {
     assert_close(&drawn, &exact, "peines cruzados", 0.3, 10);
     for degrees in [44.0f64, 45.0, 46.0] {
         let turn = move |_| degrees.to_radians();
-        assert_exact(&needles(3000, turn), "a 45 grados", 1.0);
+        assert_exact(&needles(5000, turn), "a 45 grados", 1.0);
     }
-    let both = |i: usize| (44.0 + 2.0 * (i % 2) as f64).to_radians();
-    assert_exact(&needles(6000, both), "a los dos lados de 45", 1.0);
+    let both = |i: usize| (44.5 + 2.0 * (i % 2) as f64).to_radians();
+    // Casi paralelas en familias distintas: se combinan como independientes y
+    // salen algo más oscuras (0,53 de media, 10 de p99; ADR 0011).
+    let straddling = needles(6000, both);
+    let drawn = draw(&scene(&straddling, FillRule::NonZero, false));
+    let exact = union_oracle(&straddling, [0.1, 0.1, 0.35]);
+    assert_close(&drawn, &exact, "a los dos lados de 45", 0.6, 10);
     for directions in [3, 5] {
         let turn = |i: usize| (i % directions) as f64 * std::f64::consts::PI / directions as f64;
         assert_exact(&needles(6000, turn), "pocas direcciones", 1.0);
