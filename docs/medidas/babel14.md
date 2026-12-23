@@ -42,17 +42,17 @@ No se llega a los objetivos (8 ms de CPU en la página 1 y 60 ms en la 2).
 
 Pruebas con semilla fija (`tests_texture.rs`). Hijos al azar, con huellas
 alargadas hasta 40:1, giros, sesgo, rayas finas y dos niveles de anidado, contra
-la regla de parada (una celda es su media si el píxel pasa de 36 celdas):
+la media exacta del área:
 
 | semilla | media | p99 | máximo |
 | --- | --- | --- | --- |
-| 2026 | 0,55 | 5,5 | 12,5 |
-| 7 | 0,83 | 16,0 | 18,5 |
-| 991 | 0,46 | 4,6 | 10,8 |
+| 2026 | 0,40 | 2,7 | 6,5 |
+| 7 | 0,47 | 3,5 | 17,1 |
+| 991 | 0,43 | 3,5 | 22,5 |
 
-La semilla 7 pasa el límite de p99 8 y su prueba queda con `#[ignore]`. Contra
-la media exacta del área, sin regla de parada, su p99 es 3,5: el dibujo resuelve
-un nieto que la regla sustituiría por su media.
+La regla de parada (una celda es su media si el píxel pasa de 36 celdas) no
+sirve de referencia: con la semilla 7 daba p99 16 porque el dibujo resuelve
+nietos que ella da por su media.
 
 La textura se descarta si la huella mide menos de `min(TEXELS, span * alto)`
 filas, o lo mismo en columnas. Sin esto, una huella aplastada sobre rayas daba
@@ -69,24 +69,29 @@ gris en esquinas giradas y coloreaba cada hijo con el píxel entero.
 ## Coste
 
 Por píxel: la bajada sigue un solo hijo por nivel y solo el recorte ramifica,
-con 4096 unidades. Cada baldosa cuesta `1 + piezas / 16`, sin tope. Construir
-texturas va aparte: cada una tiene 2^19 unidades y se intenta una vez. Pedir la
-de un hijo puede pedir la del nieto hasta el fondo (con áreas entre 1/576 y
-1/128 de la madre), con los topes de 128 niveles y 384 texturas.
+con 4096 unidades. Cada baldosa cuesta `1 + piezas / 16`, contando las que se
+miran: en una celda de más de 256 piezas, si la huella toca pocas casillas, se
+buscan por los cortes (`pieces.rs`). Construir texturas va aparte: cada una
+tiene 2^19 unidades y se intenta una vez. Pedir la de un hijo puede pedir la del
+nieto hasta el fondo (con áreas entre 1/576 y 1/128 de la madre), con los topes
+de 128 niveles y 384 texturas.
 
-Modelos hostiles a 992 px, con carga 22 a 32:
+Modelos hostiles a 992 px, con carga 48:
 
-| modelo | rama | base |
-| --- | --- | --- |
-| cadenas de 130 y 300 niveles | 0,6 a 1,3 s | 0,1 a 0,2 s |
-| 4 cuadrantes, 128 niveles | 7,3 s (21 s CPU) | 37,6 s (94 s CPU) |
-| hijo de 255×255 cortes, escala 0,3 | 11 a 12 s (24 a 31 s CPU) | 0,2 s |
+| modelo | tiempo |
+| --- | --- |
+| cadenas de 130 y 300 niveles | 0,4 a 0,5 s |
+| 4 cuadrantes, 128 niveles | 7,6 s (19 s CPU) |
+| hijo de 255×255 cortes, escala 0,3 | 0,15 s (antes 11 a 12 s) |
+| el mismo, escalas 0,05 a 0,0003 | 0,4 a 4,9 s (antes hasta 59 s) |
 
-El último pasa de 10 s, y ya pasaba antes de esta vuelta. El tiempo se va en
-`tile()`, que mira una a una las 65.025 piezas. Lo acortaría buscar las piezas
-por los cortes de la celda (índice por eje) y recorrer solo las que toca la
-baldosa; no está hecho. La salida de la base difiere (dif 1,4 a 1,7) y no está
-comprobado cuál acierta.
+### Quién acertaba en el hijo de 255×255
+
+int5. El tablero tiene respuesta analítica: contra el área exacta a 992 px, int5
+daba p99 5 y la rama p99 49 (máximo 128). Se cobraban las 65.025 piezas por
+baldosa y, tras dos consultas a texturas, el píxel salía con la media, en gris.
+Cobrando las que se miran queda en p99 6 (máximo 14). Con `--exact` los dos
+binarios daban lo mismo.
 
 Ya estaban en main y no se tocan: `pieces()` es cuadrática en las casillas y
 `uniform` recorre todas las casillas que toca un rectángulo.
