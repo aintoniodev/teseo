@@ -193,6 +193,13 @@ fn inline_color_space_named_in_resources() {
 }
 
 #[test]
+fn end_of_inline_image_glued_to_its_data() {
+    let content = b"BI /W 1 /H 1 /CS /RGB /BPC 8 /F /AHx ID 616263>EI\n";
+    let scene = page(content, "<< >>", &[]).unwrap();
+    assert_eq!(rgb(&scene, 0), b"abc");
+}
+
+#[test]
 fn broken_inline_images_are_errors() {
     for content in [
         "BI",

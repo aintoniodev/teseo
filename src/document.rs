@@ -643,6 +643,7 @@ fn parse_classic(mut lex: Lexer<'_>) -> Result<Section, Error> {
                 };
                 let mut entries =
                     Vec::with_capacity(usize::try_from(count).unwrap_or(usize::MAX).min(1 << 16));
+                let mut zero_first = false;
                 let mut i: i64 = 0;
                 while i < count {
                     let offset = match lex.next()? {
@@ -668,14 +669,20 @@ fn parse_classic(mut lex: Lexer<'_>) -> Result<Section, Error> {
                                 .map_err(|_| syntax(lex.pos(), "generación xref no válida"))?;
                             entries.push(XrefEntry::in_use(offset, generation));
                         }
-                        b"f" => entries.push(XrefEntry::FREE),
+                        b"f" => {
+                            zero_first |= i == 0 && generation == i64::from(u16::MAX);
+                            entries.push(XrefEntry::FREE);
+                        }
                         _ => return Err(syntax(lex.pos(), "tipo de entrada xref no válido")),
                     }
                     i += 1;
                 }
                 if !entries.is_empty() {
                     runs.push(XrefRun {
-                        first: start,
+                        // La entrada 0 es la única libre de generación 65535:
+                        // si encabeza un tramo que dice empezar en 1, la tabla
+                        // está numerada con uno de más.
+                        first: start - u32::from(start == 1 && runs.is_empty() && zero_first),
                         entries,
                     });
                 }
@@ -2042,7 +2049,7 @@ mod tests {
     }
 
     #[test]
-    fn cycle_in_prev_is_error() {
+    fn cycle_in_prev_rebuilds_the_index() {
         let objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
@@ -2057,7 +2064,8 @@ mod tests {
             + marker.len();
         let extra = format!("/Prev {xref_off} ");
         pdf.splice(pos..pos, extra.bytes());
-        assert!(matches!(Document::from_bytes(pdf), Err(Error::Invalid(_))));
+        // La xref no vale: se reconstruye el índice.
+        assert!(Document::from_bytes(pdf).is_ok());
     }
 
     #[test]

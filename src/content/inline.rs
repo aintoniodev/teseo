@@ -171,7 +171,15 @@ fn search_end(
     rejected
         .first()
         .copied()
+        .or_else(|| glued_end(bytes, start))
         .ok_or_else(|| invalid("falta `EI`"))
+}
+
+/// Un `EI` pegado a los datos, sin blanco: solo si cierra el contenido.
+fn glued_end(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let tail = bytes.iter().rposition(|&b| !is_white(b))? + 1;
+    let at = tail.checked_sub(2).filter(|&at| at >= start)?;
+    is_end_operator(bytes, at).then_some((at, tail))
 }
 
 /// Falso solo si se sabe que `data` se queda corto.

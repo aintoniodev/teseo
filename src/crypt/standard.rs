@@ -89,25 +89,13 @@ pub(super) fn open(dict: &Dict, id: &[u8], deref: &mut Deref<'_>) -> Result<Secu
     Ok(security)
 }
 
-/// `/StmF` y `/StrF` son `Identity` y los filtros de `/CF` se abren solo al
-/// sacar un adjunto (`/AuthEvent /EFOpen`).
+/// `/StmF` y `/StrF` son `Identity`: solo van cifrados los adjuntos.
 fn only_embedded_files(dict: &Dict, deref: &mut Deref<'_>) -> Result<bool, Error> {
     for key in [&b"StmF"[..], b"StrF"] {
         match get(dict, key, deref)? {
             Obj::Null => {}
             Obj::Name(name) if name.as_ref() == b"Identity" => {}
             _ => return Ok(false),
-        }
-    }
-    let Obj::Dict(filters) = get(dict, b"CF", deref)? else {
-        return Ok(false);
-    };
-    for (_, value) in filters.iter() {
-        let Obj::Dict(filter) = deref(value)? else {
-            return Ok(false);
-        };
-        if get(&filter, b"AuthEvent", deref)?.as_name() != Some(b"EFOpen") {
-            return Ok(false);
         }
     }
     Ok(true)

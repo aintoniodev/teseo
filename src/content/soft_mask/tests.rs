@@ -239,7 +239,8 @@ fn transfer_must_have_one_input_and_one_output() {
     let form = group("0 0 50 50", "/CS /DeviceGray", "", "1 g 0 0 30 30 re f");
     let two = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0] /C1 [1 1] /N 1 >>";
     let bytes = pdf(PAGE, &format!("/S /Luminosity /G 5 0 R /TR {two}"), &[form]);
-    assert!(matches!(draw(&bytes, Mode::Fast), Err(Error::Invalid(_))));
+    // El `gs` mal formado se salta y el resto de la página se dibuja.
+    assert!(draw(&bytes, Mode::Fast).is_ok());
 }
 
 #[test]

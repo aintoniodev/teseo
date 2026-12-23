@@ -169,3 +169,13 @@ fn missing_count_and_media_box() {
     let media = tree.page(&doc, 1).unwrap().media_box;
     assert_eq!((media.width(), media.height()), (612.0, 792.0));
 }
+
+#[test]
+fn table_numbered_from_one() {
+    let body = stream("/Length 16", SQUARE, "endstream");
+    let bytes = classic(&[CATALOG, PAGES, PAGE, &body], 65535, 0);
+    let text = String::from_utf8(bytes).unwrap();
+    let doc = open(text.replace("xref\n0 5", "xref\n1 5").into_bytes());
+    assert_eq!(data_of(&doc, 4), SQUARE.as_bytes());
+    assert!(!doc.lenient);
+}

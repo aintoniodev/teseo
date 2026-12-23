@@ -221,8 +221,9 @@ pub struct Builder<'d> {
     prefetched_shadings: HashMap<ObjRef, crate::shading::Shading>,
     /// Texto pintado glifo a glifo: trazados, recorte y topes.
     pub(crate) text: crate::content::embedded_text::OutlineText,
-    /// Fallos del fichero ya perdonados.
+    /// Fallos del fichero ya perdonados y el primero de ellos.
     pub(crate) skipped: u32,
+    pub(crate) first_skipped: Option<Error>,
 }
 
 impl<'d> Builder<'d> {
@@ -265,6 +266,7 @@ impl<'d> Builder<'d> {
             prefetched_headers: HashMap::new(),
             live_content: 0,
             skipped: 0,
+            first_skipped: None,
             prefetched_shadings: HashMap::new(),
             text: Default::default(),
         }
@@ -860,14 +862,25 @@ impl<'d> Builder<'d> {
         ops
     }
 
+    fn load_content_at(&mut self, reference: ObjRef) -> Result<Vec<u8>, Error> {
+        let resolved = self.doc.resolve(reference)?;
+        let stream = resolved
+            .as_stream()
+            .ok_or_else(|| Error::Invalid("Contents no es un flujo".into()))?;
+        self.load_content(stream)
+    }
+
     fn load_content_chunks(&mut self, page: &PageInfo) -> Result<Vec<Vec<u8>>, Error> {
         let mut chunks = Vec::with_capacity(page.contents.len());
         for reference in &page.contents {
-            let resolved = self.doc.resolve(*reference)?;
-            let stream = resolved
-                .as_stream()
-                .ok_or_else(|| Error::Invalid("Contents no es un flujo".into()))?;
-            chunks.push(self.load_content(stream)?);
+            // Un flujo ilegible no se lleva los demás.
+            match self.load_content_at(*reference) {
+                Ok(chunk) => chunks.push(chunk),
+                Err(error) => self.forgive(error)?,
+            }
+        }
+        if chunks.is_empty() {
+            self.check_something_drawn()?;
         }
         Ok(chunks)
     }
@@ -999,6 +1012,7 @@ impl<'d> Builder<'d> {
         let initial = GraphicsState::default();
         let ops = self.execute_content(&chunks, ResourceScopeId::Page, Box::new(initial), 0)?;
         self.scene.nodes[0].ops = ops;
+        self.check_something_drawn()?;
         self.scene.validate()?;
         Ok(self.scene)
     }

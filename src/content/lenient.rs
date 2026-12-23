@@ -4,6 +4,7 @@
 use crate::content::builder::Builder;
 use crate::content::lexer::Lexer;
 use crate::error::Error;
+use crate::scene::Op;
 
 /// Fallos que se perdonan como mucho. Acota lo que cuesta un fichero hostil,
 /// como un formulario que se llama a sí mismo dos veces.
@@ -20,6 +21,17 @@ impl Builder<'_> {
             return Err(error);
         }
         self.skipped += 1;
+        self.first_skipped.get_or_insert(error);
+        Ok(())
+    }
+
+    /// El error queda para cuando no hay nada que dibujar: entonces se
+    /// devuelve el primero que se perdonó.
+    pub(crate) fn check_something_drawn(&mut self) -> Result<(), Error> {
+        let mut ops = self.scene.nodes.iter().flat_map(|node| &node.ops);
+        if ops.all(|op| matches!(op, Op::Child { .. })) {
+            return self.first_skipped.take().map_or(Ok(()), Err);
+        }
         Ok(())
     }
 
