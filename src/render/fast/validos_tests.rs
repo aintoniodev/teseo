@@ -310,3 +310,29 @@ fn many_pixel_aligned_dashes_in_one_row_are_not_lost() {
     hairline(1000, 40, "[5 5] 0 d 1 w 10 20.5 m 990 20.5 l S", 490.0);
     hairline(400, 40, "[2 2] 0 d 1 w 0 20.5 m 300 20.5 l S", 150.0);
 }
+
+/// Una rejilla de rectángulos trazados bajo un giro, un reflejo o un sesgo
+/// sale por el flujo como en el exacto, y la rejilla lejos del origen también.
+#[test]
+fn tilted_rect_grids_match_exact() {
+    for matrix in [
+        "0.9848 0.1736 -0.1736 0.9848 40 0",
+        "0 1 1 0 10 10",
+        "1 0.08 0.3 0.9 10 10",
+    ] {
+        for far in [0.0, 500_000.0] {
+            let mut content = format!(
+                "1 1 1 rg 0 0 300 300 re f q {matrix} cm 1 0 0 1 {0} {0} cm 4 w 0 0 0 RG\n",
+                -far
+            );
+            for row in 0..6 {
+                for col in 0..6 {
+                    let (x, y) = (far + f64::from(col) * 30.0, far + f64::from(row) * 30.0);
+                    content.push_str(&format!("{x} {y} 22 22 re\n"));
+                }
+            }
+            content.push_str("S Q");
+            check(&draw(page_pdf(300, 300, &content, "", &[]), true));
+        }
+    }
+}

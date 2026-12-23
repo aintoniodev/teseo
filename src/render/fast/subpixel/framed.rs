@@ -389,3 +389,90 @@ fn draw_glyph_cells(worker: &mut Worker, m4: &Matrix, bbox: Rect, x: f64, cells:
         worker.add_contours(&quad, None, (f64::from(area_em) / (cw * ch)) as f32);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::Worker;
+    use super::*;
+
+    const SIDE: usize = 64;
+
+    /// Tinta, en píxeles de área, que `draw` deja en una banda de 64 × 64.
+    fn ink(draw: impl FnOnce(&mut Worker)) -> f64 {
+        let mut worker = Worker::default();
+        worker.reset_region(SIDE, 0, SIDE);
+        worker.ensure_batch_color([0.0; 3]);
+        draw(&mut worker);
+        worker.batch_cov.iter().map(|&c| f64::from(c)).sum::<f64>() / 16.0
+    }
+
+    /// Giros, un reflejo y un sesgo alrededor del centro de la banda.
+    fn matrices() -> Vec<Matrix> {
+        let about = |m: Matrix| {
+            Matrix::translate(-20.0, -20.0)
+                .then(m)
+                .then(Matrix::translate(32.0, 32.0))
+        };
+        let turn = |deg: f64| {
+            let (s, c) = deg.to_radians().sin_cos();
+            Matrix::new(c, s, -s, c, 0.0, 0.0)
+        };
+        vec![
+            about(turn(0.3)),
+            about(turn(17.0)),
+            about(turn(45.0)),
+            about(turn(90.0).then(Matrix::scale(-1.0, 1.0))),
+            about(Matrix::new(1.0, 0.1, 0.4, 0.8, 0.0, 0.0)),
+        ]
+    }
+
+    fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> RectF {
+        RectF { x0, y0, x1, y1 }
+    }
+
+    /// Área del anillo en píxeles: la diferencia de los dos rectángulos por
+    /// el determinante.
+    fn ring_area(m: &Matrix, w: f64, h: f64, r: f64) -> f64 {
+        ((w + 2.0 * r) * (h + 2.0 * r) - (w - 2.0 * r) * (h - 2.0 * r)) * m.determinant().abs()
+    }
+
+    #[test]
+    fn ring_ink_is_its_area_under_any_matrix() {
+        for m in matrices() {
+            let drawn = ink(|w| draw_ring(w, &m, &rect(5.0, 8.0, 31.0, 30.0), 1.3, Corner::Miter));
+            let area = ring_area(&m, 26.0, 22.0, 1.3);
+            assert!((drawn - area).abs() < area * 1e-3, "{m:?}: {drawn} {area}");
+        }
+    }
+
+    #[test]
+    fn a_hair_thin_ring_keeps_its_ink() {
+        for m in matrices() {
+            let drawn = ink(|w| draw_ring(w, &m, &rect(5.0, 8.0, 31.0, 30.0), 0.01, Corner::Round));
+            let area = ring_area(&m, 26.0, 22.0, 0.01);
+            assert!((drawn - area).abs() < area * 2e-3, "{m:?}: {drawn} {area}");
+        }
+    }
+
+    #[test]
+    fn a_speck_keeps_its_ink() {
+        let m = matrices()[1];
+        let drawn = ink(|w| {
+            let m4 = to_subpixels(&m);
+            w.add_contours(&Contour::quad(&m4, 10.0, 10.0, 10.2, 10.1), None, 0.5);
+        });
+        assert!((drawn - 0.2 * 0.1 * 0.5).abs() < 1e-6, "{drawn}");
+    }
+
+    /// Un contorno que se sale de la banda solo pinta lo de dentro.
+    #[test]
+    fn ink_outside_the_band_is_clipped() {
+        let drawn = ink(|w| {
+            let m4 = to_subpixels(&Matrix::identity());
+            w.add_contours(&Contour::quad(&m4, -10.0, 60.0, 4.0, 90.0), None, 1.0);
+        });
+        assert!((drawn - 16.0).abs() < 1e-3, "{drawn}");
+        let hair = ink(|w| w.add_hairline(Point::new(-40.0, 2.0), Point::new(400.0, 2.0), 0.1));
+        assert!((hair - 256.0 * 0.1 / 16.0).abs() < 1e-3, "{hair}");
+    }
+}
