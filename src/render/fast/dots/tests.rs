@@ -1,7 +1,7 @@
 use super::*;
 
 /// Flujo zlib sin comprimir, en bloques almacenados.
-fn zlib_stored(data: &[u8]) -> Vec<u8> {
+pub(super) fn zlib_stored(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0x78, 0x01];
     let mut chunks = data.chunks(0xffff).peekable();
     while let Some(chunk) = chunks.next() {
@@ -21,7 +21,7 @@ fn zlib_stored(data: &[u8]) -> Vec<u8> {
 }
 
 /// Imagen de 40×40 con un punto de usuario por píxel.
-fn view() -> View {
+pub(super) fn view() -> View {
     View {
         width: 40,
         height: 40,
@@ -62,13 +62,13 @@ fn content() -> String {
     text
 }
 
-fn pixel(image: &[u8], x: usize, y: usize) -> [u8; 3] {
+pub(super) fn pixel(image: &[u8], x: usize, y: usize) -> [u8; 3] {
     let at = (y * 40 + x) * 3;
     [image[at], image[at + 1], image[at + 2]]
 }
 
 /// Lo dibuja entregando los trozos de `size` bytes en el orden dado.
-fn draw_chunked(text: &str, size: usize, reverse: bool) -> Option<Vec<u8>> {
+pub(super) fn draw_chunked(text: &str, size: usize, reverse: bool) -> Option<Vec<u8>> {
     let canvas = Canvas::new(40, 40);
     let run = Run::new(&canvas, view().page_to_pixel);
     let mut chunks: Vec<(u64, &[u8])> = text
@@ -142,8 +142,8 @@ fn anything_it_cannot_draw_falls_back() {
     for odd in [
         "[2 1] 0 d 1 1 m 9 9 l S",
         "/GS0 gs",
-        "1 1 4 4 re f",
-        "0 J 1 1 m 9 9 l S",
+        "1 1 39 39 re B",
+        "0 J 0.01 w 1 1 m 9 9 l S",
         "2 0 0 1 0 0 cm 1 1 m 1 1 l S",
         "1 J 0 w 1 1 m 1 1 l S",
         "1 J 0.15 w 1 1 m 9 9 l S",
@@ -214,7 +214,7 @@ fn no_room_ahead_probe() {
 
 /// Contenidos que antes se dibujaban o no según por dónde cayeran los cortes:
 /// muchos operadores por trozo, y tramos de más de un megabyte sin ningún `S`.
-fn dense_contents() -> [String; 4] {
+fn dense_contents() -> [String; 5] {
     let dots = "10 10 m 10 10 l S\n".repeat(220);
     let start = format!("1 J 4 w {dots}");
     [
@@ -225,6 +225,11 @@ fn dense_contents() -> [String; 4] {
             "1 0 0 RG q 5 w Q\n".repeat(200_000)
         ),
         format!("{start}20{}20 m 20 20 l S\n", " ".repeat(3 << 20)),
+        // Cada figura de otra clase abre una racha, y detrás un operador.
+        format!(
+            "{start}{}20 20 m 20 20 l S\n",
+            "90 90 1 1 re f 90 90 m 91 90 l 90 91 l f\n".repeat(20_000) + "1 j "
+        ),
     ]
 }
 
@@ -255,7 +260,7 @@ fn dense_probe() {
         let image = render(&[&raw], &view()).unwrap_or_else(|| panic!("renuncia en {n}"));
         assert_eq!(pixel(&image.rgb, 10, 40 - 10), [0; 3], "{n}");
         // En el primero no hay segundo punto; en el tercero el color es rojo.
-        let second = [[255; 3], [0; 3], [255, 0, 0], [0; 3]][n];
+        let second = [[255; 3], [0; 3], [255, 0, 0], [0; 3], [0; 3]][n];
         assert_eq!(pixel(&image.rgb, 20, 40 - 20), second, "{n}");
         // Entero de una vez, o en trozos de un tamaño cualquiera.
         let size = 300_007 + n;
