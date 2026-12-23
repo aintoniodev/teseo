@@ -308,6 +308,20 @@ fn an_attached_pdf_of_indirect_length_does_not_replace_objects() {
 }
 
 #[test]
+fn an_attached_pdf_without_end_does_not_reach_the_next_one() {
+    let black = "0 g 0 0 100 100 re f";
+    let length = format!("/Length {}", RED_PAGE.len());
+    let first = stream("/Length 9 0 R", "%PDF-1.4\ncortado", "endstream");
+    let body = stream(&length, RED_PAGE, "endstream");
+    let second = stream("/Length 9 0 R", "%PDF-1.4\n%%EOF", "endstream");
+    let (text, _) = bodies(&[CATALOG, PAGES, PAGE, black, &first, &second]);
+    // La página, entre los dos adjuntos.
+    let at = text.find("6 0 obj").unwrap();
+    let text = format!("{}4 0 obj\n{body}\nendobj\n{}", &text[..at], &text[at..]);
+    assert_eq!(center(&open(text.into_bytes())), RED);
+}
+
+#[test]
 fn an_update_that_frees_object_one_is_not_renumbered() {
     let (mut out, offsets) = bodies(&["(uno)", "(dos)", "<< /Type /Catalog >>"]);
     let base = out.len();

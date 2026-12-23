@@ -3972,6 +3972,7 @@ mod tests {
                 source,
                 range: 0..3,
                 predictor: None,
+                cut: Default::default(),
             },
         });
         let state = flate.add_state(State::default());

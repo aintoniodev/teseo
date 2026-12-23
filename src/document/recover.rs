@@ -155,14 +155,18 @@ fn closing(data: &[u8], from: usize) -> Option<usize> {
 }
 
 /// Fin de un PDF adjunto que empieza en `from`: tras el `%%EOF` después del que
-/// se cierra su flujo.
-fn attached_end(data: &[u8], from: usize) -> Option<usize> {
+/// se cierra su flujo. `None` si no queda ninguno en el fichero; `Some(None)`
+/// si antes empieza otro PDF, que ya no se salta a ciegas.
+fn attached_end(data: &[u8], from: usize) -> Option<Option<usize>> {
     let rest = data.get(from..)?;
-    rest.windows(5).enumerate().find_map(|(at, w)| {
+    rest.windows(5).enumerate().skip(1).find_map(|(at, w)| {
+        if w == b"%PDF-" {
+            return Some(None);
+        }
         let end = from + at + 5;
         (w == b"%%EOF" && ends_stream(data, end)).then(|| {
             let gap = data[end..].iter().take_while(|&&b| is_white(b)).count();
-            end + gap + 9
+            Some(end + gap + 9)
         })
     })
 }
@@ -211,10 +215,11 @@ fn scan(data: &[u8]) -> Scan {
                     let start = stream_eol(data, at + 6);
                     if attached && data.get(start..).is_some_and(|d| d.starts_with(b"%PDF")) {
                         match attached_end(data, start) {
-                            Some(end) => {
+                            Some(Some(end)) => {
                                 at = end;
                                 continue;
                             }
+                            Some(None) => {}
                             None => attached = false,
                         }
                     }

@@ -6,12 +6,13 @@ use crate::content::lenient::{is_broken_piece, is_damage};
 use crate::content::marks::{is_mark, mark_op, unit_square};
 use crate::error::Error;
 use crate::geom::Matrix;
+use crate::render::fast::stream_image::flate_is_whole;
 use crate::scene::{ImageData, Node, Op, Paint, Scene, SoftMask};
 use std::collections::HashSet;
-use std::sync::Arc;
 
-/// Lo que se descomprime como mucho para mirar una imagen de una máscara.
-const MASK_IMAGE_BYTES: u64 = 1 << 28;
+/// Lo que se recorre como mucho para mirar una imagen de una máscara; una
+/// mayor la deja en blanco.
+const MASK_IMAGE_BYTES: u64 = 1 << 31;
 
 /// Las imágenes que no se han podido leer, o solo a medias.
 #[derive(Default)]
@@ -63,7 +64,7 @@ impl Failures {
     /// Con todas leídas: máscaras incompletas en blanco, una marca en el sitio
     /// de cada omitida y, si no queda nada dibujado, el error.
     pub(super) fn settle(mut self, scene: &mut Scene) -> Result<(), Error> {
-        self.read_mask_images(scene);
+        self.check_mask_images(scene);
         let missing = self.ids.len() + self.partial.len();
         if missing == 0 {
             return Ok(());
@@ -79,31 +80,24 @@ impl Failures {
         }
     }
 
-    /// Una imagen de una máscara que se descomprimiría al pintar se lee ya:
-    /// si está rota, la máscara tiene que quedar en blanco.
-    fn read_mask_images(&mut self, scene: &mut Scene) {
+    /// Una imagen de una máscara que se descomprime al pintar se recorre ya,
+    /// sin guardarla: si está rota, la máscara tiene que quedar en blanco.
+    fn check_mask_images(&mut self, scene: &Scene) {
         for id in images_in_masks(scene) {
-            let image = &mut scene.images[id];
+            let image = &scene.images[id];
             let ImageData::Flate {
                 source,
                 range,
-                predictor: None,
+                predictor,
+                ..
             } = &image.data
             else {
                 continue;
             };
             let expected = u64::from(image.width) * u64::from(image.height) * 3;
-            if expected > MASK_IMAGE_BYTES {
-                continue;
-            }
-            let expected = expected as usize;
             let input = source.get(range.clone()).unwrap_or_default();
-            match crate::flate::inflate_limited(input, Some(expected), expected) {
-                Ok(mut rgb) if rgb.len() >= expected => {
-                    rgb.truncate(expected);
-                    image.data = ImageData::Rgb(Arc::from(rgb));
-                }
-                _ => self.cut(&[id]),
+            if expected > MASK_IMAGE_BYTES || !flate_is_whole(input, *predictor, expected) {
+                self.cut(&[id]);
             }
         }
     }

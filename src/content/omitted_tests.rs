@@ -509,3 +509,24 @@ fn s_a_torn_flate_image_in_a_mask_blanks_it() {
     let image = draw_bytes(&with_bytes(&content, resources, &[green, soft], TORN_ZLIB));
     assert_ne!(at(&image, 50, 50), [0, 255, 0]);
 }
+
+#[test]
+fn t_a_cut_found_while_drawing_is_reported() {
+    // Dos filas que llegan y el resto no.
+    let mut torn = vec![0x78, 0x01, 0];
+    torn.extend_from_slice(&600u16.to_le_bytes());
+    torn.extend_from_slice(&(!600u16).to_le_bytes());
+    torn.extend_from_slice(&[0, 255, 0].repeat(200));
+    torn.push(7);
+    let image = stream(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 200 /ColorSpace /DeviceRGB \
+         /BitsPerComponent 8 /Filter /FlateDecode",
+        &"@".repeat(torn.len()),
+    );
+    let content = "q 100 0 0 100 0 0 cm /X Do Q";
+    let bytes = with_bytes(content, "/XObject << /X 5 0 R >>", &[image], &torn);
+    let scene = scene(&bytes, None).unwrap();
+    assert!(scene.warnings().is_empty());
+    paint(&scene);
+    assert_eq!(scene.warnings(), ["contenido dañado: 1 pieza sin dibujar"]);
+}

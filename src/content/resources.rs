@@ -13,7 +13,7 @@ use crate::filters::{self, Cap, Predictor};
 use crate::fonts::PdfFont;
 use crate::geom::{Matrix, Rect};
 use crate::pages::parse_group_value;
-use crate::scene::{Blend, Group, ImageAlpha, ImageData, ImageSource, LineCap, LineJoin};
+use crate::scene::{Blend, Cut, Group, ImageAlpha, ImageData, ImageSource, LineCap, LineJoin};
 use crate::soft_mask::MaskParams;
 use crate::source::Source;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
@@ -815,6 +815,7 @@ pub(crate) fn flate_range(
             range: 0..plain.len(),
             source: Source::from(plain),
             predictor,
+            cut: Cut::default(),
         });
     }
     let bad = |_| Error::Invalid("rango de imagen no válido".into());
@@ -824,6 +825,7 @@ pub(crate) fn flate_range(
         source: doc.source().clone(),
         range: start..end,
         predictor,
+        cut: Cut::default(),
     })
 }
 
