@@ -78,6 +78,20 @@ Manda la rejilla de 4 × 4 subceldas cuando las figuras son menores que el
 píxel, y la letra diminuta por áreas. El solape de figuras no pesa: rejillas
 con trazos que se pisan, 0,13 de media en toda la página (0,07 sin pisarse).
 
+## Lo que el girado gasta de más que el recto
+
+Instrucciones a un hilo con LTO, quitando cada pintado en un binario de usar y
+tirar (`outg7` frente a `outn5`, sobre `dd8b087`):
+
+| Pintado | Recto | Girado | Diferencia |
+|---|---|---|---|
+| Anillos de las manzanas | 2,3 G | 5,6 G | +3,3 G |
+| Rótulos y demás letra | 3,8 G | 5,6 G | +1,8 G |
+| Rellenos | 2,6 G | 2,4 G | -0,2 G |
+
+La diferencia total del binario es de 4,5 G: inflar e interpretar cuestan lo
+mismo. El sitio donde ganar es la cobertura de polígonos de anillos y rótulos.
+
 ## Límites
 
 - Una rejilla girada con lados curvos o guiones sigue por el trazador general,
