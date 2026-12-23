@@ -1593,15 +1593,20 @@ impl Prefix {
     }
 }
 
-/// Infla con el tope `ahead` y el primer trozo retenido `hold`; comprueba que
-/// cada byte llega una vez y devuelve lo más lejos que se ha adelantado uno.
-fn farthest_ahead(stream: Vec<u8>, cfg: Config, ahead: u64, hold: u64) -> u64 {
+/// Infla con el tope `ahead` y el primer trozo retenido hasta que otro llegue
+/// a `until` o pasen `hold` ms; comprueba que cada byte llega una vez y
+/// devuelve lo más lejos que se ha adelantado uno.
+fn farthest_ahead(stream: Vec<u8>, cfg: Config, ahead: u64, until: u64, hold: u64) -> u64 {
     with_timeout("tope por delante", move || {
         let seen = Mutex::new(Prefix::default());
         let (total, _) = inflate_chunks_ahead(&stream, cfg, ahead, &|at, bytes| {
             seen.lock().unwrap().arrive(at);
-            if at == 0 {
-                std::thread::sleep(std::time::Duration::from_millis(hold));
+            let start = std::time::Instant::now();
+            while at == 0
+                && start.elapsed().as_millis() < u128::from(hold)
+                && seen.lock().unwrap().farthest < until
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             seen.lock().unwrap().keep(at, bytes.len() as u64);
         })
@@ -1619,9 +1624,10 @@ fn a_slow_piece_holds_back_those_far_ahead() {
     let ahead = 2048;
     // Sin tope, los demás hilos entregan todo el flujo mientras el primero
     // no vuelve.
-    assert!(farthest_ahead(stream.clone(), cfg, u64::MAX, 200) as usize > len.len() / 2);
+    let half = len.len() as u64 / 2;
+    assert!(farthest_ahead(stream.clone(), cfg, u64::MAX, half, 8_000) >= half);
     // Con él, como mucho una entrega más: el tope de salida y su último bloque.
-    assert!(farthest_ahead(stream, cfg, ahead, 200) <= ahead + 2048);
+    assert!(farthest_ahead(stream, cfg, ahead, u64::MAX, 200) <= ahead + 2048);
 }
 
 #[test]
@@ -1631,13 +1637,14 @@ fn with_no_room_ahead_every_byte_still_arrives() {
     let (zeros, _) = zeros_64mb_stream();
     for threads in [2, 3, 8] {
         for _ in 0..20 {
-            farthest_ahead(stored.clone(), config_with_cap(threads, 700, 50), 0, 0);
-            farthest_ahead(redone.clone(), config_with_cap(threads, 20, 16), 0, 0);
+            farthest_ahead(stored.clone(), config_with_cap(threads, 700, 50), 0, 0, 0);
+            farthest_ahead(redone.clone(), config_with_cap(threads, 20, 16), 0, 0, 0);
         }
         farthest_ahead(
             zeros.clone(),
             config_with_cap(threads, 2048, 256 << 10),
             0,
+            u64::MAX,
             5,
         );
     }

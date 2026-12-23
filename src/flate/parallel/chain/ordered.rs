@@ -106,8 +106,7 @@ pub(super) fn deliver(
     }
     match result {
         Ok((piece, adler)) => {
-            state.delivery_adlers[order] = Some(adler);
-            state.deliveries_pending -= 1;
+            state.delivered(order, adler);
             state.drop_in_flight(mem_bytes);
             state.add_in_flight(piece.head.len() + piece.tail.len());
             state.ready.insert(order, piece);

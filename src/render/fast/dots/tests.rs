@@ -180,6 +180,27 @@ fn a_chunk_that_never_arrives_gives_the_page_up() {
 /// quedarse esperando a otro que no llega.
 #[test]
 fn with_no_room_ahead_the_reading_still_ends() {
+    // El número de hilos va por entorno: con dos no se llegaba a bloquear.
+    let exe = std::env::current_exe().expect("ruta de la prueba");
+    for threads in ["2", "4", "10"] {
+        let output = std::process::Command::new(&exe)
+            .args(["--exact", "render::fast::dots::tests::no_room_ahead_probe"])
+            .args(["--ignored", "--nocapture"])
+            .env("TESEO_THREADS", threads)
+            .output()
+            .expect("lanzar la sonda");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "con {threads} hilos: {text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+#[ignore = "la lanza `with_no_room_ahead_the_reading_still_ends`"]
+fn no_room_ahead_probe() {
     let text = format!("{}{}", content(), grid(0.0, 0.0, 40).repeat(300));
     let raw = zlib_stored(text.as_bytes());
     let canvas = Canvas::new(40, 40);
