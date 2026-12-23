@@ -15,10 +15,12 @@ use std::rc::Rc;
 /// Error de aplanado, en píxeles: con 1/160 la cobertura yerra menos de 1/255.
 const TOLERANCE: f64 = 1.0 / 160.0;
 /// Tramos en que se aplana como mucho una Bézier.
-const MAX_STEPS: f64 = 128.0;
+const MAX_STEPS: f64 = 256.0;
+/// Veces `MAX_STEPS` que puede pedir una curva antes de rechazarla.
+const MAX_EXCESS: f64 = 3.0;
 /// Bordes y capas de una celda, como mucho.
-const MAX_EDGES: usize = 4096;
-const MAX_LAYERS: usize = 256;
+pub(super) const MAX_EDGES: usize = 4096;
+pub(super) const MAX_LAYERS: usize = 256;
 /// Trapecios de una celda, como mucho, y de todas las del modelo: cada nivel
 /// guarda los suyos (unos 60 MiB en total como mucho).
 const MAX_TRAPEZOIDS: usize = 1 << 14;
@@ -303,7 +305,9 @@ fn flatten(
     let bend = |a: Point, b: Point, c: Point| (a.x - 2.0 * b.x + c.x).hypot(a.y - 2.0 * b.y + c.y);
     let worst = bend(from, one, two).max(bend(one, two, end));
     let steps = (0.75 * worst / tolerance).sqrt().ceil();
-    if !steps.is_finite() {
+    // Recortar de más deja el borde lejos: con hasta `MAX_EXCESS` veces el
+    // máximo, el error crece su cuadrado, a 9/160 de píxel como mucho.
+    if !steps.is_finite() || steps > MAX_EXCESS * MAX_STEPS {
         return None;
     }
     let steps = steps.clamp(1.0, MAX_STEPS) as usize;
@@ -350,6 +354,8 @@ fn layout(bbox: Rect, layers: &[Outline], work: &mut usize) -> Option<Layout> {
         next: 0,
         eps,
     };
+    // Trozos que caben: los de las casillas mixtas y uno por casilla lisa.
+    let mut room = MAX_TRAPEZOIDS + casillas.len();
     let mut row = 0;
     for slab in breaks.windows(2) {
         let (low, high) = (slab[0], slab[1]);
@@ -361,7 +367,7 @@ fn layout(bbox: Rect, layers: &[Outline], work: &mut usize) -> Option<Layout> {
                 shares[layer as usize] += (high - low) * span.width / area;
             }
             let cells = &mut casillas[row * nx..(row + 1) * nx];
-            scatter(&span, (low, high), &xs, cells, eps, work)?;
+            scatter(&span, (low, high), &xs, cells, eps, (&mut *work, &mut room))?;
         }
     }
     let mut out = Layout {
@@ -648,7 +654,7 @@ fn scatter(
     xs: &[f64],
     row: &mut [Vec<Trapezoid>],
     eps: f64,
-    work: &mut usize,
+    (work, room): (&mut usize, &mut usize),
 ) -> Option<()> {
     let ends = |[at, slope]: [f64; 2]| {
         let (a, b) = (at + slope * low, at + slope * high);
@@ -683,7 +689,10 @@ fn scatter(
         };
         match pieces.iter_mut().rev().take(8).find(|p| same(p)) {
             Some(below) => below.rect[3] = high,
-            None => pieces.push(piece),
+            None => {
+                *room = room.checked_sub(1)?;
+                pieces.push(piece);
+            }
         }
     }
     Some(())

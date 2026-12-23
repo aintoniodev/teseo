@@ -178,7 +178,12 @@ impl<'a> Instance<'a> {
         let mut frame = self.root;
         loop {
             let cell = &self.cells[frame.cell as usize];
-            match self.uniform(cell, &frame, self.corner(x, y), (w, h)) {
+            let found = if cell.ranges.is_empty() {
+                self.uniform::<false>(cell, &frame, self.corner(x, y), (w, h))
+            } else {
+                self.uniform::<true>(cell, &frame, self.corner(x, y), (w, h))
+            };
+            match found {
                 Some(Found {
                     slot: Slot::Child(index),
                     off,
@@ -200,7 +205,22 @@ impl<'a> Instance<'a> {
     /// Píxeles `[x0, x1)` de la fila `y`, todos dentro de la celda de `frame`.
     /// Mientras la huella siga en las mismas casillas se avanza de golpe; solo
     /// los píxeles a caballo de casillas distintas se cubren uno a uno.
-    fn row(&self, frame: &Frame, out: &mut Block<'_>, y: i32, (x0, x1): (i32, i32)) {
+    fn row(&self, frame: &Frame, out: &mut Block<'_>, y: i32, run: (i32, i32)) {
+        if self.cells[frame.cell as usize].ranges.is_empty() {
+            self.row_in::<false>(frame, out, y, run);
+        } else {
+            self.row_in::<true>(frame, out, y, run);
+        }
+    }
+
+    /// `row` para una celda con figuras o sin ellas: cada una con su código.
+    fn row_in<const FIGURES: bool>(
+        &self,
+        frame: &Frame,
+        out: &mut Block<'_>,
+        y: i32,
+        (x0, x1): (i32, i32),
+    ) {
         let cell = &self.cells[frame.cell as usize];
         if frame.area > STOP_AREA * cell.area {
             out.fill_row(y, (x0, x1), to_bytes(cell.mean.map(f64::from)));
@@ -209,7 +229,7 @@ impl<'a> Instance<'a> {
         let mut x = x0;
         while x < x1 {
             let at = self.corner(x, y);
-            let Some(found) = self.uniform(cell, frame, at, (1.0, 1.0)) else {
+            let Some(found) = self.uniform::<FIGURES>(cell, frame, at, (1.0, 1.0)) else {
                 let color = self.straddling(frame, &mut out.kinds, at);
                 out.fill_row(y, (x, x + 1), to_bytes(color));
                 x += 1;
@@ -258,7 +278,7 @@ impl<'a> Instance<'a> {
     /// Casilla única que contiene la huella del rectángulo de `w × h` píxeles
     /// con esquina en `(ux, uy)`.
     #[inline(always)]
-    fn uniform(
+    fn uniform<const FIGURES: bool>(
         &self,
         cell: &Cell,
         frame: &Frame,
@@ -289,7 +309,7 @@ impl<'a> Instance<'a> {
         let nx = cell.xs.len() - 1;
         let (ix0, ix1) = (cell.axis_x.index(min.0), cell.axis_x.index(max.0));
         let (iy0, iy1) = (cell.axis_y.index(min.1), cell.axis_y.index(max.1));
-        let (slot, room) = if cell.ranges.is_empty() {
+        let (slot, room) = if !FIGURES {
             let slot = cell.slots[iy0 * nx + ix0];
             for iy in iy0..=iy1 {
                 for ix in ix0..=ix1 {
@@ -321,7 +341,12 @@ impl<'a> Instance<'a> {
             if frame.area > STOP_AREA * cell.area {
                 return cell.mean.map(f64::from);
             }
-            match self.uniform(cell, &frame, at, (1.0, 1.0)) {
+            let found = if cell.ranges.is_empty() {
+                self.uniform::<false>(cell, &frame, at, (1.0, 1.0))
+            } else {
+                self.uniform::<true>(cell, &frame, at, (1.0, 1.0))
+            };
+            match found {
                 Some(Found {
                     slot: Slot::Solid(color),
                     ..

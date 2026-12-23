@@ -15,7 +15,7 @@ use super::shapes::{self, Layouts, Outline, Trapezoid};
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{
     Blend, FillRule, LineJoin, MatrixId, NodeId, Op, Paint, PathId, Scene, Segment, StateId,
-    StrokeId, TilingId,
+    StrokeId, Tiling, TilingId,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -182,6 +182,39 @@ struct Layer {
     paint: LayerPaint,
 }
 
+/// Los rectángulos de un relleno o, si no lo es, sus contornos.
+#[allow(clippy::type_complexity)]
+fn geometry(
+    scene: &Scene,
+    path: PathId,
+    to_node: MatrixId,
+    tolerance: f64,
+) -> Option<(Vec<(Rect, f64)>, Vec<Vec<Point>>)> {
+    match rect_parts(scene, path, to_node) {
+        Some(rects) => Some((rects, Vec::new())),
+        None => shapes::contours(scene, path, to_node, tolerance).map(|c| (Vec::new(), c)),
+    }
+}
+
+/// Lo que ya pesa una celda, para parar en cuanto una con figuras pase de sus
+/// topes. Las de solo rectángulos no tienen estos.
+#[derive(Default)]
+struct Load {
+    layers: usize,
+    edges: usize,
+    figures: bool,
+}
+
+impl Load {
+    fn add(&mut self, layer: &Layer) -> Option<()> {
+        self.layers += 1;
+        self.edges += 2 * layer.rects.len() + layer.contours.iter().map(Vec::len).sum::<usize>();
+        self.figures |= !layer.contours.is_empty();
+        let heavy = self.layers > shapes::MAX_LAYERS || self.edges > shapes::MAX_EDGES;
+        (!(self.figures && heavy)).then_some(())
+    }
+}
+
 impl Layer {
     fn contains(&self, x: f64, y: f64) -> bool {
         let mut winding = 0.0;
@@ -243,7 +276,9 @@ impl Model {
         };
         let mut roots = HashMap::new();
         for index in 0..scene.tilings.len() {
-            if let Some(cell) = builder.compile(TilingId(index as u32), 0)
+            // Un mosaico sin hijos no se compila por sí mismo: solo desde su madre.
+            if nests(scene, &scene.tilings[index])
+                && let Some(cell) = builder.compile(TilingId(index as u32), 0)
                 && !builder.cells[cell as usize].children.is_empty()
             {
                 roots.insert(index, cell);
@@ -272,6 +307,15 @@ impl Model {
     pub(in crate::render::fast) fn root(&self, tiling: TilingId) -> Option<u32> {
         self.roots.get(&tiling.index()).copied()
     }
+}
+
+/// Si la celda del mosaico rellena con otro mosaico.
+fn nests(scene: &Scene, tiling: &Tiling) -> bool {
+    let ops = scene.nodes.get(tiling.cell.index()).map(|node| &node.ops);
+    ops.into_iter().flatten().any(|op| match *op {
+        Op::Fill { paint, .. } => matches!(scene.paints.get(paint.index()), Some(Paint::Tiling(_))),
+        _ => false,
+    })
 }
 
 /// Da textura a las `TEXTURED_CELLS` celdas más cercanas a las que no son hijas
@@ -377,6 +421,7 @@ impl Builder<'_> {
         }
         let mut layers = Vec::with_capacity(node.ops.len());
         let mut children: Vec<Child> = Vec::new();
+        let mut load = Load::default();
         for op in &node.ops {
             match *op {
                 Op::Fill {
@@ -387,14 +432,7 @@ impl Builder<'_> {
                     state,
                 } => {
                     plain_state(scene, state)?;
-                    let rects = rect_parts(scene, path, to_node);
-                    let (rects, contours) = match rects {
-                        Some(rects) => (rects, Vec::new()),
-                        None => (
-                            Vec::new(),
-                            shapes::contours(scene, path, to_node, tolerance)?,
-                        ),
-                    };
+                    let (rects, contours) = geometry(scene, path, to_node, tolerance)?;
                     let paint = match scene.paints.get(paint.index())? {
                         Paint::Rgb(color) => LayerPaint::Solid(clamp_color(color)?),
                         Paint::Tiling(tiling) => {
@@ -431,6 +469,8 @@ impl Builder<'_> {
                 }
                 _ => return None,
             }
+            // Antes de aplanar y copiar la capa siguiente.
+            load.add(layers.last()?)?;
         }
         Some((layers, children))
     }

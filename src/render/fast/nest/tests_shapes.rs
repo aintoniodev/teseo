@@ -218,8 +218,9 @@ fn path(scene: &mut Scene, figure: &Figure) -> crate::scene::PathId {
     scene.add_path(builder.finish())
 }
 
-fn matrices() -> [Matrix; 2] {
-    [0.31f64, -0.57].map(|angle| {
+fn matrices(level: usize) -> [Matrix; 2] {
+    let turn = 0.4 * (level as f64 - 1.0);
+    [0.31f64 + turn, -0.57 - turn].map(|angle| {
         let (sin, cos) = angle.sin_cos();
         let s = 0.1;
         Matrix::new(s * cos, s * sin, -s * sin, s * cos, 1.7, -2.3)
@@ -256,7 +257,7 @@ fn build(scene: &mut Scene, level: usize) -> (NodeId, Slow) {
             None => Paint::Rgb(*fill),
             Some((cell, _)) => Paint::Tiling(scene.add_tiling(Tiling {
                 cell: *cell,
-                to_node: matrices()[half],
+                to_node: matrices(level)[half],
                 bbox,
                 x_step: CELL,
                 y_step: CELL,
@@ -271,7 +272,7 @@ fn build(scene: &mut Scene, level: usize) -> (NodeId, Slow) {
             State::default(),
         );
     }
-    slow.child = child.map(|(_, below)| (Box::new(below), matrices()));
+    slow.child = child.map(|(_, below)| (Box::new(below), matrices(level)));
     for figure in figures(colors(level)) {
         let path = path(scene, &figure);
         push_fill(
@@ -409,7 +410,9 @@ fn a_cell_with_too_many_crossing_edges_falls_back() {
         white,
         State::default(),
     );
-    let figure = needles(2000);
+    // 600 bordes, bajo `MAX_EDGES`: los que saltan son los topes de cruces y
+    // trapecios.
+    let figure = needles(200);
     let path = path(&mut scene, &figure);
     let black = Paint::Rgb(figure.color);
     push_fill(&mut scene, node, path, figure.rule, black, State::default());
@@ -426,27 +429,146 @@ fn a_cell_with_too_many_crossing_edges_falls_back() {
     assert!(start.elapsed().as_secs() < 5);
 }
 
-#[test]
-fn a_path_that_leaves_a_hole_falls_back() {
+/// Media celda con un mosaico hijo y un disco: sin fondo queda un hueco.
+fn holed(background: bool) -> Model {
     let mut scene = Scene::new();
     let bbox = Rect::new(0.0, 0.0, CELL, CELL);
+    let (child, _) = build(&mut scene, 0);
     let node = scene.add_node(Node {
         bbox: Some(bbox),
         group: None,
         ops: Vec::new(),
     });
-    let figure = &figures(colors(0))[3];
-    let path = path(&mut scene, figure);
-    let paint = Paint::Rgb(figure.color);
-    push_fill(&mut scene, node, path, figure.rule, paint, State::default());
-    let tiling = Tiling {
-        cell: node,
-        to_node: Matrix::identity(),
+    if background {
+        let rect = rect_path(&mut scene, bbox);
+        let white = Paint::Rgb([1.0; 3]);
+        push_fill(
+            &mut scene,
+            node,
+            rect,
+            FillRule::NonZero,
+            white,
+            State::default(),
+        );
+    }
+    let mut tiling = Tiling {
+        cell: child,
+        to_node: matrices(1)[0],
         bbox,
         x_step: CELL,
         y_step: CELL,
     };
+    let paint = Paint::Tiling(scene.add_tiling(tiling.clone()));
+    let half = rect_path(&mut scene, Rect::new(0.0, 0.0, 0.5 * CELL, CELL));
+    push_fill(
+        &mut scene,
+        node,
+        half,
+        FillRule::NonZero,
+        paint,
+        State::default(),
+    );
+    let figure = &figures(colors(1))[3];
+    let path = path(&mut scene, figure);
+    let paint = Paint::Rgb(figure.color);
+    push_fill(&mut scene, node, path, figure.rule, paint, State::default());
+    tiling.cell = node;
+    tiling.to_node = Matrix::identity();
     scene.add_tiling(tiling);
-    let model = Model::build_at(&scene, &Matrix::identity());
-    assert!(model.cells.is_empty(), "un hueco no se compila");
+    Model::build_at(&scene, &Matrix::identity())
+}
+
+#[test]
+fn a_nest_with_shapes_that_leaves_a_hole_falls_back() {
+    assert!(!holed(true).is_empty(), "con fondo se compila");
+    assert!(holed(false).is_empty(), "un hueco no se compila");
+}
+
+/// Con tres niveles de giros distintos el recorte acumula vértices: ninguno se
+/// puede perder (`Polygon::push` lo comprueba al depurar).
+#[test]
+fn three_turned_levels_keep_every_vertex() {
+    let (scene, tiling, _) = case(3);
+    for view in [
+        Matrix::new(2.9, 1.3, -1.3, 2.9, 40.0, -17.0),
+        Matrix::new(9.0, 4.0, -4.0, 9.0, -100.0, -90.0),
+        Matrix::new(0.9, 0.2, 0.5, 0.7, -11.0, 5.0),
+    ] {
+        let mut scene = scene.clone();
+        scene.tilings[tiling.index()].to_node = view;
+        let model = Model::build_at(&scene, &Matrix::identity());
+        let root = model.root(tiling).expect("se compila");
+        let instance = Instance::new(&model, root, &view).expect("instancia");
+        for y in 0..120 {
+            for x in 0..120 {
+                std::hint::black_box(instance.pixel(x, y));
+            }
+        }
+    }
+}
+
+/// El contorno de un cuarto de círculo de radio `r` en una celda de 100
+/// unidades vista a 1000 px, y la Bézier en 4000 puntos.
+fn quarter(r: f64) -> (Option<Vec<Point>>, Vec<Point>) {
+    let k = 0.552_284_749_8 * r;
+    let points = [(r, 0.0), (r, k), (k, r), (0.0, r)].map(|(x, y)| Point::new(x, y));
+    let mut scene = Scene::new();
+    let mut builder = PathBuilder::new();
+    builder.move_to(points[0]);
+    builder.cubic_to(points[1], points[2], points[3]);
+    builder.line_to(Point::new(0.0, 0.0));
+    builder.close();
+    let path = scene.add_path(builder.finish());
+    let to_node = scene.add_matrix(Matrix::identity());
+    let tolerance = super::shapes::tolerance(100.0, 1000.0);
+    let flat = super::shapes::contours(&scene, path, to_node, tolerance);
+    let curve = (0..=4000)
+        .map(|i| {
+            let t = f64::from(i) / 4000.0;
+            let u = 1.0 - t;
+            let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            let mix = |f: fn(Point) -> f64| (0..4).map(|k| w[k] * f(points[k])).sum();
+            Point::new(mix(|p| p.x), mix(|p| p.y))
+        })
+        .collect();
+    (flat.map(|mut c| c.swap_remove(0)), curve)
+}
+
+/// Distancia de `p` al segmento `ab`.
+fn distance(p: Point, a: Point, b: Point) -> f64 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    (p.x - a.x - t * dx).hypot(p.y - a.y - t * dy)
+}
+
+#[test]
+fn a_curve_that_needs_too_many_pieces_is_rejected() {
+    // La mayor que se acepta, buscada por mitades: ahí está el peor error.
+    let (mut low, mut high) = (10.0, 10_000.0);
+    assert!(quarter(low).0.is_some() && quarter(high).0.is_none());
+    for _ in 0..40 {
+        let mid = 0.5 * (low + high);
+        if quarter(mid).0.is_some() {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let (flat, curve) = quarter(low);
+    let flat = flat.expect("se acepta");
+    let worst = curve
+        .iter()
+        .map(|&p| {
+            flat.windows(2)
+                .map(|w| distance(p, w[0], w[1]))
+                .fold(f64::INFINITY, f64::min)
+        })
+        .fold(0.0, f64::max);
+    // 10 px por unidad.
+    let pixels = worst * 10.0;
+    println!(
+        "radio {low:.1}: {} puntos, error {pixels:.4} px",
+        flat.len()
+    );
+    assert!(pixels < 1.0 / 16.0, "radio {low}: {pixels} px");
 }

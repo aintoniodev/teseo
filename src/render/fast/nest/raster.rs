@@ -328,8 +328,7 @@ fn paint(
                 Slot::Solid(color) => accumulate(texel, color.map(f64::from), cover),
                 Slot::Child(index) => {
                     let [x0, y0, x1, y1] = rect;
-                    let size = (x1 - x0) * (y1 - y0);
-                    let whole = (Polygon::rectangle(rect), size);
+                    let whole = ((x1 - x0) * (y1 - y0), || Polygon::rectangle(rect));
                     let color = child_color(cells, cell, area, index, whole, work);
                     accumulate(texel, color, cover);
                 }
@@ -354,12 +353,17 @@ fn paint_shapes(
 ) {
     let whole = Polygon::rectangle(rect);
     for shape in shapes {
+        // Gastado, la textura se descarta entera.
+        *work = work.saturating_sub(1);
+        if *work == 0 {
+            return;
+        }
         let inside = whole.within(rect, shape, (0.0, 0.0));
         let cover = inside.size() * sx * sy;
         if cover > 0.0 {
             let color = match shape.slot {
                 Slot::Child(index) => {
-                    let part = (inside, inside.size());
+                    let part = (inside.size(), || inside);
                     child_color(cells, cell, area, index, part, work)
                 }
                 Slot::Solid(color) => color.map(f64::from),
@@ -382,7 +386,7 @@ fn child_color(
     cell: &Cell,
     area: f64,
     index: u32,
-    (mut polygon, size): (Polygon, f64),
+    (size, polygon): (f64, impl FnOnce() -> Polygon),
     work: &mut u32,
 ) -> [f64; 3] {
     let child = &cell.children[index as usize];
@@ -390,6 +394,7 @@ fn child_color(
         return child.mean.map(f64::from);
     }
     let inv = &child.inv;
+    let mut polygon = polygon();
     polygon.map(|(x, y)| (inv.a * x + inv.c * y + inv.e, inv.b * x + inv.d * y + inv.f));
     // Un téxel de la madre abarca varios del hijo: su textura basta.
     let below = &cells[child.cell as usize];

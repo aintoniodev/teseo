@@ -113,6 +113,7 @@ impl Polygon {
 
     fn push(&mut self, point: (f64, f64)) -> bool {
         let fits = self.len < MAX_VERTICES;
+        debug_assert!(fits, "polígono de más de {MAX_VERTICES} vértices");
         if fits {
             self.points[self.len] = point;
             self.len += 1;
@@ -442,9 +443,14 @@ impl<'a> Coverage<'a> {
         };
         let size = part.size();
         let child = &cell.children[index as usize];
-        // Un nivel más añade como mucho cuatro vértices: si no caben, el trozo
-        // pesa su color medio.
-        if area > child.stop_area || part.len + 4 > MAX_VERTICES || !self.spend(1) {
+        // Un nivel más añade como mucho cuatro vértices, seis si sus casillas
+        // tienen rectas: si no caben, el trozo pesa su color medio.
+        let grows = if self.cells[child.cell as usize].ranges.is_empty() {
+            4
+        } else {
+            6
+        };
+        if area > child.stop_area || part.len + grows > MAX_VERTICES || !self.spend(1) {
             return self.add(child.mean, weight * size);
         }
         let inv = &child.inv;
