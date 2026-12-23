@@ -321,7 +321,7 @@ fn star_points(cx: f64, cy: f64, r: f64) -> Vec<Point> {
         .collect()
 }
 
-fn nest_case(root: Matrix) -> (Scene, TilingId) {
+pub(super) fn nest_case(root: Matrix) -> (Scene, TilingId) {
     let mut scene = Scene::new();
     let tiling = build_tiling(&mut scene, root, 3);
     (scene, tiling)
@@ -667,6 +667,15 @@ fn even_odd_star_matches_slow_port() {
 #[test]
 fn rotated_unevenly_scaled_ctm_matches_slow_port() {
     check_against_slow_port(&skewed_case());
+}
+
+#[test]
+fn turned_cells_match_slow_port() {
+    for degrees in [30.0f64, 45.0] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (c, s) = (0.6 * cos, 0.6 * sin);
+        check_against_slow_port(&rect_case(Matrix::new(c, s, -s, c, 30.0, 3.0)));
+    }
 }
 
 #[test]
