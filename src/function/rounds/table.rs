@@ -6,7 +6,9 @@
 //! resultado, reducido a `[0, m)`, no depende de quién calcule cada celda.
 
 use super::Rounds;
-use crate::sys::{self, metal::Gpu};
+use super::stages::Stage;
+use crate::sys;
+use crate::sys::metal::{Gpu, GpuKernel, GpuStage};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -119,7 +121,7 @@ impl Rounds {
         let (low_a, width) = self.span(self.start[0]);
         let (low_b, height) = self.span(self.start[1]);
         let cells = width.saturating_mul(height);
-        let work = (cells as u64).saturating_mul(self.table.len() as u64);
+        let work = (cells as u64).saturating_mul(self.count as u64);
         if cells > MAX_CELLS.min(pixels.saturating_mul(2)) || work < MIN_WORK {
             return;
         }
@@ -147,24 +149,19 @@ impl Rounds {
     /// `gate` se abre cuando termina de prepararla, bien o mal.
     fn open_gpu(&self, threads: usize, gate: &Arc<Gate>) -> Option<Receiver<Gpu>> {
         let off = std::env::var_os("TESEO_GPU").is_some_and(|v| v == "0");
-        if off || threads < 2 || self.table.iter().any(|r| r[3] < GPU_MIN_MODULUS) {
+        if off || threads < 2 {
             return None;
         }
         #[cfg(test)]
         if self.fault == Some(Fault::Open) {
             return None;
         }
-        let table: Vec<[f32; 4]> = self
-            .table
-            .iter()
-            .map(|step| step.map(|v| v as f32))
-            .collect();
-        let mixed = self.exact_each_round;
+        let stages = gpu_stages(&self.stages)?;
         let (sender, receiver) = channel();
         let opener = Opener(Arc::clone(gate));
         std::thread::Builder::new()
             .spawn(move || {
-                if let Some(gpu) = Gpu::open(&table, mixed, GPU_CELLS) {
+                if let Some(gpu) = Gpu::open(&stages, GPU_CELLS) {
                     // Si nadie escucha es que la CPU ya ha terminado.
                     sender.send(gpu).ok();
                 }
@@ -221,7 +218,7 @@ impl Rounds {
                 let Some((a, b)) = take(queue, false, |_| CPU_CELLS) else {
                     return;
                 };
-                sys::modular_rounds(&self.table, &self.inverses, self.exact_each_round, a, b);
+                self.apply(a, b);
                 continue;
             };
             // La mitad de lo que queda: la CPU sigue con el resto y los dos
@@ -251,6 +248,60 @@ impl Rounds {
     }
 }
 
+/// Los tramos para la GPU, con el paso que deja exacto cada tramo modular que
+/// no es el último. `None` si algún módulo es demasiado pequeño para ella.
+pub(super) fn gpu_stages(stages: &[Stage]) -> Option<Vec<GpuStage>> {
+    let mut out = Vec::with_capacity(2 * stages.len());
+    for (i, stage) in stages.iter().enumerate() {
+        out.push(gpu_stage(stage)?);
+        if let Some(([da, db], [ma, mb])) = stage.pending()
+            && i + 1 < stages.len()
+        {
+            out.push(GpuStage {
+                kernel: GpuKernel::Settle,
+                table: vec![[da, db, ma, mb].map(i32::cast_unsigned)],
+                rounds: 1,
+            });
+        }
+    }
+    Some(out)
+}
+
+fn gpu_stage(stage: &Stage) -> Option<GpuStage> {
+    let (kernel, table, rounds) = match stage {
+        Stage::Modular { table, exact, .. } => {
+            if table.iter().any(|r| r[3] < GPU_MIN_MODULUS) {
+                return None;
+            }
+            let kernel = GpuKernel::Modular {
+                fixed: !exact,
+                squares: sys::squares_only(table),
+            };
+            let words = table.iter().map(|r| r.map(|v| (v as f32).to_bits()));
+            (kernel, words.collect(), table.len())
+        }
+        Stage::Mask(table) => {
+            let pair = |lo: u16, hi: u16| u32::from(lo) | u32::from(hi) << 16;
+            let words = table
+                .iter()
+                .map(|r| std::array::from_fn(|i| pair(r[2 * i], r[2 * i + 1])));
+            (GpuKernel::Mask, words.collect(), table.len())
+        }
+        Stage::General(table) => {
+            let words = table
+                .iter()
+                .flat_map(|r| r.as_chunks::<4>().0)
+                .map(|w| w.map(i32::cast_unsigned));
+            (GpuKernel::General, words.collect(), table.len())
+        }
+    };
+    Some(GpuStage {
+        kernel,
+        table,
+        rounds,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,8 +323,8 @@ mod tests {
     }
 
     fn reduced(rounds: &Rounds, (a, b): (Vec<i32>, Vec<i32>)) -> Vec<i32> {
-        let [m, _] = rounds.moduli();
-        a.iter().chain(&b).map(|v| v.rem_euclid(m)).collect()
+        let pairs = a.iter().zip(&b).map(|(&a, &b)| rounds.residues(a, b));
+        pairs.flat_map(|(a, b)| [a, b]).collect()
     }
 
     fn expected() -> Vec<i32> {
