@@ -5,7 +5,7 @@
 use super::{Group, PendingImage};
 use crate::content::image_budget::{self, BUDGET, CEILING, Shrink, Size};
 use crate::content::jpx_image;
-use crate::content::resources::{ImageInput, get_optional, image_header, image_size, lazy_rgb};
+use crate::content::resources::{ImageInput, get_optional, image_dims, image_size, lazy_rgb};
 use crate::content::stencil;
 use crate::document::Document;
 use crate::error::Error;
@@ -95,7 +95,7 @@ fn planes(doc: &Document, pending: &PendingImage) -> Result<Vec<Plane>, Error> {
         let (width, height) = stencil::size(doc, dict)?;
         return Ok(vec![plane((width as u32, height as u32), 1, None)]);
     }
-    let Ok((size, bits)) = image_header(doc, dict) else {
+    let Ok((size, bits)) = image_dims(doc, dict, &input) else {
         return Ok(Vec::new());
     };
     let jpx = jpx_image::is_jpx(doc, dict)?;

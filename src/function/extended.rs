@@ -81,6 +81,12 @@ fn number_pairs(
     if values.iter().any(|v| !v.is_finite()) {
         return Err(Error::Invalid(format!("{what} no finito")));
     }
+    // `/Domain` y `/Range` son intervalos; `/Encode` y `/Decode` pueden ir
+    // de mayor a menor.
+    if matches!(key, b"Encode" | b"Decode") && values.len().is_multiple_of(2) {
+        let reversible = values.as_chunks::<2>().0;
+        return Ok(Some(reversible.iter().map(|&[a, b]| (a, b)).collect()));
+    }
     Ok(Some(pairs(&values, what)?))
 }
 

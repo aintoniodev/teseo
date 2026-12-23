@@ -2,6 +2,8 @@
 //! dibuja cada una: el resultado no depende del orden de pintado ni de cuántos
 //! hilos la hayan construido.
 
+use crate::color::cmyk;
+use crate::content::damage;
 use crate::content::image_budget::Shrink;
 use crate::content::jpx_image;
 use crate::content::resources::{
@@ -38,6 +40,8 @@ pub struct PendingImage {
     optional: bool,
     /// El color de relleno si es una plantilla.
     stencil: Option<[f32; 3]>,
+    /// Está en una máscara de luminosidad: CMYK se convierte como allí.
+    device_formula: bool,
 }
 
 pub(crate) enum Input {
@@ -122,6 +126,7 @@ fn pending(
             opaque,
             optional,
             stencil: None,
+            device_formula: cmyk::device_formula(),
         })),
     })
 }
@@ -149,6 +154,7 @@ pub(crate) fn stencil_placeholder(
             opaque: false,
             optional,
             stencil: Some(color),
+            device_formula: cmyk::device_formula(),
         })),
     })
 }
@@ -196,9 +202,19 @@ pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) ->
             continue;
         }
         let (dict, input) = group.pending.input.parts();
+        let _formula = cmyk::use_device_formula(group.pending.device_formula);
         let image = match parse_image_source(doc, dict, input, shrink) {
             Ok(image) => image,
             Err(_) if group.pending.optional => unseen(),
+            // Un XObject roto se omite; dentro de una máscara no, que al
+            // faltar podría aclararla.
+            Err(error)
+                if group.pending.reference.is_some()
+                    && damage::skippable(&error)
+                    && !damage::in_mask(scene, &group.ids) =>
+            {
+                unseen()
+            }
             Err(error) => return Err(error),
         };
         for id in group.ids {

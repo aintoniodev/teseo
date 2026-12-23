@@ -10,6 +10,7 @@ use crate::content::pixels::{self, Converter};
 use crate::content::resources::{ImageInput, as_integer, get_optional};
 use crate::document::Document;
 use crate::error::Error;
+use crate::filters::{Cap, STREAM_LIMIT};
 use crate::jpx::{self, ColourSpec, Decoded, Header, Plane, Samples};
 use crate::scene::{ImageAlpha, ImageData, ImageSource};
 use crate::syntax::{Dict, Obj};
@@ -253,7 +254,7 @@ pub(crate) fn stored_size(
     input: &ImageInput<'_>,
     shrink: Option<Shrink>,
 ) -> Result<Size, Error> {
-    let (data, _) = pixels::coded_data(doc, dict, input)?;
+    let (data, _) = pixels::coded_data(doc, dict, input, Cap::strict(STREAM_LIMIT))?;
     let want = request(doc, dict, &data, wanted(shrink, jpx::size(&data)?))?;
     jpx::output_size(&data, want)
 }
@@ -267,7 +268,7 @@ pub(crate) fn own_opacity(
     if mask_in_data(doc, dict)? <= 0 {
         return Ok(false);
     }
-    let (data, _) = pixels::coded_data(doc, dict, input)?;
+    let (data, _) = pixels::coded_data(doc, dict, input, Cap::strict(STREAM_LIMIT))?;
     let (header, count) = jpx::info(&data)?;
     let declared = declared_space(doc, dict, &header, count)?;
     let indexed = matches!(declared, Some(Space::Indexed(_)));
@@ -586,7 +587,7 @@ pub(crate) fn image(
     shrink: Option<Shrink>,
 ) -> Result<ImageSource, Error> {
     let mask_in_data = mask_in_data(doc, dict)?;
-    let (data, _) = pixels::coded_data(doc, dict, input)?;
+    let (data, _) = pixels::coded_data(doc, dict, input, Cap::strict(STREAM_LIMIT))?;
     let want = request(doc, dict, &data, wanted(shrink, jpx::size(&data)?))?;
     let picture = load(doc, dict, &data, want)?;
     let key = key_ranges(doc, dict)?;
@@ -604,7 +605,7 @@ pub(crate) fn mask(
     input: &ImageInput<'_>,
     target: Option<Size>,
 ) -> Result<(Size, Arc<[u8]>), Error> {
-    let (data, _) = pixels::coded_data(doc, dict, input)?;
+    let (data, _) = pixels::coded_data(doc, dict, input, Cap::strict(STREAM_LIMIT))?;
     let picture = load(doc, dict, &data, request(doc, dict, &data, target)?)?;
     let rgb = convert(doc, dict, &picture, (0, None))?.rgb;
     let size = (picture.image.width as u32, picture.image.height as u32);

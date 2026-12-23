@@ -50,7 +50,7 @@ fn colour_space_comes_from_the_file() {
 #[test]
 fn declared_colour_space_wins_unless_it_asks_for_missing_channels() {
     let cmyk = object("/ColorSpace /DeviceCMYK", &flat(&[0, 255, 255, 0]));
-    assert_eq!(first_pixel(&[cmyk]).0, [255, 0, 0]);
+    assert_eq!(first_pixel(&[cmyk]).0, [237, 29, 36]);
     let short = object("/ColorSpace /DeviceCMYK", &flat(&[200, 100, 50]));
     assert_eq!(first_pixel(&[short]).0, [200, 100, 50]);
 }
@@ -70,6 +70,28 @@ fn opacity_in_the_data_is_used_only_when_asked() {
         &data,
     );
     assert_eq!(first_pixel(&[matte]), ([255, 0, 0], Some(128)));
+}
+
+#[test]
+fn a_mask_without_image_mask_may_be_jpx() {
+    let image = object("/ColorSpace /DeviceRGB /Mask 6 0 R", &flat(&[9, 8, 7]));
+    let mask = object("", &flat(&[64]));
+    assert_eq!(first_pixel(&[image, mask]), ([9, 8, 7], Some(64)));
+}
+
+#[test]
+fn the_matte_of_a_soft_mask_is_undone_in_a_jpx() {
+    // Rojo 200 al 50 % sobre fondo blanco quedó guardado como 227.
+    let data = flat(&[227, 127, 127]);
+    let mask = object(
+        "/ColorSpace /DeviceGray /BitsPerComponent 8 /Matte [1 1 1]",
+        &flat(&[128]),
+    );
+    for space in ["/ColorSpace /DeviceRGB /SMask 6 0 R", "/SMask 6 0 R"] {
+        let image = object(space, &data);
+        let pixel = first_pixel(&[image, mask.clone()]);
+        assert_eq!(pixel, ([199, 0, 0], Some(128)));
+    }
 }
 
 #[test]

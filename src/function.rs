@@ -19,6 +19,7 @@ mod rounds;
 pub use batch::BatchFunction;
 pub(crate) use bounds::Axis;
 
+use crate::color::{MAX_COMPONENTS, Space, cmyk};
 use crate::document::Document;
 use crate::error::Error;
 use crate::filters::Cap;
@@ -127,6 +128,13 @@ pub(crate) enum FunctionKind {
     },
     /// Envoltorio que convierte una salida de gris en tres componentes RGB.
     GrayToRgb { inner: Box<Function> },
+    /// Envoltorio que lleva las salidas de un espacio de color a RGB.
+    Converted {
+        inner: Box<Function>,
+        space: Arc<Space>,
+        /// Leída dentro de una máscara de luminosidad (ver `cmyk`).
+        device_formula: bool,
+    },
     /// Tipos 0 y 3.
     Extended(Arc<extended::Extended>),
 }
@@ -310,13 +318,26 @@ impl Function {
         })
     }
 
+    /// Convierte las salidas, componentes de `space`, en tres RGB.
+    pub(crate) fn converted(self, space: &Space) -> Self {
+        Function {
+            kind: FunctionKind::Converted {
+                inner: Box::new(self),
+                space: Arc::new(space.clone()),
+                device_formula: cmyk::device_formula(),
+            },
+        }
+    }
+
     /// Número de entradas de la función.
     pub fn inputs(&self) -> usize {
         match &self.kind {
             FunctionKind::Type2 { .. } => 1,
             FunctionKind::Type4 { inputs, .. } => *inputs,
             FunctionKind::Array { inputs, .. } => *inputs,
-            FunctionKind::GrayToRgb { inner } => inner.inputs(),
+            FunctionKind::GrayToRgb { inner } | FunctionKind::Converted { inner, .. } => {
+                inner.inputs()
+            }
             FunctionKind::Extended(inner) => inner.inputs(),
         }
     }
@@ -327,7 +348,7 @@ impl Function {
             FunctionKind::Type2 { c0, .. } => c0.len(),
             FunctionKind::Type4 { outputs, .. } => *outputs,
             FunctionKind::Array { outputs, .. } => *outputs,
-            FunctionKind::GrayToRgb { .. } => 3,
+            FunctionKind::GrayToRgb { .. } | FunctionKind::Converted { .. } => 3,
             FunctionKind::Extended(inner) => inner.outputs(),
         }
     }
@@ -336,6 +357,15 @@ impl Function {
     pub fn eval(&self, input: &[f64], output: &mut [f64]) -> Result<(), Error> {
         match &self.kind {
             FunctionKind::Extended(inner) => inner.eval(input, output),
+            FunctionKind::Converted {
+                inner,
+                space,
+                device_formula,
+            } => {
+                // Se evalúa al pintar: el modo de ahora no es el de la lectura.
+                let _formula = cmyk::use_device_formula(*device_formula);
+                eval_converted(inner, space, input, output)
+            }
             FunctionKind::Type2 {
                 domain,
                 c0,
@@ -414,6 +444,26 @@ impl Function {
             }
         }
     }
+}
+
+fn eval_converted(
+    inner: &Function,
+    space: &Space,
+    input: &[f64],
+    output: &mut [f64],
+) -> Result<(), Error> {
+    if output.len() < 3 {
+        return Err(Error::Invalid("salida demasiado corta".into()));
+    }
+    let mut components = [0.0f64; MAX_COMPONENTS];
+    inner.eval(input, &mut components)?;
+    let rgb = space.to_rgb(&components[..space.components()])?;
+    // Un espacio sin tintas no pinta; el sombreado ya lo rechaza al leerse.
+    let rgb = rgb.unwrap_or([1.0; 3]);
+    for (slot, channel) in output.iter_mut().zip(rgb) {
+        *slot = f64::from(channel);
+    }
+    Ok(())
 }
 
 fn build_type2(

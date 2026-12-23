@@ -3,9 +3,10 @@
 //! Los dibujantes rápidos funden cobertura y opacidad en un solo alfa, y un
 //! grupo knockout las necesita por separado (ISO 32000-1, 11.4.6). Toda la
 //! página va entonces por el evaluador exacto con pocas muestras: es el camino
-//! general más sencillo que es correcto, no el más veloz.
+//! general más sencillo que es correcto, no el más veloz. La excepción son
+//! los `B` translúcidos de color liso, que van por bandas (ver [`super::pair`]).
 
-use super::PhaseTimes;
+use super::{PhaseTimes, band, pair, plan, stream_image};
 use crate::error::Error;
 use crate::image::Image;
 use crate::render::{Mode, Options, exact};
@@ -25,10 +26,29 @@ pub(super) fn needed(scene: &Scene) -> bool {
 }
 
 pub(super) fn render(scene: &Scene, view: &View) -> Result<Image, Error> {
+    let only_pairs = scene
+        .nodes
+        .iter()
+        .filter(|node| node.group.is_some_and(|group| group.knockout))
+        .all(|node| pair::is_pair(scene, node));
+    if only_pairs {
+        match render_pairs(scene, view) {
+            // Una pareja donde las bandas no la saben componer.
+            Err(Error::Unsupported(why)) if why == "grupo knockout" => {}
+            drawn => return drawn,
+        }
+    }
     let options = Options {
         mode: Mode::exact(SAMPLES),
     };
     exact::render(scene, view, &options)
+}
+
+fn render_pairs(scene: &Scene, view: &View) -> Result<Image, Error> {
+    let materialized = stream_image::materialize(scene, view)?;
+    let scene = materialized.as_ref().unwrap_or(scene);
+    let plan = plan::prepare(scene, view, plan::BAND_HEIGHT)?;
+    band::render_bands(scene, &plan, view, None)
 }
 
 pub(super) fn render_timed(scene: &Scene, view: &View) -> Result<(Image, PhaseTimes), Error> {

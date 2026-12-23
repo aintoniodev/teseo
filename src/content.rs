@@ -3,6 +3,7 @@
 mod annotations;
 pub(crate) mod builder;
 pub mod compare;
+mod damage;
 pub mod deferred;
 mod embedded_text;
 pub(crate) mod image_budget;
@@ -18,6 +19,7 @@ pub(crate) mod optional;
 pub(crate) mod parallel;
 mod pixels;
 mod prefetch;
+mod room;
 pub use parallel::{ParallelOptions, ParallelStats};
 pub use parallel::{StreamPhases, last_stream_phases};
 pub(crate) mod resources;
@@ -145,3 +147,9 @@ pub fn render_page_streaming(
 const MIN_STREAMING_BYTES: usize = 32 << 20;
 /// Bytes comprimidos a partir de los que se prueba el flujo de recortes.
 const MIN_SHRINK_STREAM_BYTES: usize = 4 << 20;
+
+#[cfg(test)]
+mod real_color_tests;
+
+#[cfg(test)]
+mod real_pixel_tests;

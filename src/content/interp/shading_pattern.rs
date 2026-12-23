@@ -10,9 +10,11 @@ use crate::content::builder::{Builder, PatternInfo};
 use crate::content::resources::ExtGStateDef;
 use crate::content::state::PatternDefId;
 use crate::error::Error;
-use crate::geom::Matrix;
+use crate::font;
+use crate::geom::{Matrix, Point};
 use crate::scene::{
-    Blend, FillRule, Node, Op, Paint, PathId, ShadingId, SoftMask, State, StrokeId,
+    Blend, ClipId, FillRule, Node, Op, Paint, PathBuilder, PathId, RunGlyph, ShadingId, SoftMask,
+    State, StrokeId,
 };
 
 /// Qué parte del trazado se pinta.
@@ -23,7 +25,28 @@ enum Target {
 }
 
 impl Builder<'_> {
-    pub(super) fn push_fill(
+    /// Una serie de glifos con patrón de sombreado: sus contornos juntos son
+    /// el trazado que se rellena.
+    pub(super) fn push_shaded_run(
+        &mut self,
+        exec: &mut Exec<'_>,
+        glyphs: &[RunGlyph],
+        to_node: Matrix,
+        resolved: ResolvedPaint,
+    ) -> Result<(), Error> {
+        let mut verbs = Vec::new();
+        let mut points = Vec::new();
+        for glyph in glyphs {
+            let outline = font::outline(glyph.glyph)?;
+            verbs.extend_from_slice(&outline.verbs);
+            let at = |p: &Point| Point::new(p.x + f64::from(glyph.x), p.y);
+            points.extend(outline.points.iter().map(at));
+        }
+        let path = self.scene.add_path_slice(&verbs, &points);
+        self.push_fill(exec, path, to_node, FillRule::NonZero, resolved)
+    }
+
+    pub(crate) fn push_fill(
         &mut self,
         exec: &mut Exec<'_>,
         path: PathId,
@@ -51,7 +74,7 @@ impl Builder<'_> {
         }
     }
 
-    pub(super) fn push_stroke(
+    pub(crate) fn push_stroke(
         &mut self,
         exec: &mut Exec<'_>,
         path: PathId,
@@ -91,12 +114,12 @@ impl Builder<'_> {
             shading,
             matrix,
             ext_gstate,
+            background,
         } = self.pattern_info(def).clone()
         else {
             return Err(Error::Invalid("el patrón no es de sombreado".into()));
         };
         let state = self.shading_pattern_state(exec, target, matrix, ext_gstate.as_deref())?;
-        let background = self.scene.shadings[shading.index()].background;
         if let Some(color) = background {
             self.push_background(exec, path, path_ctm, target, color, state.clone());
         }
@@ -121,9 +144,7 @@ impl Builder<'_> {
         let Some(ext) = ext else {
             return Ok(state);
         };
-        if ext.ais_true {
-            return Err(Error::Unsupported("AIS".into()));
-        }
+        self.scene.alpha_is_shape |= ext.ais_true;
         state.fill_alpha = ext.fill_alpha.unwrap_or(state.fill_alpha);
         state.blend = ext.blend.unwrap_or(state.blend);
         if let Some(action) = &ext.soft_mask {
@@ -182,11 +203,34 @@ impl Builder<'_> {
                 state.clip = Some(self.intern_clip(state.clip, path, path_ctm, rule));
             }
             Target::Stroke(style) => {
+                // Sin este recorte, cada trazo sombrea y enmascara la página.
+                state.clip = self.stroke_box_clip(state.clip, path, path_ctm, style);
                 state.soft_mask =
                     Some(self.stroke_mask(path, path_ctm, style, state.soft_mask.take()));
             }
         }
         state
+    }
+
+    fn stroke_box_clip(
+        &mut self,
+        parent: Option<ClipId>,
+        path: PathId,
+        path_ctm: Matrix,
+        style: StrokeId,
+    ) -> Option<ClipId> {
+        let style = self.scene.strokes[style.index()].clone();
+        let Some(area) = self.painted_box(path, path_ctm, style) else {
+            return parent;
+        };
+        let mut outline = PathBuilder::new();
+        outline.move_to(Point::new(area.x0(), area.y0()));
+        outline.line_to(Point::new(area.x1(), area.y0()));
+        outline.line_to(Point::new(area.x1(), area.y1()));
+        outline.line_to(Point::new(area.x0(), area.y1()));
+        outline.close();
+        let rect = self.scene.add_path_slice(&outline.verbs, &outline.points);
+        Some(self.intern_clip(parent, rect, Matrix::identity(), FillRule::NonZero))
     }
 
     /// Máscara con el trazo en blanco; la máscara anterior, si la hay, lo atenúa.
