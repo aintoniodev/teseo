@@ -626,27 +626,7 @@ fn parse_classic(mut lex: Lexer<'_>) -> Result<Section, Error> {
     loop {
         match lex.next()? {
             Token::Keyword(word) if word.as_ref() == b"trailer" => {
-                let obj = lex.parse_object()?;
-                let dict = match obj {
-                    Obj::Dict(d) => (*d).clone(),
-                    _ => return Err(syntax(lex.pos(), "trailer no es diccionario")),
-                };
-                let prev = parse_optional_offset(&dict, b"Prev")?;
-                // La entrada 0 es la única libre de generación 65535: si
-                // encabeza un tramo que dice empezar en 1, la tabla está
-                // numerada con uno de más. Una actualización, con `/Prev`,
-                // puede liberar el objeto 1 así.
-                if numbered_from_one && prev.is_none() {
-                    runs[0].first = 0;
-                }
-                let xref_stm = parse_optional_offset(&dict, b"XRefStm")?;
-                return Ok(Section {
-                    runs,
-                    compact: None,
-                    trailer: dict,
-                    prev,
-                    xref_stm,
-                });
+                return read_trailer(lex, runs, numbered_from_one);
             }
             Token::Int(start) => {
                 let start = u32::try_from(start)
@@ -703,6 +683,34 @@ fn parse_classic(mut lex: Lexer<'_>) -> Result<Section, Error> {
             _ => return Err(syntax(lex.pos(), "subsección xref no válida")),
         }
     }
+}
+
+/// El trailer que cierra una tabla clásica. `numbered_from_one`: la entrada 0
+/// encabeza un tramo que dice empezar en 1.
+fn read_trailer(
+    mut lex: Lexer<'_>,
+    mut runs: Vec<XrefRun>,
+    numbered_from_one: bool,
+) -> Result<Section, Error> {
+    let dict = match lex.parse_object()? {
+        Obj::Dict(d) => (*d).clone(),
+        _ => return Err(syntax(lex.pos(), "trailer no es diccionario")),
+    };
+    let prev = parse_optional_offset(&dict, b"Prev")?;
+    // La entrada 0 es la única libre de generación 65535: si pasa eso, la tabla
+    // está numerada con uno de más. Una actualización, con `/Prev`, puede
+    // liberar el objeto 1 así.
+    if numbered_from_one && prev.is_none() {
+        runs[0].first = 0;
+    }
+    let xref_stm = parse_optional_offset(&dict, b"XRefStm")?;
+    Ok(Section {
+        runs,
+        compact: None,
+        trailer: dict,
+        prev,
+        xref_stm,
+    })
 }
 
 /// Dónde empiezan los datos tras la palabra `stream`. Se toleran blancos antes

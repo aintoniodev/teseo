@@ -8,9 +8,9 @@ use crate::content::lenient::{Failed, Skips, is_damage};
 use crate::content::meshes::{MeshBudget, is_lattice};
 use crate::content::optional::{self, OptionalContent};
 use crate::content::resources::{
-    ExtGStateDef, FontDef, FormDef, FormResources, PaintType, ParsedPattern, ResourceScopeId,
-    SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_font, parse_form_def,
-    parse_pattern_header,
+    ExtGStateDef, FontDef, FormDef, FormResources, PaintType, ParsedPattern, PatternHeader,
+    ResourceScopeId, SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_font,
+    parse_form_def, parse_pattern_header,
 };
 use crate::content::room;
 use crate::content::state::{
@@ -767,22 +767,7 @@ impl<'d> Builder<'d> {
                     }
                     FormResources::Inherit => scope,
                 };
-                let id = PatternDefId(self.patterns.len() as u32);
-                self.patterns.push(PatternInfo::Tiling {
-                    object: header.object,
-                    stream: header.stream,
-                    bbox: header.stream_bbox,
-                    x_step: header.x_step,
-                    y_step: header.y_step,
-                    matrix: header.matrix,
-                    paint_type: header.paint_type,
-                    effective_scope,
-                    resources: self
-                        .resource_tables
-                        .get(&effective_scope)
-                        .map(|table| table.dict.clone()),
-                });
-                id
+                self.add_tiling_pattern(header, effective_scope)
             }
             ParsedPattern::Shading {
                 shading,
@@ -796,6 +781,27 @@ impl<'d> Builder<'d> {
                 .push(((name.to_vec(), cmyk::device_formula()), id));
         }
         Ok(id)
+    }
+
+    fn add_tiling_pattern(
+        &mut self,
+        header: PatternHeader,
+        scope: ResourceScopeId,
+    ) -> PatternDefId {
+        let id = PatternDefId(self.patterns.len() as u32);
+        let table = self.resource_tables.get(&scope);
+        self.patterns.push(PatternInfo::Tiling {
+            object: header.object,
+            stream: header.stream,
+            bbox: header.stream_bbox,
+            x_step: header.x_step,
+            y_step: header.y_step,
+            matrix: header.matrix,
+            paint_type: header.paint_type,
+            effective_scope: scope,
+            resources: table.map(|table| table.dict.clone()),
+        });
+        id
     }
 
     fn add_shading_pattern(
@@ -886,32 +892,38 @@ impl<'d> Builder<'d> {
         Ok(node_id)
     }
 
+    /// Lo que hace falta para construir la celda, con sus recursos a mano.
+    fn tiling_cell(
+        &mut self,
+        def_id: PatternDefId,
+    ) -> Result<(ObjRef, Arc<Stream>, Rect, PaintType, ResourceScopeId), Error> {
+        let PatternInfo::Tiling {
+            object,
+            stream,
+            bbox,
+            paint_type,
+            effective_scope,
+            resources,
+            ..
+        } = self.pattern_info(def_id).clone()
+        else {
+            return Err(Error::Invalid(
+                "un patrón de sombreado no tiene celda".into(),
+            ));
+        };
+        if let Some(dict) = resources {
+            self.ensure_scope(effective_scope, dict);
+        }
+        Ok((object, stream, bbox, paint_type, effective_scope))
+    }
+
     pub fn build_pattern_cell(
         &mut self,
         def_id: PatternDefId,
         color: Option<PatternColor>,
         depth: usize,
     ) -> Result<NodeId, Error> {
-        let (object, stream, bbox, paint_type, effective_scope, resources) =
-            match self.pattern_info(def_id).clone() {
-                PatternInfo::Tiling {
-                    object,
-                    stream,
-                    bbox,
-                    paint_type,
-                    effective_scope,
-                    resources,
-                    ..
-                } => (object, stream, bbox, paint_type, effective_scope, resources),
-                PatternInfo::Shading { .. } => {
-                    return Err(Error::Invalid(
-                        "un patrón de sombreado no tiene celda".into(),
-                    ));
-                }
-            };
-        if let Some(dict) = resources {
-            self.ensure_scope(effective_scope, dict);
-        }
+        let (object, stream, bbox, paint_type, effective_scope) = self.tiling_cell(def_id)?;
         let color_key = match paint_type {
             PaintType::Colored => None,
             PaintType::Uncolored => {
