@@ -47,8 +47,8 @@ pub fn build_scene(doc: &Document, page: &PageInfo) -> Result<Scene, Error> {
 }
 
 /// La escena para dibujarla con `view`: las imágenes que no caben se leen al
-/// doble de los píxeles a los que se dibujan. Para otra escala hay que
-/// construirla de nuevo.
+/// doble de los píxeles a los que se dibujan, y las que caen fuera apenas se
+/// guardan. Para otra vista hay que construirla de nuevo.
 pub fn build_scene_for(doc: &Document, page: &PageInfo, view: &View) -> Result<Scene, Error> {
     finish(Builder::new(doc), page, Some(view), |builder| {
         builder.build_page_scene(page)

@@ -409,3 +409,19 @@ fn a_shared_soft_mask_is_read_once() {
         assert!(std::sync::Arc::ptr_eq(&alpha(0).data, &alpha(at).data));
     }
 }
+
+/// Lo que cae fuera de la vista no le quita sitio a lo que se ve; lo que un
+/// formulario coloca dentro y fuera se ve.
+#[test]
+fn images_out_of_view_cost_nothing() {
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+         /Resources << /XObject << /A 8 0 R >> >>",
+        b"q 100 0 0 100 0 0 cm /A Do Q",
+    );
+    let extras = [bilevel(8000), bilevel(8000), form, bilevel(8000)];
+    let content = draw(0, 100, 0) + &draw(1, 100, 200) + "/I2 Do q 1 0 0 1 -500 0 cm /I2 Do Q";
+    let sizes = sizes(&scene(&pdf(&content, 3, &extras)));
+    assert_eq!(sizes[1], 1, "{sizes:?}");
+    assert!(sizes[0] >= 2000 && sizes[2] >= 2000, "{sizes:?}");
+}
