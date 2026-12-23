@@ -25,6 +25,20 @@ La arena metió el plano entero del abismo dentro de `q a b c d e f cm`
 Solo el camino de subpíxeles (flujo y escena simple) sabe de rejillas giradas;
 el de bandas sigue con el trazador general.
 
+La letra diminuta con matriz no alineada incluye la girada 90°: en páginas
+densas, ese texto se rasterizaba glifo a glifo y ahora pasa por áreas, como el
+horizontal. El dibujo de esas páginas cambia.
+
+## Revisión
+
+- Un trazo finísimo con coordenadas de 1e17 no acababa: ahora se recorta a la
+  banda antes de recorrerlo y el recorrido tiene tope.
+- Una figura larga e inclinada abría en cada banda la ventana de todo su ancho.
+  2 000 tiras disjuntas a 45° con trazo de 0,3 px: 160,8 G antes, 6,3 G
+  después; el camino general gasta 17,8 G. Mismo dibujo (máximo 1).
+- El radio de las esquinas redondas y biseladas sale del mayor estiramiento de
+  la matriz, no de la raíz del determinante.
+
 ## Cifras (`outg7`, 992 px, binario con LTO)
 
 | | Base | Rama | Abismo sin girar (`outn5`) |
