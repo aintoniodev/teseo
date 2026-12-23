@@ -1,27 +1,19 @@
-//! Cobertura por densidad para rellenos no nulos de muchísimas agujas finas.
+//! Unión de muchísimas agujas finas en rellenos no nulos.
 //!
 //! El trazado se descompone antes en los lazos que de verdad pintan: un tramo
 //! seguido de su inverso exacto (un puente de ida y vuelta) no cambia el número
 //! de vueltas de ningún punto y se cancela, y una Bézier con los controles en
-//! sus extremos es un segmento (ISO 32000, 8.5.3.2). Cancelar valdría también
-//! con la regla par-impar (el punto cruza el tramo dos veces), pero el modelo
-//! de solapamiento no, así que solo se admite la regla no nula.
+//! sus extremos es un segmento (ISO 32000, 8.5.3.2). Si todos los lazos son
+//! convexos y del mismo sentido, la regla no nula pinta la unión de sus
+//! interiores (8.5.3.3.2), y lo repetido no pinta dos veces.
 //!
-//! Cada aguja reparte su área, con un DDA sobre su eje y con peso `1 − s`
-//! (de la base a la punta es un triángulo), en una celda por píxel a lo largo
-//! de ese eje; la cobertura de un píxel es `1 − exp(−área / área del píxel)`
-//! y el color, `1 + cobertura · (tinta − 1)`: el modelo de `ref_ovillo`, sin
-//! ganancia ni familias de dirección. La suma se hace en enteros para que no
-//! dependa del reparto entre hilos. Lo que no encaja sigue por el camino
+//! Las agujas se juntan con líneas de muestreo (`union`) y los demás lazos,
+//! con una muestra de 8×8 por píxel en sus baldosas (`zones`). No se guarda
+//! ninguna lista de cortes, solo los mapas de bits de cada banda. Lo que no
+//! encaja (otro sentido, par-impar, lazos no convexos) sigue por el camino
 //! anterior.
-//!
-//! Procedencia: el modelo se toma de `ref_ovillo` en `medir/referencia.py`
-//! de pdf-arena (líneas 231 a 244), la referencia con la que la arena juzga
-//! el ovillo. Es propio el reparto con DDA, la suma en enteros, la tabla de
-//! color y el descarte de lo que no encaja (README, «Procedencia»).
 
-mod check;
-mod line;
+mod union;
 mod zones;
 
 use crate::geom::{Matrix, Point};
@@ -33,41 +25,31 @@ use crate::scene::{
     VERB_MOVE,
 };
 use crate::view::View;
-use line::Line;
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 
-/// Mínimo de agujas: con pocas, el modelo estadístico no tiene sentido.
+/// Mínimo de agujas: con pocas, el camino general va sobrado.
 const MIN_NEEDLES: usize = 4096;
-/// Tamaño de página a partir del que las rejillas por hilo ocupan demasiado.
+/// Tamaño de página a partir del que las rejillas ocupan demasiado.
 const MAX_PIXELS: usize = 1 << 22;
-/// Base máxima de una aguja en píxeles: el área va entera a una celda.
+/// Base máxima de una aguja en píxeles: con más, dos líneas por píxel no
+/// bastan para sus bordes.
 const MAX_BASE: f64 = 0.5;
 /// Lado en píxeles bajo el que un triángulo no se dibuja.
 const MIN_LENGTH: f64 = 0.05;
 /// Una aguja es delgada si su base no pasa de esta fracción del largo.
 const MAX_WIDTH_RATIO: f64 = 0.1;
-/// Parte máxima de las agujas en un mismo octavo de direcciones: un haz casi
-/// paralelo no se solapa al azar y Poisson lo dibujaría mal.
-const MAX_DOMINANCE: f64 = 0.4;
-/// Unidades por píxel cuadrado en las celdas.
-const UNIT: f32 = 16384.0;
-/// Desplazamiento de una celda a su índice en la tabla de color.
-const LEVEL_SHIFT: u32 = 3;
-/// Entradas de la tabla por píxel cuadrado de área.
-const LEVELS_PER_AREA: f32 = UNIT / (1 << LEVEL_SHIFT) as f32;
 /// Verbos por tanda de trabajo, redondeados al subtrazado siguiente.
 const JOB: usize = 8192;
-/// Juegos de rejillas como mucho: cada uno son 8 bytes por píxel, y con más
-/// hilos los que sobran esperan turno.
+/// Hilos que acumulan lazos a la vez como mucho.
 const SLOTS: usize = 6;
 
-/// Escena reconocida, con la densidad ya acumulada.
+/// Escena reconocida, con la cobertura de las agujas ya calculada.
 pub struct Density {
     width: u32,
     height: u32,
-    sheets: Vec<Sheets>,
+    /// Cobertura de cada píxel, de 0 a `union::FULL`.
+    levels: Vec<u16>,
     exact: zones::Exact,
     color: [f32; 3],
 }
@@ -85,20 +67,11 @@ struct Grid {
     height: usize,
 }
 
-/// Las dos rejillas de un hilo: por filas para las agujas tumbadas y por
-/// columnas para las empinadas, así ambas recorren memoria contigua.
-struct Sheets {
-    flat: Vec<u32>,
-    tall: Vec<u32>,
-}
-
+#[derive(Default)]
 struct Worker {
-    sheets: Sheets,
     sign: i8,
-    octants: [u32; 8],
     needles: usize,
     loops: zones::Loops,
-    samples: check::Samples,
     /// Camino abierto de la descomposición, reutilizado entre subtrazados.
     stack: Vec<Point>,
 }
@@ -135,19 +108,12 @@ pub(super) fn recognize_ops(
         width: view.width as usize,
         height: view.height as usize,
     };
-    let Drawn {
-        sheets,
-        samples,
-        loops,
-    } = accumulate(&path_ref, &matrix, grid)?;
-    if !check::compare(&samples, &sheets, grid).passes() {
-        return None;
-    }
+    let loops = accumulate(&path_ref, &matrix)?;
     let exact = zones::resolve(&loops, grid)?;
     Some(Density {
         width: view.width,
         height: view.height,
-        sheets,
+        levels: union::cover(loops.iter().flat_map(|l| &l.needles), grid),
         exact,
         color,
     })
@@ -260,16 +226,9 @@ fn jobs(verbs: &[u8]) -> Option<Vec<Job>> {
     Some(jobs)
 }
 
-/// Lo que sale de descomponer el trazado.
-struct Drawn {
-    sheets: Vec<Sheets>,
-    samples: check::Samples,
-    loops: Vec<zones::Loops>,
-}
-
-/// Deposita todas las agujas. `None` si el trazado no se descompone en lazos
-/// convexos del mismo sentido con bastantes agujas.
-fn accumulate(path: &PathRef<'_>, matrix: &Matrix, grid: Grid) -> Option<Drawn> {
+/// Los lazos del trazado. `None` si no se descompone en lazos convexos del
+/// mismo sentido con bastantes agujas.
+fn accumulate(path: &PathRef<'_>, matrix: &Matrix) -> Option<Vec<zones::Loops>> {
     let jobs = jobs(path.verbs)?;
     let slots: Vec<Mutex<Option<Worker>>> = (0..SLOTS).map(|_| Mutex::new(None)).collect();
     let failed = AtomicBool::new(false);
@@ -281,12 +240,12 @@ fn accumulate(path: &PathRef<'_>, matrix: &Matrix, grid: Grid) -> Option<Drawn> 
             failed.store(true, Relaxed);
             return;
         };
-        let worker = slot.get_or_insert_with(|| Worker::new(grid));
+        let worker = slot.get_or_insert_with(Worker::default);
         for i in range {
             let (from, to) = (jobs[i], jobs[i + 1]);
             let verbs = &path.verbs[from.verb..to.verb];
             let points = &path.points[from.point..to.point];
-            if worker.decompose(verbs, points, matrix, grid).is_none() {
+            if worker.decompose(verbs, points, matrix).is_none() {
                 failed.store(true, Relaxed);
                 return;
             }
@@ -295,15 +254,16 @@ fn accumulate(path: &PathRef<'_>, matrix: &Matrix, grid: Grid) -> Option<Drawn> 
     if failed.into_inner() {
         return None;
     }
-    let workers: Vec<Worker> = slots
-        .into_iter()
-        .filter_map(|s| s.into_inner().ok()?)
-        .collect();
-    merge(workers)
+    merge(
+        slots
+            .into_iter()
+            .filter_map(|s| s.into_inner().ok()?)
+            .collect(),
+    )
 }
 
-/// La primera rejilla libre; si están todas cogidas, la que toca por turno.
-/// Las sumas no dependen de qué hilo use cada una.
+/// El primer hueco libre; si están todos cogidos, el que toca por turno. La
+/// unión no depende de qué hilo use cada uno.
 fn free_slot<T>(slots: &[Mutex<T>], worker: usize) -> Option<MutexGuard<'_, T>> {
     let mine = worker % slots.len();
     (0..slots.len())
@@ -311,8 +271,8 @@ fn free_slot<T>(slots: &[Mutex<T>], worker: usize) -> Option<MutexGuard<'_, T>> 
         .or_else(|| slots[mine].lock().ok())
 }
 
-/// Exige un solo sentido y direcciones variadas.
-fn merge(workers: Vec<Worker>) -> Option<Drawn> {
+/// Exige un solo sentido.
+fn merge(workers: Vec<Worker>) -> Option<Vec<zones::Loops>> {
     let needles: usize = workers.iter().map(|w| w.needles).sum();
     if needles < MIN_NEEDLES {
         return None;
@@ -321,45 +281,10 @@ fn merge(workers: Vec<Worker>) -> Option<Drawn> {
     if workers.iter().any(|w| w.sign != 0 && w.sign != sign) {
         return None;
     }
-    let mut octants = [0u64; 8];
-    for worker in &workers {
-        for (a, b) in octants.iter_mut().zip(worker.octants) {
-            *a += u64::from(b);
-        }
-    }
-    let dominant = octants.into_iter().max().unwrap_or(0);
-    if dominant as f64 > MAX_DOMINANCE * needles as f64 {
-        return None;
-    }
-    let mut drawn = Drawn {
-        sheets: Vec::with_capacity(workers.len()),
-        samples: check::Samples::default(),
-        loops: Vec::with_capacity(workers.len()),
-    };
-    for worker in workers {
-        drawn.samples.merge(&worker.samples);
-        drawn.sheets.push(worker.sheets);
-        drawn.loops.push(worker.loops);
-    }
-    Some(drawn)
+    Some(workers.into_iter().map(|w| w.loops).collect())
 }
 
 impl Worker {
-    fn new(grid: Grid) -> Self {
-        Worker {
-            sheets: Sheets {
-                flat: vec![0; grid.width * grid.height],
-                tall: vec![0; grid.height * grid.width],
-            },
-            sign: 0,
-            octants: [0; 8],
-            needles: 0,
-            loops: zones::Loops::default(),
-            samples: check::Samples::default(),
-            stack: Vec::new(),
-        }
-    }
-
     /// Descompone los subtrazados de `verbs` y deposita sus triángulos. `None`
     /// si queda algo que no sea un lazo convexo o una ida y vuelta.
     fn decompose(
@@ -367,7 +292,6 @@ impl Worker {
         verbs: &[u8],
         points: &[Point],
         matrix: &Matrix,
-        grid: Grid,
     ) -> Option<()> {
         let mut next = 0;
         let mut start = *points.first()?;
@@ -375,13 +299,13 @@ impl Worker {
         for &verb in verbs {
             match verb {
                 VERB_MOVE => {
-                    self.finish(start, matrix, grid)?;
+                    self.finish(start, matrix)?;
                     start = *points.get(next)?;
                     self.stack.push(start);
                     next += 1;
                 }
                 VERB_LINE => {
-                    self.visit(*points.get(next)?, matrix, grid)?;
+                    self.visit(*points.get(next)?, matrix)?;
                     next += 1;
                 }
                 VERB_CUBIC => {
@@ -393,22 +317,22 @@ impl Worker {
                     if !straight(c1) || !straight(c2) {
                         return None;
                     }
-                    self.visit(end, matrix, grid)?;
+                    self.visit(end, matrix)?;
                     next += 3;
                 }
                 // Tras `h` solo puede venir otro `m`.
-                _ => self.finish(start, matrix, grid)?,
+                _ => self.finish(start, matrix)?,
             }
         }
-        self.finish(start, matrix, grid)
+        self.finish(start, matrix)
     }
 
     /// Cierra el subtrazado abierto, si lo hay, y exige que no sobre nada.
-    fn finish(&mut self, start: Point, matrix: &Matrix, grid: Grid) -> Option<()> {
+    fn finish(&mut self, start: Point, matrix: &Matrix) -> Option<()> {
         if self.stack.is_empty() {
             return Some(());
         }
-        self.visit(start, matrix, grid)?;
+        self.visit(start, matrix)?;
         let closed = self.stack.len() == 1;
         self.stack.clear();
         closed.then_some(())
@@ -418,7 +342,7 @@ impl Worker {
     /// volver al anterior cancela una ida y vuelta, y volver a uno de antes
     /// cierra un lazo, que se deposita.
     #[inline]
-    fn visit(&mut self, to: Point, matrix: &Matrix, grid: Grid) -> Option<()> {
+    fn visit(&mut self, to: Point, matrix: &Matrix) -> Option<()> {
         match *self.stack.as_slice() {
             [] => return None,
             [.., last] if last == to => {}
@@ -427,7 +351,7 @@ impl Worker {
             }
             [.., a, b, c] if a == to => {
                 self.stack.truncate(self.stack.len() - 2);
-                self.add([a, b, c].map(|p| matrix.apply(p)), grid)?;
+                self.add([a, b, c].map(|p| matrix.apply(p)))?;
             }
             _ => {
                 let from = self.stack.len().saturating_sub(zones::MAX_SIDES);
@@ -465,7 +389,7 @@ impl Worker {
         (self.sign == sign).then_some(())
     }
 
-    fn add(&mut self, p: [Point; 3], grid: Grid) -> Option<()> {
+    fn add(&mut self, p: [Point; 3]) -> Option<()> {
         let cross = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x);
         if !cross.is_finite() {
             return None;
@@ -486,102 +410,20 @@ impl Worker {
             2
         };
         let (a, b) = (p[(apex + 1) % 3], p[(apex + 2) % 3]);
-        let base = Point::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
-        let (dx, dy) = (p[apex].x - base.x, p[apex].y - base.y);
+        let (dx, dy) = (p[apex].x - 0.5 * (a.x + b.x), p[apex].y - 0.5 * (a.y + b.y));
         let length = (dx * dx + dy * dy).sqrt();
         let width = cross.abs() / length;
         if !(length > 0.0 && width <= MAX_BASE && width <= length * MAX_WIDTH_RATIO) {
-            // Un triángulo que no es una aguja no se estima: se calcula.
+            // Un triángulo que no es una aguja se calcula por baldosas.
             return self.loops.shape(&p);
         }
-        let octant = usize::from(dx.abs() > dy.abs())
-            | usize::from((dx > 0.0) == (dy > 0.0)) << 1
-            | usize::from(dx.abs().min(dy.abs()) > 0.414 * dx.abs().max(dy.abs())) << 2;
-        self.octants[octant] += 1;
         self.needles += 1;
-        self.samples.push(&p, grid);
-        self.loops.needle(&p, (dx, dy), grid);
-        self.deposit(base, dx, dy, cross.abs(), grid);
+        self.loops.needle(&p);
         Some(())
-    }
-
-    /// Recorre el eje mayor celda a celda. El área entre `s` y `s + ds` de una
-    /// aguja que se afila hasta la punta es `área2 · (1 − s) · ds`.
-    fn deposit(&mut self, base: Point, dx: f64, dy: f64, area2: f64, grid: Grid) {
-        let steep = dy.abs() > dx.abs();
-        let (mut u, mut v, mut du, mut dv) = (base.x, base.y, dx, dy);
-        let (mut major, mut minor) = (grid.width, grid.height);
-        let cells = if steep {
-            (u, v, du, dv) = (v, u, dv, du);
-            (major, minor) = (minor, major);
-            &mut self.sheets.tall
-        } else {
-            &mut self.sheets.flat
-        };
-        // Extremos ordenados a lo largo del eje mayor, recortados a la rejilla.
-        let (mut u0, mut u1) = (u.min(u + du), u.max(u + du));
-        u0 = u0.max(0.0);
-        u1 = u1.min(major as f64);
-        let slope = dv / du;
-        if slope != 0.0 {
-            let at0 = u + (0.0 - v) / slope;
-            let at1 = u + (minor as f64 - v) / slope;
-            u0 = u0.max(at0.min(at1));
-            u1 = u1.min(at0.max(at1));
-        } else if v < 0.0 || v >= minor as f64 {
-            return;
-        }
-        if u1 <= u0 || u0.is_nan() || u1.is_nan() {
-            return;
-        }
-        let per_cell = area2 / du.abs() * f64::from(UNIT);
-        let line = Line {
-            v: v - u * slope,
-            slope,
-            weight: per_cell * (1.0 + u / du),
-            fall: per_cell / du,
-        };
-        let first = u0 as usize;
-        let last = (u1.ceil() as usize).min(major);
-        if last - first == 1 {
-            line.partial(cells, u0, u1, first, major, minor);
-            return;
-        }
-        line.partial(cells, u0, (first + 1) as f64, first, major, minor);
-        line.run(cells, first + 1..last - 1, major, minor);
-        line.partial(cells, (last - 1) as f64, u1, last - 1, major, minor);
     }
 }
 
 impl Density {
-    /// Suma en `total` las rejillas de todos los hilos para las filas `rows`.
-    fn sum_band(&self, rows: Range<usize>, total: &mut [u32]) {
-        let (width, height) = (self.width as usize, self.height as usize);
-        total.fill(0);
-        // Las empinadas se suman traspuestas, columna a columna, y se
-        // trasponen una sola vez al final.
-        let mut turned = vec![0u32; total.len()];
-        for sheets in &self.sheets {
-            for (y, line) in rows.clone().zip(total.chunks_exact_mut(width)) {
-                let flat = &sheets.flat[y * width..][..width];
-                for (sum, &cell) in line.iter_mut().zip(flat) {
-                    *sum = sum.saturating_add(cell);
-                }
-            }
-            for (x, line) in turned.chunks_exact_mut(rows.len()).enumerate() {
-                let column = &sheets.tall[x * height + rows.start..][..rows.len()];
-                for (sum, &cell) in line.iter_mut().zip(column) {
-                    *sum = sum.saturating_add(cell);
-                }
-            }
-        }
-        for (x, column) in turned.chunks_exact(rows.len()).enumerate() {
-            for (line, &value) in total.chunks_exact_mut(width).zip(column) {
-                line[x] = line[x].saturating_add(value);
-            }
-        }
-    }
-
     /// Pinta `rgb` por bandas de filas.
     fn paint(&self, rgb: &mut [u8], table: &[[u8; 3]], under: Under<'_>) {
         const BAND: usize = 64;
@@ -592,12 +434,10 @@ impl Density {
             let Ok(mut band) = bands[rows.start / BAND].lock() else {
                 return;
             };
-            let mut total = vec![0u32; rows.len() * width];
-            self.sum_band(rows.clone(), &mut total);
             let top = rows.start;
-            let levels = total
+            let levels = self.levels[top * width..][..rows.len() * width]
                 .iter()
-                .map(|&cell| ((cell >> LEVEL_SHIFT) as usize).min(table.len() - 1));
+                .map(|&level| usize::from(level));
             let pixels = band.as_chunks_mut::<3>().0.iter_mut();
             match under {
                 Under::Color(_) => {
@@ -608,7 +448,7 @@ impl Density {
                 Under::Image(under) => {
                     let under = under[rows.start * width * 3..].as_chunks::<3>().0;
                     for ((pixel, level), below) in pixels.zip(levels).zip(under) {
-                        *pixel = self.over(Self::coverage(level), *below);
+                        *pixel = self.over(level as f32 / union::FULL as f32, *below);
                     }
                 }
             }
@@ -647,12 +487,7 @@ impl Density {
         }
     }
 
-    /// Cobertura de cada nivel de densidad.
-    fn coverage(level: usize) -> f32 {
-        1.0 - (-(level as f32) / LEVELS_PER_AREA).exp()
-    }
-
-    /// El píxel de nivel `level` sobre un píxel ya dibujado.
+    /// El color con la cobertura dada sobre un píxel ya dibujado.
     fn over(&self, coverage: f32, below: [u8; 3]) -> [u8; 3] {
         let mut out = [0u8; 3];
         for ((value, paper), ink) in out.iter_mut().zip(below).zip(self.color) {
@@ -662,19 +497,18 @@ impl Density {
         out
     }
 
-    /// Convierte la densidad en píxeles sobre papel blanco.
+    /// Convierte la cobertura en píxeles sobre papel blanco.
     pub fn render(&self) -> Image {
         self.render_over(Paper::WHITE)
     }
 
-    /// Convierte la densidad en píxeles sobre el papel dado.
+    /// Convierte la cobertura en píxeles sobre el papel dado.
     pub(super) fn render_over(&self, paper: Paper<'_>) -> Image {
-        // A partir de 8 píxeles cuadrados de área todo es opaco.
-        let steps = (8.0 * LEVELS_PER_AREA) as usize;
+        let steps = union::FULL as usize + 1;
         let table: Vec<[u8; 3]> = match paper.uniform() {
             Some(paper) => (0..steps)
                 .map(|i| {
-                    let coverage = Self::coverage(i);
+                    let coverage = i as f32 / union::FULL as f32;
                     std::array::from_fn(|ch| {
                         ((paper[ch] * (1.0 - coverage) + coverage * self.color[ch]) * 255.0 + 0.5)
                             as u8
