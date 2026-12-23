@@ -11,12 +11,12 @@ use crate::render::{self, Mode, Options};
 use crate::scene::Scene;
 use crate::view::View;
 
-const WHITE: [u8; 3] = [255, 255, 255];
-const RED: [u8; 3] = [255, 0, 0];
+pub(super) const WHITE: [u8; 3] = [255, 255, 255];
+pub(super) const RED: [u8; 3] = [255, 0, 0];
 const RED_PAGE: &str = "1 0 0 rg 0 0 100 100 re f";
 const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
 
-fn stream(dict: &str, data: &str) -> String {
+pub(super) fn stream(dict: &str, data: &str) -> String {
     format!(
         "<< {dict} /Length {} >>\nstream\n{data}\nendstream",
         data.len()
@@ -24,7 +24,7 @@ fn stream(dict: &str, data: &str) -> String {
 }
 
 /// Página de 100×100; los objetos de `extras` empiezan en el 5.
-fn pdf(content: &str, resources: &str, extras: &[String]) -> Vec<u8> {
+pub(super) fn pdf(content: &str, resources: &str, extras: &[String]) -> Vec<u8> {
     let page = format!(
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
          /Resources << {resources} >> /Contents 4 0 R >>"
@@ -50,7 +50,7 @@ fn pdf(content: &str, resources: &str, extras: &[String]) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn scene(bytes: &[u8], options: Option<ParallelOptions>) -> Result<Scene, Error> {
+pub(super) fn scene(bytes: &[u8], options: Option<ParallelOptions>) -> Result<Scene, Error> {
     let doc = Document::from_bytes(bytes.to_vec())?;
     let page = PageTree::open(&doc)?.page(&doc, 1)?;
     match options {
@@ -68,12 +68,12 @@ fn paint(scene: &Scene) -> Image {
     render::render(scene, &view, &Options { mode: Mode::Fast }).unwrap()
 }
 
-fn draw(content: &str, resources: &str, extras: &[String]) -> Image {
+pub(super) fn draw(content: &str, resources: &str, extras: &[String]) -> Image {
     paint(&scene(&pdf(content, resources, extras), None).unwrap())
 }
 
 /// Color en el punto `(x, y)` de la página.
-fn at(image: &Image, x: usize, y: usize) -> [u8; 3] {
+pub(super) fn at(image: &Image, x: usize, y: usize) -> [u8; 3] {
     let i = ((99 - y) * 100 + x) * 3;
     [image.rgb[i], image.rgb[i + 1], image.rgb[i + 2]]
 }

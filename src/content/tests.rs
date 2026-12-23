@@ -956,10 +956,12 @@ fn pattern_background_is_painted_before_the_shading() {
         &[pattern, shading, &func],
     )
     .unwrap();
-    assert!(matches!(
-        s.nodes[0].ops[..],
-        [Op::Fill { .. }, Op::Shade { .. }]
-    ));
+    let [Op::Child { node, .. }] = s.nodes[0].ops[..] else {
+        panic!("se esperaba un grupo: {:?}", s.nodes[0].ops);
+    };
+    let group = &s.nodes[node.index()];
+    assert!(group.group.is_some_and(|g| g.isolated && !g.knockout));
+    assert!(matches!(group.ops[..], [Op::Fill { .. }, Op::Shade { .. }]));
 }
 
 #[test]
