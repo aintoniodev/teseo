@@ -11,12 +11,16 @@ use super::{DirectEnd, take_scene};
 use crate::content::parallel::OutputChunk;
 use crate::content::parallel::render::{OpenPath, Phase, ScenePool, add_phase, count_redo};
 use crate::content::state::GraphicsState;
+use crate::geom::Rect;
 use std::time::Instant;
 
 /// Bytes de final como mucho: más allá, todo va por el camino general.
 const MAX_TAIL: usize = 1 << 20;
 /// Bytes de un bloque que se retienen como mucho a la espera del siguiente.
 const MAX_CARRY: usize = 1 << 16;
+
+/// Un bloque interpretado suponiendo el estado inicial, y sus series medidas.
+pub(super) type Guess = (Result<BlockOut, Fail>, Vec<Option<Rect>>);
 
 /// Lo que el directo deja para el intérprete general.
 pub(crate) struct Tail {
@@ -63,11 +67,11 @@ impl<'a, 'd, F: FnMut(OutputChunk, OpenPath<'_>) -> bool> Delivery<'a, 'd, F> {
 
     /// El bloque siguiente, con lo que salió de interpretarlo suponiendo el
     /// estado inicial, si se hizo.
-    pub(super) fn block(
-        &mut self,
-        block: &[u8],
-        guessed: Option<Result<BlockOut, Fail>>,
-    ) -> DirectEnd {
+    pub(super) fn block(&mut self, block: &[u8], guessed: Option<Guess>) -> DirectEnd {
+        let (guessed, run_boxes) = match guessed {
+            Some((result, boxes)) => (Some(result), boxes),
+            None => (None, Vec::new()),
+        };
         if let Some(tail) = &mut self.tail {
             if tail.len().saturating_add(block.len()) > MAX_TAIL {
                 return DirectEnd::Unsupported;
@@ -84,7 +88,7 @@ impl<'a, 'd, F: FnMut(OutputChunk, OpenPath<'_>) -> bool> Delivery<'a, 'd, F> {
         match guessed {
             Some(Ok(out)) if self.session.matches(&out) => {
                 self.delivered += block.len();
-                self.accept(out, false)
+                self.accept(out, false, run_boxes)
             }
             Some(other) => {
                 self.discard(Some(other));
@@ -143,11 +147,11 @@ impl<'a, 'd, F: FnMut(OutputChunk, OpenPath<'_>) -> bool> Delivery<'a, 'd, F> {
                     }
                     out.truncate(cut);
                     self.delivered += cut.offset;
-                    self.accept(out, true)
+                    self.accept(out, true, Vec::new())
                 }
                 _ => {
                     self.delivered += block.len();
-                    self.accept(out, true)
+                    self.accept(out, true, Vec::new())
                 }
             },
             Err(_) => match safe {
@@ -169,15 +173,17 @@ impl<'a, 'd, F: FnMut(OutputChunk, OpenPath<'_>) -> bool> Delivery<'a, 'd, F> {
             return DirectEnd::Completed;
         }
         match self.run(block, Phase::Redo, &mut None) {
-            Ok(out) => self.accept(out, true),
+            Ok(out) => self.accept(out, true, Vec::new()),
             Err(_) => DirectEnd::Unsupported,
         }
     }
 
-    fn accept(&mut self, out: BlockOut, exact: bool) -> DirectEnd {
-        let Ok((chunk, reset)) = self.session.accept(out, exact) else {
+    /// `run_boxes` son las de la escena de `out`; vacío si no se midieron.
+    fn accept(&mut self, out: BlockOut, exact: bool, run_boxes: Vec<Option<Rect>>) -> DirectEnd {
+        let Ok((mut chunk, reset)) = self.session.accept(out, exact) else {
             return DirectEnd::Unsupported;
         };
+        chunk.run_boxes = run_boxes;
         self.res.set_ctm_hint(self.session.state.ctm);
         let open = OpenPath {
             builder: &mut self.session.path,

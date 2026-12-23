@@ -19,6 +19,7 @@ use crate::content::parallel::render::{OpenPath, Phase, ScenePool, add_phase, re
 use crate::content::parallel::{DirectEnd, DirectSource, OutputChunk, Tail};
 use crate::document::Document;
 use crate::error::Error;
+use crate::geom::Rect;
 use crate::handoff::Signal;
 use crate::image::Image;
 use crate::pages::PageInfo;
@@ -224,10 +225,12 @@ fn prepare_chunk(
     band_height: usize,
     pool: &ScenePool,
     mut prefix: Option<GridSpill>,
+    run_boxes: &[Option<Rect>],
 ) -> Option<PreparedChunk> {
     if !scene_is_simple(&scene) {
         return None;
     }
+    debug_assert!(run_boxes.is_empty() || run_boxes.len() == scene.runs.len());
     let ov = path_override.as_ref().map(|(pid, data)| (*pid, data));
     let mut boxes = Vec::with_capacity(ops.len());
     let mut strokes = Vec::with_capacity(ops.len());
@@ -283,7 +286,8 @@ fn prepare_chunk(
             }
             _ => return None,
         }
-        boxes.push(bbox::simple_op_box(glyph_bbox, &scene, op, view, ov));
+        let measured = bbox::simple_op_box(glyph_bbox, &scene, op, view, ov, run_boxes);
+        boxes.push(measured);
     }
     let (band_offsets, band_ops) = route_bands(&boxes, band_count, band_height)?;
     Some(PreparedChunk {
@@ -403,6 +407,16 @@ struct Splits {
     band_workers: usize,
 }
 
+/// Más intérpretes no caben en la ventana de bloques adelantados.
+const MAX_INTERPRETERS: usize = 8;
+/// Cada hilo de bandas guarda sus lotes y su caché de glifos.
+const MAX_BAND_WORKERS: usize = 32;
+
+/// Reparte los hilos entre interpretar y dibujar. Hay más hilos que
+/// procesadores a propósito: cada etapa espera a las otras buena parte del
+/// tiempo, y lo que fija la pared es el hilo que más tarda en acabar lo suyo.
+/// Cada hilo de bandas tiene sus bandas fijas, así que con pocos el dibujo
+/// entero se reparte entre pocos.
 fn split_threads(threads: usize) -> Splits {
     if threads <= 3 {
         return Splits {
@@ -411,8 +425,8 @@ fn split_threads(threads: usize) -> Splits {
         };
     }
     let work = threads - 2;
-    let interpreters = (work / 2).max(1);
-    let band_workers = (work - interpreters).max(1);
+    let interpreters = (work * 3 / 4).clamp(1, MAX_INTERPRETERS);
+    let band_workers = work.min(MAX_BAND_WORKERS);
     Splits {
         interpreters,
         band_workers,
@@ -808,6 +822,7 @@ fn direct_source<'a>(
         fonts: &run.fonts,
         block: run.tuning.block,
         tail_after: run.tuning.tail_after,
+        run_boxes: run.glyph_bbox,
     }
 }
 
@@ -889,6 +904,7 @@ fn prepare_timed(
         layout.height,
         pool,
         prefix,
+        &chunk.run_boxes,
     );
     add_phase(Phase::Prepare, start);
     prepared
@@ -1068,6 +1084,26 @@ mod inbox_tests {
             } else {
                 st = inbox.work.wait(&inbox.state, st, SPIN);
             }
+        }
+    }
+
+    #[test]
+    fn drawing_gets_every_thread_but_the_reader_and_the_delivery() {
+        for (threads, interpreters, band_workers) in [
+            (1, 1, 1),
+            (3, 1, 1),
+            (4, 1, 2),
+            (6, 3, 4),
+            (10, 6, 8),
+            (16, 8, 14),
+            (64, 8, 32),
+        ] {
+            let split = split_threads(threads);
+            assert_eq!(
+                (split.interpreters, split.band_workers),
+                (interpreters, band_workers),
+                "{threads} hilos"
+            );
         }
     }
 

@@ -7,9 +7,10 @@ use super::glyphs::GlyphBBoxes;
 use super::plan::Context;
 use super::plan::{Plan, Step, intersect_bounds, op_state};
 use super::tiny::invertible;
+use crate::content::parallel::RunBoxes;
 use crate::geom::Rect;
 use crate::pool;
-use crate::scene::{Op, Paint, PathData, PathId, PathRef, Scene, StrokeStyle};
+use crate::scene::{GlyphRun, Op, Paint, PathData, PathId, PathRef, Scene, StrokeStyle};
 use crate::shading::ShadingKind;
 use crate::view::View;
 
@@ -78,6 +79,60 @@ fn lookup_path<'a>(
         return Some(data.path_ref());
     }
     scene.paths.get(path)
+}
+
+/// Caja en unidades de texto de lo que pinta una serie; `None` sin tinta.
+fn run_union(glyph_bbox: &GlyphBBoxes, scene: &Scene, glyph_run: &GlyphRun) -> Option<Rect> {
+    let dense = glyph_bbox.dense();
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut any = false;
+    for gi in glyph_run.glyphs.start..glyph_run.glyphs.end {
+        let Some(item) = scene.glyphs.get(gi as usize) else {
+            continue;
+        };
+        let bbox = match dense {
+            Some(d) if (item.glyph.0 as usize) < d.len() => d[item.glyph.0 as usize],
+            _ => glyph_bbox.get(item.glyph),
+        };
+        let Some(bbox) = bbox else {
+            continue;
+        };
+        any = true;
+        let x = f64::from(item.x);
+        min_x = min_x.min(x + bbox.x0());
+        max_x = max_x.max(x + bbox.x1());
+        min_y = min_y.min(bbox.y0());
+        max_y = max_y.max(bbox.y1());
+    }
+    any.then(|| Rect::new(min_x, min_y, max_x, max_y))
+}
+
+/// Caja en píxeles de una serie a partir de su caja en unidades de texto.
+fn run_box(
+    union: Option<Rect>,
+    glyph_run: &GlyphRun,
+    ctx: &Context,
+    clip: Option<Rect>,
+    width: u32,
+    height: u32,
+) -> Region {
+    let Some(union) = union else {
+        return empty();
+    };
+    let rect = union.transform_bbox(&glyph_run.to_node.then(ctx.node_to_device));
+    finalize(rect, ctx, clip, width, height)
+}
+
+/// Cajas de las series de un bloque, para que las calcule el hilo que lo
+/// interpreta y no quien lo entrega en orden.
+impl RunBoxes for GlyphBBoxes {
+    fn run_boxes(&self, scene: &Scene) -> Vec<Option<Rect>> {
+        let runs = scene.runs.iter();
+        runs.map(|run| run_union(self, scene, run)).collect()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -185,37 +240,8 @@ fn op_box(
             if !invertible(&glyph_run.to_node) {
                 return empty();
             }
-            let r = glyph_run.to_node.then(ctx.node_to_device);
-            let dense = glyph_bbox.dense();
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            let mut any = false;
-            for gi in glyph_run.glyphs.start..glyph_run.glyphs.end {
-                let Some(item) = scene.glyphs.get(gi as usize) else {
-                    continue;
-                };
-                let bbox = match dense {
-                    Some(d) if (item.glyph.0 as usize) < d.len() => d[item.glyph.0 as usize],
-                    _ => glyph_bbox.get(item.glyph),
-                };
-                let Some(bbox) = bbox else {
-                    continue;
-                };
-                any = true;
-                let x = f64::from(item.x);
-                min_x = min_x.min(x + bbox.x0());
-                max_x = max_x.max(x + bbox.x1());
-                min_y = min_y.min(bbox.y0());
-                max_y = max_y.max(bbox.y1());
-            }
-            if !any {
-                return empty();
-            }
-            let union = Rect::new(min_x, min_y, max_x, max_y);
-            let rect = union.transform_bbox(&r);
-            finalize(rect, ctx, clip, width, height)
+            let union = run_union(glyph_bbox, scene, glyph_run);
+            run_box(union, glyph_run, ctx, clip, width, height)
         }
         Op::Child { .. } => empty(),
     }
@@ -259,6 +285,7 @@ pub(super) fn simple_op_box(
     op: &Op,
     view: &View,
     path_override: Option<(PathId, &PathData)>,
+    run_boxes: &[Option<Rect>],
 ) -> Region {
     let ctx = Context {
         node_to_device: view.page_to_pixel,
@@ -266,6 +293,13 @@ pub(super) fn simple_op_box(
         depth: 0,
         bounds: None,
     };
+    if let Op::Glyphs { run, .. } = *op
+        && let Some(&union) = run_boxes.get(run.index())
+        && let Some(glyph_run) = scene.runs.get(run.index())
+        && invertible(&glyph_run.to_node)
+    {
+        return run_box(union, glyph_run, &ctx, None, view.width, view.height);
+    }
     op_box(
         glyph_bbox,
         scene,

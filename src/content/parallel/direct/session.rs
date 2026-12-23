@@ -146,6 +146,7 @@ impl Session {
             ops: out.ops,
             path_override,
             bases: TableCounts::initial(),
+            run_boxes: Vec::new(),
         };
         Ok((chunk, reset))
     }

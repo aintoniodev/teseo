@@ -548,6 +548,7 @@ fn reference_image(doc: &Document, page: &PageInfo, view: &View) -> Result<Optio
         SIMPLE_BAND_HEIGHT,
         &pool,
         None,
+        &[],
     ) else {
         return Ok(None);
     };
