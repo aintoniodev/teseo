@@ -325,15 +325,12 @@ fn near_pieces_are_the_ones_a_scan_finds() {
         let (x, y) = (rng.unit() * 256.0 - 1.0, rng.unit() * 256.0 - 1.0);
         let (w, h) = (rng.unit() * 20.0, rng.unit() * 20.0);
         let query = [x, y, x + w, y + h];
-        let hit = |k: &u32| {
-            let r = cell.pieces[*k as usize].rect;
-            query[0] < r[2] && r[0] < query[2] && query[1] < r[3] && r[1] < query[3]
-        };
-        let mut near = vec![u32::MAX];
+        let hit =
+            |r: &[f64; 4]| query[0] < r[2] && r[0] < query[2] && query[1] < r[3] && r[1] < query[3];
+        let mut near = Vec::new();
         assert!(cell.near(query, &mut near));
-        assert!(near[1..].is_sorted_by(|a, b| a < b));
-        let found: Vec<u32> = near[1..].iter().copied().filter(hit).collect();
-        let all: Vec<u32> = (0..cell.pieces.len() as u32).filter(hit).collect();
+        let found: Vec<_> = near.iter().map(|p| p.rect).filter(hit).collect();
+        let all: Vec<_> = cell.pieces.iter().map(|p| p.rect).filter(hit).collect();
         assert_eq!(found, all, "{query:?}");
     }
 }

@@ -8,7 +8,7 @@
 //! de la huella pesa la media de la celda.
 
 use super::model::{Cell, Slot};
-use super::pieces::Piece;
+use super::pieces::{Piece, SCANNED};
 use super::raster::MIN_SPAN;
 
 /// Lado de huella, en celdas, a partir del cual se usa el color medio: acota
@@ -223,8 +223,6 @@ pub(super) struct Coverage<'a> {
     sum: [f64; 3],
     /// Trabajo que queda.
     left: u32,
-    /// Piezas por mirar de cada baldosa abierta, la más honda al final.
-    near: Vec<u32>,
 }
 
 impl<'a> Coverage<'a> {
@@ -243,7 +241,6 @@ impl<'a> Coverage<'a> {
             cells,
             sum: [0.0; 3],
             left: *work,
-            near: Vec::new(),
         };
         if total > 0.0 && total.is_finite() {
             coverage.cell(index, area, polygon, 1.0 / total);
@@ -350,26 +347,20 @@ impl<'a> Coverage<'a> {
             bounds[2] - off.0,
             bounds[3] - off.1,
         ];
+        // En una celda de muchas piezas, solo las de las casillas que toca.
+        let mut near = Vec::new();
+        let pieces: &[Piece] =
+            if cell.pieces.len() > SCANNED && self.left > 0 && cell.near(local, &mut near) {
+                &near
+            } else {
+                &cell.pieces
+            };
         // Se cobran las piezas que se miran: a lo sumo 1 + 65.025 / 16.
-        let start = self.near.len();
-        let listed = self.left > 0 && cell.near(local, &mut self.near);
-        let count = if listed {
-            self.near.len() - start
-        } else {
-            cell.pieces.len()
-        };
-        if !self.spend(1 + (count / 16) as u32) {
-            self.near.truncate(start);
+        if !self.spend(1 + (pieces.len() / 16) as u32) {
             let size = 0.5 * polygon.twice_area().abs();
             return self.add(cell.mean, weight * size);
         }
-        for k in 0..count {
-            let index = if listed {
-                self.near[start + k] as usize
-            } else {
-                k
-            };
-            let Piece { rect, slot } = cell.pieces[index];
+        for &Piece { rect, slot } in pieces {
             if !overlaps(local, rect) {
                 continue;
             }
@@ -395,7 +386,6 @@ impl<'a> Coverage<'a> {
                 break;
             }
         }
-        self.near.truncate(start);
     }
 
     fn piece(

@@ -45,36 +45,27 @@ pub(super) fn pieces(xs: &[f64], ys: &[f64], slots: &[Slot]) -> (Vec<Piece>, Vec
 }
 
 /// Hasta estas piezas, una celda se recorre entera.
-const SCANNED: usize = 256;
+pub(super) const SCANNED: usize = 256;
 
 impl Cell {
-    /// Añade a `out`, en orden y sin repetir, las piezas de las casillas que
-    /// toca la caja `[x0, y0, x1, y1]`. `false`, sin añadir nada, si sale más a
-    /// cuenta mirar todas las piezas.
-    pub(super) fn near(&self, [x0, y0, x1, y1]: [f64; 4], out: &mut Vec<u32>) -> bool {
+    /// Añade a `out`, en el orden de `pieces` y sin repetir, las piezas de las
+    /// casillas que toca la caja `[x0, y0, x1, y1]`. `false`, sin añadir nada, si sale más a
+    /// cuenta mirar todas las piezas. Para celdas de más de `SCANNED`.
+    pub(super) fn near(&self, [x0, y0, x1, y1]: [f64; 4], out: &mut Vec<Piece>) -> bool {
         let count = self.pieces.len();
-        if count <= SCANNED {
-            return false;
-        }
         let columns = self.axis_x.index(x0)..=self.axis_x.index(x1);
         let rows = self.axis_y.index(y0)..=self.axis_y.index(y1);
         if columns.clone().count() * rows.clone().count() > count / 16 {
             return false;
         }
         let nx = self.xs.len() - 1;
-        let start = out.len();
+        let mut found = Vec::new();
         for iy in rows {
-            out.extend(columns.clone().map(|ix| self.owner[iy * nx + ix]));
+            found.extend(columns.clone().map(|ix| self.owner[iy * nx + ix]));
         }
-        out[start..].sort_unstable();
-        let mut end = start;
-        for k in start..out.len() {
-            if end == start || out[end - 1] != out[k] {
-                out[end] = out[k];
-                end += 1;
-            }
-        }
-        out.truncate(end);
+        found.sort_unstable();
+        found.dedup();
+        out.extend(found.iter().map(|&k| self.pieces[k as usize]));
         true
     }
 }
