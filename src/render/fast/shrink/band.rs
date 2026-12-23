@@ -499,8 +499,19 @@ impl Band<'_> {
 
     /// Relleno sobre una banda de un solo color: verdadero si se resuelve sin
     /// pasar a tramos, porque lo cubre todo o no toca nada vivo.
+    #[inline]
     fn fill_uniform(&mut self, shape: &Shape, color: Rgb, alpha: f32) -> bool {
         let top = self.region.y0 as usize;
+        // El caso de casi todos los rellenos, sin preparar la caja.
+        if self.multi.is_none() {
+            if self.simple.is_empty() {
+                return true;
+            }
+            if alpha >= 1.0 && self.simple.covered_by(shape, top) {
+                self.simple.color = color;
+                return true;
+            }
+        }
         let live = match &self.multi {
             Some(multi) => multi.live(),
             None => (!self.simple.is_empty()).then(|| self.simple.live(&self.ys)),
