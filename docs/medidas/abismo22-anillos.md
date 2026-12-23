@@ -43,3 +43,46 @@ por subcelda). `flush_batch` pesa parecido en girado y recto.
 
 No se probó NEON ni reutilizar aristas entre anillos: cambian de posición y el
 orden de las sumas tiene que seguir siendo el mismo.
+
+## Segunda vuelta: por ciclos
+
+Con instrucciones solas no se decide: esta vuelta quita un 5 % y el efecto en
+ciclos es parecido solo en el plano girado.
+
+### Reparto por pintado (LTO, 1 hilo, 992 px, sobre 96e1f226)
+
+Lo que desaparece al quitar cada pintado:
+
+| | `outg7` | `outn5` | Objetos en `outg7` |
+|---|---|---|---|
+| Anillos | 4,15 G instr. (≈ 1,3 G ciclos) | 2,03 G | 1,2 M dentro de su banda y 1,28 M visitas fuera o a medias |
+| Rótulos | 2,86 G (≈ 0,8) | 1,76 G | 1,32 M series, 14,0 M glifos |
+| Letra diminuta | 1,91 G (≈ 0,5) | 1,46 G | 0,79 M glifos, 5,05 M celdas |
+| Glifos grandes | 0,70 G | 0,44 G | 12 k, ninguno acierta en la caché |
+| Rellenos | 2,78 G (≈ 0,7) | 2,45 G | 1,09 M |
+
+Los ciclos son medianas de siete con la máquina cargada (±0,3 G).
+
+### Qué cambia
+
+- Los anillos cuyos cuatro puntos quedan al mismo lado de la banda no se
+  recorren: las filas de una rejilla girada se reparten a todas las bandas que
+  cruzan.
+- Dentro de la banda el lote se escribe con sus rebanadas a mano.
+- Las motas no llaman a la rutina de ventana; esta salta los píxeles vacíos.
+- Un `hypot` menos por serie girada; `GlyphBBoxes::area` incrustada.
+
+### Ciclos (mínimo de 25, 1 hilo, LTO)
+
+| | 96e1f226 | rama |
+|---|---|---|
+| `outg7` | 6,92 G | 6,57 G |
+| `outg8` | 6,71 G | 6,36 G |
+| `outn5` | 5,62 G | 5,70 G |
+
+### Lo que queda
+
+- Las cuatro divisiones por lado no se han tocado: son una instrucción cada una
+  y el recorrido ya sale sin saltos salvo el de fin de lado.
+- Saltos mal predichos y dependencias entre lados: sin medir.
+- El recto no gana.
