@@ -133,7 +133,13 @@ impl Space {
 }
 
 impl Indexed {
-    fn lookup(&self, index: usize) -> Result<Option<[f32; 3]>, Error> {
+    pub(crate) fn lookup(&self, index: usize) -> Result<Option<[f32; 3]>, Error> {
+        let values = self.base_values(index);
+        self.base.to_rgb(&values[..self.base.components()])
+    }
+
+    /// Componentes en el espacio base de la entrada `index` de la tabla.
+    pub(crate) fn base_values(&self, index: usize) -> [f64; MAX_COMPONENTS] {
         let n = self.base.components();
         let start = index.min(usize::from(self.hival)) * n;
         let mut values = [0.0f64; MAX_COMPONENTS];
@@ -142,7 +148,7 @@ impl Indexed {
             let (low, high) = self.base.bounds(i);
             *value = low + f64::from(byte) / 255.0 * (high - low);
         }
-        self.base.to_rgb(&values[..n])
+        values
     }
 }
 

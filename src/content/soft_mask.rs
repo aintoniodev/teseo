@@ -1,7 +1,7 @@
 //! Lectura del `/SMask` de un estado gráfico (ISO 32000-1 §11.6.5.2).
 
 use super::resources::{SoftMaskAction, as_number, get_optional, required};
-use crate::color::Space;
+use crate::color::{Space, cmyk};
 use crate::document::Document;
 use crate::error::Error;
 use crate::function::Function;
@@ -135,6 +135,10 @@ fn backdrop_rgb(doc: &Document, form: &Dict, bc: &Obj) -> Result<[f32; 3], Error
     };
     if components.len() > 32 {
         return Err(Error::Invalid("SMask /BC demasiado largo".into()));
+    }
+    if matches!(space, Space::Cmyk) {
+        let ink = |i: usize| components.get(i).copied().unwrap_or(0.0) as f32;
+        return Ok(cmyk::backdrop([ink(0), ink(1), ink(2), ink(3)]));
     }
     space
         .to_rgb(&components)?

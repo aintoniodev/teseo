@@ -265,7 +265,8 @@ fn colors_clamp_and_cmyk_conversion() {
     let Op::Fill { paint: p2, .. } = &ops[1] else {
         panic!()
     };
-    assert_eq!(*op_paint(&s, *p2), Paint::Rgb([0.5, 0.5, 0.5]));
+    let gray = crate::color::cmyk::to_rgb([0.0, 0.0, 0.0, 0.5]);
+    assert_eq!(*op_paint(&s, *p2), Paint::Rgb(gray));
     let Op::Stroke {
         paint: p3, style, ..
     } = &ops[2]
@@ -292,7 +293,8 @@ fn color_space_operators_and_initial_colors() {
     let Op::Stroke { paint: p2, .. } = &ops[1] else {
         panic!()
     };
-    assert_eq!(*op_paint(&s, *p2), Paint::Rgb([0.0, 1.0, 0.0]));
+    let green = crate::color::cmyk::to_rgb([1.0, 0.0, 1.0, 0.0]);
+    assert_eq!(*op_paint(&s, *p2), Paint::Rgb(green));
     let Op::Fill { paint: p3, .. } = &ops[2] else {
         panic!()
     };

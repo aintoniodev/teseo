@@ -58,6 +58,12 @@ pub(crate) fn to_rgb(inks: [f32; 4]) -> [f32; 3] {
     [r, g, b]
 }
 
+/// El `/BC` de una máscara de luminosidad va con la fórmula de dispositivo: así
+/// el negro de fondo sigue valiendo luminancia cero (ISO 32000-1, 11.5.3).
+pub(crate) fn backdrop([c, m, y, k]: [f32; 4]) -> [f32; 3] {
+    [c, m, y].map(|ink| 1.0 - (ink.clamp(0.0, 1.0) + k.clamp(0.0, 1.0)).min(1.0))
+}
+
 /// Filas de muestras CMYK de 8 bits a RGB de 8.
 pub(crate) struct Bytes {
     /// La tinta de cada muestra posible, ya pasada por `/Decode`.
