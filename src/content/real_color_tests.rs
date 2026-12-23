@@ -2,7 +2,7 @@
 
 use crate::content::images::tests::{page, stream};
 use crate::error::Error;
-use crate::scene::{Op, Scene};
+use crate::scene::{ImageData, Op, Scene};
 use crate::shading::ShadingKind;
 
 fn axial(space: &str, c1: &str, extra: &[Vec<u8>]) -> Result<Scene, Error> {
@@ -80,4 +80,36 @@ fn broken_images_are_left_out() {
     let resources = "<< /XObject << /I 5 0 R >> >>";
     let scene = page(b"/I Do 0 0 5 5 re f", resources, &[image]).unwrap();
     assert!(matches!(scene.nodes[0].ops.as_slice(), [Op::Fill { .. }]));
+}
+
+#[test]
+fn a_mask_that_is_not_a_stencil_is_ignored() {
+    let image = stream(
+        "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width 1 /Height 1 \
+         /BitsPerComponent 8 /Mask 6 0 R",
+        &[0],
+    );
+    let mask = stream(
+        "/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width 1 /Height 1 \
+         /BitsPerComponent 1",
+        &[0],
+    );
+    let resources = "<< /XObject << /I 5 0 R >> >>";
+    let scene = page(b"/I Do", resources, &[image, mask]).unwrap();
+    assert!(matches!(scene.images[0].data, ImageData::Rgb(_)));
+}
+
+#[test]
+fn shaded_stroke_only_shades_around_the_path() {
+    let pattern = b"<< /Type /Pattern /PatternType 2 /Shading << /ShadingType 2 \
+                    /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function << /FunctionType 2 \
+                    /Domain [0 1] /N 1 >> >> >>"
+        .to_vec();
+    let resources = "<< /Pattern << /P 5 0 R >> >>";
+    let content = b"/Pattern CS /P SCN 10 10 m 20 10 l S";
+    let scene = page(content, resources, &[pattern]).unwrap();
+    let Op::Shade { state, .. } = scene.nodes[0].ops[0] else {
+        panic!("sin sombreado")
+    };
+    assert!(scene.states[state.index()].clip.is_some());
 }

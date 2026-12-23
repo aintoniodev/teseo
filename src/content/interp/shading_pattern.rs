@@ -13,7 +13,8 @@ use crate::error::Error;
 use crate::font;
 use crate::geom::{Matrix, Point};
 use crate::scene::{
-    Blend, FillRule, Node, Op, Paint, PathId, RunGlyph, ShadingId, SoftMask, State, StrokeId,
+    Blend, ClipId, FillRule, Node, Op, Paint, PathBuilder, PathId, RunGlyph, ShadingId, SoftMask,
+    State, StrokeId,
 };
 
 /// Qué parte del trazado se pinta.
@@ -202,11 +203,34 @@ impl Builder<'_> {
                 state.clip = Some(self.intern_clip(state.clip, path, path_ctm, rule));
             }
             Target::Stroke(style) => {
+                // Sin este recorte, cada trazo sombrea y enmascara la página.
+                state.clip = self.stroke_box_clip(state.clip, path, path_ctm, style);
                 state.soft_mask =
                     Some(self.stroke_mask(path, path_ctm, style, state.soft_mask.take()));
             }
         }
         state
+    }
+
+    fn stroke_box_clip(
+        &mut self,
+        parent: Option<ClipId>,
+        path: PathId,
+        path_ctm: Matrix,
+        style: StrokeId,
+    ) -> Option<ClipId> {
+        let style = self.scene.strokes[style.index()].clone();
+        let Some(area) = self.painted_box(path, path_ctm, style) else {
+            return parent;
+        };
+        let mut outline = PathBuilder::new();
+        outline.move_to(Point::new(area.x0(), area.y0()));
+        outline.line_to(Point::new(area.x1(), area.y0()));
+        outline.line_to(Point::new(area.x1(), area.y1()));
+        outline.line_to(Point::new(area.x0(), area.y1()));
+        outline.close();
+        let rect = self.scene.add_path_slice(&outline.verbs, &outline.points);
+        Some(self.intern_clip(parent, rect, Matrix::identity(), FillRule::NonZero))
     }
 
     /// Máscara con el trazo en blanco; la máscara anterior, si la hay, lo atenúa.

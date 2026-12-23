@@ -68,7 +68,12 @@ impl Builder<'_> {
     }
 
     /// Caja, con holgura, de lo que pintan el relleno y el trazo de `path`.
-    fn painted_box(&self, path: PathId, ctm: Matrix, stroke: StrokeStyle) -> Option<Rect> {
+    pub(super) fn painted_box(
+        &self,
+        path: PathId,
+        ctm: Matrix,
+        stroke: StrokeStyle,
+    ) -> Option<Rect> {
         let local = self.scene.paths.get(path)?.bbox()?;
         // Una punta en inglete llega a `miter_limit` medios anchos; un extremo
         // cuadrado, a raíz de dos.

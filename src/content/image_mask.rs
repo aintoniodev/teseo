@@ -87,6 +87,10 @@ pub(crate) fn parse(
             let stream = mask
                 .as_stream()
                 .ok_or_else(|| Error::Invalid("Image /Mask no válida".into()))?;
+            // Una `/Mask` que no es plantilla no es una máscara: se ignora.
+            if !stencil::is_mask(doc, &stream.dict)? {
+                return Ok(None);
+            }
             let masks = &doc.image_masks;
             masks
                 .get((stream, false), || explicit_mask(doc, stream))
@@ -172,11 +176,6 @@ fn color_key(
 /// no pintan.
 fn explicit_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
     let dict = &stream.dict;
-    // Hay productores que olvidan `/ImageMask`: una imagen de 1 bit en gris
-    // o sin espacio de color es una plantilla igual.
-    if !stencil::is_mask(doc, dict)? && !is_one_bit(doc, dict)? {
-        return Err(Error::Invalid("Image /Mask sin /ImageMask".into()));
-    }
     let (width, height) = stencil::size(doc, dict)?;
     let painted = stencil::painted_bit(doc, dict)?;
     let samples = stencil::stream_samples(doc, stream)?;
@@ -197,15 +196,6 @@ fn explicit_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
         replaces_soft_mask: false,
         data: Arc::from(data),
     })
-}
-
-fn is_one_bit(doc: &Document, dict: &Dict) -> Result<bool, Error> {
-    let bits = get_optional(doc, dict, b"BitsPerComponent")?.and_then(|v| v.as_i64());
-    let gray = match get_optional(doc, dict, b"ColorSpace")? {
-        None => true,
-        Some(space) => space.as_name() == Some(b"DeviceGray"),
-    };
-    Ok(bits == Some(1) && gray)
 }
 
 #[cfg(test)]

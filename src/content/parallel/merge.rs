@@ -294,7 +294,7 @@ pub(crate) fn merge_outputs(
     let mut images = Vec::with_capacity(counts.image);
     let mut tilings = Vec::with_capacity(counts.tiling);
     let mut child_nodes = Vec::with_capacity(counts.node.saturating_sub(1));
-    let mut alpha_is_shape = false;
+    let alpha_is_shape = parts.chunks.iter().any(|c| c.scene.alpha_is_shape);
     for chunk in &mut parts.chunks {
         states.extend(std::mem::take(&mut chunk.scene.states));
         clips.extend(std::mem::take(&mut chunk.scene.clips));
@@ -308,7 +308,6 @@ pub(crate) fn merge_outputs(
         images.extend(std::mem::take(&mut chunk.scene.images));
         tilings.extend(std::mem::take(&mut chunk.scene.tilings));
         child_nodes.extend(std::mem::take(&mut chunk.scene.nodes).into_iter().skip(1));
-        alpha_is_shape |= chunk.scene.alpha_is_shape;
     }
     let mut nodes = Vec::with_capacity(child_nodes.len() + 1);
     nodes.push(Node {
