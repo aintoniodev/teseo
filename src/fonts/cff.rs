@@ -118,7 +118,8 @@ fn parse_dict(data: &[u8]) -> Result<Dict, Error> {
                     -(b0 - 251) * 256 - b1 - 108
                 })
             }
-            _ => return Err(invalid("operando de DICT desconocido")),
+            // Los bytes reservados se saltan.
+            _ => continue,
         };
         if operands.len() >= MAX_DICT_OPERANDS {
             return Err(invalid("DICT de CFF con demasiados operandos"));

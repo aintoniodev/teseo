@@ -220,7 +220,9 @@ fn parse_subrs(
     font.subrs = vec![Vec::new(); count];
     // Cada entrada es `dup índice longitud RD bytes NP`.
     while let Some(word) = words.next() {
-        if word == b"ND" || word == b"|-" || word == b"def" {
+        // Las fuentes con ajuste para alta resolución traen dos juegos: vale
+        // el primero, que puede no acabar en `ND`.
+        if matches!(word, b"ND" | b"|-" | b"def" | b"/Subrs" | b"/CharStrings") {
             break;
         }
         if word == b"dup"

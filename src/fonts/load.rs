@@ -226,11 +226,15 @@ impl Selector {
             Program::Substitute(_) | Program::Fallback(_) => None,
             Program::TrueType(font) => {
                 let found = self.truetype_gid(&font.cmaps, Some(font), code);
-                // Sin ninguna `cmap`, el código es el glifo.
+                // Sin ninguna `cmap`, el código es el glifo. Una que va por
+                // código y no lo tiene pide el `.notdef` de la fuente.
                 let no_cmap = font.cmaps.unicode.is_none()
                     && font.cmaps.symbol.is_none()
                     && font.cmaps.mac.is_none();
-                found.or_else(|| no_cmap.then_some(usize::from(code)))
+                let by_code = self.symbolic || !self.encoding.present;
+                found
+                    .or_else(|| no_cmap.then_some(usize::from(code)))
+                    .or_else(|| by_code.then_some(0))
             }
         }
     }
@@ -284,10 +288,10 @@ fn load_simple(
     let missing = number_at(doc, descriptor, b"MissingWidth", 0.0)?;
     let mut table = Box::new([(None, 0.0); 256]);
     for (code, slot) in (0..=255u8).zip(table.iter_mut()) {
-        // El glifo 0 es `.notdef`: no existe lo pedido, así que no se pinta.
+        // El glifo 0 es `.notdef`: en CFF no se pinta.
         let gid = selector
             .gid(&program, code)
-            .filter(|&g| g != 0 || matches!(program, Program::Type1(_)));
+            .filter(|&g| g != 0 || matches!(program, Program::Type1(_) | Program::TrueType(_)));
         let width = match (&widths, gid) {
             (Some(w), _) => width_of(w, code).unwrap_or(missing) / 1000.0,
             (None, Some(g)) => program.advance(g)?,
@@ -385,9 +389,9 @@ fn load_composite(doc: &Document, dict: &Dict) -> Result<Kind, Error> {
     let descendants = required(doc, dict, b"DescendantFonts", "Type0 /DescendantFonts")?;
     let first = descendants.as_array().and_then(<[Obj]>::first);
     let first = doc.deref(first.ok_or_else(|| invalid("DescendantFonts vacío"))?)?;
-    let cid = first
-        .as_dict()
-        .ok_or_else(|| invalid("la fuente descendiente no es diccionario"))?;
+    // Una descendiente que no está (`[null]`) deja una fuente sin programa.
+    let empty = Dict::default();
+    let cid = first.as_dict().unwrap_or(&empty);
     let (program, characters) = load_cid_program(doc, dict, cid, &cmap)?;
     let cid_to_gid = match get_optional(doc, cid, b"CIDToGIDMap")? {
         None | Some(Obj::Name(_)) => None,

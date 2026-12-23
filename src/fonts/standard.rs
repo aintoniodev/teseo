@@ -440,6 +440,12 @@ pub fn load(doc: &Document, dict: &Dict) -> Result<Arc<PdfFont>, Error> {
         let declared = match &widths {
             Some(w) => Some(w.width(doc, code)?),
             None if courier => Some(COURIER_WIDTH),
+            // `.notdef` no se pinta pero avanza como el espacio.
+            None if encoding.name(code) == Some(b".notdef") => {
+                Some(standard_width(&face, &encoding, b' ').unwrap_or_else(|| {
+                    font.advance(glyph_for_name(font, "space").map_or(0, usize::from))
+                }))
+            }
             None => standard_width(&face, &encoding, code),
         };
         // Courier en su celda de 600: las letras estrechas van en medio.
