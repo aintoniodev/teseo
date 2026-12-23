@@ -218,6 +218,7 @@ impl<'a> Instance<'a> {
             let end = x1.min(x.saturating_add(found.run(frame)));
             match found.slot {
                 Slot::Solid(color) => out.fill_row(y, (x, end), to_bytes(color.map(f64::from))),
+                Slot::Mixed(_) => unreachable!("una casilla mixta no es uniforme"),
                 Slot::Child(index) => {
                     let child = frame.descend(&cell.children[index as usize], found.off);
                     self.row(&child, out, y, (x, end));
@@ -289,6 +290,9 @@ impl<'a> Instance<'a> {
         let (ix0, ix1) = (cell.axis_x.index(min.0), cell.axis_x.index(max.0));
         let (iy0, iy1) = (cell.axis_y.index(min.1), cell.axis_y.index(max.1));
         let slot = cell.slots[iy0 * nx + ix0];
+        if matches!(slot, Slot::Mixed(_)) {
+            return None;
+        }
         for iy in iy0..=iy1 {
             for ix in ix0..=ix1 {
                 if cell.slots[iy * nx + ix] != slot {
@@ -296,15 +300,25 @@ impl<'a> Instance<'a> {
                 }
             }
         }
+        let mut room = (
+            [cell.xs[ix0], cell.ys[iy0]],
+            [cell.xs[ix1 + 1], cell.ys[iy1 + 1]],
+        );
+        // Con figuras la cuadrícula es fina: un tramo llega hasta donde llega
+        // la pieza de casillas iguales, no solo su casilla.
+        if !cell.ranges.is_empty() {
+            let piece = cell.owner[iy0 * nx + ix0];
+            if piece == cell.owner[iy1 * nx + ix1] {
+                let [x0, y0, x1, y1] = cell.pieces[piece as usize].rect;
+                room = ([x0, y0], [x1, y1]);
+            }
+        }
         Some(Found {
             slot,
             off,
             min,
             max,
-            room: (
-                [cell.xs[ix0], cell.ys[iy0]],
-                [cell.xs[ix1 + 1], cell.ys[iy1 + 1]],
-            ),
+            room,
         })
     }
 
@@ -322,6 +336,10 @@ impl<'a> Instance<'a> {
                     slot: Slot::Solid(color),
                     ..
                 }) => return color.map(f64::from),
+                Some(Found {
+                    slot: Slot::Mixed(_),
+                    ..
+                }) => unreachable!("una casilla mixta no es uniforme"),
                 Some(Found {
                     slot: Slot::Child(index),
                     off,

@@ -10,6 +10,7 @@
 use super::model::{Cell, Slot};
 use super::pieces::{Piece, SCANNED};
 use super::raster::MIN_SPAN;
+use super::shapes::Trapezoid;
 
 /// Lado de huella, en celdas, a partir del cual se usa el color medio: acota
 /// las baldosas que toca un píxel.
@@ -68,7 +69,7 @@ pub(super) struct Polygon {
 }
 
 /// Caja `[x0, y0, x1, y1]`.
-type Box4 = [f64; 4];
+pub(super) type Box4 = [f64; 4];
 
 impl Polygon {
     const EMPTY: Polygon = Polygon {
@@ -117,7 +118,7 @@ impl Polygon {
         fits
     }
 
-    fn bounds(&self) -> Box4 {
+    pub fn bounds(&self) -> Box4 {
         let start = [
             f64::INFINITY,
             f64::INFINITY,
@@ -148,11 +149,16 @@ impl Polygon {
 
     /// Recorta por el semiplano `side * (p[axis] - at) >= 0`.
     fn clip(&self, axis: usize, at: f64, side: f64) -> Polygon {
+        self.clip_by(|p| side * (if axis == 0 { p.0 } else { p.1 } - at))
+    }
+
+    /// Recorta por el semiplano `depth(p) >= 0`; `depth` es afín.
+    #[inline(always)]
+    fn clip_by(&self, depth: impl Fn((f64, f64)) -> f64) -> Polygon {
         let mut out = Self::EMPTY;
         let Some(&last) = self.points().last() else {
             return out;
         };
-        let depth = |p: (f64, f64)| side * (if axis == 0 { p.0 } else { p.1 } - at);
         let (mut from, mut inside) = (last, depth(last));
         for &to in self.points() {
             let next = depth(to);
@@ -185,6 +191,31 @@ impl Polygon {
             out = out.clip(1, to[3], -1.0);
         }
         out
+    }
+
+    /// La parte dentro del trapecio `shape`, desplazado a `off`.
+    /// `own` es su caja.
+    #[inline(always)]
+    pub fn within(&self, own: Box4, shape: &Trapezoid, off: (f64, f64)) -> Polygon {
+        let [x0, y0, x1, y1] = shape.rect;
+        let to = [x0 + off.0, y0 + off.1, x1 + off.0, y1 + off.1];
+        if !overlaps(own, to) {
+            return Self::EMPTY;
+        }
+        let mut out = self.clipped(own, to);
+        let line = |[at, slope]: [f64; 2], p: (f64, f64)| p.0 - off.0 - at - slope * (p.1 - off.1);
+        if let Some(left) = shape.left {
+            out = out.clip_by(|p| line(left, p));
+        }
+        if let Some(right) = shape.right {
+            out = out.clip_by(|p| -line(right, p));
+        }
+        out
+    }
+
+    /// Área, sin signo.
+    pub fn size(&self) -> f64 {
+        0.5 * self.twice_area().abs()
     }
 
     /// Si la caja entera cae dentro del polígono.
@@ -349,8 +380,14 @@ impl<'a> Coverage<'a> {
         ];
         // En una celda de muchas piezas, solo las de las casillas que toca.
         let mut near = Vec::new();
+        // Las de figuras tienen una pieza por casilla mixta: se buscan antes.
+        let scanned = if cell.ranges.is_empty() {
+            SCANNED
+        } else {
+            SCANNED / 8
+        };
         let pieces: &[Piece] =
-            if cell.pieces.len() > SCANNED && self.left > 0 && cell.near(local, &mut near) {
+            if cell.pieces.len() > scanned && self.left > 0 && cell.near(local, &mut near) {
                 &near
             } else {
                 &cell.pieces
@@ -400,6 +437,7 @@ impl<'a> Coverage<'a> {
         let index = match slot {
             Slot::Solid(color) => return self.add(color, weight * size),
             Slot::Child(index) => index,
+            Slot::Mixed(mixed) => return self.mixed(cell, area, (mixed, off), part, weight),
         };
         let child = &cell.children[index as usize];
         // Un nivel más añade como mucho cuatro vértices: si no caben, el trozo
@@ -419,6 +457,30 @@ impl<'a> Coverage<'a> {
             &down,
             weight / child.det_abs,
         );
+    }
+
+    /// Una casilla atravesada por bordes inclinados: cada uno de sus
+    /// trapecios es un contenido más.
+    fn mixed(
+        &mut self,
+        cell: &Cell,
+        area: f64,
+        (index, off): (u32, (f64, f64)),
+        part: &Polygon,
+        weight: f64,
+    ) {
+        let (from, to) = cell.ranges[index as usize];
+        let shapes = &cell.trapezoids[from as usize..to as usize];
+        if !self.spend(1 + (shapes.len() / 16) as u32) {
+            return self.add(cell.mean, weight * part.size());
+        }
+        let own = part.bounds();
+        for shape in shapes {
+            let inside = part.within(own, shape, off);
+            if inside.len >= 3 {
+                self.piece(cell, area, (shape.slot, off), &inside, weight);
+            }
+        }
     }
 
     #[inline(always)]

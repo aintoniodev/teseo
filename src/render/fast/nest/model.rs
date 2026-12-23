@@ -10,6 +10,8 @@
 use super::leaf::{MAX_TABLES, Table, TableKey};
 use super::pieces::{Piece, pieces};
 use super::raster::{Rasters, TEXTURED_CELLS};
+use super::scales::scales;
+use super::shapes::{self, Layouts, Outline, Trapezoid};
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{
     Blend, FillRule, LineJoin, MatrixId, NodeId, Op, Paint, PathId, Scene, Segment, StateId,
@@ -22,12 +24,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 const MAX_DEPTH: usize = 128;
 /// Cortes por eje que se aceptan en una celda.
 const MAX_CUTS: usize = 256;
+/// Operaciones que se gastan como mucho en las celdas con figuras de todo el
+/// modelo: pasado, las que falten van por el camino general.
+const SHAPE_WORK: usize = 1 << 24;
 
 /// Contenido visible de una casilla de la cuadrícula.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Slot {
     Solid([f32; 3]),
     Child(u32),
+    /// Casilla atravesada por un borde inclinado: sus trapecios.
+    Mixed(u32),
 }
 
 /// Mosaico hijo: de las coordenadas de la celda a las de su patrón.
@@ -130,6 +137,9 @@ pub(super) struct Cell {
     /// Texturas ya pedidas de la celda.
     pub rasters: Rasters,
     pub children: Vec<Child>,
+    /// Trapecios de las casillas mixtas, y los de cada una.
+    pub trapezoids: Vec<Trapezoid>,
+    pub ranges: Vec<(u32, u32)>,
     /// Color medio exacto de la celda.
     pub mean: [f32; 3],
     pub area: f64,
@@ -166,6 +176,8 @@ enum LayerPaint {
 /// Capa de una celda: unión de rectángulos con su regla de relleno.
 struct Layer {
     rects: Vec<(Rect, f64)>,
+    /// Los contornos de una capa que no es solo de rectángulos.
+    contours: Vec<Vec<Point>>,
     rule: FillRule,
     paint: LayerPaint,
 }
@@ -218,9 +230,12 @@ impl Model {
 
     /// Compila los mosaicos de la escena que son anidados y que sabemos
     /// evaluar. Los demás se quedan fuera y siguen por el camino general.
-    pub fn build(scene: &Scene) -> Model {
+    /// `page_to_pixel` decide lo fino que se aplanan las curvas.
+    pub fn build_at(scene: &Scene, page_to_pixel: &Matrix) -> Model {
         let mut builder = Builder {
             scene,
+            scales: scales(scene, page_to_pixel),
+            layouts: Layouts::new(SHAPE_WORK),
             cells: Vec::new(),
             done: HashMap::new(),
             heights: Vec::new(),
@@ -241,6 +256,12 @@ impl Model {
             strips: Mutex::default(),
             tables: Mutex::default(),
         }
+    }
+
+    /// El modelo para curvas vistas a su tamaño más grande.
+    #[cfg(test)]
+    pub fn build(scene: &Scene) -> Model {
+        Self::build_at(scene, &Matrix::identity())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -288,6 +309,9 @@ struct Builder<'a> {
     /// hijo ya compilado no pasa por el límite de `depth`.
     heights: Vec<usize>,
     failed: HashSet<usize>,
+    scales: Vec<Option<f64>>,
+    /// Formas de las celdas con figuras.
+    layouts: Layouts,
 }
 
 impl Builder<'_> {
@@ -314,13 +338,16 @@ impl Builder<'_> {
         if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite() && periodic) {
             return None;
         }
-        let (layers, children) = self.parse_layers(tiling.cell, &bbox, depth)?;
+        let side = w.max(h);
+        let pixels = self.scales[id.index()].map_or(f64::INFINITY, |scale| scale * side);
+        let tolerance = shapes::tolerance(side, pixels);
+        let (layers, children) = self.parse_layers(tiling.cell, &bbox, depth, tolerance)?;
         let below = children.iter().map(|c| self.heights[c.cell as usize]);
         let height = 1 + below.max().unwrap_or(0);
         if height > MAX_DEPTH {
             return None;
         }
-        let cell = self.finish_cell(bbox, &layers, children)?;
+        let cell = self.finish_cell(bbox, layers, children)?;
         let index = self.cells.len() as u32;
         self.cells.push(cell);
         self.heights.push(height);
@@ -333,6 +360,7 @@ impl Builder<'_> {
         node_id: NodeId,
         bbox: &Rect,
         depth: usize,
+        tolerance: f64,
     ) -> Option<(Vec<Layer>, Vec<Child>)> {
         let scene = self.scene;
         let node = scene.nodes.get(node_id.index())?;
@@ -359,7 +387,14 @@ impl Builder<'_> {
                     state,
                 } => {
                     plain_state(scene, state)?;
-                    let rects = rect_parts(scene, path, to_node)?;
+                    let rects = rect_parts(scene, path, to_node);
+                    let (rects, contours) = match rects {
+                        Some(rects) => (rects, Vec::new()),
+                        None => (
+                            Vec::new(),
+                            shapes::contours(scene, path, to_node, tolerance)?,
+                        ),
+                    };
                     let paint = match scene.paints.get(paint.index())? {
                         Paint::Rgb(color) => LayerPaint::Solid(clamp_color(color)?),
                         Paint::Tiling(tiling) => {
@@ -368,7 +403,12 @@ impl Builder<'_> {
                             LayerPaint::Child(children.len() as u32 - 1)
                         }
                     };
-                    layers.push(Layer { rects, rule, paint });
+                    layers.push(Layer {
+                        rects,
+                        contours,
+                        rule,
+                        paint,
+                    });
                 }
                 Op::Stroke {
                     path,
@@ -384,6 +424,7 @@ impl Builder<'_> {
                     let rects = stroke_rects(scene, path, to_node, style)?;
                     layers.push(Layer {
                         rects: rects.into_iter().map(|rect| (rect, 1.0)).collect(),
+                        contours: Vec::new(),
                         rule: FillRule::NonZero,
                         paint: LayerPaint::Solid(clamp_color(color)?),
                     });
@@ -408,7 +449,16 @@ impl Builder<'_> {
         })
     }
 
-    fn finish_cell(&self, bbox: Rect, layers: &[Layer], children: Vec<Child>) -> Option<Cell> {
+    fn finish_cell(
+        &mut self,
+        bbox: Rect,
+        layers: Vec<Layer>,
+        children: Vec<Child>,
+    ) -> Option<Cell> {
+        if layers.iter().any(|layer| !layer.contours.is_empty()) {
+            return self.finish_shapes(bbox, layers, children);
+        }
+        let layers = &layers;
         let xs = cuts(layers, bbox.x0(), bbox.x1(), |r| (r.x0(), r.x1()))?;
         let ys = cuts(layers, bbox.y0(), bbox.y1(), |r| (r.y0(), r.y1()))?;
         let nx = xs.len() - 1;
@@ -422,10 +472,7 @@ impl Builder<'_> {
                     LayerPaint::Solid(color) => Slot::Solid(color),
                     LayerPaint::Child(index) => Slot::Child(index),
                 };
-                let color = match slot {
-                    Slot::Solid(color) => color,
-                    Slot::Child(index) => self.cells[children[index as usize].cell as usize].mean,
-                };
+                let color = self.slot_mean(&children, slot);
                 let area = (xs[ix + 1] - xs[ix]) * (ys[iy + 1] - ys[iy]);
                 for (sum, value) in mean.iter_mut().zip(color) {
                     *sum += area * f64::from(value);
@@ -434,27 +481,102 @@ impl Builder<'_> {
             }
         }
         let area = bbox.width() * bbox.height();
-        let step_x = bbox.width();
-        let step_y = bbox.height();
-        let (pieces, owner) = pieces(&xs, &ys, &slots);
-        Some(Cell {
-            bbox,
-            step_x,
-            step_y,
-            inv_step_x: 1.0 / step_x,
-            inv_step_y: 1.0 / step_y,
-            axis_x: Axis::new(&xs),
-            axis_y: Axis::new(&ys),
-            pieces,
-            owner,
-            rasters: Rasters::default(),
-            xs,
-            ys,
-            slots,
-            children,
-            mean: mean.map(|sum| (sum / area) as f32),
-            area,
-        })
+        let mean = mean.map(|sum| (sum / area) as f32);
+        let none = (Vec::new(), Vec::new());
+        Some(cell(bbox, (xs, ys, slots), children, none, mean))
+    }
+
+    fn slot_mean(&self, children: &[Child], slot: Slot) -> [f32; 3] {
+        match slot {
+            Slot::Solid(color) => color,
+            Slot::Child(index) => self.cells[children[index as usize].cell as usize].mean,
+            Slot::Mixed(_) => unreachable!("un trapecio no es mixto"),
+        }
+    }
+
+    /// Como `finish_cell`, con capas que no son solo de rectángulos.
+    fn finish_shapes(
+        &mut self,
+        bbox: Rect,
+        layers: Vec<Layer>,
+        children: Vec<Child>,
+    ) -> Option<Cell> {
+        let paint: Vec<Slot> = layers.iter().map(Layer::slot).collect();
+        let outlines: Vec<Outline> = layers.into_iter().map(Layer::outline).collect();
+        let mut layouts = std::mem::replace(&mut self.layouts, Layouts::new(0));
+        let grid = layouts.grid(bbox, outlines, &paint, |slot| {
+            self.slot_mean(&children, slot)
+        });
+        self.layouts = layouts;
+        let grid = grid?;
+        let mean = grid.mean.map(|v| v as f32);
+        let mixed = (grid.trapezoids, grid.ranges);
+        let lines = (grid.xs, grid.ys, grid.slots);
+        Some(cell(bbox, lines, children, mixed, mean))
+    }
+}
+
+/// Celda con su cuadrícula ya resuelta.
+fn cell(
+    bbox: Rect,
+    (xs, ys, slots): (Vec<f64>, Vec<f64>, Vec<Slot>),
+    children: Vec<Child>,
+    (trapezoids, ranges): (Vec<Trapezoid>, Vec<(u32, u32)>),
+    mean: [f32; 3],
+) -> Cell {
+    let step_x = bbox.width();
+    let step_y = bbox.height();
+    let (pieces, owner) = pieces(&xs, &ys, &slots);
+    Cell {
+        bbox,
+        step_x,
+        step_y,
+        inv_step_x: 1.0 / step_x,
+        inv_step_y: 1.0 / step_y,
+        axis_x: Axis::new(&xs),
+        axis_y: Axis::new(&ys),
+        pieces,
+        owner,
+        rasters: Rasters::default(),
+        xs,
+        ys,
+        slots,
+        children,
+        trapezoids,
+        ranges,
+        mean,
+        area: bbox.width() * bbox.height(),
+    }
+}
+
+impl Layer {
+    /// La capa como contornos, sea de rectángulos o no.
+    fn outline(self) -> Outline {
+        let mut contours = self.contours;
+        contours.extend(self.rects.iter().map(|&(rect, sign)| {
+            let (x0, y0, x1, y1) = (rect.x0(), rect.y0(), rect.x1(), rect.y1());
+            let mut corners = vec![
+                Point::new(x0, y0),
+                Point::new(x1, y0),
+                Point::new(x1, y1),
+                Point::new(x0, y1),
+            ];
+            if sign < 0.0 {
+                corners.reverse();
+            }
+            corners
+        }));
+        Outline {
+            contours,
+            rule: self.rule,
+        }
+    }
+
+    fn slot(&self) -> Slot {
+        match self.paint {
+            LayerPaint::Solid(color) => Slot::Solid(color),
+            LayerPaint::Child(index) => Slot::Child(index),
+        }
     }
 }
 
