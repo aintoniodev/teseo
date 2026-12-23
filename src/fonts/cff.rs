@@ -118,7 +118,8 @@ fn parse_dict(data: &[u8]) -> Result<Dict, Error> {
                     -(b0 - 251) * 256 - b1 - 108
                 })
             }
-            _ => return Err(invalid("operando de DICT desconocido")),
+            // Los bytes reservados se saltan.
+            _ => continue,
         };
         if operands.len() >= MAX_DICT_OPERANDS {
             return Err(invalid("DICT de CFF con demasiados operandos"));
@@ -420,6 +421,11 @@ impl CffFont {
     pub fn gid_for_code(&self, code: u8) -> Option<usize> {
         let gid = self.encoding.as_ref()?[usize::from(code)];
         (gid != 0).then_some(usize::from(gid))
+    }
+
+    /// Si es una CFF con claves de CID.
+    pub fn is_cid(&self) -> bool {
+        self.cid_to_gid.is_some()
     }
 
     /// Glifo de un CID. Sin claves de CID, el CID es el índice del glifo.

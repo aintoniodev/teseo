@@ -169,8 +169,13 @@ fn emit_page(n: u32, page: &PageOk) {
         wpx,
         hpx,
         diag,
+        warnings,
         ..
     } = page;
+    // Por la salida de errores: la estándar es del protocolo.
+    for warning in warnings {
+        eprintln!("aviso: página {n}: {warning}");
+    }
     emit(&format!(
         "{{\"paso\":\"pagina\",\"n\":{n},\"s\":{s:.6},\"pt\":[{wpt:.3},{hpt:.3}],\"px\":[{wpx},{hpx}],\"diag\":{diag}}}"
     ));
@@ -195,6 +200,8 @@ struct PageOk {
     image: Image,
     /// Lo que gastó el proceso al dibujarla; ver `teseo::diag`.
     diag: String,
+    /// Lo que no se pudo dibujar tal cual.
+    warnings: Vec<String>,
 }
 
 fn draw_page(
@@ -209,16 +216,19 @@ fn draw_page(
     teseo::rouse();
     let page = tree.page(doc, page_number)?;
     let view = View::new(&page, side);
+    let mut warnings = Vec::new();
     let image = if options.mode == Mode::Fast {
         match teseo::content::render_page_streaming(doc, &page, &view)? {
             Some(image) => image,
             None => {
                 let scene = build_scene_for(doc, &page, &view)?;
+                warnings = scene.warnings();
                 render::render(&scene, &view, options)?
             }
         }
     } else {
         let scene = build_scene(doc, &page)?;
+        warnings = scene.warnings();
         render::render(&scene, &view, options)?
     };
     let s = start.elapsed().as_secs_f64();
@@ -232,6 +242,7 @@ fn draw_page(
         hpx: view.height,
         image,
         diag,
+        warnings,
     })
 }
 

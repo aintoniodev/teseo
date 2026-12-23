@@ -112,3 +112,64 @@ Teseo incluye material de terceros.
    test/pdfs/bitmap-*.pdf de pdf.js, https://github.com/mozilla/pdf.js,
    commit fee7cd0a. Licencia Apache 2.0
    (https://www.apache.org/licenses/LICENSE-2.0). Solo se usan en las pruebas.
+
+8. LiberationSerif 2.1.5 (assets/liberation-serif/TeseoSerif.ttf)
+   Versión modificada: un recorte de LiberationSerif-Regular sin instrucciones de
+   ajuste (assets/liberation-serif/recortar.py), que por eso no lleva el nombre
+   reservado. Licencia SIL Open Font License 1.1; el texto completo y los avisos
+   de copyright están en assets/liberation-serif/LICENSE.
+
+9. Tablas de códigos de chino, japonés y coreano (assets/cmaps/*.bin)
+   Correspondencias entre CP932, GBK, CP950 y CP949 y Unicode. Las escribe
+   assets/cmaps/generar.py preguntando carácter a carácter a los códecs de
+   CPython (Hye-Shik Chang; Python Software Foundation License 2,
+   https://docs.python.org/3/license.html, Copyright (c) 2001 Python Software
+   Foundation). No se incluye código de Python, solo los pares de códigos.
+   Comprobado contra unicode.org/Public/MAPPINGS/VENDORS/MICSFT/WINDOWS: las
+   tablas de GBK y UHC son exactamente CP936.TXT y CP949.TXT; las de CP932 y
+   CP950 contienen CP932.TXT y CP950.TXT sin ningún par distinto y añaden 1880
+   y 249 códigos que esos ficheros no traen. CPython genera sus tablas a partir
+   de las de unicode.org salvo la de GB2312 (parte del códec gbk), que descarga
+   de una página personal sin licencia declarada; sus pares coinciden con los
+   de CP936.TXT. Los datos de unicode.org se distribuyen con la licencia
+   Unicode (https://www.unicode.org/license.txt):
+
+   UNICODE LICENSE V3
+
+   COPYRIGHT AND PERMISSION NOTICE
+
+   Copyright © 1991-2026 Unicode, Inc.
+
+   NOTICE TO USER: Carefully read the following legal agreement. BY
+   DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+   SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+   TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+   DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+   Permission is hereby granted, free of charge, to any person obtaining a
+   copy of data files and any associated documentation (the "Data Files") or
+   software and any associated documentation (the "Software") to deal in the
+   Data Files or Software without restriction, including without limitation
+   the rights to use, copy, modify, merge, publish, distribute, and/or sell
+   copies of the Data Files or Software, and to permit persons to whom the
+   Data Files or Software are furnished to do so, provided that either (a)
+   this copyright and permission notice appear with all copies of the Data
+   Files or Software, or (b) this copyright and permission notice appear in
+   associated Documentation.
+
+   THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+   KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+   THIRD PARTY RIGHTS.
+
+   IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+   BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+   OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+   WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+   ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+   FILES OR SOFTWARE.
+
+   Except as contained in this notice, the name of a copyright holder shall
+   not be used in advertising or otherwise to promote the sale, use or other
+   dealings in these Data Files or Software without prior written
+   authorization of the copyright holder.
