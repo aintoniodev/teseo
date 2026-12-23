@@ -18,7 +18,7 @@ use crate::scene::ImageAlpha;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 
 mod weights;
-pub(crate) use weights::{LastWeights, Weights, weights};
+pub(crate) use weights::{LastWeights, WeightRow, Weights, weights};
 
 /// Máscaras ya decodificadas de un documento, mientras alguna imagen las use:
 /// muchas imágenes pequeñas pueden compartir una máscara enorme. El plano va

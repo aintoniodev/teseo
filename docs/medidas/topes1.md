@@ -15,8 +15,8 @@ las filas sin medida abajo no están medidas.
 | Imagen Flate RGB sin predictor (al dibujar) | `/Width`, `/Height` | 512 MiB cada una; exacto 1 GiB | igual una sola; varias que pasan de 256 MiB, al doble de lo dibujado | por página | todas |
 | `/SMask` | tamaño de la máscara | 2^28 px, montada como RGB y alfa (4 bytes/px) | 1 byte/px; compartida, se lee una vez al mayor tamaño de las que la usan | por máscara | todas |
 | `/Mask` de 1 bit y por color | tamaño | 2^28 px, 1 byte/px | reducida como su imagen | por tamaño, compartida | todas |
-| Plantilla `ImageMask` de color liso | tamaño y contenido | 2^28 px y 2^21 rectángulos cada una | 3·2^20 rectángulos por página (2^21 cada una); las demás, máscara de 8 bits como una imagen | por plantilla distinta | todas |
-| Plantilla con patrón o degradado | tamaño y contenido | igual | igual: rectángulos, sin total de página | por uso (`Do`) | todas |
+| Plantilla `ImageMask` de color liso | tamaño y contenido | 2^28 px y 2^21 rectángulos cada una | 2^20 rectángulos por página, y 2^17 entre las densas; las demás, máscara de 8 bits como una imagen | por plantilla distinta | todas |
+| Plantilla con patrón o degradado | tamaño y contenido | igual | un trazado por objeto, reutilizado; sin total de página entre objetos distintos ni en las incrustadas | por objeto | todas |
 | JPEG secuencial: planos | cabecera SOF | 2^28 px; una fila de MCU | igual | por decodificación | una por hilo que lee |
 | JPEG progresivo: coeficientes | cabecera SOF | 2^22 bloques (512 MiB) | 3·2^18 bloques a la vez (96 MiB) y 8 B por bloque de máscara | por decodificación | una |
 | CCITT | `/Columns`, `/Rows`, datos | 2^20 columnas; salida hasta lo que pide la imagen | igual | por flujo | una |
@@ -52,9 +52,17 @@ dibuja cada una, y el resultado no depende del orden ni de los hilos.
   sobra: se reparten hasta 192 MiB. No se baja del doble.
 - Las que otra opaca tapa en el mismo sitio, y las que caen fuera de la vista,
   no cuentan y se guardan en un píxel.
-- Las plantillas que caben en los rectángulos de la página se rellenan, en el
-  orden de su número de objeto y contando una vez las repetidas. Las demás son
-  la media de área de sus píxeles, pintada con el color de relleno.
+- Una plantilla es densa si sus rectángulos son más que los píxeles que ocupa
+  a esa escala. Las densas comparten 2^17 rectángulos; con las demás, 2^20 por
+  página, en el orden de su número de objeto y contando una vez las repetidas.
+  Las que no caben son la media de área de sus píxeles, pintada con el color de
+  relleno. Se decide solo con la escala: ni el recorte ni el azulejo cuentan.
+- Una imagen de 1 bit en gris, sin máscara, de 2^22 píxeles o más y dibujada a
+  menos de la mitad de sus píxeles se lee reducida aunque quepa, contando bits
+  por palabra (`src/content/bits.rs`). La misma cuenta sirve para las máscaras
+  de plantilla.
+- Pasado el presupuesto, las imágenes de 1 Mpx o menos se leen entre hilos
+  (`deferred/reading.rs`); la primera de cada máscara compartida va sola.
 - Solo si el doble de lo dibujado pide más de 512 MiB se reduce por debajo:
   eso ya son decenas de capas a página completa.
 - El color se promedia pesado por el alfa.
@@ -80,9 +88,9 @@ repositorio; todos de menos de 7,4 MB.
 | cmyk_muchas | 8 CMYK de 6000² | 1115 | 202 |
 | smask1 | una `/SMask` de 16 384² | 1803 | 202 |
 | smask_muchas | 16 `/SMask` de 10 000² | 2111 | 203 |
-| mask_muchas | 16 `/Mask` de 16 384² | 4684 | 259 |
-| plantillas | 16 `ImageMask` de 16 384² | 136–526 | 170 |
-| plantilla_rects | un tablero de 2000² pintado 8 veces | 2119 | 429 |
+| mask_muchas | 16 `/Mask` de 16 384² | 4684 | 259–719 |
+| plantillas | 16 `ImageMask` de 16 384² | 136–526 | 170–526 |
+| plantilla_rects | un tablero de 2000² pintado 8 veces | 2119 | 45 |
 | jpeg_prog1 | un progresivo gris de 16 384² | 2059 | 419 |
 | jpeg_prog_muchos | 12 progresivos de 8000² | 2514 | 442 |
 | jpeg_base_muchos | 8 secuenciales de 10 000², color | 2586 | 202 |
@@ -95,16 +103,30 @@ repositorio; todos de menos de 7,4 MB.
 | forma_bomba | formulario de 900 MiB | 910 | 910 |
 | malla_bomba | 4 retículas de 900 MiB | 26 765 (`fcff923`) | 405 |
 
-`rgb2` oscila entre 623 y 718 MB con el mismo binario (`8aac330`, entre 670 y
-718). 1000 imágenes con una `/SMask` compartida de 4000²: 230 MB (`8aac330`,
-610) y 8–20 s (`8aac330`, 2 s).
+`rgb2` oscila entre 556 y 718 MB (`8aac330`, entre 670 y 718), y
+`mask_muchas` entre 259 y 719 con el mismo binario.
+
+Casos de la rama de plantillas, contra `da1e78f` (10 hilos salvo que se diga;
+máquina cargada, los tiempos son orientativos):
+
+| Caso | `da1e78f` | Ahora |
+| --- | --- | --- |
+| periódico con 12 de 40 tiras de trama al azar | 1392 MB, 88 s | 140 MB, 1,8 s |
+| dos tableros de 1 px, un hilo | unos 390 s | 2,4 s, 81 MB |
+| tramado de 1 px dibujado dos y cuatro veces | 347 y 319 MB | 30 y 31 MB |
+| un tablero de 2000² pintado 8 veces | 429 MB, 20 s | 45 MB, 1,3 s |
+| imagen gris de 1 bit de 5900² | 247 MB, 22 800 M instr. | 22 MB, 5460 M |
+| `v_smask` | 433 MB (`8aac330`, 386) | 292 MB |
+| 1000 imágenes con una `/SMask` común de 4000² | 230 MB, 8–20 s | 234 MB, 1,5–2,2 s (`8aac330`, 610 MB y 1,2–1,6 s) |
+
+La última, con un hilo, tarda unos 7 s: ejecuta 73 000 M de instrucciones
+contra 12 300 M de `8aac330`, que no reduce. Frente a la misma página con la
+máscara ya promediada, se desvía 0,7 de media (p99 7); `8aac330`, 8,8 (p99 35).
 
 ## Lo que pasa de 400 MB
 
-- **`mask_muchas` ya no; `plantilla_rects`, `rgb2`, `rgb4` y `jpeg_prog*`**
+- **`rgb2`, `jpeg_prog*`, `plantillas` y `mask_muchas`** (según la tanda)
   bajan respecto a la base pero no llegan a la meta.
-- **Rectángulos de plantilla**: 3·2^20 aislados (un periódico con 12 de 40 tiras
-  de trama al azar, 3,7 MB) llegan a 1392 MB y 88 s.
 - **Contenido de página y de formularios** (`forma_bomba`): hay contenido
   legítimo de unos 550 MB; queda para otra rama.
 - **Patrones**: la precarga retiene memoria que no se ha averiguado.
@@ -123,7 +145,7 @@ Diferencia por píxel con `8aac330`, a 1000 px (listón: media 0,5 y p99 8):
 | tres grises de 100 Mpx, en los dos órdenes | 0,31 | 7 | 14 |
 | una repetida a tres tamaños | 0,36 | 7 | 14 |
 | clave de color magenta y `/SMask` con negro escondido | 0 | 0 | 0 |
-| tramado de 1 px dibujado dos y cuatro veces | 0 | 0 | 0 |
+| tramado de 1 px dibujado dos y cuatro veces, contra la base | 0,25–0,51 | 1 | 1 |
 | periódico 1 bit a 1200 ppp en 40 tiras, semitono | 0 | 0 | 0 |
 | anotación con `/SMask` y formulario con plantilla reutilizado | 0 | 0 | 0 |
 | gris 20 000² (con y sin predictor) | 0,32 | 6 | 13 |
@@ -131,17 +153,15 @@ Diferencia por píxel con `8aac330`, a 1000 px (listón: media 0,5 y p99 8):
 | progresivo gris 100 Mpx | 0,22 | 6 | 13 |
 | progresivo color 4:2:0 100 Mpx | 0,47 | 6 | 13 |
 
-Frente a la media de área exacta, el periódico denso (por encima del tope de
-página) da media 0,02 en las tiras pintadas como máscara. Las pintadas con
-rectángulos salen 21 niveles más claras en las tramas al azar: pasa igual en
-`8aac330`.
-
-Los dos PDF con tableros de 1 px a rectángulos tardan unos 390 s con un hilo;
-`8aac330` tardó 255 s en uno, con otra carga: no se ha comparado en limpio.
+Frente a la media de área exacta, el periódico denso da media 0,04, p99 1 y
+máxima 1; los tableros, 0,49 y 0,5, como `8aac330`, del que se apartan 0,38 de
+media (p99 1, máxima 14). Las tramas al azar que aún van a rectángulos salen
+unos 21 niveles más claras que la media de área: pasa igual en `8aac330`.
 
 ## Sin cambios en lo de siempre
 
 104 dibujos de las sesiones de `outn5` y `outn6` (700, 992, 1000 y 1008 px)
-idénticos a `8aac330`. Con LTO y a 992 px, instrucciones entre 0,980 y 1,008
-de las de la base. Conformidad 56/56, estabilidad 37/37, fuzzing 300/300. Los
+idénticos a `8aac330`. Con LTO y a 992 px, instrucciones entre 0,993 y 1,004
+de las de la base, salvo `enigma`, que oscila entre 10 000 y 14 000 M con
+cualquiera de los tres binarios. Conformidad 56/56, estabilidad 37/37, fuzzing 300/300. Los
 PDF con plantillas dan los mismos bytes con 1, 3 y 10 hilos.

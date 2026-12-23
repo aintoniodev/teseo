@@ -890,7 +890,12 @@ fn load_image(
     // Directo en el `Arc`: montarlo en un `Vec` y copiarlo doblaba el pico.
     let mut rgb: Arc<[u8]> = std::iter::repeat_n(0, pixels * 3).collect();
     if let Some(rgb) = Arc::get_mut(&mut rgb) {
-        for (out, &g) in rgb.chunks_exact_mut(3).zip(&decoded[..pixels]) {
+        for (out, &g) in rgb
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(&decoded[..pixels])
+        {
             out.fill(g);
         }
     }

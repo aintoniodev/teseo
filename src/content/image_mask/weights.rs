@@ -147,3 +147,6 @@ pub(crate) fn weights(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -5,8 +5,7 @@
 use crate::content::image_budget::Shrink;
 use crate::content::image_mask::LastWeights;
 use crate::content::resources::{
-    ImageInput, get_optional, image_header, parse_image_sharing, parse_image_source,
-    parse_interpolate,
+    ImageInput, get_optional, image_header, parse_image_source, parse_interpolate,
 };
 use crate::content::stencil;
 use crate::document::Document;
@@ -22,6 +21,7 @@ const EAGER: usize = 64 << 20;
 
 mod budget;
 mod footprint;
+mod reading;
 mod stencils;
 pub(crate) use footprint::{drawn_sizes, scaled_sizes};
 
@@ -179,22 +179,28 @@ pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) ->
         Some(_) => budget::plan(doc, &mut groups)?,
         None => None,
     };
-    for group in groups {
-        let shrink = factor
-            .map(|factor| Shrink {
-                shared: group.shared,
-                ..Shrink::new(group.drawn, factor)
-            })
-            .or_else(|| budget::bilevel(doc, &group).filter(|_| viewed));
+    let groups: Vec<(Group, Option<Shrink>)> = groups
+        .into_iter()
+        .map(|group| {
+            let shrink = factor
+                .map(|factor| Shrink {
+                    shared: group.shared,
+                    ..Shrink::new(group.drawn, factor)
+                })
+                .or_else(|| budget::bilevel(doc, &group).filter(|_| viewed));
+            (group, shrink)
+        })
+        .collect();
+    // Las plantillas van antes: sus máscaras no esperan a nadie.
+    for (group, shrink) in &groups {
         if group.pending.stencil.is_some() {
-            stencils::masks(doc, scene, &group, shrink)?;
-            continue;
+            stencils::masks(doc, scene, group, *shrink)?;
         }
-        let (dict, input) = group.pending.input.parts();
-        let image = match parse_image_sharing(doc, dict, input, shrink, &weights) {
-            Ok(image) => image,
-            Err(_) if group.pending.optional => unseen(),
-            Err(error) => return Err(error),
+    }
+    let images = reading::read(doc, &groups, &weights, factor.is_some())?;
+    for ((group, _), image) in groups.into_iter().zip(images) {
+        let Some(image) = image else {
+            continue;
         };
         for id in group.ids {
             scene.images[id] = image.clone();
