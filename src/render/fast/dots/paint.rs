@@ -245,7 +245,11 @@ pub(super) fn disc(canvas: &Canvas, layer: &Layer, clip: SampleRect, c: [f64; 2]
     let rows = first_sample(c[1] - r).max(clip.y0)..end_sample(c[1] + r).min(clip.y1);
     let left = first_sample(c[0] - r).max(clip.x0);
     let right = end_sample(c[0] + r).min(clip.x1);
-    if left < right
+    // Un disco finísimo puede tener que apuntar su píxel aunque la caja esté
+    // entera: saltarlo según lo pintado por otros haría que las teselas
+    // gastadas, y con ellas la renuncia, dependieran del orden.
+    if r >= MIN_RADIUS
+        && left < right
         && rows.start < rows.end
         && layer.holds(SampleRect {
             x0: left,

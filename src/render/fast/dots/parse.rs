@@ -9,7 +9,9 @@ use crate::content::state::DeviceSpace;
 /// Cifras que caben exactas en un `f64`; con más, el número no se lee aquí.
 const MAX_DIGITS: usize = 15;
 /// Rachas y operadores por trozo: cada uno ocupa mucho más que su texto.
-const MAX_ITEMS: usize = 1 << 14;
+pub(super) const MAX_ITEMS: usize = 1 << 14;
+/// Largo máximo de un nombre (ISO 32000, anexo C).
+const MAX_NAME: usize = 127;
 const POW10: [f64; 16] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
 ];
@@ -266,8 +268,16 @@ fn operator(word: &[u8], args: &Operands<'_>) -> Result<Option<Op>, Unsupported>
     }))
 }
 
-/// Lee un trozo que empieza y acaba en frontera de operador.
+/// Lee un texto que empieza y acaba en frontera de operador.
 pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
+    let (parsed, used) = parse_up_to(data, usize::MAX)?;
+    (used == data.len()).then_some(parsed).ok_or(Unsupported)
+}
+
+/// Lee el principio de `data` hasta juntar `max_items` elementos o acabarlo.
+/// Devuelve también hasta dónde llegan los operadores completos: lo que
+/// sigue se lee en otra llamada, sin haber perdido nada.
+pub(super) fn parse_up_to(data: &[u8], max_items: usize) -> Result<(Parsed, usize), Unsupported> {
     let mut out = Parsed {
         segments: Vec::with_capacity(data.len() / 24),
         items: Vec::new(),
@@ -275,12 +285,14 @@ pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
     let mut args = Operands::default();
     let mut run = 0usize;
     let mut pos = skip_white(data, 0);
-    while pos < data.len() {
+    let mut used = pos;
+    while pos < data.len() && out.items.len() < max_items {
         if args.is_empty()
             && let Some((seg, end)) = quick::segment(data, pos).or_else(|| segment(data, pos))
         {
             out.segments.push(seg);
             pos = skip_white(data, end);
+            used = pos;
             continue;
         }
         let start = pos;
@@ -295,7 +307,8 @@ pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
                 while pos < data.len() && !is_delimiter(data[pos]) {
                     pos += 1;
                 }
-                if args.name.replace(&data[start + 1..pos]).is_some() {
+                let name = &data[start + 1..pos];
+                if name.len() > MAX_NAME || args.name.replace(name).is_some() {
                     return Err(Unsupported);
                 }
             }
@@ -317,20 +330,17 @@ pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
                 if let Some(op) = operator(&data[start..pos], &args)? {
                     close_run(&mut out, &mut run);
                     out.items.push(Item::Op(op));
-                    if out.items.len() > MAX_ITEMS {
-                        return Err(Unsupported);
-                    }
                 }
                 args = Operands::default();
             }
         }
         pos = skip_white(data, pos);
-    }
-    if !args.is_empty() {
-        return Err(Unsupported);
+        if args.is_empty() {
+            used = pos;
+        }
     }
     close_run(&mut out, &mut run);
-    Ok(out)
+    Ok((out, used))
 }
 
 /// Apunta la racha de trazos leída desde el último operador.
@@ -375,9 +385,23 @@ mod tests {
     }
 
     #[test]
-    fn too_many_operators_in_one_chunk_are_rejected() {
-        assert!(parse("q Q ".repeat(MAX_ITEMS / 2).as_bytes()).is_ok());
-        assert!(parse("q Q ".repeat(MAX_ITEMS / 2 + 1).as_bytes()).is_err());
+    fn reading_by_parts_loses_nothing() {
+        let text = "q Q 1 2 m 1 2 l S 3 w ".repeat(50);
+        let whole = parse(text.as_bytes()).unwrap();
+        for max in [1, 2, 7, 1000] {
+            let (mut at, mut segments, mut items) = (0, 0, 0);
+            while at < text.len() {
+                let (part, used) = parse_up_to(&text.as_bytes()[at..], max).unwrap();
+                // Los trazos sueltos cierran cada parte con un elemento más.
+                assert!(part.items.len() <= max + 1 && used > 0, "{max}");
+                (at, segments) = (at + used, segments + part.segments.len());
+                items += part.items.len();
+            }
+            assert_eq!(segments, whole.segments.len(), "{max}");
+            assert!(items >= whole.items.len(), "{max}");
+        }
+        let long = format!("/{} CS", "a".repeat(MAX_NAME + 1));
+        assert!(parse(long.as_bytes()).is_err());
     }
 
     #[test]
