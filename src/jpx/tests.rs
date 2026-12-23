@@ -3,9 +3,14 @@
 
 use super::block::tests::{encode, samples};
 use super::block::{BandKind, Segment};
-use super::decode;
+use super::{Decoded, Error};
 
 /// Coeficientes de una señal cuya primera muestra está en `origin` (F.4).
+/// La imagen entera.
+pub(super) fn decode(data: &[u8]) -> Result<Decoded, Error> {
+    super::decode(data, None)
+}
+
 fn forward(x: &mut [i32], origin: usize) {
     let len = x.len();
     if len == 1 {

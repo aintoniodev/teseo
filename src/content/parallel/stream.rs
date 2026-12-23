@@ -661,6 +661,7 @@ pub(crate) fn build_scene_streaming(
         counts: TableCounts::initial(),
         outputs: Vec::new(),
         stats: ParallelStats::default(),
+        meshes: Default::default(),
     };
     let recycled: Mutex<Vec<Scene>> = Mutex::new(Vec::new());
     let mut merger = IncrementalMerge::new();

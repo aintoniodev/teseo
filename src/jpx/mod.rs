@@ -102,10 +102,26 @@ pub(crate) struct Decoded {
     pub components: Vec<Plane>,
 }
 
-pub(crate) fn decode(data: &[u8]) -> Result<Decoded, Error> {
+/// Ancho y alto de la imagen entera.
+pub(crate) fn size(data: &[u8]) -> Result<(u32, u32), Error> {
+    let (_, stream) = boxes::split(data)?;
+    let area = image_rect(&Codestream::parse(stream)?.size);
+    Ok((area.width() as u32, area.height() as u32))
+}
+
+/// Ancho y alto de lo que daría `decode` con ese `want`.
+pub(crate) fn output_size(data: &[u8], want: Option<(u32, u32)>) -> Result<(u32, u32), Error> {
+    let (_, stream) = boxes::split(data)?;
+    let stream = Codestream::parse(stream)?;
+    let area = image_rect(&stream.size).reduced(reduction(&stream, want)?);
+    Ok((area.width() as u32, area.height() as u32))
+}
+
+/// La imagen a la menor resolución que mida al menos `want`; sin él, entera.
+pub(crate) fn decode(data: &[u8], want: Option<(u32, u32)>) -> Result<Decoded, Error> {
     let (header, stream) = boxes::split(data)?;
     let mut stream = Codestream::parse(stream)?;
-    let reduce = reduction(&stream)?;
+    let reduce = reduction(&stream, want)?;
     let tiles = stream.tiles();
     let mut image = blank(&stream.size, header, reduce)?;
     let mut budget = Budget {
@@ -170,9 +186,9 @@ fn decode_tile(
     Ok(())
 }
 
-/// Niveles que se descartan de una imagen enorme: se dibuja mucho más
-/// pequeña y no compensa reconstruirla entera.
-fn reduction(stream: &Codestream<'_>) -> Result<u32, Error> {
+/// Niveles que se descartan: los que dejen todavía `want` píxeles por eje y,
+/// en una imagen enorme, los que hagan falta para que quepa.
+fn reduction(stream: &Codestream<'_>, want: Option<(u32, u32)>) -> Result<u32, Error> {
     let size = &stream.size;
     let main = &stream.main;
     let levels = main
@@ -193,8 +209,18 @@ fn reduction(stream: &Codestream<'_>) -> Result<u32, Error> {
             .sum::<u64>()
     };
     let fits = |d: u32| pixels(d) <= MAX_PIXELS && samples(d) <= MAX_SAMPLES;
+    let levels = u32::from(levels).min(24);
+    let enough = |d: u32, (width, height): (u32, u32)| {
+        let rect = area.reduced(d);
+        rect.width() >= width as usize && rect.height() >= height as usize
+    };
     let mut reduce = 0;
-    while reduce < u32::from(levels).min(24) && !fits(reduce) {
+    if let Some(want) = want {
+        while reduce < levels && enough(reduce + 1, want) {
+            reduce += 1;
+        }
+    }
+    while reduce < levels && !fits(reduce) {
         reduce += 1;
     }
     if !fits(reduce) {

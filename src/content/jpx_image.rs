@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use crate::color::{Lab, Space};
-use crate::content::image_mask;
+use crate::content::image_budget::{AreaReducer, Shrink, Size};
+use crate::content::image_mask::{self, Weights};
 use crate::content::pixels::{self, Converter};
 use crate::content::resources::{ImageInput, get_optional};
 use crate::document::Document;
@@ -179,9 +180,36 @@ struct Picture {
     declared: bool,
 }
 
-fn load(doc: &Document, dict: &Dict, input: &ImageInput<'_>) -> Result<Picture, Error> {
+/// El tamaño mínimo que hay que reconstruir de una imagen de `full` píxeles:
+/// el doble de lo dibujado, o menos solo si la página no cabe.
+fn wanted(shrink: Option<Shrink>, full: Size) -> Option<Size> {
+    shrink.map(|shrink| {
+        let factor = shrink.factor.min(1.0);
+        Shrink { factor, ..shrink }.least(full)
+    })
+}
+
+/// El tamaño al que se reconstruirá, según su fichero y lo que se dibuje.
+pub(crate) fn stored_size(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    shrink: Option<Shrink>,
+) -> Result<Size, Error> {
     let (data, _) = pixels::coded_data(doc, dict, input)?;
-    let image = jpx::decode(&data)?;
+    jpx::output_size(&data, wanted(shrink, jpx::size(&data)?))
+}
+
+/// `/SMaskInData`: 0 si la opacidad del fichero no se usa.
+pub(crate) fn mask_in_data(doc: &Document, dict: &Dict) -> Result<i64, Error> {
+    Ok(match get_optional(doc, dict, b"SMaskInData")? {
+        Some(Obj::Int(v)) => v,
+        _ => 0,
+    })
+}
+
+fn load(doc: &Document, dict: &Dict, data: &[u8], want: Option<Size>) -> Result<Picture, Error> {
+    let image = jpx::decode(data, want)?;
     let declared = match get_optional(doc, dict, b"ColorSpace")? {
         Some(raw) => Some(Space::parse(doc, &raw)?),
         None => None,
@@ -305,17 +333,6 @@ fn matte_samples(doc: &Document, dict: &Dict, space: &Space, bits: u8) -> Result
         .collect())
 }
 
-/// Muestras de 8 bits, grises o RGB, a RGB.
-fn append_bytes(row: &[u16], components: usize, rgb: &mut Vec<u8>) {
-    if components == 3 {
-        rgb.extend(row.iter().map(|&v| v as u8));
-    } else {
-        for &v in row {
-            rgb.extend_from_slice(&[v as u8; 3]);
-        }
-    }
-}
-
 /// Las muestras en RGB y, con `/SMaskInData`, la opacidad del fichero.
 fn convert(
     doc: &Document,
@@ -359,10 +376,6 @@ fn convert(
     let ycc = !picture.declared
         && components == 3
         && image.header.colour == Some(ColourSpec::Enumerated(18));
-    // Gris y RGB de 8 bits sin `/Decode` ya son lo que se dibuja.
-    let direct = bits == 8
-        && matches!(picture.space, Space::Gray | Space::Rgb)
-        && get_optional(doc, decode_dict, b"Decode")?.is_none();
     let pixels = image.width * image.height;
     let mut rgb = Vec::with_capacity(pixels * 3);
     let mut alpha = opacity.as_ref().map(|_| Vec::with_capacity(pixels));
@@ -384,41 +397,65 @@ fn convert(
                 unblend(&mut row, &plane, &matte, u16::MAX >> (16 - bits));
             }
         }
-        if direct {
-            append_bytes(&row, components, &mut rgb);
-        } else {
-            converter.row(&row, &mut rgb)?;
-        }
+        converter.row(&row, &mut rgb)?;
     }
     Ok((rgb, alpha))
 }
 
-/// La imagen `dict`, comprimida con JPXDecode.
-pub(crate) fn image(
+/// El plano de `size` promediado por áreas hasta `target`.
+fn reduced(
+    plane: &[u8],
+    (size, target): (Size, Size),
+    channels: usize,
+    weights: Option<Weights>,
+) -> Arc<[u8]> {
+    let mut reducer = AreaReducer::new(size, target, channels).weighted(weights);
+    for row in plane.chunks_exact(size.0 as usize * channels) {
+        reducer.push(row);
+    }
+    reducer.finish()
+}
+
+/// Lo que se guarda de la imagen: su color y su alfa, reducidos a `target`
+/// sin que lo escondido tiña. `own` es la opacidad que trae el fichero.
+fn finished(
     doc: &Document,
-    dict: &Dict,
-    input: &ImageInput<'_>,
-    interpolate: bool,
+    (dict, input): (&Dict, &ImageInput<'_>),
+    (rgb, own): (Vec<u8>, Option<Vec<u8>>),
+    (size, interpolate): (Size, bool),
+    shrink: Option<Shrink>,
 ) -> Result<ImageSource, Error> {
-    let mask_in_data = match get_optional(doc, dict, b"SMaskInData")? {
-        Some(Obj::Int(v)) => v,
-        _ => 0,
-    };
-    let picture = load(doc, dict, input)?;
-    let (rgb, own) = convert(doc, dict, &picture, mask_in_data)?;
-    let (width, height) = (picture.image.width as u32, picture.image.height as u32);
-    drop(picture);
+    let target = shrink.and_then(|shrink| shrink.target(size));
+    let (width, height) = target.unwrap_or(size);
+    let mut weights = None;
     let alpha = match own {
-        Some(data) => Some(ImageAlpha {
-            width,
-            height,
-            interpolate,
-            replaces_soft_mask: true,
-            data: Arc::from(data),
-        }),
-        None => image_mask::parse(doc, dict, input, (width, height), 8)?,
+        Some(data) => {
+            if target.is_some() {
+                weights = Some(Weights::of(size, &data)?);
+            }
+            Some(ImageAlpha {
+                width,
+                height,
+                interpolate,
+                replaces_soft_mask: true,
+                data: match target {
+                    Some(target) => reduced(&data, (size, target), 1, None),
+                    None => Arc::from(data),
+                },
+            })
+        }
+        None => {
+            let alpha = image_mask::parse(doc, dict, input, (size, 8), shrink)?;
+            if target.is_some() && alpha.is_some() {
+                weights = image_mask::weights(doc, dict, input, (size, 8))?;
+            }
+            alpha
+        }
     };
-    let rgb = Arc::from(rgb);
+    let rgb = match target {
+        Some(target) => reduced(&rgb, (size, target), 3, weights),
+        None => Arc::from(rgb),
+    };
     Ok(ImageSource {
         width,
         height,
@@ -430,16 +467,44 @@ pub(crate) fn image(
     })
 }
 
-/// Una `/SMask` comprimida con JPXDecode: tamaño y plano de alfa.
+/// La imagen `dict`, comprimida con JPXDecode. Con `shrink` se reconstruye la
+/// resolución que pide lo que se dibuja; sin él, entera.
+pub(crate) fn image(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    interpolate: bool,
+    shrink: Option<Shrink>,
+) -> Result<ImageSource, Error> {
+    let mask_in_data = mask_in_data(doc, dict)?;
+    let (data, _) = pixels::coded_data(doc, dict, input)?;
+    let picture = load(doc, dict, &data, wanted(shrink, jpx::size(&data)?))?;
+    let samples = convert(doc, dict, &picture, mask_in_data)?;
+    let size = (picture.image.width as u32, picture.image.height as u32);
+    drop(picture);
+    finished(doc, (dict, input), samples, (size, interpolate), shrink)
+}
+
+/// Una `/SMask` comprimida con JPXDecode: tamaño y plano de alfa. Con
+/// `target`, reducida a ese tamaño.
 pub(crate) fn mask(
     doc: &Document,
     dict: &Dict,
     input: &ImageInput<'_>,
-) -> Result<((u32, u32), Arc<[u8]>), Error> {
-    let picture = load(doc, dict, input)?;
+    target: Option<Size>,
+) -> Result<(Size, Arc<[u8]>), Error> {
+    let (data, _) = pixels::coded_data(doc, dict, input)?;
+    let picture = load(doc, dict, &data, target)?;
     let (rgb, _) = convert(doc, dict, &picture, 0)?;
     let size = (picture.image.width as u32, picture.image.height as u32);
-    Ok((size, rgb.iter().step_by(3).copied().collect()))
+    let gray: Vec<u8> = rgb.iter().step_by(3).copied().collect();
+    Ok(match target.filter(|&target| target != size) {
+        Some((width, height)) => {
+            let target = (width.min(size.0), height.min(size.1));
+            (target, reduced(&gray, (size, target), 1, None))
+        }
+        None => (size, Arc::from(gray)),
+    })
 }
 
 #[cfg(test)]

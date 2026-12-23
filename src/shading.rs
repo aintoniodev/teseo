@@ -30,6 +30,8 @@ mod compact;
 mod freeform;
 mod span_code;
 mod tessellate;
+mod thin;
+pub(crate) use thin::MAX_PAGE_VERTICES;
 mod vertices;
 #[cfg(test)]
 pub(crate) use compact::CompactBuilder;
@@ -92,6 +94,12 @@ pub struct Shading {
 impl Shading {
     /// Analiza un diccionario de sombreado.
     pub fn parse(doc: &Document, obj: &Obj) -> Result<Shading, Error> {
+        Self::parse_within(doc, obj, MAX_PAGE_VERTICES)
+    }
+
+    /// Como `parse`, con sitio para `room` vértices de retícula: la que no
+    /// quepa se diezma.
+    pub(crate) fn parse_within(doc: &Document, obj: &Obj, room: usize) -> Result<Shading, Error> {
         let resolved = doc.deref(obj)?;
         let dict = resolved
             .as_dict()
@@ -158,13 +166,7 @@ impl Shading {
                     decode,
                     vertices_per_row: vpr as u32,
                 };
-                let mesh = match decode_flate_stream(doc, stream, &params)? {
-                    Some(mesh) => mesh,
-                    None => {
-                        let data = doc.stream_data_vec(stream)?;
-                        LatticeMesh::decode(&data, &params)?
-                    }
-                };
+                let mesh = lattice(doc, stream, params, room)?;
                 ShadingKind::LatticeMesh {
                     columns: mesh.columns,
                     rows: mesh.rows,
@@ -416,6 +418,65 @@ fn decode_mesh(bytes: &[u8], params: &MeshParams, general: bool) -> Result<Latti
     })
 }
 
+/// La retícula entera si cabe en `room` vértices; si no, diezmada.
+fn lattice(
+    doc: &Document,
+    stream: &crate::syntax::Stream,
+    params: MeshParams,
+    room: usize,
+) -> Result<LatticeMesh, Error> {
+    let vertex_bits = params.bits_per_coordinate as usize * 2
+        + params.bits_per_component as usize * params.components;
+    let size = vertex_bits.div_ceil(8);
+    // Una malla pequeña entra entera aunque la página haya gastado las suyas.
+    let room = room.max(thin::LEAST_THINNED);
+    let most = room.saturating_mul(size);
+    match decode_flate_stream(doc, stream, &params, most)? {
+        Some(Flate::Mesh(mesh)) => return Ok(mesh),
+        Some(Flate::TooLarge) => {}
+        None => {
+            let cap = crate::filters::Cap::truncated(most.saturating_add(1));
+            let data = doc.stream_data_capped(stream, cap)?;
+            if data.len() <= most {
+                return LatticeMesh::decode(&data, &params);
+            }
+        }
+    }
+    thinned(doc, stream, params, thin::budget(room))
+}
+
+/// Lee por filas una retícula que no cabe: un flujo Flate sin más, sin tenerlo
+/// descomprimido; los demás, desde sus datos.
+fn thinned(
+    doc: &Document,
+    stream: &crate::syntax::Stream,
+    mut params: MeshParams,
+    most: usize,
+) -> Result<LatticeMesh, Error> {
+    let bits = params.bits_per_coordinate as usize * 2
+        + params.bits_per_component as usize * params.components;
+    if !bits.is_multiple_of(8) {
+        // `decode` da el error de siempre.
+        return LatticeMesh::decode(&[], &params);
+    }
+    let shape = (params.vertices_per_row as usize, bits / 8);
+    let (data, columns) = if plain_flate(doc, &stream.dict) {
+        let decoder = crate::flate::Decoder::new(doc.raw_stream(stream)?)?;
+        thin::thin(decoder, shape, most)?
+    } else {
+        thin::thin(&doc.stream_data_vec(stream)?[..], shape, most)?
+    };
+    params.vertices_per_row = columns as u32;
+    LatticeMesh::decode(&data, &params)
+}
+
+/// Lo que sale del camino rápido.
+enum Flate {
+    Mesh(LatticeMesh),
+    /// Pasa de los bytes que caben.
+    TooLarge,
+}
+
 /// Comprueba que el flujo lleva solo el filtro Flate y sin predictor.
 fn plain_flate(doc: &Document, dict: &Dict) -> bool {
     let Some(raw) = dict.get(b"Filter") else {
@@ -447,7 +508,8 @@ fn decode_flate_stream(
     doc: &Document,
     stream: &crate::syntax::Stream,
     params: &MeshParams,
-) -> Result<Option<LatticeMesh>, Error> {
+    most: usize,
+) -> Result<Option<Flate>, Error> {
     let fast = params.bits_per_coordinate == 16
         && params.bits_per_component == 8
         && params.components == 3;
@@ -468,11 +530,17 @@ fn decode_flate_stream(
     let builder = compact::CompactBuilder::new(vpr);
     let total_bytes =
         crate::flate::inflate_chunks_bounded(raw, Some(estimate), 12 << 20, |off, bytes| {
-            builder.push_chunk(off, bytes);
+            // Lo que no cabe ni se guarda: se diezmará.
+            if off.saturating_add(bytes.len() as u64) <= most as u64 {
+                builder.push_chunk(off, bytes);
+            }
         })? as usize;
     crate::flate::clear_pools();
     let source = doc.source();
     let _ = source.advise(crate::sys::Advice::DontNeed, 0..source.len());
+    if total_bytes > most {
+        return Ok(Some(Flate::TooLarge));
+    }
     let total_vertices = total_bytes / PACKED_VERTEX_BYTES;
     if total_vertices == 0 {
         return Err(Error::Invalid("malla tipo 5 vacía".into()));
@@ -487,22 +555,22 @@ fn decode_flate_stream(
     let tables = VertexTables::new(&params.decode);
     let valid_bytes = total_vertices * PACKED_VERTEX_BYTES;
     if let Some(compact) = builder.finish(valid_bytes, rows, tables)? {
-        return Ok(Some(LatticeMesh {
+        return Ok(Some(Flate::Mesh(LatticeMesh {
             columns: params.vertices_per_row,
             rows: rows as u32,
             vertices: MeshVertices::Compact(compact),
-        }));
+        })));
     }
     let estimate = raw.len().saturating_mul(13) / 10;
     let mut bytes = crate::flate::inflate_parallel(raw, Some(estimate))?;
     crate::flate::clear_pools();
     bytes.truncate(valid_bytes);
     let tables = VertexTables::new(&params.decode);
-    Ok(Some(LatticeMesh {
+    Ok(Some(Flate::Mesh(LatticeMesh {
         columns: params.vertices_per_row,
         rows: rows as u32,
         vertices: MeshVertices::Packed(PackedVertices::new(bytes, tables)),
-    }))
+    })))
 }
 
 fn decode_value(raw: u64, bits: u32, range: (f64, f64)) -> f64 {

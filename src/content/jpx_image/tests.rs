@@ -1,6 +1,13 @@
-use crate::content::images::tests::{page, stream};
+use crate::content::image_budget::Shrink;
+use crate::content::images::tests::{file, page, stream};
+use crate::content::resources::{ImageInput, parse_image_source};
+use crate::content::{build_scene, build_scene_for};
+use crate::document::Document;
 use crate::jpx::tests::{BASE, Setup, codestream};
+use crate::pages::PageTree;
 use crate::scene::{ImageData, Scene};
+use crate::syntax::ObjRef;
+use crate::view::View;
 
 const FULL: &[u8] = b"q 100 0 0 100 0 0 cm /Im Do Q";
 
@@ -106,4 +113,101 @@ fn sycc_and_lab_of_the_file_become_rgb() {
         let (rgb, _) = first_pixel(&[object("", &lab)]);
         assert!(rgb.iter().all(|&v| v.abs_diff(grey) <= 1), "{rgb:?}");
     }
+}
+
+/// Un JPX gris liso de 64 x 64 con tres niveles: se reconstruye a 64, 32, 16
+/// u 8 píxeles de lado.
+fn levelled() -> Vec<u8> {
+    let setup = Setup {
+        size: (64, 64),
+        levels: 3,
+        components: 1,
+        colour: false,
+        ..BASE
+    };
+    let data = codestream(&setup, &[vec![90; 64 * 64]]);
+    stream(
+        "/Type /XObject /Subtype /Image /Width 64 /Height 64 /Filter /JPXDecode",
+        &data,
+    )
+}
+
+/// Lados de las imágenes de una página de 100 puntos, dibujada a `side`
+/// píxeles, que pinta la del objeto 5 a cada tamaño de `drawn`.
+fn sides(drawn: &[u32], side: Option<u32>) -> Vec<u32> {
+    let content: String = drawn
+        .iter()
+        .map(|d| format!("q {d} 0 0 {d} 0 0 cm /Im Do Q "))
+        .collect();
+    let resources = "<< /XObject << /Im 5 0 R >> >>";
+    let bytes = file("", content.as_bytes(), resources, &[levelled()]);
+    let doc = Document::from_bytes(bytes).unwrap();
+    let page = PageTree::open(&doc).unwrap().page(&doc, 1).unwrap();
+    let scene = match side {
+        Some(side) => build_scene_for(&doc, &page, &View::new(&page, side)),
+        None => build_scene(&doc, &page),
+    };
+    scene.unwrap().images.iter().map(|i| i.width).collect()
+}
+
+#[test]
+fn the_drawn_size_picks_the_resolution() {
+    // Nunca por debajo del doble de lo dibujado.
+    assert_eq!(sides(&[4], Some(100)), [8]);
+    assert_eq!(sides(&[8], Some(100)), [16]);
+    assert_eq!(sides(&[9], Some(100)), [32]);
+    assert_eq!(sides(&[50], Some(100)), [64]);
+    // Sin vista y al ampliar, entera.
+    assert_eq!(sides(&[4], None), [64]);
+    assert_eq!(sides(&[4], Some(1000)), [64]);
+    // Usada a varios tamaños, manda el mayor, en cualquier orden.
+    assert_eq!(sides(&[4, 16], Some(100)), [32]);
+    assert_eq!(sides(&[16, 4], Some(100)), [32]);
+}
+
+#[test]
+fn a_page_over_budget_shrinks_jpx_too() {
+    let doc = Document::from_bytes(file("", b"", "<< >>", &[levelled()])).unwrap();
+    let object = doc.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap();
+    let stream = object.as_stream().unwrap();
+    let side = |shrink| {
+        let input = ImageInput::Stream(stream);
+        let image = parse_image_source(&doc, &stream.dict, input, shrink).unwrap();
+        image.decoded().unwrap().0.len() / 3
+    };
+    // Con factor menor que uno se promedia hasta lo que toque.
+    assert_eq!(side(Some(Shrink::new((16.0, 16.0), 1.0))), 32 * 32);
+    assert_eq!(side(Some(Shrink::new((16.0, 16.0), 0.25))), 8 * 8);
+    assert_eq!(side(Some(Shrink::new((16.0, 16.0), 0.375))), 12 * 12);
+    assert_eq!(side(Some(Shrink::unbudgeted((16.0, 16.0)))), 32 * 32);
+    assert_eq!(side(None), 64 * 64);
+}
+
+#[test]
+fn a_shrunk_jpx_keeps_its_opacity() {
+    let setup = Setup {
+        size: (64, 64),
+        levels: 1,
+        components: 4,
+        colour: false,
+        ..BASE
+    };
+    let planes = [200, 100, 50, 128].map(|v| vec![v; 64 * 64]);
+    let data = codestream(&setup, &planes);
+    let image = stream(
+        "/Type /XObject /Subtype /Image /Width 64 /Height 64 /Filter /JPXDecode \
+         /ColorSpace /DeviceRGB /SMaskInData 1",
+        &data,
+    );
+    let doc = Document::from_bytes(file("", b"", "<< >>", &[image])).unwrap();
+    let object = doc.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap();
+    let stream = object.as_stream().unwrap();
+    let shrink = Some(Shrink::new((4.0, 4.0), 1.0));
+    let input = ImageInput::Stream(stream);
+    let image = parse_image_source(&doc, &stream.dict, input, shrink).unwrap();
+    assert_eq!((image.width, image.height), (8, 8));
+    let (rgb, alpha) = image.decoded().unwrap();
+    assert_eq!(&rgb[..3], [200, 100, 50]);
+    let alpha = alpha.unwrap();
+    assert_eq!((alpha.width, alpha.data[0]), (8, 128));
 }
