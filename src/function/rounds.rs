@@ -123,6 +123,11 @@ impl Rounds {
         })
     }
 
+    /// Instrucciones que quedan para el intérprete tras las rondas.
+    pub(crate) fn tail_len(&self) -> usize {
+        self.tail.len()
+    }
+
     /// Color de cada punto de `flat` (dos coordenadas por punto).
     pub(crate) fn eval_flat(&self, flat: &[f64], out: &mut [Option<[f32; 3]>]) {
         for (points, slots) in flat.chunks(2 * POINTS).zip(out.chunks_mut(POINTS)) {

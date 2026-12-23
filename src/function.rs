@@ -15,6 +15,7 @@ mod canon;
 mod extended;
 mod program;
 mod rounds;
+mod straight;
 
 pub use batch::BatchFunction;
 pub(crate) use bounds::Axis;
