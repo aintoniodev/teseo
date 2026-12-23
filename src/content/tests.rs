@@ -450,7 +450,8 @@ fn unsupported_text_and_fonts() {
     let embedded = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 6 0 R >>";
     let desc = "<< /Type /FontDescriptor /FontName /Helvetica /FontFile3 7 0 R >>";
     let file = "<< /Length 1 >>\nstream\nx\nendstream";
-    assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[embedded, desc, file]).is_err());
+    // Un programa dañado se sustituye.
+    assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[embedded, desc, file]).is_ok());
     let expert =
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacExpertEncoding >>";
     assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[expert]).is_err());

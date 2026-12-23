@@ -571,7 +571,7 @@ fn probe(data: Vec<u8>) {
     let count = match &program {
         Program::TrueType(f) => f.num_glyphs,
         Program::Cff(f, _) => f.glyph_count(),
-        Program::Type1(_) | Program::Substitute(_) => 1,
+        Program::Type1(_) | Program::Substitute(_) | Program::Fallback(_) => 1,
     };
     for gid in 0..count.min(8) {
         program.outline(gid).ok();
@@ -595,7 +595,10 @@ fn cmap_mixed_lengths_ranges_and_damage() {
     for cut in 0..text.len() {
         CMap::parse(&text[..cut]).ok();
     }
-    assert!(CMap::parse(b"/90ms-RKSJ-H usecmap").is_err());
+    assert!(CMap::parse(b"/NoExiste-H usecmap").is_err());
+    let japanese = CMap::parse(b"/90ms-RKSJ-H usecmap").unwrap();
+    assert_eq!(japanese.next(&[0x82, 0xa0, 0x41]), (0x82a0, 2, 843));
+    assert_eq!(japanese.next(b"A"), (0x41, 1, 264));
     assert_eq!(CMap::identity(false).next(&[1, 2, 3]), (0x102, 2, 0x102));
 }
 
@@ -744,6 +747,49 @@ fn composite_truetype_widths_gid_map_and_vertical() {
     let boxes = fills(&scene);
     assert_box(boxes[0], [6.0, 41.2, 8.0, 44.2]);
     assert_box(boxes[1], [7.5, 31.2, 12.5, 32.2]);
+}
+
+#[test]
+fn a_cid_font_without_program_is_drawn_by_character() {
+    let descendant = |ordering: &str| {
+        format!(
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Arial /DW 1000 /W [65 [2000]] \
+             /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement 0 >> >>"
+        )
+        .into_bytes()
+    };
+    let font = |encoding: &str, to_unicode: &str| {
+        format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Arial /Encoding /{encoding} \
+             {to_unicode} /DescendantFonts [6 0 R] >>"
+        )
+    };
+    let text = "BT /F 10 Tf 10 50 Td <00410041> Tj ET";
+    let widths = |scene: &Scene| fills(scene).iter().map(|b| b.x0()).collect::<Vec<_>>();
+    // Con `ToUnicode` identidad, el código es el carácter; `W` manda en el avance.
+    let identity = font("Identity-H", "/ToUnicode /Identity-H");
+    let scene = page(text, &identity, &[descendant("Identity")]).unwrap();
+    let at = widths(&scene);
+    assert!((at[1] - at[0] - 20.0).abs() < 1e-6, "{at:?}");
+    // Con un CMap de Unicode no hace falta `ToUnicode`.
+    let unicode = font("UniJIS-UCS2-H", "");
+    let scene = page(text, &unicode, &[descendant("Japan1")]).unwrap();
+    assert_eq!(fills(&scene).len(), 2);
+    // Sin forma de saber qué dice, se avanza sin pintar.
+    let blind = font("Identity-H", "");
+    let scene = page(text, &blind, &[descendant("Identity")]).unwrap();
+    assert!(fills(&scene).is_empty());
+}
+
+#[test]
+fn a_damaged_program_leaves_the_substitute() {
+    let extra = [
+        b"<< /Type /FontDescriptor /FontName /Arial /Flags 32 /FontFile2 7 0 R >>".to_vec(),
+        stream("", b"\0\x01\0\0 basura"),
+    ];
+    let font = "<< /Type /Font /Subtype /TrueType /BaseFont /Arial /FontDescriptor 6 0 R >>";
+    let scene = page("BT /F 10 Tf 10 50 Td (A) Tj ET", font, &extra).unwrap();
+    assert!(!scene.nodes[0].ops.is_empty());
 }
 
 #[test]

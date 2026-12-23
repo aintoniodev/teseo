@@ -1,13 +1,16 @@
 //! Fuentes sin incrustar (ISO 32000, 9.6.2.2 y 9.6.6): las 14 estándar y las
-//! demás se sustituyen por LiberationSans, con negrita y cursiva sintéticas y
-//! el glifo ajustado a su anchura. Times, Courier y Symbol se dibujan con el
-//! diseño de LiberationSans y sus propios avances.
+//! demás se sustituyen por LiberationSans, o por un recorte de LiberationSerif
+//! si tienen remates, con negrita y cursiva sintéticas y el glifo ajustado a su
+//! anchura. Courier y Symbol se dibujan con el diseño de LiberationSans y sus
+//! propios avances.
 
 use super::dingbats;
 use super::encoding::{BaseEncoding, name_to_unicode};
+use super::fallback::{self, SQUEEZE};
 use super::load::{Encoding, load_encoding};
 use super::metrics;
 use super::synthetic;
+use super::system::{self, Pictures};
 use super::truetype::TrueTypeFont;
 use super::{Kind, Mapping, OutlineFont, PdfFont, Program};
 use crate::content::resources::{as_integer, as_number, get_optional};
@@ -19,15 +22,31 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const FONT_BYTES: &[u8] = include_bytes!("../../assets/liberation-sans/LiberationSans-Regular.ttf");
+const SERIF_BYTES: &[u8] = include_bytes!("../../assets/liberation-serif/TeseoSerif.ttf");
 const FIXED_PITCH: i64 = 1;
+const SERIF: i64 = 2;
 const SYMBOLIC: i64 = 4;
 const ITALIC: i64 = 64;
 /// Avance de Courier en todos sus glifos.
 const COURIER_WIDTH: f64 = 0.6;
 /// Fuentes sustituidas vivas por documento como máximo (unos 12 KiB cada una).
 pub const MAX_SUBSTITUTES: usize = 4096;
-/// Cuánto se puede estrechar o ensanchar un glifo para cuadrar su anchura.
-const SQUEEZE: (f64, f64) = (0.3, 1.2);
+/// Avance de un glifo que solo está en las fuentes del sistema, sin `/Widths`.
+const MISSING_WIDTH: f64 = 0.5;
+
+fn serif() -> Result<&'static TrueTypeFont, Error> {
+    static FONT: OnceLock<Option<TrueTypeFont>> = OnceLock::new();
+    FONT.get_or_init(|| TrueTypeFont::parse(SERIF_BYTES.to_vec()).ok())
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("la fuente incluida no se puede leer".into()))
+}
+
+/// Contorno y avance de un carácter en la fuente incluida, si lo tiene.
+pub fn character(unicode: u32) -> Option<(PathData, f64)> {
+    let font = liberation().ok()?;
+    let gid = usize::from(glyph_for_unicode(font, unicode)?);
+    Some((font.outline(gid).ok()?, font.advance(gid)))
+}
 
 fn liberation() -> Result<&'static TrueTypeFont, Error> {
     static FONT: OnceLock<Option<TrueTypeFont>> = OnceLock::new();
@@ -102,12 +121,15 @@ enum Family {
     Symbolic,
     Symbol,
     Dingbats,
+    /// Wingdings y Webdings: solo están en el sistema.
+    Pictures(Pictures),
 }
 
 struct Face {
     family: Family,
     bold: bool,
     italic: bool,
+    serif: bool,
     /// Anchos sin `/Widths`, si no son los de la fuente incluida.
     widths: Option<&'static [u16; 315]>,
 }
@@ -149,16 +171,15 @@ fn face(doc: &Document, dict: &Dict) -> Result<Face, Error> {
     let family = match stem {
         "symbol" | "symbolmt" => Family::Symbol,
         "zapfdingbats" => Family::Dingbats,
+        f if f.starts_with("wingdings") => Family::Pictures(Pictures::Wingdings),
+        f if f.starts_with("webdings") => Family::Pictures(Pictures::Webdings),
         f if f.starts_with("courier") => Family::Courier,
         f => {
             let known = ["helvetica", "arial", "times"];
             let known = known.iter().any(|k| f.starts_with(k));
-            let pictures = f.contains("dings") || f.contains("dingbat");
             // De una fuente de símbolos desconocida no se adivinan los glifos.
-            let symbolic = !known && flags & SYMBOLIC != 0;
-            if pictures || (symbolic && get_optional(doc, dict, b"Encoding")?.is_none()) {
-                return Err(Error::Unsupported(format!("Font /{name} sin incrustar")));
-            }
+            let pictures = f.contains("dings") || f.contains("dingbat");
+            let symbolic = pictures || (!known && flags & SYMBOLIC != 0);
             if symbolic {
                 Family::Symbolic
             } else if !known && flags & FIXED_PITCH != 0 {
@@ -176,6 +197,16 @@ fn face(doc: &Document, dict: &Dict) -> Result<Face, Error> {
         family,
         bold,
         italic,
+        // Times y las desconocidas que dicen tener remates.
+        serif: match family {
+            Family::Text | Family::Symbolic => {
+                stem.starts_with("times")
+                    || (flags & SERIF != 0
+                        && !stem.starts_with("helvetica")
+                        && !stem.starts_with("arial"))
+            }
+            _ => false,
+        },
         widths: latin_widths(stem, bold, italic),
     })
 }
@@ -191,7 +222,12 @@ fn standard_width(face: &Face, encoding: &Encoding, code: u8) -> Option<f64> {
         });
         row?.2
     } else if face.family == Family::Dingbats {
-        dingbats::find(name, code)?.2
+        match dingbats::find(name, code) {
+            Some(row) => row.2,
+            None => {
+                Some(dingbats::WIDTHS[usize::from(code)]).filter(|&w| w > 0 && name.is_none())?
+            }
+        }
     } else {
         let at = metrics::NAMES.binary_search(&name?).ok()?;
         face.widths?[at]
@@ -203,29 +239,35 @@ fn standard_width(face: &Face, encoding: &Encoding, code: u8) -> Option<f64> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Wanted {
     Nothing,
-    /// Un glifo que la fuente incluida no tiene.
-    Missing,
+    /// Un carácter que la fuente incluida no tiene (0: no se sabe cuál).
+    Missing(u32),
     Glyph(u16),
     /// Una figura de ZapfDingbats, por su fila en `metrics::DINGBATS`.
     Dingbat(usize),
 }
 
 fn wanted(font: &TrueTypeFont, family: Family, encoding: &Encoding, code: u8) -> Wanted {
-    let found = |gid: Option<u16>| gid.map_or(Wanted::Missing, Wanted::Glyph);
+    let found = |gid: Option<u16>, unicode: Option<u32>| {
+        gid.map_or_else(|| Wanted::Missing(unicode.unwrap_or(0)), Wanted::Glyph)
+    };
     let name = encoding.name(code);
     if name == Some(b".notdef") {
         return Wanted::Nothing;
     }
     let name = name.map(|n| std::str::from_utf8(n).unwrap_or_default());
     match (family, name) {
-        (Family::Dingbats, name) => {
-            dingbats::index(name, code).map_or(Wanted::Missing, Wanted::Dingbat)
-        }
-        (_, Some(name)) => found(glyph_for_name(font, name)),
+        (Family::Dingbats, name) => dingbats::index(name, code).map_or_else(
+            || Wanted::Missing(dingbats::unicode(code).unwrap_or(0)),
+            Wanted::Dingbat,
+        ),
+        (Family::Pictures(_), _) => Wanted::Missing(0),
+        (_, Some(name)) => found(glyph_for_name(font, name), name_to_unicode(name)),
         (Family::Symbol, None) => {
-            found(symbol_unicode(code).and_then(|u| glyph_for_unicode(font, u)))
+            let unicode = symbol_unicode(code);
+            let gid = unicode.and_then(|u| glyph_for_unicode(font, u));
+            found(gid, unicode)
         }
-        (Family::Symbolic, None) => Wanted::Missing,
+        (Family::Symbolic, None) => Wanted::Missing(0),
         (_, None) => Wanted::Nothing,
     }
 }
@@ -245,6 +287,7 @@ pub struct Substitute {
     cells: Box<[Cell; 256]>,
     bold: bool,
     italic: bool,
+    pictures: Option<Pictures>,
     _slot: Slot,
 }
 
@@ -274,6 +317,17 @@ impl Substitute {
         self.cells.get(code).map_or(0.0, |c| c.width)
     }
 
+    /// Lo que no está en la fuente incluida, de una del sistema o en hueco.
+    fn missing(&self, code: usize, unicode: u32, width: f64) -> PathData {
+        if let (Some(font), Ok(code)) = (self.pictures, u8::try_from(code)) {
+            let found = system::picture(font, code);
+            return found.map_or_else(PathData::default, |glyph| {
+                fallback::fit(glyph, Some(width), false, false)
+            });
+        }
+        fallback::character(unicode, Some(width), self.bold, self.italic)
+    }
+
     pub fn outline(&self, code: usize) -> Result<PathData, Error> {
         let cell = self.cells.get(code);
         let cell = cell.ok_or_else(|| Error::Invalid("código fuera de rango".into()))?;
@@ -281,10 +335,7 @@ impl Substitute {
             Wanted::Glyph(gid) => self.font.outline(usize::from(gid))?,
             Wanted::Dingbat(row) => dingbats::outline(row),
             Wanted::Nothing => return Ok(PathData::default()),
-            Wanted::Missing => {
-                let what = format!("glifo del código {code} en una fuente sin incrustar");
-                return Err(Error::Unsupported(what));
-            }
+            Wanted::Missing(unicode) => return Ok(self.missing(code, unicode, cell.width)),
         };
         if self.bold {
             synthetic::embolden(&mut path);
@@ -302,7 +353,8 @@ fn cell(font: &TrueTypeFont, wanted: Wanted, declared: Option<f64>, centred: boo
         Wanted::Dingbat(row) => dingbats::advance(row),
         _ => 0.0,
     };
-    let width = declared.unwrap_or(natural);
+    let missing = matches!(wanted, Wanted::Missing(_));
+    let width = declared.unwrap_or(if missing { MISSING_WIDTH } else { natural });
     let scale = if natural > 0.0 && width > 0.0 {
         (width / natural).clamp(SQUEEZE.0, SQUEEZE.1)
     } else {
@@ -367,13 +419,16 @@ impl Declared {
 pub fn load(doc: &Document, dict: &Dict) -> Result<Arc<PdfFont>, Error> {
     let face = face(doc, dict)?;
     let slot = Slot::take(&doc.substitutes)?;
-    let font = liberation()?;
+    let font = if face.serif { serif() } else { liberation() }?;
     let mut encoding = load_encoding(doc, dict)?;
-    if matches!(face.family, Family::Symbol | Family::Dingbats) {
-        if encoding.base.is_some() {
-            return Err(Error::Unsupported("Encoding de texto en Symbol".into()));
-        }
-    } else if encoding.base.is_none() && face.family != Family::Symbolic {
+    if matches!(
+        face.family,
+        Family::Symbol | Family::Dingbats | Family::Pictures(_)
+    ) {
+        // Su codificación es la suya; una de texto no les dice nada.
+        encoding.base = None;
+    } else if encoding.base.is_none() && (face.family != Family::Symbolic || !encoding.present) {
+        // Sin `/Encoding`, lo que hacen los lectores: la estándar.
         encoding.base = Some(BaseEncoding::Standard);
     }
     let widths = Declared::load(doc, dict)?;
@@ -398,6 +453,10 @@ pub fn load(doc: &Document, dict: &Dict) -> Result<Arc<PdfFont>, Error> {
         cells,
         bold: face.bold,
         italic: face.italic,
+        pictures: match face.family {
+            Family::Pictures(font) => Some(font),
+            _ => None,
+        },
         _slot: slot,
     });
     Ok(Arc::new(PdfFont::new(Kind::Outline(Box::new(

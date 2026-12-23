@@ -9,11 +9,14 @@ pub mod cff;
 pub mod cmap;
 mod dingbats;
 pub mod encoding;
+mod fallback;
 pub mod load;
 mod metrics;
 mod pen;
+mod predefined;
 pub mod standard;
 mod synthetic;
+mod system;
 pub mod truetype;
 pub mod type1;
 pub mod type1_cs;
@@ -41,6 +44,8 @@ pub enum Program {
     Type1(type1::Type1Font),
     /// La fuente incluida en lugar de una sin incrustar.
     Substitute(standard::Substitute),
+    /// CIDFont sin programa: se dibuja por carácter.
+    Fallback(fallback::Fallback),
 }
 
 impl Program {
@@ -50,6 +55,7 @@ impl Program {
             Self::Cff(f, _) => Ok(type2::run(f, gid, f.font_matrix(gid))?.path),
             Self::Type1(f) => Ok(type1_cs::run(f, gid, f.matrix)?.path),
             Self::Substitute(f) => f.outline(gid),
+            Self::Fallback(f) => f.outline(gid),
         }
     }
 
@@ -64,6 +70,7 @@ impl Program {
             }
             Self::Type1(f) => type1_cs::run(f, gid, f.matrix)?.width * f.matrix.a,
             Self::Substitute(f) => f.advance(gid),
+            Self::Fallback(f) => f.advance(gid),
         })
     }
 }
@@ -97,6 +104,8 @@ pub struct Composite {
     /// `DW2`: posición `y` del vector y avance.
     pub default_vertical: (f64, f64),
     pub vertical: CidMetrics<Vertical>,
+    /// Para elegir glifo por carácter en vez de por CID.
+    pub characters: Option<Box<fallback::Characters>>,
 }
 
 impl Composite {
@@ -113,6 +122,28 @@ impl Composite {
                 Some(u32::from(u16::from_be_bytes([pair[0], pair[1]])))
             }
             None => Some(cid),
+        }
+    }
+
+    /// El glifo de un código: por su carácter o por su CID.
+    fn glyph(
+        &self,
+        program: &Program,
+        bytes: &[u8],
+        code: u32,
+        cid: u32,
+        width: f64,
+    ) -> Option<u32> {
+        let Some(characters) = &self.characters else {
+            return self.gid(program, cid);
+        };
+        let predefined = self.cmap.predefined_unicode(bytes);
+        let unicode = characters.get(code, cid, predefined)?;
+        match program {
+            Program::Fallback(fallback) => fallback.glyph(unicode, width),
+            Program::TrueType(f) => f.cmaps.unicode.as_ref()?.get(&unicode).map(|&g| g.into()),
+            Program::Cff(_, cmaps) => cmaps.unicode.as_ref()?.get(&unicode).map(|&g| g.into()),
+            _ => None,
         }
     }
 
@@ -220,7 +251,7 @@ impl PdfFont {
                     Shown {
                         len,
                         word_space: len == 1 && code == 32,
-                        glyph: composite.gid(&font.program, cid),
+                        glyph: composite.glyph(&font.program, &bytes[..len], code, cid, width),
                         width,
                         vertical: vertical.then(|| composite.vertical_metrics(cid, width)),
                     }
@@ -240,6 +271,7 @@ impl PdfFont {
             Program::Cff(f, _) => f.glyph_count(),
             Program::Type1(_) => usize::MAX,
             Program::Substitute(_) => 256,
+            Program::Fallback(_) => usize::MAX,
         };
         if gid as usize >= count {
             return Ok(None);
@@ -248,7 +280,12 @@ impl PdfFont {
         if let Some(path) = self.cache.lock().map_err(|_| poisoned())?.0.get(&gid) {
             return Ok(Some(path.clone()));
         }
-        let path = Arc::new(font.program.outline(gid as usize)?);
+        let path = match font.program.outline(gid as usize) {
+            // Un glifo dañado se salta; el resto de la página se dibuja.
+            Err(Error::Invalid(_)) => PathData::default(),
+            other => other?,
+        };
+        let path = Arc::new(path);
         if !path
             .points
             .iter()

@@ -3,6 +3,7 @@
 use super::cff::CffFont;
 use super::cmap::CMap;
 use super::encoding::{BaseEncoding, mac_roman_code, name_to_unicode};
+use super::fallback::{Characters, Fallback};
 use super::truetype::{Cmaps, Sfnt, TrueTypeFont};
 use super::type1::Type1Font;
 use super::{
@@ -15,6 +16,7 @@ use crate::content::resources::{
 use crate::document::Document;
 use crate::error::Error;
 use crate::syntax::{Dict, Obj, ObjRef};
+use crate::text::tounicode::ToUnicode;
 use std::sync::Arc;
 
 const MAX_PROGRAM_BYTES: usize = 64 << 20;
@@ -34,7 +36,8 @@ pub fn load(doc: &Document, dict: &Dict, subtype: &[u8]) -> Result<Option<Arc<Pd
         b"Type3" => Kind::Type3(load_type3(doc, dict)?),
         b"TrueType" | b"Type1" | b"MMType1" => {
             let descriptor = descriptor(doc, dict)?;
-            let Some(program) = load_program(doc, &descriptor)? else {
+            // Un programa dañado es como si faltara.
+            let Ok(Some(program)) = load_program(doc, &descriptor) else {
                 return Ok(None);
             };
             load_simple(doc, dict, &descriptor, program, subtype == b"TrueType")?
@@ -122,21 +125,29 @@ impl Encoding {
     }
 }
 
+/// Un nombre que no existe (`/NULL`) es como no dar codificación; la experta
+/// existe y no está.
+fn base_encoding(name: &[u8]) -> Result<Option<BaseEncoding>, Error> {
+    if name == b"MacExpertEncoding" {
+        return Err(Error::Unsupported("Encoding /MacExpertEncoding".into()));
+    }
+    Ok(BaseEncoding::from_name(name))
+}
+
 pub(super) fn load_encoding(doc: &Document, dict: &Dict) -> Result<Encoding, Error> {
     let mut encoding = Encoding::default();
     let Some(value) = get_optional(doc, dict, b"Encoding")? else {
         return Ok(encoding);
     };
     encoding.present = true;
-    let base_of = |name: &[u8]| {
-        let unknown = || Error::Unsupported(format!("Encoding /{}", String::from_utf8_lossy(name)));
-        BaseEncoding::from_name(name).ok_or_else(unknown)
-    };
     match &value {
-        Obj::Name(name) => encoding.base = Some(base_of(name)?),
+        Obj::Name(name) => {
+            encoding.base = base_encoding(name)?;
+            encoding.present = encoding.base.is_some();
+        }
         Obj::Dict(d) => {
             if let Some(Obj::Name(name)) = get_optional(doc, d, b"BaseEncoding")? {
-                encoding.base = Some(base_of(&name)?);
+                encoding.base = base_encoding(&name)?;
             }
             if let Some(list) = get_optional(doc, d, b"Differences")? {
                 encoding.differences = differences(doc, &list)?;
@@ -212,7 +223,7 @@ impl Selector {
                 by_name.or_else(by_cmap)
             }
             // Las sustituidas traen ya su propia tabla.
-            Program::Substitute(_) => None,
+            Program::Substitute(_) | Program::Fallback(_) => None,
             Program::TrueType(font) => {
                 let found = self.truetype_gid(&font.cmaps, Some(font), code);
                 // Sin ninguna `cmap`, el código es el glifo.
@@ -295,13 +306,78 @@ fn load_cmap(doc: &Document, dict: &Dict) -> Result<CMap, Error> {
         Obj::Name(name) => match &*name {
             b"Identity-H" => Ok(CMap::identity(false)),
             b"Identity-V" => Ok(CMap::identity(true)),
-            other => Err(Error::Unsupported(format!(
-                "CMap /{}",
-                String::from_utf8_lossy(other)
-            ))),
+            other => CMap::predefined(other).ok_or_else(|| {
+                Error::Unsupported(format!("CMap /{}", String::from_utf8_lossy(other)))
+            }),
         },
         stream => CMap::parse(&stream_bytes(doc, &stream)?),
     }
+}
+
+fn characters(doc: &Document, dict: &Dict, cid: &Dict) -> Result<Characters, Error> {
+    let mut out = Characters::default();
+    match get_optional(doc, dict, b"ToUnicode")? {
+        Some(Obj::Name(name)) => out.identity = name.starts_with(b"Identity"),
+        Some(stream) => {
+            // Uno dañado no quita lo que digan el CMap y la colección.
+            let data = stream_bytes(doc, &stream).ok();
+            out.to_unicode = data.map(|d| ToUnicode::parse(&d));
+        }
+        None => {}
+    }
+    if let Some(info) = dict_at(doc, cid, b"CIDSystemInfo")? {
+        let ordering = get_optional(doc, &info, b"Ordering")?;
+        out.japan1 = matches!(ordering, Some(Obj::Str(s)) if &*s == b"Japan1");
+    }
+    Ok(out)
+}
+
+/// Programa y forma de elegir glifo de la CIDFont.
+fn load_cid_program(
+    doc: &Document,
+    dict: &Dict,
+    cid: &Dict,
+    cmap: &CMap,
+) -> Result<(Program, Option<Box<Characters>>), Error> {
+    let cid_descriptor = descriptor(doc, cid)?;
+    let loaded = load_program(doc, &cid_descriptor);
+    if let Ok(Some(program)) = loaded {
+        if !cmap.is_predefined() {
+            return Ok((program, None));
+        }
+        // Sin la tabla de CID, el glifo se elige por la `cmap` del programa.
+        let unicode = match &program {
+            Program::TrueType(f) => f.cmaps.unicode.is_some(),
+            Program::Cff(_, cmaps) => cmaps.unicode.is_some(),
+            _ => false,
+        };
+        if !unicode {
+            return Err(Error::Unsupported("CMap predefinido sin cmap".into()));
+        }
+        return Ok((program, Some(Box::new(characters(doc, dict, cid)?))));
+    }
+    let characters = characters(doc, dict, cid)?;
+    // Con el programa dañado y sin forma de saber qué dice, no hay qué dibujar.
+    if let Err(error) = loaded
+        && !characters.known()
+        && !cmap.is_predefined()
+    {
+        return Err(error);
+    }
+    let (bold, italic) = style(doc, cid, &cid_descriptor)?;
+    let program = Program::Fallback(Fallback::new(bold, italic));
+    Ok((program, Some(Box::new(characters))))
+}
+
+/// Negrita y cursiva, por el nombre y el descriptor.
+fn style(doc: &Document, dict: &Dict, descriptor: &Dict) -> Result<(bool, bool), Error> {
+    let base = get_optional(doc, dict, b"BaseFont")?;
+    let base = base.as_ref().and_then(Obj::as_name).unwrap_or_default();
+    let name = String::from_utf8_lossy(base).to_ascii_lowercase();
+    let bold = name.contains("bold") || number_at(doc, descriptor, b"FontWeight", 0.0)? >= 600.0;
+    let italic = name.contains("italic") || name.contains("oblique");
+    let italic = italic || number_at(doc, descriptor, b"ItalicAngle", 0.0)? != 0.0;
+    Ok((bold, italic))
 }
 
 fn load_composite(doc: &Document, dict: &Dict) -> Result<Kind, Error> {
@@ -312,9 +388,7 @@ fn load_composite(doc: &Document, dict: &Dict) -> Result<Kind, Error> {
     let cid = first
         .as_dict()
         .ok_or_else(|| invalid("la fuente descendiente no es diccionario"))?;
-    let cid_descriptor = descriptor(doc, cid)?;
-    let program = load_program(doc, &cid_descriptor)?;
-    let program = program.ok_or_else(|| Error::Unsupported("CIDFont sin incrustar".into()))?;
+    let (program, characters) = load_cid_program(doc, dict, cid, &cmap)?;
     let cid_to_gid = match get_optional(doc, cid, b"CIDToGIDMap")? {
         None | Some(Obj::Name(_)) => None,
         Some(stream) => Some(stream_bytes(doc, &stream)?),
@@ -336,6 +410,7 @@ fn load_composite(doc: &Document, dict: &Dict) -> Result<Kind, Error> {
             advance: v[0] / 1000.0,
             origin: (v[1] / 1000.0, v[2] / 1000.0),
         })?,
+        characters,
     };
     Ok(Kind::Outline(Box::new(OutlineFont {
         program,
