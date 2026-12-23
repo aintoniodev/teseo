@@ -48,6 +48,10 @@ pub(super) struct GroupPlan {
     pub bounds: Option<Rect>,
     pub in_cell: bool,
     pub depth: u16,
+    /// Relleno y trazo de un `B` translúcido: el alfa del trazo (ver [`pair`]).
+    ///
+    /// [`pair`]: super::pair
+    pub pair: Option<f32>,
 }
 
 type ContextKey = ([u64; 6], bool, u16, Option<[u64; 4]>);
@@ -62,9 +66,21 @@ pub(super) struct Context {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Step {
-    Draw { op: Op, ctx: u32, clip: u32 },
-    GroupStart { group: u32 },
-    GroupEnd { group: u32 },
+    Draw {
+        op: Op,
+        ctx: u32,
+        clip: u32,
+    },
+    GroupStart {
+        group: u32,
+    },
+    /// Entre el relleno y el trazo de una pareja.
+    PairSwap {
+        group: u32,
+    },
+    GroupEnd {
+        group: u32,
+    },
 }
 
 /// Estado por defecto de los generadores de escenas.
@@ -392,7 +408,12 @@ impl<'a> Expander<'a> {
             base_clips
         };
         let ctx = self.intern_context(node_to_device, in_cell, depth, bounds);
-        for op in &node.ops {
+        let pair = node.group.is_some_and(|g| g.knockout);
+        let group = self.groups.len().saturating_sub(1) as u32;
+        for (index, op) in node.ops.iter().enumerate() {
+            if pair && index == 1 {
+                self.steps.push(Step::PairSwap { group });
+            }
             self.expand_op(*op, ctx, clips, node_to_device, in_cell, depth, bounds)?;
         }
         Ok(())
@@ -465,9 +486,18 @@ impl<'a> Expander<'a> {
                         }
                     }
                     Some(group) => {
-                        if group.knockout {
+                        // La pareja se compone a mano: fuera, nada que mezclar.
+                        let pair = group.knockout && super::pair::is_pair(scene, child_node);
+                        let plain = state.blend == Blend::Normal
+                            && state.fill_alpha == 1.0
+                            && state.soft_mask.is_none();
+                        if group.knockout && !(pair && plain) {
                             return Err(Error::Unsupported("grupo knockout".into()));
                         }
+                        let stroke_alpha = pair.then(|| {
+                            let stroke = op_state(&child_node.ops[1]);
+                            scene.states[stroke.index()].stroke_alpha
+                        });
                         let base_alpha = state.fill_alpha;
                         if base_alpha <= 0.0 {
                             return Ok(());
@@ -495,6 +525,7 @@ impl<'a> Expander<'a> {
                             bounds,
                             in_cell,
                             depth: depth as u16,
+                            pair: stroke_alpha,
                         });
                         let start = self.steps.len();
                         self.steps.push(Step::GroupStart { group: gid });
@@ -750,6 +781,7 @@ fn layout_bands(plan: &mut Plan) {
                         }
                     }
                 }
+                Step::PairSwap { .. } => {}
                 Step::GroupStart { group } => stack.push(group),
                 Step::GroupEnd { .. } => {
                     stack.pop();
@@ -772,7 +804,7 @@ fn layout_bands(plan: &mut Plan) {
                     slot.push(i as u32);
                 }
             }
-            Step::GroupStart { group } | Step::GroupEnd { group } => {
+            Step::GroupStart { group } | Step::PairSwap { group } | Step::GroupEnd { group } => {
                 let bits = &group_bands[group as usize];
                 for band in 0..band_count {
                     if bits[band / 64] & (1u64 << (band % 64)) != 0 {
@@ -800,18 +832,6 @@ fn band_for(scene: &Scene, batches: &[Option<BatchFunction>], band_height: usize
         band_height.min(COSTLY_BAND_HEIGHT)
     } else {
         band_height
-    }
-}
-
-/// Las tablas de los sombreados de tipo 1, antes de repartir las bandas.
-fn precompute_tables(scene: &Scene, view: &View, batches: &[Option<BatchFunction>]) {
-    let pixels = view.width as usize * view.height as usize;
-    for (shade, batch) in scene.shadings.iter().zip(batches) {
-        if let (crate::shading::ShadingKind::FunctionBased { .. }, Some(batch)) =
-            (&shade.kind, batch)
-        {
-            batch.precompute(pixels, crate::pool::thread_count());
-        }
     }
 }
 
@@ -856,7 +876,6 @@ pub(super) fn prepare_with(
             crate::shading::ShadingKind::LatticeMesh { .. } => None,
         })
         .collect();
-    precompute_tables(scene, view, &batches);
     let band_height = band_for(scene, &batches, band_height);
     let base_ops: usize = scene.nodes.iter().map(|n| n.ops.len()).sum();
     let reserved = base_ops.min(OP_BUDGET as usize);
@@ -910,6 +929,8 @@ pub(super) fn prepare_with(
         nest,
     };
     plan.boxes = bbox::compute_boxes(&plan, scene, view);
+    super::pair::bound_pairs(&mut plan);
+    super::tables::precompute(&mut plan, scene);
     plan.stroke_fast = prepare_stroke_fast(&plan, scene, &stroke_steps);
     check_tilings(&plan, scene, &tiling_steps, &weights, draw_count)?;
     layout_bands(&mut plan);
@@ -992,14 +1013,66 @@ fn rect_stroke_setup(
         return None;
     }
     let m = to_mat.then(*node_to_device);
-    if !grid_matrix(&m) {
-        return None;
-    }
-    let half_width = style.width * 0.5 * m.a.abs();
-    if !half_width.is_finite() {
+    // Con la matriz alineada, el medio ancho va en píxeles; si no, en unidades
+    // de usuario, como los rectángulos.
+    let scale = if grid_matrix(&m) { m.a.abs() } else { 1.0 };
+    let half_width = style.width * 0.5 * scale;
+    if !half_width.is_finite() || !(grid_matrix(&m) || tilted_matrix(&m)) {
         return None;
     }
     Some((m, half_width, rect_stroke::corner_for(style)))
+}
+
+/// Una matriz invertible y finita que no lleva ejes a ejes con la misma escala.
+pub(super) fn tilted_matrix(m: &Matrix) -> bool {
+    !grid_matrix(m) && invertible(m) && m.e.is_finite() && m.f.is_finite()
+}
+
+/// Las dos matrices, bit a bit.
+pub(super) fn same_matrix(a: &Matrix, b: &Matrix) -> bool {
+    let bits = |m: &Matrix| [m.a, m.b, m.c, m.d, m.e, m.f].map(f64::to_bits);
+    bits(a) == bits(b)
+}
+
+/// Como `build_rect_stroke`, para una rejilla con la matriz girada, sesgada o
+/// reflejada. Solo la dibuja el camino de subpíxeles.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_framed_stroke(
+    scene: &Scene,
+    op: &Op,
+    node_to_device: &Matrix,
+    band_count: usize,
+    band_height: usize,
+    view: &View,
+    path_override: Option<&crate::scene::PathData>,
+) -> Option<Arc<RectStroke>> {
+    let (m, half_width, corner) = rect_stroke_setup(scene, op, node_to_device)?;
+    let Op::Stroke { path, .. } = *op else {
+        return None;
+    };
+    if !tilted_matrix(&m) {
+        return None;
+    }
+    let data = match path_override {
+        Some(data) => data.path_ref(),
+        None => scene.paths.get(path)?,
+    };
+    let (bands, frame) = rect_stroke::parse_grid(
+        data,
+        &m,
+        half_width,
+        band_count,
+        band_height,
+        view.width,
+        view.height,
+    )?;
+    Some(Arc::new(RectStroke {
+        half_width,
+        corner,
+        bands,
+        compact: None,
+        frame,
+    }))
 }
 
 /// La matriz lleva rectángulos alineados a rectángulos alineados, con la
@@ -1031,6 +1104,9 @@ pub(super) fn build_rect_stroke(
         return None;
     }
     let (m, half_width, corner) = rect_stroke_setup(scene, op, node_to_device)?;
+    if !grid_matrix(&m) {
+        return None;
+    }
     let Op::Stroke { path, .. } = *op else {
         return None;
     };
@@ -1038,9 +1114,10 @@ pub(super) fn build_rect_stroke(
         Some(data) => data.path_ref(),
         None => scene.paths.get(path)?,
     };
-    let bands =
+    let (bands, frame) =
         rect_stroke::parse_grid(data, &m, half_width, band_count, band_height, width, height)?;
     Some(Arc::new(RectStroke {
+        frame,
         half_width,
         corner,
         bands,
@@ -1063,18 +1140,17 @@ pub(super) fn build_spilled_rect_stroke(
     height: u32,
 ) -> Option<Arc<RectStroke>> {
     let (m, half_width, corner) = rect_stroke_setup(scene, op, node_to_device)?;
-    let same = |x: f64, y: f64| x.to_bits() == y.to_bits();
-    let sm = spill.matrix();
-    if !(same(m.a, sm.a) && same(m.d, sm.d) && same(m.e, sm.e) && same(m.f, sm.f)) {
+    if !same_matrix(&m, &spill.matrix()) {
         return None;
     }
-    let compact =
+    let (compact, frame) =
         spill.finish_compact(rest.path_ref(), half_width, band_count, band_height, height)?;
     Some(Arc::new(RectStroke {
         half_width,
         corner,
         bands: Vec::new(),
         compact: Some(compact),
+        frame,
     }))
 }
 

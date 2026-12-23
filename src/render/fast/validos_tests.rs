@@ -12,16 +12,21 @@ use crate::view::View;
 
 /// Flujo con `/FlateDecode` sin comprimir: el dibujo en flujo lo pide así.
 fn stored_stream(content: &[u8]) -> Vec<u8> {
-    let len = u16::try_from(content.len()).expect("contenido corto");
     let (mut a, mut b) = (1u32, 0u32);
     for &byte in content {
         a = (a + u32::from(byte)) % 65521;
         b = (b + a) % 65521;
     }
-    let mut data = vec![0x78, 0x01, 0x01];
-    data.extend_from_slice(&len.to_le_bytes());
-    data.extend_from_slice(&(!len).to_le_bytes());
-    data.extend_from_slice(content);
+    let mut data = vec![0x78, 0x01];
+    let blocks = content.len().div_ceil(0xffff).max(1);
+    for i in 0..blocks {
+        let chunk = &content[i * 0xffff..content.len().min((i + 1) * 0xffff)];
+        let len = chunk.len() as u16;
+        data.push(u8::from(i + 1 == blocks));
+        data.extend_from_slice(&len.to_le_bytes());
+        data.extend_from_slice(&(!len).to_le_bytes());
+        data.extend_from_slice(chunk);
+    }
     data.extend_from_slice(&((b << 16) | a).to_be_bytes());
     let head = format!(
         "<< /Length {} /Filter /FlateDecode >>\nstream\n",
@@ -309,4 +314,34 @@ fn interpolated_images_are_drawn() {
 fn many_pixel_aligned_dashes_in_one_row_are_not_lost() {
     hairline(1000, 40, "[5 5] 0 d 1 w 10 20.5 m 990 20.5 l S", 490.0);
     hairline(400, 40, "[2 2] 0 d 1 w 0 20.5 m 300 20.5 l S", 150.0);
+}
+
+/// Una rejilla de rectángulos trazados bajo un giro, un reflejo o un sesgo
+/// sale por el flujo como en el exacto, y la rejilla lejos del origen también.
+/// Con las filas de fuera de la página pasa de los puntos que admite el
+/// trazador general en flujo: solo puede salir por la rejilla girada.
+#[test]
+fn tilted_rect_grids_match_exact() {
+    for matrix in [
+        "0.9848 0.1736 -0.1736 0.9848 40 0",
+        "0 1 1 0 10 10",
+        "1 0.08 0.3 0.9 10 10",
+    ] {
+        for far in [0.0, 500_000.0] {
+            let mut content = format!(
+                "1 1 1 rg 0 0 300 300 re f q {matrix} cm 1 0 0 1 {0} {0} cm 4 w 0 0 0 RG\n",
+                -far
+            );
+            for row in 0..700 {
+                // Las seis primeras filas se ven; el resto, muy lejos.
+                let away = if row < 6 { 0.0 } else { 3000.0 };
+                for col in 0..6 {
+                    let (x, y) = (f64::from(col) * 30.0, f64::from(row) * 30.0 + away);
+                    content.push_str(&format!("{} {} 22 22 re\n", far + x, far + y));
+                }
+            }
+            content.push_str("S Q");
+            check(&draw(page_pdf(300, 300, &content, "", &[]), true));
+        }
+    }
 }

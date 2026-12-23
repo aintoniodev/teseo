@@ -6,6 +6,7 @@ use crate::content::builder::Builder;
 use crate::content::resources::{ResourceScopeId, WidthsTable};
 use crate::content::state::{ColorSpace, FontDefId};
 use crate::document::Document;
+use crate::geom::Matrix;
 use crate::pages::PageInfo;
 use crate::render::fast::font_glyphs::{CodeTable, FontStore};
 use crate::scene::GlyphId;
@@ -28,6 +29,10 @@ struct Tables<'d> {
 pub(super) struct Resources<'d> {
     tables: Mutex<Tables<'d>>,
     glyphs: Arc<FontStore>,
+    /// Matriz real tras el último bloque aceptado: la que se supone al
+    /// empezar los siguientes. Con el plano dentro de `q … cm`, suponer la
+    /// identidad obliga a repetir en serie todos los bloques que trazan.
+    ctm_hint: Mutex<Matrix>,
 }
 
 impl<'d> Resources<'d> {
@@ -40,7 +45,16 @@ impl<'d> Resources<'d> {
                 fonts: Vec::new(),
             }),
             glyphs,
+            ctm_hint: Mutex::new(Matrix::identity()),
         }
+    }
+
+    pub(super) fn ctm_hint(&self) -> Matrix {
+        *self.ctm_hint.lock().unwrap()
+    }
+
+    pub(super) fn set_ctm_hint(&self, ctm: Matrix) {
+        *self.ctm_hint.lock().unwrap() = ctm;
     }
 
     /// Fuente del recurso `name` (ya decodificado).

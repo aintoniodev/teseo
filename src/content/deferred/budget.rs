@@ -5,7 +5,9 @@
 use super::{Group, PendingImage};
 use crate::content::image_budget::{self, BUDGET, CEILING, Shrink, Size};
 use crate::content::jpx_image;
-use crate::content::resources::{ImageInput, get_optional, image_header, image_size, lazy_rgb};
+use crate::content::resources::{
+    ImageInput, get_optional, image_dims, image_header, image_size, lazy_rgb,
+};
 use crate::content::stencil;
 use crate::document::Document;
 use crate::error::Error;
@@ -86,6 +88,35 @@ fn mask_of(doc: &Document, pending: &PendingImage) -> Result<Option<MaskRef>, Er
     Ok(None)
 }
 
+/// Píxeles de una imagen de 1 bit a partir de los que se reduce aunque la
+/// página quepa: es un escaneado, y expandirlo y muestrearlo cuesta más.
+const SCAN_PIXELS: u64 = 1 << 22;
+
+/// La imagen gris de 1 bit, sin máscara, cuya lectura al doble de lo dibujado
+/// deja como mucho la mitad de sus píxeles (se dibuja a unos 0,35 de ellos por
+/// lado o menos) se lee así, contando bits.
+pub(super) fn bilevel(doc: &Document, group: &Group) -> Option<Shrink> {
+    let pending = &group.pending;
+    if pending.stencil.is_some() || !pending.opaque {
+        return None;
+    }
+    let (dict, _) = pending.input.parts();
+    let ((width, height), bits) = image_header(doc, dict).ok()?;
+    let pixels = u64::from(width) * u64::from(height);
+    let space = get_optional(doc, dict, b"ColorSpace").ok()??;
+    let gray = space.as_name() == Some(b"DeviceGray");
+    if bits != 1
+        || !gray
+        || pixels < SCAN_PIXELS
+        || crate::content::pixels::is_dct(doc, dict).ok()?
+    {
+        return None;
+    }
+    let shrink = Shrink::new(group.drawn, 1.0);
+    let (w, h) = shrink.target((width, height))?;
+    (u64::from(w) * u64::from(h) * 2 <= pixels).then_some(shrink)
+}
+
 /// Los planos que la imagen dejará en memoria. Lo que no se pueda saber aquí se
 /// cuenta al leerla.
 fn planes(doc: &Document, pending: &PendingImage) -> Result<Vec<Plane>, Error> {
@@ -95,7 +126,7 @@ fn planes(doc: &Document, pending: &PendingImage) -> Result<Vec<Plane>, Error> {
         let (width, height) = stencil::size(doc, dict)?;
         return Ok(vec![plane((width as u32, height as u32), 1, None)]);
     }
-    let Ok((size, bits)) = image_header(doc, dict) else {
+    let Ok((size, bits)) = image_dims(doc, dict, &input) else {
         return Ok(Vec::new());
     };
     let jpx = jpx_image::is_jpx(doc, dict)?;

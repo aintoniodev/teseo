@@ -234,6 +234,28 @@ fn assert_parallel_equals_serial(pdf: Vec<u8>, chunk_bytes: usize) {
     }
 }
 
+#[test]
+fn inherited_stroke_color_groups_like_serial() {
+    let resources = "<< /ExtGState << /F << /ca 0.5 >> /H << /CA 0.5 >> >> \
+                     /Pattern << /P 5 0 R >> /ColorSpace << /N [/Separation /None \
+                     /DeviceGray << /FunctionType 2 /Domain [0 1] /N 1 >>] >> >>";
+    let pattern = b"<< /Type /Pattern /PatternType 2 /Shading << /ShadingType 2 \
+                    /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function << /FunctionType 2 \
+                    /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"
+        .to_vec();
+    let filler = "1 1 2 2 re f ".repeat(30);
+    for stroke in ["/Pattern CS /P SCN", "/N CS 1 SCN", "0 0 1 RG"] {
+        for alpha in ["/F gs", "/H gs"] {
+            let content =
+                format!("{stroke} {filler} {alpha} 10 10 50 50 re B {filler} 5 5 m 9 9 l b");
+            let pdf = make_page_pdf(resources, &content, std::slice::from_ref(&pattern));
+            for chunk_bytes in [32, 100, 1 << 20] {
+                assert_parallel_equals_serial(pdf.clone(), chunk_bytes);
+            }
+        }
+    }
+}
+
 fn font_object() -> Vec<u8> {
     b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec()
 }

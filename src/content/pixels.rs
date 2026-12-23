@@ -5,7 +5,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::color::{MAX_COMPONENTS, Space};
+use crate::color::{MAX_COMPONENTS, Space, cmyk};
+use crate::content::bits::BitReducer;
 use crate::content::image_budget::{AreaReducer, MOST_SOURCE_PIXELS, Size};
 use crate::content::image_mask::Weights;
 use crate::content::resources::{ImageInput, get_optional, required};
@@ -41,6 +42,30 @@ pub(crate) fn last_filter_is(doc: &Document, dict: &Dict, name: &[u8]) -> Result
         .is_some_and(|n| filters::full_name(n) == name))
 }
 
+/// Bytes en los que se busca la cabecera de un JPEG con filtros delante.
+const JPEG_HEADER: usize = 1 << 20;
+
+/// Las medidas que dice la cabecera del JPEG, si la imagen es uno legible.
+pub(crate) fn jpeg_size(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+) -> Result<Option<(u32, u32)>, Error> {
+    if !is_dct(doc, dict)? {
+        return Ok(None);
+    }
+    // La cabecera está al principio: los filtros de delante no se deshacen
+    // enteros dos veces.
+    let Ok((data, _)) = coded_data(doc, dict, input, Cap::truncated(JPEG_HEADER)) else {
+        return Ok(None);
+    };
+    let Ok(decoder) = Decoder::new(&data) else {
+        return Ok(None);
+    };
+    let size = (decoder.width(), decoder.height());
+    Ok(u32::try_from(size.0).ok().zip(u32::try_from(size.1).ok()))
+}
+
 /// Lee una imagen de `width` x `height` a RGB; con `target`, reducida a ese
 /// tamaño mientras se lee, pesando el color por `weights` si tiene máscara.
 pub(crate) fn decode_image(
@@ -50,9 +75,48 @@ pub(crate) fn decode_image(
     (size, bits, target): (Size, i64, Option<Size>),
     weights: Option<Weights>,
 ) -> Result<ImageData, Error> {
+    if let Some(target) = target.filter(|_| bits == 1 && weights.is_none())
+        && let Some(rgb) = bilevel(doc, dict, input, (size, target))?
+    {
+        return Ok(ImageData::Rgb(rgb));
+    }
     let reducer = target.map(|target| AreaReducer::new(size, target, 3).weighted(weights));
     let rgb = read_plane(doc, dict, input, (size, bits), (3, reducer))?;
     Ok(ImageData::Rgb(rgb))
+}
+
+/// La reducción de una imagen gris de 1 bit sin expandir sus muestras; `None`
+/// si no es una.
+fn bilevel(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (size, target): (Size, Size),
+) -> Result<Option<Arc<[u8]>>, Error> {
+    let raw_space = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
+    let space = Space::parse(doc, &raw_space)?;
+    if !matches!(space, Space::Gray) || is_dct(doc, dict)? {
+        return Ok(None);
+    }
+    if u64::from(size.0) * u64::from(size.1) > MOST_SOURCE_PIXELS {
+        return Err(Error::Invalid("imagen demasiado grande".into()));
+    }
+    let mut converter = Converter::new(doc, dict, &space, 1)?;
+    let levels = (converter.pixel(&[0])?[0], converter.pixel(&[1])?[0]);
+    let mut reducer = BitReducer::new(size, target, levels, 3);
+    let shape = ((size.0 as usize).div_ceil(8), size.1 as usize);
+    let chain = filters::parse(dict, |obj| doc.deref(obj))?;
+    let streamed = filters::for_each_row(&chain, input.raw(doc)?, shape, &mut |packed| {
+        reducer.push(packed);
+        Ok(())
+    })?;
+    if !streamed {
+        let data = packed_samples(doc, dict, input, shape)?;
+        data.chunks_exact(shape.0)
+            .take(shape.1)
+            .for_each(|packed| reducer.push(packed));
+    }
+    Ok(Some(reducer.finish()))
 }
 
 /// Como `decode_image`, quedándose con las `channels` primeras componentes de
@@ -77,20 +141,27 @@ fn read_plane(
 ) -> Result<Arc<[u8]>, Error> {
     let pixels = u64::from(size.0) * u64::from(size.1);
     let shape = (size, bits, reducer.is_some());
-    let mut plane = Vec::new();
+    // Ya en el `Arc` donde se quedará: copiarlo al final dejaba el pico doblado.
+    let mut plane: Arc<[u8]> = Arc::from([]);
+    let mut filled = 0;
     plane_rows(doc, dict, input, shape, channels, &mut |line| {
         match &mut reducer {
             Some(reducer) => reducer.push(line),
             None => {
                 // Se reserva con la primera fila: las muestras ya se han comprobado.
                 if plane.is_empty() {
-                    plane.reserve_exact(pixels as usize * channels);
+                    plane = std::iter::repeat_n(0, pixels as usize * channels).collect();
                 }
-                plane.extend_from_slice(line);
+                let room = Arc::get_mut(&mut plane)
+                    .and_then(|plane| plane.get_mut(filled..filled + line.len()));
+                if let Some(room) = room {
+                    room.copy_from_slice(line);
+                }
+                filled += line.len();
             }
         }
     })?;
-    Ok(reducer.map_or_else(|| Arc::from(plane), AreaReducer::finish))
+    Ok(reducer.map_or(plane, AreaReducer::finish))
 }
 
 /// Las filas de la imagen ya convertidas; con `streamed`, sin guardar entero lo
@@ -246,7 +317,7 @@ fn jpeg_rows(
     (components, (width, height)): (usize, (usize, usize)),
     row: &mut dyn FnMut(&[u16]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let (data, transform) = coded_data(doc, dict, input)?;
+    let (data, transform) = coded_data(doc, dict, input, Cap::strict(STREAM_LIMIT))?;
     let decoder = Decoder::new(&data)?;
     if decoder.width() != width || decoder.height() != height {
         return Err(Error::Invalid(
@@ -275,6 +346,7 @@ pub(crate) fn coded_data<'a>(
     doc: &'a Document,
     dict: &Dict,
     input: &'a ImageInput<'_>,
+    cap: Cap,
 ) -> Result<(Cow<'a, [u8]>, Option<bool>), Error> {
     let filter = get_optional(doc, dict, b"Filter")?;
     let prefix: Vec<Obj> = match &filter {
@@ -296,7 +368,7 @@ pub(crate) fn coded_data<'a>(
             .map(|v| v != 0.0),
         _ => None,
     };
-    let data = apply_prefix(doc, dict, input.raw(doc)?, prefix, previous)?;
+    let data = apply_prefix(doc, dict, input.raw(doc)?, prefix, previous, cap)?;
     Ok((data, transform))
 }
 
@@ -307,6 +379,7 @@ fn apply_prefix<'a>(
     raw: &'a [u8],
     prefix: Vec<Obj>,
     parameters: Obj,
+    cap: Cap,
 ) -> Result<Cow<'a, [u8]>, Error> {
     if prefix.is_empty() {
         return Ok(Cow::Borrowed(raw));
@@ -315,15 +388,13 @@ fn apply_prefix<'a>(
     partial.insert(&b"Filter"[..], Obj::Array(prefix.into()));
     partial.insert(&b"DecodeParms"[..], parameters);
     let chain = filters::parse(&partial, |obj| doc.deref(obj))?;
-    Ok(Cow::Owned(filters::decode(
-        &chain,
-        raw,
-        Cap::strict(STREAM_LIMIT),
-    )?))
+    Ok(Cow::Owned(filters::decode(&chain, raw, cap)?))
 }
 
 /// De muestras enteras a RGB pasando por `/Decode` y el espacio de color.
 pub(crate) struct Converter<'s> {
+    /// Las imágenes CMYK de 8 bits, que son grandes, van por su cuenta.
+    cmyk: Option<Box<cmyk::Bytes>>,
     space: &'s Space,
     decode: Vec<(f64, f64)>,
     max: f64,
@@ -360,10 +431,13 @@ impl<'s> Converter<'s> {
         } else {
             Vec::new()
         };
+        let cmyk = (bits == 8 && matches!(space, Space::Cmyk))
+            .then(|| Box::new(cmyk::Bytes::new(&decode)));
         let direct = bits == 8
             && matches!(space, Space::Gray | Space::Rgb)
             && decode.iter().all(|&range| range == (0.0, 1.0));
         Ok(Self {
+            cmyk,
             space,
             direct,
             decode,
@@ -374,6 +448,10 @@ impl<'s> Converter<'s> {
     }
 
     pub(crate) fn row(&mut self, samples: &[u16], out: &mut Vec<u8>) -> Result<(), Error> {
+        if let Some(cmyk) = &mut self.cmyk {
+            cmyk.row(samples, out);
+            return Ok(());
+        }
         if self.direct {
             match self.decode.len() {
                 1 => out.extend(samples.iter().flat_map(|&v| [v as u8; 3])),

@@ -7,6 +7,9 @@
 //! solo elemento, y su forma es la unión de las de los suyos: por eso lleva
 //! la cuenta de las muestras que ha tocado. Con `/AIS true` la página ya da
 //! `Unsupported`, de modo que `ca`, `CA` y las máscaras son siempre opacidad.
+//! Por eso un grupo anidado con `ca` 0.6 borra donde toca lo que había debajo:
+//! PDFium y Poppler toman esa opacidad por forma y lo dejan asomar, contra
+//! 11.4.6 (`perf_transparency_groups`); MuPDF coincide con esto.
 
 use super::{Canvas, OpCtx, Renderer, StateInfo, Worker, filter_active};
 use crate::error::Error;

@@ -265,7 +265,8 @@ fn colors_clamp_and_cmyk_conversion() {
     let Op::Fill { paint: p2, .. } = &ops[1] else {
         panic!()
     };
-    assert_eq!(*op_paint(&s, *p2), Paint::Rgb([0.5, 0.5, 0.5]));
+    let gray = crate::color::cmyk::to_rgb([0.0, 0.0, 0.0, 0.5]);
+    assert_eq!(*op_paint(&s, *p2), Paint::Rgb(gray));
     let Op::Stroke {
         paint: p3, style, ..
     } = &ops[2]
@@ -292,7 +293,8 @@ fn color_space_operators_and_initial_colors() {
     let Op::Stroke { paint: p2, .. } = &ops[1] else {
         panic!()
     };
-    assert_eq!(*op_paint(&s, *p2), Paint::Rgb([0.0, 1.0, 0.0]));
+    let green = crate::color::cmyk::to_rgb([1.0, 0.0, 1.0, 0.0]);
+    assert_eq!(*op_paint(&s, *p2), Paint::Rgb(green));
     let Op::Fill { paint: p3, .. } = &ops[2] else {
         panic!()
     };
@@ -883,7 +885,7 @@ fn uncolored_pattern_color_is_in_node_key() {
 }
 
 #[test]
-fn shading_pattern_clips_with_path_and_rejects_stroke_text() {
+fn shading_pattern_clips_with_path_and_paints_text() {
     let resources = "<< /Pattern << /P 5 0 R >> /Shading << /S 6 0 R >> >>";
     let pattern = "<< /Type /Pattern /PatternType 2 /Matrix [2 0 0 1 1 0] /Shading 6 0 R >>";
     let shading = "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Function 7 0 R >>";
@@ -929,14 +931,13 @@ fn shading_pattern_clips_with_path_and_rejects_stroke_text() {
     );
     let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
     let txt_res = "<< /Pattern << /P 5 0 R >> /Font << /F1 8 0 R >> >>";
-    assert!(
-        scene(
-            "BT /F1 10 Tf /Pattern cs /P scn (A) Tj ET",
-            txt_res,
-            &[pattern, shading, &func, font]
-        )
-        .is_err()
-    );
+    let text = scene(
+        "BT /F1 10 Tf /Pattern cs /P scn (A) Tj ET",
+        txt_res,
+        &[pattern, shading, &func, font],
+    )
+    .unwrap();
+    assert!(matches!(text.nodes[0].ops[..], [Op::Shade { .. }]));
 }
 
 #[test]
@@ -1098,14 +1099,6 @@ fn extgstate_fields_and_blend_array() {
         scene(
             "/G0 gs",
             "<< /ExtGState << /G0 5 0 R >> >>",
-            &["<< /AIS true >>"]
-        )
-        .is_err()
-    );
-    assert!(
-        scene(
-            "/G0 gs",
-            "<< /ExtGState << /G0 5 0 R >> >>",
             &["<< /SMask << /S /Alpha /G 0 0 R >> >>"]
         )
         .is_err()
@@ -1147,7 +1140,7 @@ fn path_operators_need_current_point() {
 }
 
 #[test]
-fn fill_stroke_with_transparency_is_unsupported() {
+fn fill_stroke_with_transparency_forms_a_knockout_group() {
     // Con estado trivial, B sigue dando relleno y trazo sucesivos.
     let trivial = scene("0 0 m 10 0 l 10 10 l B", "<< >>", &[]).unwrap();
     assert_eq!(trivial.nodes[0].ops.len(), 2);
@@ -1159,21 +1152,20 @@ fn fill_stroke_with_transparency_is_unsupported() {
         "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Group << /S /Transparency >>",
         "0 0 1 1 re f",
     );
-    let gs_alpha = "<< /Type /ExtGState /ca 0.5 >>";
+    let gs_alpha = "<< /Type /ExtGState /CA 0.5 >>";
     let gs_blend = "<< /Type /ExtGState /BM /Multiply >>";
     let gs_mask = "<< /Type /ExtGState /SMask << /S /Luminosity /G 8 0 R >> >>";
     for op in ["B", "B*", "b", "b*"] {
         for prefix in ["/G0 gs", "/G1 gs", "/G2 gs"] {
             let content = format!("{prefix} 0 0 m 10 0 l 10 10 l {op}");
-            let result = scene(
-                content.as_str(),
-                resources,
-                &[gs_alpha, gs_blend, gs_mask, &mask],
-            );
-            assert!(
-                matches!(result, Err(Error::Unsupported(_))),
-                "{prefix} {op}"
-            );
+            let extra = &[gs_alpha, gs_blend, gs_mask, &mask];
+            let built = scene(content.as_str(), resources, extra).unwrap();
+            let Op::Child { node, .. } = built.nodes[0].ops[0] else {
+                panic!("{prefix} {op}")
+            };
+            let group = built.nodes[node.index()].group.unwrap();
+            assert!(group.knockout && !group.isolated, "{prefix} {op}");
+            assert_eq!(built.nodes[node.index()].ops.len(), 2, "{prefix} {op}");
         }
     }
 }

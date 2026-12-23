@@ -99,6 +99,25 @@ pub(crate) fn run_workers(threads: usize, work: &(impl Fn() + Sync)) {
     scoped(threads - 1, Latecomers::Revoke, &|_| work(), work);
 }
 
+/// Reparte `jobs` entre los hilos; cada uno toma el siguiente que quede.
+/// Ninguno espera a otro.
+pub(crate) fn for_each_job<T: Send>(jobs: Vec<T>, f: impl Fn(T) + Sync) {
+    let threads = thread_count().min(jobs.len());
+    let queue = std::sync::Mutex::new(jobs.into_iter());
+    run_workers(threads, &|| {
+        loop {
+            let job = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next();
+            let Some(job) = job else {
+                break;
+            };
+            f(job);
+        }
+    });
+}
+
 /// Aplica `f` a `0..len` y devuelve los resultados en orden.
 ///
 /// Un pánico en cualquier trabajador se propaga.

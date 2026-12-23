@@ -1,16 +1,18 @@
 //! Imágenes `JPXDecode` (ISO 32000-1, 7.4.9 y tabla 89): el espacio de color,
 //! la precisión y a veces la máscara salen del propio JPEG 2000.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::color::{Lab, Space};
+use crate::color::{Lab, Space, cmyk};
 use crate::content::image_budget::{AreaReducer, Shrink, Size};
 use crate::content::image_mask::{self, Weights};
 use crate::content::pixels::{self, Converter};
 use crate::content::resources::{ImageInput, as_integer, get_optional};
 use crate::document::Document;
 use crate::error::Error;
+use crate::filters::{Cap, STREAM_LIMIT};
 use crate::jpx::{self, ColourSpec, Decoded, Header, Plane, Samples};
+use crate::pool;
 use crate::scene::{ImageAlpha, ImageData, ImageSource};
 use crate::syntax::{Dict, Obj};
 
@@ -74,6 +76,19 @@ impl<'a> Source<'a> {
         };
         let row = at(image.origin.1 + y, plane.dy, plane.origin.1, plane.height);
         let start = row * plane.width;
+        // Sin submuestreo, paleta ni cambio de profundidad, se copia.
+        if self.palette.is_none()
+            && self.depth == bits
+            && plane.dx == 1
+            && plane.origin.0 == image.origin.0
+            && let Samples::Byte(v) = &plane.data
+        {
+            let line = &v[start..start + plane.width];
+            for (slot, &value) in out.iter_mut().step_by(stride).zip(line) {
+                *slot = u16::from(value);
+            }
+            return;
+        }
         let max = (1u64 << bits) - 1;
         let from = (1u64 << self.depth.min(38)) - 1;
         for (x, slot) in out.iter_mut().step_by(stride).enumerate() {
@@ -253,7 +268,7 @@ pub(crate) fn stored_size(
     input: &ImageInput<'_>,
     shrink: Option<Shrink>,
 ) -> Result<Size, Error> {
-    let (data, _) = pixels::coded_data(doc, dict, input)?;
+    let (data, _) = pixels::coded_data(doc, dict, input, Cap::strict(STREAM_LIMIT))?;
     let want = request(doc, dict, &data, wanted(shrink, jpx::size(&data)?))?;
     jpx::output_size(&data, want)
 }
@@ -267,7 +282,7 @@ pub(crate) fn own_opacity(
     if mask_in_data(doc, dict)? <= 0 {
         return Ok(false);
     }
-    let (data, _) = pixels::coded_data(doc, dict, input)?;
+    let (data, _) = pixels::coded_data(doc, dict, input, Cap::strict(STREAM_LIMIT))?;
     let (header, count) = jpx::info(&data)?;
     let declared = declared_space(doc, dict, &header, count)?;
     let indexed = matches!(declared, Some(Space::Indexed(_)));
@@ -451,46 +466,130 @@ fn convert(
         (false, true) => &lab_dict,
         (false, false) => &empty,
     };
-    let mut converter = Converter::new(doc, decode_dict, &picture.space, u32::from(bits))?;
     let ycc = !picture.declared
         && components == 3
         && image.header.colour == Some(ColourSpec::Enumerated(18));
-    let pixels = image.width * image.height;
-    let mut rgb = Vec::with_capacity(pixels * 3);
-    let mut alpha = opacity.as_ref().map(|_| Vec::with_capacity(pixels));
+    let matte = matte_samples(doc, dict, &picture.space, bits)?;
     // La opacidad del fichero manda sobre la clave.
     let key = key.filter(|_| opacity.is_none());
     if key.is_some_and(|key| key.len() != components * 2) {
         return Err(Error::Invalid("Image /Mask de color no válida".into()));
     }
-    let mut keyed = key.map(|_| Vec::with_capacity(pixels));
-    let mut row = vec![0u16; image.width * components];
-    let mut plane = vec![0u16; image.width];
-    let matte = matte_samples(doc, dict, &picture.space, bits)?;
-    for y in 0..image.height {
-        for (c, source) in sources.iter().enumerate() {
-            source.row(image, y, bits, &mut row[c..], components);
+    let rows = Rows {
+        image,
+        sources,
+        opacity,
+        key,
+        ycc,
+        bits,
+        matte,
+    };
+    let pixels = image.width * image.height;
+    let mut out = Samples8 {
+        rgb: vec![0; pixels * 3],
+        alpha: rows.opacity.is_some().then(|| vec![0; pixels]),
+        keyed: key.is_some().then(|| vec![0; pixels]),
+    };
+    let decode = decode_dict;
+    // El conversor se prueba antes: en los hilos ya no puede fallar al crearse.
+    let converter = || Converter::new(doc, decode, &picture.space, u32::from(bits));
+    converter()?;
+    let across = image.width.max(1);
+    let mut alpha = out
+        .alpha
+        .as_deref_mut()
+        .map(|a| a.chunks_mut(across * BAND));
+    let mut keyed = out
+        .keyed
+        .as_deref_mut()
+        .map(|a| a.chunks_mut(across * BAND));
+    let jobs: Vec<Job<'_>> = out
+        .rgb
+        .chunks_mut(across * BAND * 3)
+        .enumerate()
+        .map(|(band, rgb)| Job {
+            top: band * BAND,
+            rgb,
+            alpha: alpha.as_mut().and_then(Iterator::next),
+            keyed: keyed.as_mut().and_then(Iterator::next),
+        })
+        .collect();
+    let failed = Mutex::new(None);
+    // El modo CMYK es de cada hilo: el de quien pide la imagen vale en todos.
+    let formula = cmyk::device_formula();
+    pool::for_each_job(jobs, |job| {
+        let _formula = cmyk::use_device_formula(formula);
+        if let Err(error) = converter().and_then(|converter| rows.fill(converter, job)) {
+            let mut failed = failed.lock().unwrap_or_else(PoisonError::into_inner);
+            failed.get_or_insert(error);
         }
-        if ycc {
-            ycc_to_rgb(&mut row, bits);
-        }
-        if let (Some((source, premultiplied)), Some(alpha)) = (&opacity, alpha.as_mut()) {
-            source.row(image, y, 8, &mut plane, 1);
-            alpha.extend(plane.iter().map(|&a| a as u8));
-            if *premultiplied {
-                source.row(image, y, bits, &mut plane, 1);
-                unblend(&mut row, &plane, &matte, u16::MAX >> (16 - bits));
-            }
-        }
-        if let (Some(key), Some(keyed)) = (key, keyed.as_mut()) {
-            keyed.extend(
-                row.chunks_exact(components)
-                    .map(|pixel| keyed_alpha(pixel, key)),
-            );
-        }
-        converter.row(&row, &mut rgb)?;
+    });
+    let failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
+    match failed {
+        Some(error) => Err(error),
+        None => Ok(out),
     }
-    Ok(Samples8 { rgb, alpha, keyed })
+}
+
+/// Filas que convierte un hilo de una vez.
+const BAND: usize = 64;
+
+/// Lo común a todas las filas de una imagen.
+struct Rows<'a> {
+    image: &'a Decoded,
+    sources: Vec<Source<'a>>,
+    opacity: Option<(Source<'a>, bool)>,
+    key: Option<&'a [i64]>,
+    ycc: bool,
+    bits: u8,
+    matte: Vec<u16>,
+}
+
+/// Una banda de filas desde `top` y dónde dejarla.
+struct Job<'a> {
+    top: usize,
+    rgb: &'a mut [u8],
+    alpha: Option<&'a mut [u8]>,
+    keyed: Option<&'a mut [u8]>,
+}
+
+impl Rows<'_> {
+    fn fill(&self, mut converter: Converter<'_>, mut job: Job<'_>) -> Result<(), Error> {
+        let (image, width) = (self.image, self.image.width);
+        let components = self.sources.len();
+        let mut row = vec![0u16; width * components];
+        let mut plane = vec![0u16; width];
+        let mut colour = Vec::with_capacity(width * 3);
+        for (line, rgb) in job.rgb.chunks_mut(width.max(1) * 3).enumerate() {
+            let y = job.top + line;
+            for (c, source) in self.sources.iter().enumerate() {
+                source.row(image, y, self.bits, &mut row[c..], components);
+            }
+            if self.ycc {
+                ycc_to_rgb(&mut row, self.bits);
+            }
+            let here = line * width..(line + 1) * width;
+            if let (Some((source, premultiplied)), Some(alpha)) = (&self.opacity, &mut job.alpha) {
+                source.row(image, y, 8, &mut plane, 1);
+                for (slot, &a) in alpha[here.clone()].iter_mut().zip(&plane) {
+                    *slot = a as u8;
+                }
+                if *premultiplied {
+                    source.row(image, y, self.bits, &mut plane, 1);
+                    unblend(&mut row, &plane, &self.matte, u16::MAX >> (16 - self.bits));
+                }
+            }
+            if let (Some(key), Some(keyed)) = (self.key, &mut job.keyed) {
+                for (slot, pixel) in keyed[here].iter_mut().zip(row.chunks_exact(components)) {
+                    *slot = keyed_alpha(pixel, key);
+                }
+            }
+            colour.clear();
+            converter.row(&row, &mut colour)?;
+            rgb.copy_from_slice(&colour);
+        }
+        Ok(())
+    }
 }
 
 /// Un píxel cuyas muestras caen todas en su rango no pinta.
@@ -524,6 +623,7 @@ fn finished(
     samples: Samples8,
     (size, interpolate): (Size, bool),
     shrink: Option<Shrink>,
+    last: &image_mask::LastWeights,
 ) -> Result<ImageSource, Error> {
     let target = shrink.and_then(|shrink| shrink.target(size));
     let (width, height) = target.unwrap_or(size);
@@ -547,6 +647,7 @@ fn finished(
                 height,
                 interpolate: interpolate && replaces_soft_mask,
                 replaces_soft_mask,
+                levels: Default::default(),
                 data: match target {
                     Some(target) => reduced(&data, (size, target), 1, None),
                     None => Arc::from(data),
@@ -556,7 +657,7 @@ fn finished(
         None => {
             let alpha = image_mask::parse(doc, dict, input, (size, 8), shrink)?;
             if target.is_some() && alpha.is_some() {
-                weights = image_mask::weights(doc, dict, input, (size, 8))?;
+                weights = image_mask::weights(doc, dict, input, (size, 8), last)?;
             }
             alpha
         }
@@ -584,16 +685,24 @@ pub(crate) fn image(
     input: &ImageInput<'_>,
     interpolate: bool,
     shrink: Option<Shrink>,
+    last: &image_mask::LastWeights,
 ) -> Result<ImageSource, Error> {
     let mask_in_data = mask_in_data(doc, dict)?;
-    let (data, _) = pixels::coded_data(doc, dict, input)?;
+    let (data, _) = pixels::coded_data(doc, dict, input, Cap::strict(STREAM_LIMIT))?;
     let want = request(doc, dict, &data, wanted(shrink, jpx::size(&data)?))?;
     let picture = load(doc, dict, &data, want)?;
     let key = key_ranges(doc, dict)?;
     let samples = convert(doc, dict, &picture, (mask_in_data, key.as_deref()))?;
     let size = (picture.image.width as u32, picture.image.height as u32);
     drop(picture);
-    finished(doc, (dict, input), samples, (size, interpolate), shrink)
+    finished(
+        doc,
+        (dict, input),
+        samples,
+        (size, interpolate),
+        shrink,
+        last,
+    )
 }
 
 /// Una `/SMask` comprimida con JPXDecode: tamaño y plano de alfa. Con
@@ -604,7 +713,7 @@ pub(crate) fn mask(
     input: &ImageInput<'_>,
     target: Option<Size>,
 ) -> Result<(Size, Arc<[u8]>), Error> {
-    let (data, _) = pixels::coded_data(doc, dict, input)?;
+    let (data, _) = pixels::coded_data(doc, dict, input, Cap::strict(STREAM_LIMIT))?;
     let picture = load(doc, dict, &data, request(doc, dict, &data, target)?)?;
     let rgb = convert(doc, dict, &picture, (0, None))?.rgb;
     let size = (picture.image.width as u32, picture.image.height as u32);

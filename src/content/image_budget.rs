@@ -192,26 +192,11 @@ impl AreaReducer {
         let Some(weights) = &self.weights else {
             return;
         };
-        let (channels, stride) = (self.channels, 2 * self.channels + 1);
         let row = weights.row(self.row, self.source);
-        for (x, (pixel, &(j, first, second))) in samples
-            .chunks_exact(channels)
-            .zip(&self.columns)
-            .enumerate()
-        {
-            let weight = u64::from(row.at(x));
-            let at = j as usize * stride;
-            for (part, at) in [(first, at), (second, at + stride)] {
-                if part == 0 {
-                    continue;
-                }
-                let part = u64::from(part);
-                self.line[at + channels] += part * weight;
-                for (c, &v) in pixel.iter().enumerate() {
-                    self.line[at + c] += part * weight * u64::from(v);
-                    self.line[at + channels + 1 + c] += part * u64::from(v);
-                }
-            }
+        let (line, columns) = (&mut self.line, &self.columns);
+        match self.channels {
+            1 => weighted::spread::<1>(line, samples, columns, &row),
+            _ => weighted::spread::<3>(line, samples, columns, &row),
         }
     }
 
@@ -258,3 +243,4 @@ impl AreaReducer {
 
 #[cfg(test)]
 mod tests;
+mod weighted;

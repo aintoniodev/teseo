@@ -28,6 +28,11 @@ impl Hash for MaskParams {
 }
 
 impl MaskParams {
+    /// Si la máscara sale de la luminancia del grupo y no de su opacidad.
+    pub fn luminosity(params: Option<&Self>) -> bool {
+        params.is_none_or(|params| !params.alpha)
+    }
+
     /// `None` si es el caso corriente. `backdrop` es RGB y solo cuenta en las
     /// máscaras de luminosidad; `transfer` son los bits de `TRANSFER_SAMPLES`
     /// muestras en `[0, 1]`.
