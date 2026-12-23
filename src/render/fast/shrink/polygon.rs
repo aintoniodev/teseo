@@ -251,6 +251,15 @@ impl Marks {
         }
     }
 
+    /// Indica si ningún tramo vivo cambia: ningún lado lo corta y está dentro.
+    pub fn untouched(&self, lo: &[f32], hi: &[f32], rule: FillRule) -> bool {
+        let marks = self.winding.iter().zip(&self.cuts);
+        let ends = lo.iter().zip(hi);
+        marks
+            .zip(ends)
+            .all(|((&winding, &cuts), (&lo, &hi))| lo >= hi || (cuts == 0 && inside(winding, rule)))
+    }
+
     /// Resultado del tramo `i`, que iba de `lo` a `hi` a la altura `y`.
     #[inline]
     pub fn cut(

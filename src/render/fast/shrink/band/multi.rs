@@ -53,6 +53,9 @@ impl Simple {
             Relation::Crosses => {
                 let (lo, hi) = (&self.lo[range.clone()], &self.hi[range.clone()]);
                 work.marks.scan(&work.near, &ys[range.clone()], lo, hi);
+                if work.marks.untouched(lo, hi, polygon.rule) {
+                    return true;
+                }
                 for (k, i) in range.enumerate() {
                     let cut = work.marks.cut(
                         k,
@@ -212,6 +215,9 @@ impl Multi {
             pieces,
         } = work;
         marks.scan(near, &self.live.ys, &self.live.lo, &self.live.hi);
+        if marks.untouched(&self.live.lo, &self.live.hi, polygon.rule) {
+            return;
+        }
         self.begin();
         for i in 0..self.len() {
             let ends = (self.live.lo[i], self.live.hi[i]);
