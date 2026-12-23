@@ -28,38 +28,77 @@ impl Worker {
         let Some((start, end)) = clip_to_band(a, b, &self.band.band_region) else {
             return;
         };
-        let (dx, dy) = (end.x - start.x, end.y - start.y);
-        let ink = dx.hypot(dy) * width;
-        if !(ink.is_finite() && ink > 0.0) {
+        walk(start, end, width, |x, y, area| self.add_subcell(x, y, area));
+    }
+
+    /// Los cuatro lados de `corners`, con el ancho de cada par. Lo mismo que
+    /// cuatro `add_hairline`; con la figura entera bien dentro de la banda, sin
+    /// recortar cada lado ni comprobar cada subcelda.
+    #[inline]
+    pub(super) fn add_hair_quad(&mut self, corners: &[Point; 4], widths: [f64; 2]) {
+        let inside = well_inside(corners, &self.band.band_region);
+        for i in 0..4 {
+            let (a, b, width) = (corners[i], corners[(i + 1) % 4], widths[i % 2]);
+            if !inside {
+                self.add_hairline(a, b, width);
+                continue;
+            }
+            // El extremo tal como lo deja el recorte, redondeo incluido.
+            let end = Point::new(a.x + (b.x - a.x), a.y + (b.y - a.y));
+            walk(a, end, width, |x, y, area| {
+                self.add_batch_ready(x >> 2, y >> 2, ((y & 3) * 4 + (x & 3)) as usize, area);
+            });
+        }
+    }
+}
+
+/// Si los puntos distan al menos dos subceldas de los bordes de la banda: ni el
+/// redondeo del recorrido se sale de ella. Con `NaN`, no.
+#[inline]
+fn well_inside(points: &[Point; 4], band: &Region) -> bool {
+    let (left, top) = (f64::from(band.x0) * 4.0, f64::from(band.y0) * 4.0);
+    let (right, bottom) = (f64::from(band.x1) * 4.0, f64::from(band.y1) * 4.0);
+    points
+        .iter()
+        .all(|p| p.x >= left + 2.0 && p.x <= right - 2.0 && p.y >= top + 2.0 && p.y <= bottom - 2.0)
+}
+
+/// Reparte entre las subceldas que cruza, por el largo que pasa en cada una, la
+/// tinta del segmento ya recortado de `start` a `end`.
+#[inline(always)]
+fn walk(start: Point, end: Point, width: f64, mut deposit: impl FnMut(i32, i32, f32)) {
+    let (dx, dy) = (end.x - start.x, end.y - start.y);
+    // Recortado a la banda, el cuadrado no desborda: sobra `hypot`.
+    let ink = (dx * dx + dy * dy).sqrt() * width;
+    if !(ink.is_finite() && ink > 0.0) {
+        return;
+    }
+    let (mut x, mut y) = (start.x.floor() as i32, start.y.floor() as i32);
+    // Parámetro del siguiente borde de columna y de fila.
+    let next = |p: f64, cell: i32, d: f64| {
+        if d == 0.0 {
+            return (f64::INFINITY, f64::INFINITY, 0);
+        }
+        let edge = f64::from(cell) + if d > 0.0 { 1.0 } else { 0.0 };
+        ((edge - p) / d, 1.0 / d.abs(), if d > 0.0 { 1 } else { -1 })
+    };
+    let (mut tx, step_x, ix) = next(start.x, x, dx);
+    let (mut ty, step_y, iy) = next(start.y, y, dy);
+    let mut t = 0.0f64;
+    // Ya recortado, cruza como mucho estas subceldas: el tope no depende del
+    // redondeo de `t`.
+    let cells = dx.abs() as usize + dy.abs() as usize + 4;
+    for _ in 0..cells {
+        let until = tx.min(ty).min(1.0);
+        deposit(x, y, (ink * (until - t)) as f32);
+        t = until;
+        if t >= 1.0 {
             return;
         }
-        let (mut x, mut y) = (start.x.floor() as i32, start.y.floor() as i32);
-        // Parámetro del siguiente borde de columna y de fila.
-        let next = |p: f64, cell: i32, d: f64| {
-            if d == 0.0 {
-                return (f64::INFINITY, f64::INFINITY, 0);
-            }
-            let edge = f64::from(cell) + if d > 0.0 { 1.0 } else { 0.0 };
-            ((edge - p) / d, 1.0 / d.abs(), d.signum() as i32)
-        };
-        let (mut tx, step_x, ix) = next(start.x, x, dx);
-        let (mut ty, step_y, iy) = next(start.y, y, dy);
-        let mut t = 0.0f64;
-        // Ya recortado, cruza como mucho estas subceldas: el tope no depende
-        // del redondeo de `t`.
-        let cells = dx.abs() as usize + dy.abs() as usize + 4;
-        for _ in 0..cells {
-            let until = tx.min(ty).min(1.0);
-            self.add_subcell(x, y, (ink * (until - t)) as f32);
-            t = until;
-            if t >= 1.0 {
-                return;
-            }
-            if tx <= ty {
-                (x, tx) = (x + ix, tx + step_x);
-            } else {
-                (y, ty) = (y + iy, ty + step_y);
-            }
+        if tx <= ty {
+            (x, tx) = (x + ix, tx + step_x);
+        } else {
+            (y, ty) = (y + iy, ty + step_y);
         }
     }
 }
