@@ -82,10 +82,7 @@ fn a_round_that_does_not_fit_goes_to_the_interpreter() {
         _ => standard(i),
     });
     assert_eq!(
-        Rounds::recognize(&function(&source, 1000.0))
-            .unwrap()
-            .table
-            .len(),
+        Rounds::recognize(&function(&source, 1000.0)).unwrap().count,
         // La ronda 70 sí cierra; lo que cambia es lo que va detrás.
         71
     );
@@ -137,6 +134,16 @@ fn inputs_must_be_integers() {
     );
 }
 
+/// La GPU con esos tramos, o `None` si la máquina no tiene. Si la tiene y la
+/// biblioteca no compila, falla: callarlo apagaría la GPU sin avisar.
+pub(super) fn gpu(words: &[sys::metal::GpuStage], lanes: usize) -> Option<sys::metal::Gpu> {
+    match sys::metal::Gpu::open(words, lanes) {
+        Ok(gpu) => Some(gpu),
+        Err(sys::metal::OpenError::NoDevice) => None,
+        Err(sys::metal::OpenError::Build) => panic!("la biblioteca Metal no compila"),
+    }
+}
+
 /// Las rondas en la GPU dan, reducidas, lo mismo que en la CPU. Sin GPU no hay
 /// nada que comparar.
 #[test]
@@ -167,16 +174,22 @@ fn gpu_rounds_match_cpu_rounds() {
             .iter()
             .map(|&[.., m]| (((1i64 << 31) + i64::from(m) / 2) / i64::from(m)) as i32)
             .collect();
-        let floats: Vec<[f32; 4]> = table.iter().map(|s| s.map(|v| v as f32)).collect();
-        let mixed = moduli[0] != moduli[1];
-        let Some(mut gpu) = sys::metal::Gpu::open(&floats, mixed, lanes) else {
+        let exact = moduli[0] != moduli[1];
+        let stage = stages::Stage::Modular {
+            table: table.clone(),
+            inverses,
+            exact,
+            shift: [0, 0],
+        };
+        let words = table::gpu_stages(std::slice::from_ref(&stage)).unwrap();
+        let Some(mut gpu) = gpu(&words, lanes) else {
             return;
         };
         let mut a: Vec<i32> = (0..lanes as i32).map(|i| i % 1001).collect();
         let mut b: Vec<i32> = (0..lanes as i32).map(|i| 1000 - i * 7 % 1001).collect();
         let (mut c, mut d) = (a.clone(), b.clone());
         assert!(gpu.run(&mut a, &mut b), "la GPU no terminó");
-        sys::modular_rounds(&table, &inverses, mixed, &mut c, &mut d);
+        stage.run(&mut c, &mut d);
         let m = table[rounds - 1][3];
         let reduced = |v: &[i32]| -> Vec<i32> { v.iter().map(|v| v.rem_euclid(m)).collect() };
         assert_eq!(
@@ -308,8 +321,8 @@ fn mixed_rounds_keep_their_colors_in_the_precomputed_table() {
     let source = program(40_001, mixed);
     let f = function(&source, 300.0);
     let rounds = Rounds::recognize(&f).expect("se reconoce");
-    assert_eq!(rounds.table.len(), 40_001);
-    assert_ne!(rounds.shift, [0, 0]);
+    assert_eq!(rounds.count, 40_001);
+    assert_ne!(rounds.stages[0].pending().unwrap().0, [0, 0]);
     let flat: Vec<f64> = (0..600u32).map(|i| f64::from(i * 37 % 301)).collect();
     let mut expected = vec![None; flat.len() / 2];
     for (point, color) in flat.chunks(2).zip(&mut expected) {
