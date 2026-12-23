@@ -71,3 +71,26 @@ fn soft_mask_may_be_jpx() {
     let mask = object("/ColorSpace /DeviceGray /BitsPerComponent 8", &flat(&[64]));
     assert_eq!(first_pixel(&[image, mask]), ([9, 8, 7], Some(64)));
 }
+
+/// El flujo dentro de una caja JP2 con las cajas `boxes` en su cabecera.
+fn jp2(boxes: &[(&[u8; 4], &[u8])], codestream: &[u8]) -> Vec<u8> {
+    let wrap = |kind: &[u8], body: &[u8]| {
+        let length = (body.len() as u32 + 8).to_be_bytes();
+        [&length[..], kind, body].concat()
+    };
+    let inner: Vec<u8> = boxes.iter().flat_map(|(k, b)| wrap(*k, b)).collect();
+    let signature = wrap(b"jP  ", b"\r\n\x87\n");
+    [signature, wrap(b"jp2h", &inner), wrap(b"jp2c", codestream)].concat()
+}
+
+#[test]
+fn palette_maps_indices_to_colour() {
+    // Dos entradas de tres columnas de 8 bits.
+    let pclr = [0, 2, 3, 7, 7, 7, 0, 0, 0, 10, 20, 30];
+    let cmap = [0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2];
+    let data = jp2(&[(b"pclr", &pclr), (b"cmap", &cmap)], &flat(&[1]));
+    assert_eq!(first_pixel(&[object("", &data)]).0, [10, 20, 30]);
+    // Con `Indexed` en el PDF manda la tabla del PDF.
+    let indexed = object("/ColorSpace [/Indexed /DeviceRGB 1 <000000 405060>]", &data);
+    assert_eq!(first_pixel(&[indexed]).0, [0x40, 0x50, 0x60]);
+}

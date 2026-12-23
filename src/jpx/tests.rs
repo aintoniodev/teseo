@@ -143,6 +143,14 @@ pub(crate) struct Setup {
     pub(crate) modes: u8,
     /// 0 LRCP, 4 CPRL.
     pub(crate) order: u8,
+    /// Marcadores `SOP` y `EPH` alrededor de cada cabecera.
+    pub(crate) marked: bool,
+    /// Cabeceras de paquete: 0 con los datos, 1 en `PPT`, 2 en `PPM`.
+    pub(crate) packed: u8,
+    /// Desplazamiento de la región de interés.
+    pub(crate) roi: u8,
+    /// Un `POC`: la resolución 0 en LRCP y el resto en CPRL.
+    pub(crate) changes: bool,
 }
 
 const MB: u32 = 14;
@@ -165,7 +173,8 @@ fn bands(mut data: Vec<i32>, mut r: Rect, levels: usize) -> Vec<Vec<(BandKind, R
     out
 }
 
-fn packet(setup: &Setup, bands: &[(BandKind, Rect, Vec<i32>)]) -> Vec<u8> {
+/// Cabecera y datos de un paquete.
+fn packet(setup: &Setup, bands: &[(BandKind, Rect, Vec<i32>)]) -> (Vec<u8>, Vec<u8>) {
     let mut bits = Bits::default();
     let mut body = Vec::new();
     bits.put(1, 1);
@@ -176,18 +185,27 @@ fn packet(setup: &Setup, bands: &[(BandKind, Rect, Vec<i32>)]) -> Vec<u8> {
         }
         // Un solo bloque: la sub-banda cabe en una celda de 64.
         assert!(r[0] / 64 == (r[2] - 1) / 64 && r[1] / 64 == (r[3] - 1) / 64);
+        // Una de cada tres muestras es la región de interés (anexo H).
+        let values: Vec<i32> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| if i % 3 == 0 { v << setup.roi } else { v })
+            .collect();
         let coded = values
             .iter()
             .any(|&v| v != 0)
-            .then(|| encode(values, (w, h), *kind, setup.modes));
-        put_block(&mut bits, &mut body, coded, MB);
+            .then(|| encode(&values, (w, h), *kind, setup.modes));
+        put_block(&mut bits, &mut body, coded, MB + u32::from(setup.roi));
     }
-    let mut out = bits.finish();
-    out.extend(body);
-    out
+    let mut header = bits.finish();
+    if setup.marked {
+        header.extend([0xFF, 0x92]);
+    }
+    (header, body)
 }
 
-fn tile_data(setup: &Setup, image: &[Vec<i32>], rect: Rect) -> Vec<u8> {
+/// Cabeceras aparte (vacío si van con los datos) y datos de una tesela.
+fn tile_data(setup: &Setup, image: &[Vec<i32>], rect: Rect) -> (Vec<u8>, Vec<u8>) {
     let width = setup.size.0;
     let mut planes: Vec<Vec<i32>> = image
         .iter()
@@ -217,15 +235,28 @@ fn tile_data(setup: &Setup, image: &[Vec<i32>], rect: Rect) -> Vec<u8> {
     if setup.order == 4 {
         order.sort_by_key(|&(r, c)| (c, r));
     }
+    if setup.changes {
+        order.sort_by_key(|&(r, c)| if r == 0 { (0, 0, c) } else { (1, c, r) });
+    }
     // Una resolución sin muestras no tiene recintos ni paquetes (B.6).
     order.retain(|&(r, _)| {
         let low = (0..setup.levels - r).fold(rect, |rect, _| half(rect));
         low[2] > low[0] && low[3] > low[1]
     });
-    order
-        .into_iter()
-        .flat_map(|(r, c)| packet(setup, &split[c][r]))
-        .collect()
+    let (mut headers, mut data) = (Vec::new(), Vec::new());
+    for (number, (r, c)) in order.into_iter().enumerate() {
+        let (header, body) = packet(setup, &split[c][r]);
+        if setup.marked {
+            data.extend([0xFF, 0x91, 0, 4, 0, number as u8]);
+        }
+        if setup.packed == 0 {
+            data.extend(header);
+        } else {
+            headers.extend(header);
+        }
+        data.extend(body);
+    }
+    (headers, data)
 }
 
 fn marker(out: &mut Vec<u8>, code: u16, body: &[u8]) {
@@ -246,7 +277,8 @@ pub(crate) fn codestream(setup: &Setup, image: &[Vec<i32>]) -> Vec<u8> {
         siz.extend([7, 1, 1]);
     }
     marker(&mut out, 0xFF51, &siz);
-    let cod = [0, setup.order, 0, 1, u8::from(setup.colour)];
+    let flags = if setup.marked { 6 } else { 0 };
+    let cod = [flags, setup.order, 0, 1, u8::from(setup.colour)];
     let style = [setup.levels as u8, 4, 4, setup.modes, 1];
     marker(&mut out, 0xFF52, &[cod, style].concat());
     let mut qcd = vec![0x40];
@@ -255,18 +287,43 @@ pub(crate) fn codestream(setup: &Setup, image: &[Vec<i32>]) -> Vec<u8> {
         1 + 3 * setup.levels,
     ));
     marker(&mut out, 0xFF5C, &qcd);
+    if setup.roi > 0 {
+        for c in 0..setup.components {
+            marker(&mut out, 0xFF5E, &[c as u8, 0, setup.roi]);
+        }
+    }
+    if setup.changes {
+        let all = setup.components as u8;
+        let first = [0, 0, 0, 1, 1, all, 0];
+        let rest = [1, 0, 0, 1, setup.levels as u8 + 1, all, 4];
+        marker(&mut out, 0xFF5F, &[first, rest].concat());
+    }
     let across = w.div_ceil(setup.tile);
+    let mut parts = Vec::new();
+    let mut packed_main = vec![0u8];
     for index in 0..across * h.div_ceil(setup.tile) {
         let (x, y) = (index % across * setup.tile, index / across * setup.tile);
         let rect = [x, y, (x + setup.tile).min(w), (y + setup.tile).min(h)];
-        let data = tile_data(setup, image, rect);
+        let (headers, data) = tile_data(setup, image, rect);
+        let mut extra = Vec::new();
+        if setup.packed == 1 {
+            marker(&mut extra, 0xFF61, &[&[0], headers.as_slice()].concat());
+        } else if setup.packed == 2 {
+            packed_main.extend((headers.len() as u32).to_be_bytes());
+            packed_main.extend(headers);
+        }
         let mut sot = (index as u16).to_be_bytes().to_vec();
-        sot.extend((data.len() as u32 + 14).to_be_bytes());
+        sot.extend(((data.len() + extra.len()) as u32 + 14).to_be_bytes());
         sot.extend([0, 1]);
-        marker(&mut out, 0xFF90, &sot);
-        out.extend([0xFF, 0x93]);
-        out.extend(data);
+        marker(&mut parts, 0xFF90, &sot);
+        parts.extend(extra);
+        parts.extend([0xFF, 0x93]);
+        parts.extend(data);
     }
+    if setup.packed == 2 {
+        marker(&mut out, 0xFF60, &packed_main);
+    }
+    out.extend(parts);
     out.extend([0xFF, 0xD9]);
     out
 }
@@ -292,6 +349,10 @@ pub(crate) const BASE: Setup = Setup {
     colour: true,
     modes: 0,
     order: 0,
+    marked: false,
+    packed: 0,
+    roi: 0,
+    changes: false,
 };
 
 #[test]
@@ -320,6 +381,28 @@ fn lossless_streams_round_trip() {
             levels: 5,
             components: 2,
             colour: false,
+            ..BASE
+        },
+        Setup {
+            marked: true,
+            tile: 20,
+            ..BASE
+        },
+        Setup {
+            packed: 1,
+            marked: true,
+            tile: 20,
+            ..BASE
+        },
+        Setup {
+            packed: 2,
+            tile: 13,
+            ..BASE
+        },
+        Setup { roi: 12, ..BASE },
+        Setup {
+            changes: true,
+            tile: 20,
             ..BASE
         },
     ];
