@@ -117,7 +117,7 @@ fn a_keyed_color_does_not_bleed_into_its_neighbours() {
     const SIDE: usize = 7000;
     let data: Vec<u8> = (0..SIDE * SIDE)
         .flat_map(|i| {
-            if (i % SIDE + i / SIDE) % 2 == 0 {
+            if (i % SIDE + i / SIDE).is_multiple_of(2) {
                 [255, 0, 255]
             } else {
                 [0, 255, 0]
@@ -141,7 +141,7 @@ fn hidden_colors_do_not_bleed_through_a_soft_mask() {
     const SIDE: usize = 7000;
     let checker: Vec<u8> = (0..SIDE * SIDE)
         .map(|i| {
-            if (i % SIDE + i / SIDE) % 2 == 0 {
+            if (i % SIDE + i / SIDE).is_multiple_of(2) {
                 0
             } else {
                 255
@@ -259,7 +259,12 @@ fn an_image_soft_mask_replaces_the_state_one_in_annotations() {
          /XObject << /I 7 0 R >> /ExtGState << /G << /SMask << /S /Luminosity /G 9 0 R >> >> >> >>",
         b"/G gs q 80 0 0 80 0 0 cm /I Do Q",
     );
-    let soft = image(2, 2, "/BitsPerComponent 8 /ColorSpace /DeviceGray", &[255; 4]);
+    let soft = image(
+        2,
+        2,
+        "/BitsPerComponent 8 /ColorSpace /DeviceGray",
+        &[255; 4],
+    );
     let red = image(
         2,
         2,
@@ -292,7 +297,13 @@ fn an_image_soft_mask_replaces_the_state_one_in_annotations() {
 /// que dos no caben en los de la página.
 fn checker_stencil(phase: usize) -> Vec<u8> {
     let data: Vec<u8> = (0..1600)
-        .flat_map(|y: usize| [if (y + phase) % 2 == 0 { 0x55u8 } else { 0xaa }; 200])
+        .flat_map(|y: usize| {
+            [if (y + phase).is_multiple_of(2) {
+                0x55u8
+            } else {
+                0xaa
+            }; 200]
+        })
         .collect();
     image(1600, 1600, "/ImageMask true", &data)
 }

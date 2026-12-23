@@ -893,9 +893,7 @@ impl<'d> Builder<'d> {
     ) -> Result<(Scene, crate::content::ParallelStats), Error> {
         self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
         let chunks = self.load_content_chunks(page)?;
-        crate::content::parallel::build_scene_parallel_stats(
-            self.doc, page, chunks, options,
-        )
+        crate::content::parallel::build_scene_parallel_stats(self.doc, page, chunks, options)
     }
 
     /// Devuelve los flujos en bruto si todo el contenido son FlateDecode sin
@@ -1002,9 +1000,7 @@ impl<'d> Builder<'d> {
             let _ = source.advise(crate::sys::Advice::DontNeed, 0..source.len());
         }
         if let Some(options) = crate::content::parallel::options_for_total(total) {
-            return crate::content::parallel::build_scene_parallel(
-                self.doc, page, chunks, options,
-            );
+            return crate::content::parallel::build_scene_parallel(self.doc, page, chunks, options);
         }
         if total < 1 << 20 {
             self.prefetch_patterns(page);

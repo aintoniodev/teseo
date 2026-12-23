@@ -48,7 +48,11 @@ pub(crate) fn drawn_sizes(
         }
         let own = places[index].take();
         children(scene, &scene.nodes[index], &mut |child, placed, direct| {
-            add_places(&mut places[child], own.as_deref().filter(|_| direct), placed);
+            add_places(
+                &mut places[child],
+                own.as_deref().filter(|_| direct),
+                placed,
+            );
             let m = absolute(placed).then(bound);
             let bound = &mut bounds[child];
             *bound = Some(bound.map_or(m, |b| {

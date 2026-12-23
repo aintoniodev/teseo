@@ -59,7 +59,11 @@ pub(super) fn vectorize(doc: &Document, scene: &mut Scene, budgeted: bool) -> Re
     // Las que dejan de ser imagen; `None` las que no pintan nada.
     let mut traced: HashMap<usize, Option<PathId>> = HashMap::new();
     for (pending, ids) in stencils.into_values() {
-        let allowed = if budgeted { left.min(MAX_RECTS) } else { MAX_RECTS };
+        let allowed = if budgeted {
+            left.min(MAX_RECTS)
+        } else {
+            MAX_RECTS
+        };
         let path = match trace(doc, &pending, allowed) {
             Ok(Some((path, rects))) => {
                 left = left.saturating_sub(rects);
@@ -114,7 +118,10 @@ fn rewrite(scene: &mut Scene, traced: &HashMap<usize, Option<PathId>>) {
             };
             Place::Fill(path.map(|path| {
                 let paint = paints.entry(color.map(f32::to_bits));
-                (path, *paint.or_insert_with(|| scene.add_paint(Paint::Rgb(color))))
+                (
+                    path,
+                    *paint.or_insert_with(|| scene.add_paint(Paint::Rgb(color))),
+                )
             }))
         })
         .collect();

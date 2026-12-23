@@ -3,10 +3,10 @@
 //! hilos la hayan construido.
 
 use crate::content::image_budget::Shrink;
-use crate::content::stencil;
 use crate::content::resources::{
     ImageInput, get_optional, image_header, parse_image_source, parse_interpolate,
 };
+use crate::content::stencil;
 use crate::document::Document;
 use crate::error::Error;
 use crate::scene::{ImageData, ImageSource, Scene};
