@@ -358,6 +358,13 @@ impl General {
                 continue;
             }
             intersect(&row.clip, spans, &mut self.scratch);
+            // Sin recortes guardados, lo de fuera del recorte ya está
+            // acumulado: si el relleno cubre todo lo vivo, sobran los tramos.
+            if alpha >= 1.0 && self.saved.is_empty() && self.scratch == row.clip {
+                row.paint.clear();
+                row.paint.push((0.0, color));
+                continue;
+            }
             for &(a, b) in &self.scratch {
                 paint_over(&mut row.paint, a, b, color, alpha);
             }
