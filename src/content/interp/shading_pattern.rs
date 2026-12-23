@@ -186,17 +186,23 @@ impl Builder<'_> {
         };
         let margin = 2.0 * self.room.unit().unwrap_or(1.0);
         let cover = self.add_box(area.x0(), area.y0(), area.x1(), area.y1(), margin);
+        // Dentro del grupo nada se dibuja fuera de esa caja.
+        let inner = State {
+            clip: Some(self.intern_clip(None, cover, Matrix::identity(), FillRule::NonZero)),
+            ..State::default()
+        };
+        let inner = self.intern_state(inner);
         let fill = Op::Fill {
             path: cover,
             to_node: self.intern_matrix(Matrix::identity()),
             rule: FillRule::NonZero,
             paint: self.intern_paint(Paint::Rgb(color)),
-            state: self.intern_state(State::default()),
+            state: inner,
         };
         let shade = Op::Shade {
             shading,
             to_node: self.intern_matrix(matrix),
-            state: self.intern_state(State::default()),
+            state: inner,
         };
         let node = self.scene.add_node(Node {
             bbox: None,
