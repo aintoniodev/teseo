@@ -1,6 +1,7 @@
 //! Tipos de la página ya entendida, sin lógica de dibujo.
 
 use crate::error::Error;
+use crate::filters::Predictor;
 use crate::geom::{Matrix, Point, Rect};
 use crate::shading::Shading;
 use crate::soft_mask::MaskParams;
@@ -594,7 +595,11 @@ pub enum ImageData {
     Flate {
         source: Source,
         range: Range<usize>,
+        /// El predictor que hay que deshacer tras inflar.
+        predictor: Option<Predictor>,
     },
+    /// Todavía sin leer: la construcción de la escena la sustituye al acabar.
+    Pending(Arc<crate::content::deferred::PendingImage>),
     /// RGB ya decodificado con la máscara propia de la imagen.
     Masked {
         rgb: Arc<[u8]>,
@@ -642,7 +647,7 @@ impl ImageSource {
         let (rgb, alpha) = match &self.data {
             ImageData::Rgb(rgb) => (rgb, None),
             ImageData::Masked { rgb, alpha } => (rgb, Some(alpha)),
-            ImageData::Flate { .. } => {
+            ImageData::Flate { .. } | ImageData::Pending(_) => {
                 return Err(Error::Unsupported("imagen con datos Flate".into()));
             }
         };

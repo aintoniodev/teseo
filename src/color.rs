@@ -8,6 +8,7 @@
 
 use crate::document::Document;
 use crate::error::Error;
+use crate::filters::Cap;
 use crate::function::Function;
 use crate::syntax::{Dict, Obj};
 
@@ -357,7 +358,7 @@ fn parse_indexed(
     let needed = (usize::from(hival) + 1) * base.components();
     let mut table = match doc.deref(table)? {
         Obj::Str(bytes) => bytes.to_vec(),
-        Obj::Stream(stream) => doc.stream_data_vec(&stream)?,
+        Obj::Stream(stream) => doc.stream_data_capped(&stream, Cap::truncated(needed))?,
         _ => return Err(Error::Invalid("tabla de Indexed no válida".into())),
     };
     if table.len() < needed {

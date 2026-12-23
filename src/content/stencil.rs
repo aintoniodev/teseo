@@ -12,7 +12,10 @@ use crate::syntax::{Dict, Obj, Stream};
 /// Píxeles de una plantilla como mucho.
 const MAX_PIXELS: u64 = 1 << 28;
 /// Rectángulos de una plantilla como mucho: acota la escena.
-const MAX_RECTS: usize = 1 << 21;
+pub(crate) const MAX_RECTS: usize = 1 << 21;
+/// Rectángulos que suman las de color liso de la página; las que no quepan se
+/// pintan como máscara.
+pub(crate) const PAGE_RECTS: usize = 3 << 20;
 
 pub(crate) fn is_mask(doc: &Document, dict: &Dict) -> Result<bool, Error> {
     Ok(get_optional(doc, dict, b"ImageMask")?.is_some_and(|v| v.as_bool() == Some(true)))
@@ -88,11 +91,24 @@ fn runs(row: &[u8], width: usize, painted: bool, out: &mut Vec<(usize, usize)>) 
     }
 }
 
-/// Las filas seguidas con los mismos tramos forman un solo rectángulo. Las que
-/// falten de unos datos cortados no pintan.
+/// El trazado de una plantilla que se rellena al momento.
 pub(crate) fn path(doc: &Document, dict: &Dict, samples: &[u8]) -> Result<PathBuilder, Error> {
-    let (width, height) = size(doc, dict)?;
+    let size = size(doc, dict)?;
     let painted = painted_bit(doc, dict)?;
+    let path = rectangles(samples, size, painted, MAX_RECTS);
+    let (builder, _) =
+        path.ok_or_else(|| Error::Unsupported("plantilla demasiado compleja".into()))?;
+    Ok(builder)
+}
+
+/// Las filas seguidas con los mismos tramos forman un solo rectángulo. Las que
+/// falten de unos datos cortados no pintan. `None` si salen más de `allowed`.
+pub(crate) fn rectangles(
+    data: &[u8],
+    (width, height): (usize, usize),
+    painted: bool,
+    allowed: usize,
+) -> Option<(PathBuilder, usize)> {
     let row_bytes = width.div_ceil(8);
     let mut builder = PathBuilder::new();
     let (mut open, mut row) = (Vec::new(), Vec::new());
@@ -110,7 +126,7 @@ pub(crate) fn path(doc: &Document, dict: &Dict, samples: &[u8]) -> Result<PathBu
         }
     };
     for line in 0..height {
-        match samples.get(line * row_bytes..) {
+        match data.get(line * row_bytes..) {
             Some(rest) if !rest.is_empty() => {
                 runs(&rest[..row_bytes.min(rest.len())], width, painted, &mut row);
             }
@@ -118,8 +134,8 @@ pub(crate) fn path(doc: &Document, dict: &Dict, samples: &[u8]) -> Result<PathBu
         }
         if row != open {
             rects += open.len();
-            if rects > MAX_RECTS {
-                return Err(Error::Unsupported("plantilla demasiado compleja".into()));
+            if rects > allowed {
+                return None;
             }
             emit(&open, top, line);
             std::mem::swap(&mut open, &mut row);
@@ -127,5 +143,5 @@ pub(crate) fn path(doc: &Document, dict: &Dict, samples: &[u8]) -> Result<PathBu
         }
     }
     emit(&open, top, height);
-    Ok(builder)
+    Some((builder, rects + open.len()))
 }

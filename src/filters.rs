@@ -7,13 +7,19 @@ mod ascii;
 pub mod ccitt;
 mod lzw;
 mod predictor;
+mod rows;
 mod run_length;
+
+pub use predictor::Predictor;
+pub(crate) use predictor::parallel::inflate_predicted;
 
 #[cfg(test)]
 mod tests;
 
 use crate::error::Error;
 use crate::syntax::{Dict, Obj};
+
+pub(crate) use rows::for_each_row;
 
 /// Tope de bytes descomprimidos de un flujo cuando quien lo lee no sabe uno
 /// mejor. El mayor contenido legítimo medido ronda los 550 MB.

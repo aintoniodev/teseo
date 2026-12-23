@@ -1,11 +1,13 @@
 //! Construcción de la `Scene`, deduplicación de nodos y estado, y caché de
 //! recursos.
 
+use crate::content::deferred;
+use crate::content::meshes::{MeshBudget, is_lattice};
 use crate::content::optional::{self, OptionalContent};
 use crate::content::resources::{
     ExtGStateDef, FontDef, FormDef, FormResources, PaintType, ParsedPattern, ResourceScopeId,
     SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_extgstate, parse_font,
-    parse_form_def, parse_image, parse_pattern_header,
+    parse_form_def, parse_pattern_header,
 };
 use crate::content::state::{
     ColorSpace, ColorValue, ColorValueKey, FontDefId, GraphicsState, PatternColor, PatternColorKey,
@@ -18,8 +20,8 @@ use crate::filters::{Cap, STREAM_LIMIT};
 use crate::geom::{Matrix, Rect};
 use crate::pages::PageInfo;
 use crate::scene::{
-    Blend, Clip, ClipId, ImageId, ImageSource, MatrixId, Node, NodeId, Op, Paint, PaintId, PathId,
-    Scene, ShadingId, SoftMask, State, StateId, StrokeId, StrokeStyle, Tiling, TilingId,
+    Blend, Clip, ClipId, ImageId, MatrixId, Node, NodeId, Op, Paint, PaintId, PathId, Scene,
+    ShadingId, SoftMask, State, StateId, StrokeId, StrokeStyle, Tiling, TilingId,
 };
 use crate::soft_mask::MaskParams;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
@@ -214,11 +216,17 @@ pub struct Builder<'d> {
     patterns: Vec<PatternInfo>,
     shading_refs: HashMap<ObjRef, ShadingId>,
     image_refs: HashMap<ObjRef, ImageId>,
+    /// Las plantillas pendientes ya puestas en la escena, por objeto y color.
+    pub(crate) stencil_refs: HashMap<(ObjRef, [u32; 3]), ImageId>,
+    /// Si lo de ahora son anotaciones, los bytes de imagen que han leído.
+    pub(crate) annotation_bytes: Option<usize>,
     prefetched_streams: HashMap<ObjRef, Vec<u8>>,
     prefetched_headers: HashMap<ObjRef, crate::content::resources::PatternHeader>,
     /// Bytes de contenido descomprimido que se están ejecutando.
     live_content: usize,
     prefetched_shadings: HashMap<ObjRef, crate::shading::Shading>,
+    /// Vértices de retícula que la página lleva.
+    pub(crate) meshes: MeshBudget,
     /// Texto pintado glifo a glifo: trazados, recorte y topes.
     pub(crate) text: crate::content::embedded_text::OutlineText,
 }
@@ -241,6 +249,8 @@ impl<'d> Builder<'d> {
         Self {
             doc,
             scene,
+            stencil_refs: HashMap::new(),
+            annotation_bytes: None,
             optional_content: None,
             resource_tables: HashMap::new(),
             node_cache: HashMap::new(),
@@ -263,6 +273,7 @@ impl<'d> Builder<'d> {
             prefetched_headers: HashMap::new(),
             live_content: 0,
             prefetched_shadings: HashMap::new(),
+            meshes: Default::default(),
             text: Default::default(),
         }
     }
@@ -542,13 +553,8 @@ impl<'d> Builder<'d> {
         {
             return Ok(id);
         }
-        let shading = if let Some(r) = reference
-            && let Some(prefetched) = self.prefetched_shadings.remove(&r)
-        {
-            prefetched
-        } else {
-            crate::shading::Shading::parse(self.doc, raw)?
-        };
+        let prefetched = reference.and_then(|r| self.prefetched_shadings.remove(&r));
+        let shading = self.meshes.take(self.doc, raw, prefetched)?;
         let id = self.scene.add_shading(shading);
         if let Some(r) = reference {
             self.shading_refs.insert(r, id);
@@ -612,7 +618,8 @@ impl<'d> Builder<'d> {
             .cloned()
             .map(Arc::new)
             .ok_or_else(|| Error::Invalid("XObject Image no es un flujo".into()))?;
-        let image: ImageSource = parse_image(self.doc, reference, stream)?;
+        let image =
+            deferred::placeholder(self.doc, reference, stream, self.annotation_bytes.as_mut())?;
         let id = self.scene.add_image(image);
         self.image_refs.insert(reference, id);
         Ok(id)
@@ -945,6 +952,14 @@ impl<'d> Builder<'d> {
                 items.push((*r, value.clone()));
             }
         }
+        // Cada retícula puede llenar ella sola el tope: con muchas, de una en una.
+        let mut lattices = 0;
+        items.retain(|(_, value)| {
+            !is_lattice(self.doc, value) || {
+                lattices += 1;
+                lattices <= LARGE_SHADINGS_AT_ONCE
+            }
+        });
         if items.is_empty() {
             return;
         }
