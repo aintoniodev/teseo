@@ -151,6 +151,14 @@ pub(crate) struct Setup {
     pub(crate) roi: u8,
     /// Un `POC`: la resolución 0 en LRCP y el resto en CPRL.
     pub(crate) changes: bool,
+    /// Esquina de la imagen y de la primera tesela en la rejilla.
+    pub(crate) origin: (usize, usize),
+    pub(crate) tile_origin: (usize, usize),
+    /// Submuestreo de los componentes que siguen al primero.
+    pub(crate) sub: (usize, usize),
+    pub(crate) signed: bool,
+    /// Cuantización derivada: solo se escribe el paso de `LL`.
+    pub(crate) derived: bool,
 }
 
 const MB: u32 = 14;
@@ -174,7 +182,17 @@ fn bands(mut data: Vec<i32>, mut r: Rect, levels: usize) -> Vec<Vec<(BandKind, R
 }
 
 /// Cabecera y datos de un paquete.
-fn packet(setup: &Setup, bands: &[(BandKind, Rect, Vec<i32>)]) -> (Vec<u8>, Vec<u8>) {
+fn packet(
+    setup: &Setup,
+    bands: &[(BandKind, Rect, Vec<i32>)],
+    resolution: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    // Derivada, cada resolución por encima de la primera tiene un plano menos.
+    let mb = if setup.derived {
+        MB + 1 - resolution.max(1) as u32
+    } else {
+        MB
+    };
     let mut bits = Bits::default();
     let mut body = Vec::new();
     bits.put(1, 1);
@@ -195,7 +213,7 @@ fn packet(setup: &Setup, bands: &[(BandKind, Rect, Vec<i32>)]) -> (Vec<u8>, Vec<
             .iter()
             .any(|&v| v != 0)
             .then(|| encode(&values, (w, h), *kind, setup.modes));
-        put_block(&mut bits, &mut body, coded, MB + u32::from(setup.roi));
+        put_block(&mut bits, &mut body, coded, mb + u32::from(setup.roi));
     }
     let mut header = bits.finish();
     if setup.marked {
@@ -206,12 +224,18 @@ fn packet(setup: &Setup, bands: &[(BandKind, Rect, Vec<i32>)]) -> (Vec<u8>, Vec<
 
 /// Cabeceras aparte (vacío si van con los datos) y datos de una tesela.
 fn tile_data(setup: &Setup, image: &[Vec<i32>], rect: Rect) -> (Vec<u8>, Vec<u8>) {
-    let width = setup.size.0;
     let mut planes: Vec<Vec<i32>> = image
         .iter()
-        .map(|plane| {
-            (rect[1]..rect[3])
-                .flat_map(|y| plane[y * width + rect[0]..y * width + rect[2]].to_vec())
+        .enumerate()
+        .map(|(c, plane)| {
+            let whole = component_rect(image_rect(setup), step(setup, c));
+            let part = component_rect(rect, step(setup, c));
+            let width = whole[2] - whole[0];
+            (part[1]..part[3])
+                .flat_map(|y| {
+                    let row = (y - whole[1]) * width;
+                    plane[row + part[0] - whole[0]..row + part[2] - whole[0]].to_vec()
+                })
                 .map(|v| v - 128)
                 .collect()
         })
@@ -227,7 +251,8 @@ fn tile_data(setup: &Setup, image: &[Vec<i32>], rect: Rect) -> (Vec<u8>, Vec<u8>
     }
     let split: Vec<_> = planes
         .into_iter()
-        .map(|p| bands(p, rect, setup.levels))
+        .enumerate()
+        .map(|(c, p)| bands(p, component_rect(rect, step(setup, c)), setup.levels))
         .collect();
     let mut order: Vec<(usize, usize)> = (0..=setup.levels)
         .flat_map(|r| (0..setup.components).map(move |c| (r, c)))
@@ -239,13 +264,14 @@ fn tile_data(setup: &Setup, image: &[Vec<i32>], rect: Rect) -> (Vec<u8>, Vec<u8>
         order.sort_by_key(|&(r, c)| if r == 0 { (0, 0, c) } else { (1, c, r) });
     }
     // Una resolución sin muestras no tiene recintos ni paquetes (B.6).
-    order.retain(|&(r, _)| {
-        let low = (0..setup.levels - r).fold(rect, |rect, _| half(rect));
+    order.retain(|&(r, c)| {
+        let whole = component_rect(rect, step(setup, c));
+        let low = (0..setup.levels - r).fold(whole, |rect, _| half(rect));
         low[2] > low[0] && low[3] > low[1]
     });
     let (mut headers, mut data) = (Vec::new(), Vec::new());
     for (number, (r, c)) in order.into_iter().enumerate() {
-        let (header, body) = packet(setup, &split[c][r]);
+        let (header, body) = packet(setup, &split[c][r], r);
         if setup.marked {
             data.extend([0xFF, 0x91, 0, 4, 0, number as u8]);
         }
@@ -266,26 +292,30 @@ fn marker(out: &mut Vec<u8>, code: u16, body: &[u8]) {
 }
 
 pub(crate) fn codestream(setup: &Setup, image: &[Vec<i32>]) -> Vec<u8> {
-    let (w, h) = setup.size;
+    let [x0, y0, x1, y1] = image_rect(setup);
+    let (tx0, ty0) = setup.tile_origin;
     let mut out = vec![0xFF, 0x4F];
     let mut siz = vec![0, 0];
-    for v in [w, h, 0, 0, setup.tile, setup.tile, 0, 0] {
+    for v in [x1, y1, x0, y0, setup.tile, setup.tile, tx0, ty0] {
         siz.extend((v as u32).to_be_bytes());
     }
     siz.extend((setup.components as u16).to_be_bytes());
-    for _ in 0..setup.components {
-        siz.extend([7, 1, 1]);
+    for c in 0..setup.components {
+        let (dx, dy) = step(setup, c);
+        siz.extend([7 | u8::from(setup.signed) << 7, dx as u8, dy as u8]);
     }
     marker(&mut out, 0xFF51, &siz);
     let flags = if setup.marked { 6 } else { 0 };
     let cod = [flags, setup.order, 0, 1, u8::from(setup.colour)];
     let style = [setup.levels as u8, 4, 4, setup.modes, 1];
     marker(&mut out, 0xFF52, &[cod, style].concat());
+    let top = ((MB - 1) as u8) << 3;
     let mut qcd = vec![0x40];
-    qcd.extend(std::iter::repeat_n(
-        ((MB - 1) as u8) << 3,
-        1 + 3 * setup.levels,
-    ));
+    if setup.derived {
+        qcd = vec![0x41, top, 0];
+    } else {
+        qcd.extend(std::iter::repeat_n(top, 1 + 3 * setup.levels));
+    }
     marker(&mut out, 0xFF5C, &qcd);
     if setup.roi > 0 {
         for c in 0..setup.components {
@@ -298,12 +328,18 @@ pub(crate) fn codestream(setup: &Setup, image: &[Vec<i32>]) -> Vec<u8> {
         let rest = [1, 0, 0, 1, setup.levels as u8 + 1, all, 4];
         marker(&mut out, 0xFF5F, &[first, rest].concat());
     }
-    let across = w.div_ceil(setup.tile);
+    let across = (x1 - tx0).div_ceil(setup.tile);
     let mut parts = Vec::new();
     let mut packed_main = vec![0u8];
-    for index in 0..across * h.div_ceil(setup.tile) {
-        let (x, y) = (index % across * setup.tile, index / across * setup.tile);
-        let rect = [x, y, (x + setup.tile).min(w), (y + setup.tile).min(h)];
+    for index in 0..across * (y1 - ty0).div_ceil(setup.tile) {
+        let x = tx0 + index % across * setup.tile;
+        let y = ty0 + index / across * setup.tile;
+        let rect = [
+            x.max(x0),
+            y.max(y0),
+            (x + setup.tile).min(x1),
+            (y + setup.tile).min(y1),
+        ];
         let (headers, data) = tile_data(setup, image, rect);
         let mut extra = Vec::new();
         if setup.packed == 1 {
@@ -331,11 +367,13 @@ pub(crate) fn codestream(setup: &Setup, image: &[Vec<i32>]) -> Vec<u8> {
 fn picture(setup: &Setup) -> Vec<Vec<i32>> {
     (0..setup.components)
         .map(|c| {
-            let noise = samples(setup.size.0 * setup.size.1, 9 + c as u32);
+            let [x0, y0, x1, y1] = component_rect(image_rect(setup), step(setup, c));
+            let (width, height) = (x1 - x0, y1 - y0);
+            let noise = samples(width * height, 9 + c as u32);
             noise
                 .iter()
                 .enumerate()
-                .map(|(i, &v)| (((i % setup.size.0) * 5 + c * 40) as i32 + v / 8).rem_euclid(256))
+                .map(|(i, &v)| (((i % width) * 5 + c * 40) as i32 + v / 8).rem_euclid(256))
                 .collect()
         })
         .collect()
@@ -353,7 +391,31 @@ pub(crate) const BASE: Setup = Setup {
     packed: 0,
     roi: 0,
     changes: false,
+    origin: (0, 0),
+    tile_origin: (0, 0),
+    sub: (1, 1),
+    signed: false,
+    derived: false,
 };
+
+/// Submuestreo del componente `c`.
+fn step(setup: &Setup, c: usize) -> (usize, usize) {
+    if c == 0 { (1, 1) } else { setup.sub }
+}
+
+fn component_rect(r: Rect, (dx, dy): (usize, usize)) -> Rect {
+    [
+        r[0].div_ceil(dx),
+        r[1].div_ceil(dy),
+        r[2].div_ceil(dx),
+        r[3].div_ceil(dy),
+    ]
+}
+
+fn image_rect(setup: &Setup) -> Rect {
+    let (x, y) = setup.origin;
+    [x, y, x + setup.size.0, y + setup.size.1]
+}
 
 #[test]
 fn lossless_streams_round_trip() {
@@ -403,6 +465,35 @@ fn lossless_streams_round_trip() {
         Setup {
             changes: true,
             tile: 20,
+            ..BASE
+        },
+        Setup {
+            sub: (2, 2),
+            colour: false,
+            tile: 16,
+            ..BASE
+        },
+        Setup {
+            sub: (3, 2),
+            colour: false,
+            origin: (7, 5),
+            tile_origin: (2, 3),
+            tile: 16,
+            ..BASE
+        },
+        Setup {
+            origin: (33, 71),
+            tile_origin: (30, 60),
+            tile: 17,
+            ..BASE
+        },
+        Setup {
+            signed: true,
+            ..BASE
+        },
+        Setup {
+            derived: true,
+            levels: 4,
             ..BASE
         },
     ];
@@ -486,18 +577,24 @@ fn absurd_sizes_are_refused() {
     assert!(decode(b"no es un JPEG 2000").is_err());
 }
 
-/// Una imagen enorme se reconstruye a la resolución que basta.
+/// Sin cuerpo tras la cabecera no hay coeficientes: gris medio, no lo que
+/// saldría de decodificar unos.
 #[test]
-fn huge_images_drop_a_level() {
+fn a_cut_packet_adds_nothing() {
     let setup = Setup {
-        size: (4096, 2049),
+        levels: 0,
         components: 1,
         colour: false,
-        levels: 1,
         ..BASE
     };
-    let flat = vec![vec![128; 4096 * 2049]];
-    let got = decode(&codestream(&setup, &flat)).unwrap();
-    assert_eq!((got.width, got.height), (2048, 1025));
+    let stream = codestream(&setup, &picture(&setup));
+    let body = stream.windows(2).position(|w| w == [0xFF, 0x93]).unwrap() + 2;
+    // Con las cabeceras aparte se sabe cuánto ocupan.
+    let aside = Setup { packed: 1, ..setup };
+    let image = picture(&setup);
+    let (header, _) = tile_data(&aside, &image, image_rect(&setup));
+    let got = decode(&stream[..body + header.len()]).unwrap();
     assert!(got.components[0].data.words().iter().all(|&v| v == 128));
 }
+
+mod hostile;

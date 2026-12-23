@@ -94,3 +94,16 @@ fn palette_maps_indices_to_colour() {
     let indexed = object("/ColorSpace [/Indexed /DeviceRGB 1 <000000 405060>]", &data);
     assert_eq!(first_pixel(&[indexed]).0, [0x40, 0x50, 0x60]);
 }
+
+#[test]
+fn sycc_and_lab_of_the_file_become_rgb() {
+    let colr = |space: u8| [1, 0, 0, 0, 0, 0, space];
+    let ycc = jp2(&[(b"colr", &colr(18))], &flat(&[100, 128, 200]));
+    assert_eq!(first_pixel(&[object("", &ycc)]).0, [201, 49, 100]);
+    // Con los parámetros por omisión, a* y b* valen cero en 128 y 96.
+    for (lightness, grey) in [(255, 255), (0, 0)] {
+        let lab = jp2(&[(b"colr", &colr(14))], &flat(&[lightness, 128, 96]));
+        let (rgb, _) = first_pixel(&[object("", &lab)]);
+        assert!(rgb.iter().all(|&v| v.abs_diff(grey) <= 1), "{rgb:?}");
+    }
+}
