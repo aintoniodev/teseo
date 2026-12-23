@@ -311,7 +311,7 @@ fn k_the_mark_stays_on_the_broken_image() {
     let place = |x, y, name| format!("q 50 0 0 50 {x} {y} cm /{name} Do Q");
     let image = draw(
         &format!(
-            "{RED_PAGE} 0 g {} {} {}",
+            "{RED_LOW} 0 g {} {} {}",
             place(0, 0, "A"),
             place(50, 0, "B"),
             place(0, 50, "C")
@@ -322,5 +322,5 @@ fn k_the_mark_stays_on_the_broken_image() {
     assert_eq!(at(&image, 25, 25), [0, 0, 0]);
     assert!(is_gray(at(&image, 75, 25)), "{:?}", at(&image, 75, 25));
     assert_eq!(at(&image, 25, 75), [0, 255, 0]);
-    assert_eq!(at(&image, 75, 75), RED);
+    assert_eq!(at(&image, 75, 75), WHITE);
 }
