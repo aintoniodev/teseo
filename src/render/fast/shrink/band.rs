@@ -1,14 +1,19 @@
 //! Una banda: recorte vigente por subfila y acumulación de lo que ya no cambia.
 //!
 //! Mientras la banda tiene un solo color, un intervalo por subfila y ningún
-//! recorte guardado, basta con dos vectores (`Simple`). Cualquier otra cosa
-//! pasa a tramos por fila (`General`), y ya no vuelve.
+//! recorte guardado, basta con dos vectores (`Simple`); con varios intervalos,
+//! con una lista plana (`Multi`). Cualquier otra cosa pasa a tramos de color
+//! por fila (`General`), y ya no vuelve.
+
+mod multi;
 
 use super::BAND_ROWS;
+use super::polygon::{LiveBox, Relation};
 use super::program::{Program, Step};
 use super::shape::{SUBROWS, Shape, Spans, sample_y};
 use crate::render::fast::flatten::Region;
 use crate::scene::Scene;
+use multi::{Multi, Scratch};
 
 /// Tramos de color o de recorte guardados como mucho por banda (unos 30 MB).
 const MAX_PIECES: usize = 1 << 21;
@@ -96,22 +101,7 @@ impl Simple {
     /// Indica si la figura contiene todo lo vivo y no puede recortar nada.
     fn covered_by(&self, shape: &Shape, top: usize) -> bool {
         let (y0, y1) = (sample_y(top, self.first), sample_y(top, self.end - 1));
-        match *shape {
-            Shape::Rect {
-                x0,
-                y0: ry0,
-                x1,
-                y1: ry1,
-            } => x0 <= self.left && x1 >= self.right && f64::from(ry0) <= y0 && f64::from(ry1) > y1,
-            Shape::Circle { cx, cy, r } => {
-                let dx = (cx - f64::from(self.left))
-                    .abs()
-                    .max((f64::from(self.right) - cx).abs());
-                let dy = (cy - y0).abs().max((y1 - cy).abs());
-                dx * dx + dy * dy < r * r
-            }
-            _ => false,
-        }
+        contains(shape, (self.left, self.right), (y0, y1))
     }
 
     /// Nuevos extremos con un círculo: un bucle sin saltos, que se vectoriza.
@@ -192,6 +182,33 @@ impl Simple {
         }
         (self.left, self.right, self.first, self.end) = (left, right, first, end);
     }
+}
+
+/// Indica si un rectángulo o un círculo contiene la caja de columnas `xs` y
+/// alturas `ys`.
+fn contains(shape: &Shape, (left, right): (f32, f32), (y0, y1): (f64, f64)) -> bool {
+    match *shape {
+        Shape::Rect {
+            x0,
+            y0: ry0,
+            x1,
+            y1: ry1,
+        } => x0 <= left && x1 >= right && f64::from(ry0) <= y0 && f64::from(ry1) > y1,
+        Shape::Circle { cx, cy, r } => {
+            let dx = (cx - f64::from(left))
+                .abs()
+                .max((f64::from(right) - cx).abs());
+            let dy = (cy - y0).abs().max((y1 - cy).abs());
+            dx * dx + dy * dy < r * r
+        }
+        _ => false,
+    }
+}
+
+/// Indica si un rectángulo no toca la caja viva.
+fn rect_misses(shape: &Shape, live: &LiveBox) -> bool {
+    matches!(*shape, Shape::Rect { x0, y0, x1, y1 }
+        if x0 >= live.right || x1 <= live.left || y0 > live.bottom || y1 <= live.top)
 }
 
 struct Row {
@@ -285,6 +302,28 @@ fn flush(pixels: &mut Pixels, row: usize, paint: &[(f32, Rgb)], pieces: &[(f32, 
 }
 
 impl General {
+    fn from_multi(multi: &Multi, count: usize) -> Self {
+        let mut rows: Vec<Row> = (0..count)
+            .map(|_| Row {
+                clip: Vec::new(),
+                paint: vec![(0.0, multi.color)],
+            })
+            .collect();
+        for (i, lo, hi) in multi.segments() {
+            rows[i].clip.push((lo, hi));
+        }
+        Self::with_rows(rows)
+    }
+
+    fn with_rows(rows: Vec<Row>) -> Self {
+        Self {
+            rows,
+            saved: Vec::new(),
+            scratch: Vec::new(),
+            removed: Vec::new(),
+        }
+    }
+
     fn from_simple(simple: &Simple) -> Self {
         let rows = simple
             .lo
@@ -295,12 +334,7 @@ impl General {
                 paint: vec![(0.0, simple.color)],
             })
             .collect();
-        Self {
-            rows,
-            saved: Vec::new(),
-            scratch: Vec::new(),
-            removed: Vec::new(),
-        }
+        Self::with_rows(rows)
     }
 
     fn clip(&mut self, shape: &[Intervals], pixels: &mut Pixels) {
@@ -324,6 +358,13 @@ impl General {
                 continue;
             }
             intersect(&row.clip, spans, &mut self.scratch);
+            // Sin recortes guardados, lo de fuera del recorte ya está
+            // acumulado: si el relleno cubre todo lo vivo, sobran los tramos.
+            if alpha >= 1.0 && self.saved.is_empty() && self.scratch == row.clip {
+                row.paint.clear();
+                row.paint.push((0.0, color));
+                continue;
+            }
             for &(a, b) in &self.scratch {
                 paint_over(&mut row.paint, a, b, color, alpha);
             }
@@ -367,66 +408,183 @@ impl General {
 
 struct Band<'a> {
     scene: &'a Scene,
+    program: &'a Program,
     region: Region,
     pixels: Pixels,
+    /// Altura de cada subfila de la banda.
+    ys: [f32; BAND_ROWS * SUBROWS],
     simple: Simple,
+    multi: Option<Multi>,
     general: Option<General>,
     spans: Spans,
+    work: Scratch,
 }
 
 impl Band<'_> {
+    /// Pasa a tramos de color por fila desde donde estuviera.
     fn general(&mut self) -> &mut General {
-        self.general
-            .get_or_insert_with(|| General::from_simple(&self.simple))
+        let (multi, simple) = (&self.multi, &self.simple);
+        self.general.get_or_insert_with(|| match multi {
+            Some(multi) => General::from_multi(multi, simple.lo.len()),
+            None => General::from_simple(simple),
+        })
+    }
+
+    fn compute(&mut self, shape: &Shape) {
+        self.spans
+            .compute(self.scene, &self.program.edges, shape, &self.region);
     }
 
     fn clip(&mut self, shape: &Shape) {
-        let top = self.region.y0 as usize;
         if self.general.is_none() {
-            if self.simple.is_empty() || self.simple.covered_by(shape, top) {
+            let done = match self.multi {
+                Some(_) => self.clip_multi(shape),
+                None => self.clip_simple(shape),
+            };
+            if done {
                 return;
             }
-            if let Shape::Circle { cx, cy, r } = *shape {
+        }
+        self.compute(shape);
+        self.general();
+        if let Some(general) = &mut self.general {
+            general.clip(&self.spans.rows, &mut self.pixels);
+        }
+    }
+
+    /// Recorte sobre un intervalo por subfila; falso si hay que ir por filas.
+    fn clip_simple(&mut self, shape: &Shape) -> bool {
+        let top = self.region.y0 as usize;
+        if self.simple.is_empty() || self.simple.covered_by(shape, top) {
+            return true;
+        }
+        match *shape {
+            Shape::Circle { cx, cy, r } => {
                 self.simple.circle_bounds(cx, cy, r, top);
                 self.simple.commit(&mut self.pixels);
-                return;
+                true
             }
-            self.spans.compute(self.scene, shape, &self.region);
-            if self.simple.span_bounds(&self.spans.rows) {
-                self.simple.commit(&mut self.pixels);
-                return;
+            Shape::Polygon(polygon)
+                if self.simple.polygon_clip(
+                    &polygon,
+                    &self.program.edges,
+                    &self.ys,
+                    &mut self.work,
+                    &mut self.pixels,
+                ) =>
+            {
+                true
             }
-        } else {
-            self.spans.compute(self.scene, shape, &self.region);
+            _ => {
+                self.compute(shape);
+                if self.simple.span_bounds(&self.spans.rows) {
+                    self.simple.commit(&mut self.pixels);
+                    return true;
+                }
+                let mut multi = Multi::from_simple(&self.simple, &self.ys);
+                multi.clip_rows(&self.spans.rows, &mut self.work, &mut self.pixels);
+                self.multi = Some(multi);
+                true
+            }
         }
-        let general = self
-            .general
-            .get_or_insert_with(|| General::from_simple(&self.simple));
-        general.clip(&self.spans.rows, &mut self.pixels);
+    }
+
+    /// Recorte sobre la lista de tramos, que ya no vuelve a filas completas.
+    fn clip_multi(&mut self, shape: &Shape) -> bool {
+        let Some(multi) = &mut self.multi else {
+            return false;
+        };
+        if let Some(live) = multi.live() {
+            let ys = (f64::from(live.top), f64::from(live.bottom));
+            if contains(shape, (live.left, live.right), ys) {
+                return true;
+            }
+        }
+        let edges = &self.program.edges;
+        if !multi.clip(shape, edges, &mut self.work, &mut self.pixels) {
+            self.spans.compute(self.scene, edges, shape, &self.region);
+            multi.clip_rows(&self.spans.rows, &mut self.work, &mut self.pixels);
+        }
+        true
+    }
+
+    /// Relleno sobre una banda de un solo color: verdadero si se resuelve sin
+    /// pasar a tramos, porque lo cubre todo o no toca nada vivo.
+    #[inline]
+    fn fill_uniform(&mut self, shape: &Shape, color: Rgb, alpha: f32) -> bool {
+        let top = self.region.y0 as usize;
+        // El caso de casi todos los rellenos, sin preparar la caja.
+        if self.multi.is_none() {
+            if self.simple.is_empty() {
+                return true;
+            }
+            if alpha >= 1.0 && self.simple.covered_by(shape, top) {
+                self.simple.color = color;
+                return true;
+            }
+        }
+        let live = match &self.multi {
+            Some(multi) => multi.live(),
+            None => (!self.simple.is_empty()).then(|| self.simple.live(&self.ys)),
+        };
+        let Some(live) = live else {
+            return true;
+        };
+        let covers = match *shape {
+            Shape::Polygon(polygon) => {
+                match self.work.relate(&polygon, &self.program.edges, &live) {
+                    Relation::Misses => return true,
+                    relation => relation == Relation::Covers,
+                }
+            }
+            _ if rect_misses(shape, &live) => return true,
+            _ => match &self.multi {
+                Some(_) => {
+                    let ys = (f64::from(live.top), f64::from(live.bottom));
+                    contains(shape, (live.left, live.right), ys)
+                }
+                None => self.simple.covered_by(shape, top),
+            },
+        };
+        if !covers || alpha < 1.0 {
+            return false;
+        }
+        match &mut self.multi {
+            Some(multi) => multi.color = color,
+            None => self.simple.color = color,
+        }
+        true
     }
 
     fn fill(&mut self, shape: &Shape, color: Rgb, alpha: f32) {
-        if self.general.is_none() {
-            if self.simple.is_empty() {
-                return;
-            }
-            let top = self.region.y0 as usize;
-            if alpha >= 1.0 && self.simple.covered_by(shape, top) {
-                self.simple.color = color;
-                return;
-            }
+        if self.general.is_none() && self.fill_uniform(shape, color, alpha) {
+            return;
         }
-        self.spans.compute(self.scene, shape, &self.region);
-        let general = self
-            .general
-            .get_or_insert_with(|| General::from_simple(&self.simple));
-        general.fill(&self.spans.rows, color, alpha);
+        self.compute(shape);
+        self.general();
+        if let Some(general) = &mut self.general {
+            general.fill(&self.spans.rows, color, alpha);
+        }
+    }
+
+    /// Tramos guardados, para el tope de memoria.
+    fn pieces(&self) -> usize {
+        match (&self.general, &self.multi) {
+            (Some(general), _) => general.pieces(),
+            (None, Some(multi)) => multi.len(),
+            (None, None) => 0,
+        }
     }
 
     fn finish(mut self, out: &mut [u8]) {
-        match &self.general {
-            Some(general) => general.finish(&mut self.pixels),
-            None => {
+        match (&self.general, &self.multi) {
+            (Some(general), _) => general.finish(&mut self.pixels),
+            (None, Some(multi)) => {
+                for (i, lo, hi) in multi.segments() {
+                    self.pixels.add(i, lo, hi, multi.color);
+                }
+            }
+            (None, None) => {
                 let simple = &self.simple;
                 for (i, (&lo, &hi)) in simple.lo.iter().zip(&simple.hi).enumerate() {
                     self.pixels.add(i, lo, hi, simple.color);
@@ -450,6 +608,7 @@ pub(super) fn draw(
     let count = rows * SUBROWS;
     let mut band = Band {
         scene,
+        program,
         region: Region {
             x0: 0,
             y0: top as i32,
@@ -460,9 +619,12 @@ pub(super) fn draw(
             sums: vec![[0.0; 4]; width * rows],
             width,
         },
+        ys: std::array::from_fn(|i| sample_y(top, i) as f32),
         simple: Simple::new(count, width as f32, paper),
+        multi: None,
         general: None,
         spans: Spans::default(),
+        work: Scratch::default(),
     };
     for (index, step) in program.steps.iter().enumerate() {
         match *step {
@@ -475,12 +637,7 @@ pub(super) fn draw(
                 alpha,
             } => band.fill(&program.shapes[shape as usize], color, alpha),
         }
-        if index % 1024 == 0
-            && band
-                .general
-                .as_ref()
-                .is_some_and(|g| g.pieces() > MAX_PIECES)
-        {
+        if index % 1024 == 0 && band.pieces() > MAX_PIECES {
             return false;
         }
     }
