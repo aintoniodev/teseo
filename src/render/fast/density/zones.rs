@@ -1,20 +1,18 @@
 //! Zonas en las que la cobertura se calcula en vez de estimarse.
 //!
-//! `1 − exp(−área)` solo vale con muchas agujas solapadas al azar. La página
-//! se parte en baldosas de `TILE` píxeles y se calcula la unión exacta (regla
-//! no nula) en las que tienen algún lazo que no es una aguja (tiras, cuadros),
-//! en las que las agujas son pocas y en las que casi todas comparten una o dos
-//! direcciones (rayas, peines, abanicos, copias). La comprobación por muestreo
-//! (`check`) decide aparte, sobre toda la página, si el modelo sirve. Todos los
-//! lazos son convexos y del mismo sentido, así que la unión por regla no nula
-//! es la unión de sus interiores: en cada línea de muestra, un intervalo por
-//! lazo.
+//! La unión de las agujas se hace con tres líneas por píxel (`union`), que no
+//! bastan para los bordes de otros lazos (tiras, cuadros). Las baldosas de
+//! `TILE` píxeles que tocan alguno se calculan aquí, con sus agujas incluidas:
+//! la unión exacta (regla no nula) de 8×8 muestras por píxel. Todos los lazos
+//! son convexos y del mismo sentido, así que la unión por regla no nula es la
+//! unión de sus interiores: en cada línea de muestra, un intervalo por lazo.
 
 use super::Grid;
 use crate::geom::Point;
 use crate::pool;
 use std::ops::Range;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Lado de una baldosa en píxeles.
 pub(super) const TILE: usize = 16;
@@ -26,16 +24,6 @@ const SAMPLES: usize = TILE * SUB;
 pub(super) const FULL: u32 = (SUB * SUB) as u32;
 /// Vértices como mucho de un lazo.
 pub(super) const MAX_SIDES: usize = 8;
-/// Hasta este número de agujas una baldosa se calcula: no hay a qué promediar.
-const SPARSE: u32 = 48;
-/// Cubos de dirección en media vuelta, y cubos de una ventana (unos 17°).
-const BINS: usize = 32;
-const WINDOW: usize = 3;
-/// Parte de las agujas de una baldosa que, en una sola ventana o en dos, delata
-/// un orden. El ovillo de la arena, donde cada punto lo cruzan varios haces,
-/// pasa de estas cifras en menos del 1 % de sus baldosas.
-const ONE_DIRECTION: f64 = 0.8;
-const TWO_DIRECTIONS: f64 = 0.92;
 /// Lazos anotados en baldosas como mucho: acota la memoria y el tiempo.
 const MAX_ENTRIES: usize = 1 << 22;
 
@@ -47,8 +35,6 @@ pub(super) struct Loops {
     pub(super) corners: Vec<[f32; 2]>,
     /// Final, en `corners`, de cada uno de esos lazos.
     pub(super) ends: Vec<u32>,
-    /// Agujas que tocan cada baldosa, por dirección.
-    counts: Vec<[u32; BINS]>,
 }
 
 /// Baldosas por fila y por columna.
@@ -142,20 +128,9 @@ fn rows_of(edges: &[Edge], grid: Grid, mut f: impl FnMut(Range<usize>)) {
 }
 
 impl Loops {
-    /// Anota una aguja en píxeles; `axis` va de la base a la punta.
-    pub(super) fn needle(&mut self, p: &[Point; 3], axis: (f64, f64), grid: Grid) {
-        if self.counts.is_empty() {
-            let (columns, rows) = tiles(grid);
-            self.counts = vec![[0; BINS]; columns * rows];
-        }
+    /// Anota una aguja en píxeles, con la punta primero.
+    pub(super) fn needle(&mut self, p: &[Point; 3]) {
         let v = p.map(|q| [q.x as f32, q.y as f32]);
-        let counts = &mut self.counts;
-        let bin = bin(axis);
-        touched(&v, grid, |run| {
-            for tile in &mut counts[run] {
-                tile[bin] = tile[bin].saturating_add(1);
-            }
-        });
         self.needles
             .push([v[0][0], v[0][1], v[1][0], v[1][1], v[2][0], v[2][1]]);
     }
@@ -177,35 +152,10 @@ impl Loops {
     }
 }
 
-/// Cubo de una dirección sin sentido, con el pseudoángulo del rombo.
-fn bin((mut dx, mut dy): (f64, f64)) -> usize {
-    if dy < 0.0 {
-        (dx, dy) = (-dx, -dy);
-    }
-    let turn = 1.0 - dx / (dx.abs() + dy).max(f64::MIN_POSITIVE);
-    ((turn * (BINS / 2) as f64) as usize).min(BINS - 1)
-}
-
-/// Casi todas las agujas de la baldosa van en una o dos direcciones.
-fn ordered(bins: &[u32; BINS]) -> bool {
-    let total: f64 = bins.iter().map(|&n| f64::from(n)).sum();
-    let window = |from: usize| -> f64 {
-        (from..from + WINDOW)
-            .map(|i| f64::from(bins[i % BINS]))
-            .sum()
-    };
-    let best = (0..BINS).fold(0, |a, b| if window(b) > window(a) { b } else { a });
-    let one = window(best);
-    let other = (WINDOW..=BINS - WINDOW)
-        .map(|step| window(best + step))
-        .fold(0.0, f64::max);
-    one > ONE_DIRECTION * total || one + other > TWO_DIRECTIONS * total
-}
-
-/// Cobertura calculada de las baldosas que no se estiman.
+/// Cobertura calculada de las baldosas con lazos que no son agujas.
 pub(super) struct Exact {
     columns: usize,
-    /// Índice en `levels` de cada baldosa, o `u32::MAX` si se estima.
+    /// Índice en `levels` de cada baldosa, o `u32::MAX` si basta la unión.
     slot: Vec<u32>,
     /// Muestras cubiertas de cada píxel, de 0 a `FULL`.
     levels: Vec<[u8; TILE * TILE]>,
@@ -233,31 +183,12 @@ struct Entry {
     index: u32,
 }
 
-/// Agujas de cada baldosa y si hay que calcularla por ellas: son pocas o van
-/// en orden.
-fn judge(loops: &[Loops], count: usize) -> (Vec<u32>, Vec<bool>) {
-    let mut bins = vec![[0u32; BINS]; count];
-    for part in loops {
-        for (total, mine) in bins.iter_mut().zip(&part.counts) {
-            for (a, &b) in total.iter_mut().zip(mine) {
-                *a = a.saturating_add(b);
-            }
-        }
-    }
-    bins.iter()
-        .map(|b| {
-            let n = b.iter().fold(0u32, |a, &b| a.saturating_add(b));
-            (n, n > 0 && (n <= SPARSE || ordered(b)))
-        })
-        .unzip()
-}
-
-/// Calcula las baldosas dudosas: las que tienen lazos que no son agujas y las
-/// que señala `judge`. `None` si salen demasiado caras.
+/// Calcula las baldosas que tocan los lazos que no son agujas. `None` si salen
+/// demasiado caras.
 pub(super) fn resolve(loops: &[Loops], grid: Grid) -> Option<Exact> {
     let (columns, rows) = tiles(grid);
     let count = columns * rows;
-    let (needles, mut wanted) = judge(loops, count);
+    let mut wanted = vec![false; count];
     let mut entries = 0usize;
     for part in loops {
         for shape in part.shapes() {
@@ -271,19 +202,12 @@ pub(super) fn resolve(loops: &[Loops], grid: Grid) -> Option<Exact> {
             }
         }
     }
-    entries += (0..count)
-        .filter(|&t| wanted[t])
-        .map(|t| needles[t] as usize)
-        .sum::<usize>();
-    if entries > MAX_ENTRIES {
-        return None;
-    }
     let mut slot = vec![u32::MAX; count];
     let chosen: Vec<usize> = (0..count).filter(|&t| wanted[t]).collect();
     for (i, &t) in chosen.iter().enumerate() {
         slot[t] = u32::try_from(i).ok()?;
     }
-    let lists = gather(loops, grid, &slot, chosen.len());
+    let lists = gather(loops, grid, &slot, chosen.len(), MAX_ENTRIES - entries)?;
     Some(Exact {
         columns,
         levels: draw(loops, &chosen, &lists, columns),
@@ -292,11 +216,19 @@ pub(super) fn resolve(loops: &[Loops], grid: Grid) -> Option<Exact> {
 }
 
 /// Los lazos que tocan cada baldosa elegida.
-fn gather(loops: &[Loops], grid: Grid, slot: &[u32], chosen: usize) -> Vec<Vec<Entry>> {
+fn gather(
+    loops: &[Loops],
+    grid: Grid,
+    slot: &[u32],
+    chosen: usize,
+    room: usize,
+) -> Option<Vec<Vec<Entry>>> {
     let lists: Vec<Mutex<Vec<Entry>>> = (0..chosen).map(|_| Mutex::new(Vec::new())).collect();
     if chosen == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
+    // Agujas anotadas: al pasar del tope se deja de anotar.
+    let used = AtomicUsize::new(0);
     let add = |tile: usize, entry: Entry| {
         if let Some(list) = lists.get(slot[tile] as usize)
             && let Ok(mut list) = list.lock()
@@ -336,14 +268,22 @@ fn gather(loops: &[Loops], grid: Grid, slot: &[u32], chosen: usize) -> Vec<Vec<E
                     shape: false,
                     index: (from + i) as u32,
                 };
-                touched(&v, grid, |run| run.for_each(|t| add(t, entry)));
+                touched(&v, grid, |run| {
+                    for t in run {
+                        if slot[t] != u32::MAX && used.fetch_add(1, Relaxed) < room {
+                            add(t, entry);
+                        }
+                    }
+                });
             }
         }
     });
-    lists
-        .into_iter()
-        .map(|l| l.into_inner().unwrap_or_default())
-        .collect()
+    (used.into_inner() <= room).then(|| {
+        lists
+            .into_iter()
+            .map(|l| l.into_inner().unwrap_or_default())
+            .collect()
+    })
 }
 
 fn draw(
@@ -436,47 +376,6 @@ fn count(mask: &[u128; SAMPLES], levels: &mut [u8; TILE * TILE]) {
                 .sum();
             *level = bits as u8;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// ¿Se calcula una baldosa con estas agujas, como pares (cubo, cuántas)?
-    fn computed(needles: &[(usize, u32)]) -> bool {
-        let mut counts = [0; BINS];
-        for &(bin, n) in needles {
-            counts[bin] += n;
-        }
-        let part = Loops {
-            counts: vec![counts],
-            ..Loops::default()
-        };
-        judge(&[part], 1).1[0]
-    }
-
-    /// `n` agujas repartidas entre todas las direcciones.
-    fn spread(n: u32) -> Vec<(usize, u32)> {
-        (0..n).map(|i| (i as usize * 7 % BINS, 1)).collect()
-    }
-
-    #[test]
-    fn tiles_with_few_needles_are_computed_in_any_direction() {
-        assert!(!computed(&[]));
-        assert!(computed(&spread(1)));
-        assert!(computed(&spread(SPARSE)));
-        assert!(!computed(&spread(SPARSE + 1)));
-        assert!(!computed(&spread(1000)));
-    }
-
-    #[test]
-    fn tiles_with_one_or_two_directions_are_computed() {
-        assert!(computed(&[(5, 500)]));
-        // La ventana da la vuelta: el último cubo y el primero son vecinos.
-        assert!(computed(&[(BINS - 1, 300), (0, 300)]));
-        assert!(computed(&[(3, 300), (19, 300)]));
-        assert!(!computed(&[(3, 300), (13, 300), (23, 300)]));
     }
 }
 
