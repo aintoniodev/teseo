@@ -264,7 +264,10 @@ fn table() -> Vec<[u8; 3]> {
 fn only_table_greys(image: &ImageSource) {
     let (rgb, _) = image.decoded().unwrap();
     assert!(
-        rgb.chunks_exact(3).all(|p| p == [0; 3] || p == [255; 3]),
+        rgb.as_chunks::<3>()
+            .0
+            .iter()
+            .all(|p| *p == [0; 3] || *p == [255; 3]),
         "{:?}",
         &rgb[..12]
     );

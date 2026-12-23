@@ -164,7 +164,14 @@ mod tests {
             }
         }
         (0..len)
-            .map(|i| line[i + 4] * if (origin + i) % 2 == 0 { 1.0 / K } else { K })
+            .map(|i| {
+                line[i + 4]
+                    * if (origin + i).is_multiple_of(2) {
+                        1.0 / K
+                    } else {
+                        K
+                    }
+            })
             .collect()
     }
 

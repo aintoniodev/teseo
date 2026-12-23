@@ -238,10 +238,7 @@ pub(in crate::jpx) fn encode(
             is_raw: raw,
         });
         let plane = planes - 1 - p.div_ceil(3);
-        let kind = match p % 3 {
-            0 => 0,
-            other => other,
-        };
+        let kind = p % 3;
         pass(&mut block, out, &Source { values, plane }, kind);
         if kind == 0 && style & SEGMENTATION != 0 {
             for symbol in [1, 0, 1, 0] {

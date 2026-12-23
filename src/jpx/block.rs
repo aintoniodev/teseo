@@ -300,7 +300,7 @@ impl Block {
 
 /// Indica si la pasada `pass` (desde 0) va en crudo (tabla D.9).
 pub(crate) fn is_raw(style: u8, pass: u32) -> bool {
-    style & BYPASS != 0 && pass >= 10 && pass % 3 != 0
+    style & BYPASS != 0 && pass >= 10 && !pass.is_multiple_of(3)
 }
 
 /// El doble de cada coeficiente, con signo, en `width * height`.

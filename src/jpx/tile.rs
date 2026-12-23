@@ -162,8 +162,8 @@ impl Job<'_> {
                 continue;
             }
             for group in resolution.precincts.iter().flatten() {
-                for index in group.first..group.first + group.count {
-                    let block = &self.tile.blocks[index];
+                let range = group.first..group.first + group.count;
+                for (index, block) in range.clone().zip(&self.tile.blocks[range]) {
                     let passes: u32 = block.segments[..used_segments(block)]
                         .iter()
                         .map(|s| s.passes)
@@ -224,7 +224,8 @@ impl Job<'_> {
                 if r > keep[slot] {
                     return;
                 }
-                let rect = parts[components[slot]].resolutions[r].rect;
+                let component = &parts[components[slot]];
+                let rect = component.resolutions[r].rect;
                 let (size, origin) = (
                     (rect.width(), rect.height()),
                     (rect.x0 as usize, rect.y0 as usize),
