@@ -132,6 +132,17 @@ impl Renderer<'_> {
         if !self.shaped(ctx.canvas_depth) {
             return self.tile_cells(ctx, paint);
         }
+        self.paint_shaped_tiling(ctx, paint)
+    }
+
+    /// Fuera de línea: que no cambie cómo se compila el camino de siempre.
+    #[cold]
+    #[inline(never)]
+    fn paint_shaped_tiling(
+        &mut self,
+        ctx: OpCtx<'_, '_>,
+        paint: &TilingPaint,
+    ) -> Result<(), Error> {
         let len = ctx.run.t.len();
         self.init_cell(ctx.canvas_depth, len);
         let inner = OpCtx {
@@ -154,8 +165,10 @@ impl Renderer<'_> {
         let (parent, tiles) = (&mut left[ctx.canvas_depth], &right[0]);
         for i in (0..len).filter(|&i| tiles.marked(i)) {
             let mask = if paint.has_mask { masks[i] } else { 1.0 };
-            let (color, alpha) = tiles.group_result(i, ([0.0; 3], 0.0));
-            let alpha = alpha * paint.alpha * mask;
+            // Aislado: el lienzo ya es el color y el alfa del mosaico.
+            let base = i * 4;
+            let color = std::array::from_fn(|c| tiles.rgba[base + c]);
+            let alpha = tiles.rgba[base + 3] * paint.alpha * mask;
             parent.composite(ctx.offset + i, color, alpha, paint.blend);
         }
         Ok(())
