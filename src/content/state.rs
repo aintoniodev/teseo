@@ -3,7 +3,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::color::Space;
+use crate::color::{Space, cmyk};
 use crate::error::Error;
 use crate::geom::Matrix;
 use crate::scene::{Blend, Clip, ClipId, LineCap, LineJoin, State, StrokeStyle};
@@ -35,7 +35,9 @@ impl DeviceSpace {
 
     pub fn initial_rgb(self) -> [f32; 3] {
         match self {
-            DeviceSpace::Gray | DeviceSpace::Rgb | DeviceSpace::Cmyk => [0.0, 0.0, 0.0],
+            DeviceSpace::Gray | DeviceSpace::Rgb => [0.0, 0.0, 0.0],
+            // El color inicial de CMYK es el negro puro, no el de las cuatro tintas.
+            DeviceSpace::Cmyk => cmyk::to_rgb([0.0, 0.0, 0.0, 1.0]),
         }
     }
 
@@ -45,15 +47,7 @@ impl DeviceSpace {
             DeviceSpace::Gray => [components[0], components[0], components[0]],
             DeviceSpace::Rgb => [components[0], components[1], components[2]],
             DeviceSpace::Cmyk => {
-                let c = components[0];
-                let m = components[1];
-                let y = components[2];
-                let k = components[3];
-                [
-                    1.0 - (c + k).min(1.0),
-                    1.0 - (m + k).min(1.0),
-                    1.0 - (y + k).min(1.0),
-                ]
+                cmyk::to_rgb([components[0], components[1], components[2], components[3]])
             }
         }
     }

@@ -2,14 +2,14 @@
 //! (también Type 3) y los modos de render distintos de relleno.
 
 use crate::content::builder::Builder;
-use crate::content::interp::Exec;
+use crate::content::interp::{Exec, fill_stroke};
 use crate::content::resources::{FontDef, FormDef};
 use crate::content::text;
 use crate::error::Error;
 use crate::font;
 use crate::fonts::{Kind, PdfFont, Shown, Type3Font};
 use crate::geom::Matrix;
-use crate::scene::{Blend, FillRule, GlyphId, Op, PathBuilder, PathData, PathId, State};
+use crate::scene::{FillRule, GlyphId, Op, PathBuilder, PathData, PathId, State};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -159,14 +159,20 @@ impl Builder<'_> {
             return Ok(());
         };
         // En una capa oculta no se pinta, pero el recorte se acumula igual.
-        if matches!(style.mode, 2 | 6) && !exec.hidden() {
-            check_opaque(exec)?;
+        let grouped = matches!(style.mode, 2 | 6)
+            && Self::shows_fill(exec)
+            && Self::shows_stroke(exec)
+            && fill_stroke::needs_group(&exec.state);
+        if grouped {
+            let id = self.glyph_path((style.key(), glyph), &path);
+            let placed = self.text.place(&path, to_user)?;
+            self.knockout_glyph(exec, (id, to_node), placed)?;
         }
-        if matches!(style.mode, 0 | 2 | 4 | 6) && Self::shows_fill(exec) {
+        if !grouped && matches!(style.mode, 0 | 2 | 4 | 6) && Self::shows_fill(exec) {
             let id = self.glyph_path((style.key(), glyph), &path);
             self.fill_glyph(exec, id, to_node)?;
         }
-        if matches!(style.mode, 1 | 2 | 5 | 6) && Self::shows_stroke(exec) {
+        if !grouped && matches!(style.mode, 1 | 2 | 5 | 6) && Self::shows_stroke(exec) {
             // El ancho de línea va en unidades de usuario, no de em.
             let placed = self.text.place(&path, to_user)?;
             self.stroke_glyph(exec, placed)?;
@@ -188,6 +194,21 @@ impl Builder<'_> {
         let id = self.scene.add_path_slice(&path.verbs, &path.points);
         self.text.paths.insert(key, id);
         id
+    }
+
+    /// Relleno y trazo de un glifo como los de `B` (ISO 32000-1, 11.7.4.4).
+    fn knockout_glyph(
+        &mut self,
+        exec: &mut Exec<'_>,
+        (id, to_node): (PathId, Matrix),
+        outline: PathData,
+    ) -> Result<(), Error> {
+        let placed = self.scene.add_path_slice(&outline.verbs, &outline.points);
+        let bbox = self.painted_box(placed, exec.state.ctm, exec.state.stroke_style());
+        self.push_knockout_group(exec, bbox, |builder, exec| {
+            builder.fill_glyph(exec, id, to_node)?;
+            builder.stroke_glyph(exec, outline)
+        })
     }
 
     fn fill_glyph(
@@ -310,19 +331,4 @@ fn advance(exec: &mut Exec<'_>, style: &TextStyle, shown: &Shown) {
             0.0,
         ),
     }
-}
-
-/// Relleno y trazo con transparencia forman un grupo aparte, como `B`.
-fn check_opaque(exec: &Exec<'_>) -> Result<(), Error> {
-    let state = &exec.state;
-    if state.fill_alpha != 1.0
-        || state.stroke_alpha != 1.0
-        || state.blend != Blend::Normal
-        || state.soft_mask.is_some()
-    {
-        return Err(Error::Unsupported(
-            "Tr 2 con transparencia: ISO 32000 11.7.4.4 forma un grupo knockout".into(),
-        ));
-    }
-    Ok(())
 }

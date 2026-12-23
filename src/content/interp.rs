@@ -20,7 +20,7 @@ use crate::scene::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-mod fill_stroke;
+pub(crate) mod fill_stroke;
 mod shading_pattern;
 
 pub(crate) struct PathState {

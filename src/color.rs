@@ -1,10 +1,12 @@
 //! Espacios de color del ISO 32000 §8.6 y su conversión a sRGB.
 //!
-//! Los espacios de dispositivo se convierten como hasta ahora (CMYK por resta
-//! del negro). `CalGray`, `CalRGB` e `ICCBased` se tratan como el espacio de
+//! Gris y RGB de dispositivo pasan tal cual; CMYK, sin perfil, como lo pintan
+//! los lectores maduros (ver [`cmyk`]). `CalGray`, `CalRGB` e `ICCBased` se tratan como el espacio de
 //! dispositivo con sus mismas componentes (o su `/Alternate`). `Lab` pasa a XYZ
 //! con su punto blanco, se adapta a D65 con la matriz de Bradford y se codifica
 //! con la curva de sRGB.
+
+pub(crate) mod cmyk;
 
 use crate::document::Document;
 use crate::error::Error;
@@ -122,11 +124,7 @@ impl Space {
         Ok(match self {
             Space::Gray => Some([unit(0); 3]),
             Space::Rgb => Some([unit(0), unit(1), unit(2)]),
-            Space::Cmyk => {
-                let k = unit(3);
-                let channel = |i| 1.0 - (unit(i) + k).min(1.0);
-                Some([channel(0), channel(1), channel(2)])
-            }
+            Space::Cmyk => Some(cmyk::to_rgb([unit(0), unit(1), unit(2), unit(3)])),
             Space::Lab(lab) => Some(lab_to_rgb(lab.white, [at(0), at(1), at(2)])),
             Space::Indexed(indexed) => indexed.lookup(at(0).round() as usize)?,
             Space::Tint(tint) => tint.to_rgb(components)?,

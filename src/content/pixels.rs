@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::color::{MAX_COMPONENTS, Space};
+use crate::color::{MAX_COMPONENTS, Space, cmyk};
 use crate::content::resources::{ImageInput, get_optional, required};
 use crate::document::Document;
 use crate::error::Error;
@@ -236,6 +236,8 @@ fn apply_prefix<'a>(
 
 /// De muestras enteras a RGB pasando por `/Decode` y el espacio de color.
 struct Converter<'s> {
+    /// Las imágenes CMYK de 8 bits, que son grandes, van por su cuenta.
+    cmyk: Option<Box<cmyk::Bytes>>,
     space: &'s Space,
     decode: Vec<(f64, f64)>,
     max: f64,
@@ -265,7 +267,10 @@ impl<'s> Converter<'s> {
         } else {
             Vec::new()
         };
+        let cmyk = (bits == 8 && matches!(space, Space::Cmyk))
+            .then(|| Box::new(cmyk::Bytes::new(&decode)));
         Ok(Self {
+            cmyk,
             space,
             decode,
             max: f64::from((1u32 << bits) - 1),
@@ -275,6 +280,10 @@ impl<'s> Converter<'s> {
     }
 
     fn row(&mut self, samples: &[u16], out: &mut Vec<u8>) -> Result<(), Error> {
+        if let Some(cmyk) = &mut self.cmyk {
+            cmyk.row(samples, out);
+            return Ok(());
+        }
         for pixel in samples.chunks_exact(self.decode.len()) {
             let rgb = self.pixel(pixel)?;
             out.extend_from_slice(&rgb);

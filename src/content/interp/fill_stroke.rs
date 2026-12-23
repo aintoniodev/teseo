@@ -13,7 +13,7 @@ use crate::scene::{Blend, FillRule, Group, Node, Op, PathId, State, StrokeStyle}
 const HAIRLINE_ROOM: f64 = 4.0;
 
 /// Si pintar uno tras otro se distingue de pintarlos como grupo.
-pub(super) fn needs_group(state: &GraphicsState) -> bool {
+pub(crate) fn needs_group(state: &GraphicsState) -> bool {
     let plain = state.blend == Blend::Normal && state.soft_mask.is_none();
     if plain && state.fill_alpha == 1.0 && state.stroke_alpha == 1.0 {
         return false;
@@ -35,17 +35,28 @@ impl Builder<'_> {
     ) -> Result<(), Error> {
         let fill = self.resolve_paint(exec.state.fill_color, exec.depth)?;
         let stroke = self.resolve_paint(exec.state.stroke_color, exec.depth)?;
+        let bbox = self.painted_box(path, path_ctm, exec.state.stroke_style());
+        self.push_knockout_group(exec, bbox, |builder, exec| {
+            builder.push_fill(exec, path, path_ctm, rule, fill)?;
+            builder.push_stroke(exec, path, path_ctm, stroke)
+        })
+    }
+
+    /// Lo que pinte `paint` queda dentro de un grupo knockout no aislado. La
+    /// caja evita que el evaluador exacto recorra la página por cada grupo.
+    pub(crate) fn push_knockout_group(
+        &mut self,
+        exec: &mut Exec<'_>,
+        bbox: Option<Rect>,
+        paint: impl FnOnce(&mut Self, &mut Exec<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         // El recorte se aplica al grupo entero, no a cada parte.
         let clip = exec.state.clip.take();
         let outer = std::mem::take(&mut exec.ops);
-        let painted = self
-            .push_fill(exec, path, path_ctm, rule, fill)
-            .and_then(|()| self.push_stroke(exec, path, path_ctm, stroke));
+        let painted = paint(self, exec);
         let ops = std::mem::replace(&mut exec.ops, outer);
         exec.state.clip = clip;
         painted?;
-        // La caja evita que el evaluador exacto recorra la página por grupo.
-        let bbox = self.painted_box(path, path_ctm, exec.state.stroke_style());
         let node = self.scene.add_node(Node {
             bbox,
             group: Some(Group {
@@ -68,7 +79,7 @@ impl Builder<'_> {
     }
 
     /// Caja, con holgura, de lo que pintan el relleno y el trazo de `path`.
-    pub(super) fn painted_box(
+    pub(crate) fn painted_box(
         &self,
         path: PathId,
         ctm: Matrix,
