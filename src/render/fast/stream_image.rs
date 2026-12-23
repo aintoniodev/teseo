@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 mod placed;
+#[cfg(test)]
+mod predicted_tests;
 
 /// Bits fraccionarios de los pesos. El producto de dos pesos máximos suma
 /// como mucho `4 * 255 * WEIGHT_SCALE^2 = 4,59e18 < u64::MAX`; el margen

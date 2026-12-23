@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use super::{BLOCK_BYTES, inflate_predicted};
+use super::{BATCH, BLOCK_BYTES, Layout, inflate_predicted, run};
 use crate::error::Error;
 use crate::filters::predictor::{Predictor, paeth};
 
@@ -178,5 +178,64 @@ fn truncado_y_filtro_no_valido() {
         wrong[bad * 3001] = 5;
         let got = decode(&zlib_stored(&wrong), rows, data.len());
         assert!(matches!(got, Err(Error::Invalid(m)) if m.contains("PNG")));
+    }
+}
+
+#[test]
+fn en_serie_y_en_paralelo_se_lee_hasta_el_final() {
+    let (row, height) = (3000, 1000);
+    let data = noise(row * height, 5);
+    let input = zlib_stored(&filtered(&data, row, 3, mixed));
+    let rows = predictor(15, 3, 8, 1000);
+    // Sobran filas detrás de lo pedido y la suma del final está mal.
+    let mut wrong = input.clone();
+    let last = wrong.len() - 1;
+    wrong[last] ^= 1;
+    let short = &input[..input.len() - 4000];
+    for alone in [true, false] {
+        let decode = |input: &[u8]| run(input, Layout::new(rows, 300 * 3000), alone, &|_, _| {});
+        assert!(matches!(decode(&input), Ok(true)), "en serie: {alone}");
+        assert!(decode(&wrong).is_err(), "en serie: {alone}");
+        assert!(decode(short).is_err(), "en serie: {alone}");
+    }
+}
+
+#[test]
+fn las_filas_cortas_se_entregan_juntas() {
+    let data = noise(2 * BLOCK_BYTES, 11);
+    let input = zlib_stored(&filtered(&data, 1, 1, |y| (y % 3) as u8));
+    let calls = Mutex::new((0usize, vec![0u8; data.len()]));
+    let enough = inflate_predicted(
+        &input,
+        predictor(15, 1, 8, 1),
+        data.len() as u64,
+        &|pos, bytes| {
+            let mut calls = calls.lock().unwrap();
+            calls.0 += 1;
+            calls.1[pos as usize..pos as usize + bytes.len()].copy_from_slice(bytes);
+        },
+    );
+    assert!(matches!(enough, Ok(true)));
+    let (calls, got) = calls.into_inner().unwrap();
+    assert!(got == data);
+    assert!(calls <= data.len() / BATCH + 16, "{calls} entregas");
+}
+
+#[test]
+fn tiff_de_16_bits_lleva_el_acarreo_en_la_ultima_fila_a_medias() {
+    // Parámetros que no cuadran con la imagen: lo pedido acaba a media muestra.
+    let rows = predictor(2, 3, 16, 100);
+    let encoded = noise(600 * 9000, 13);
+    for expected in [600 * 5000 + 7, 600 * 7100 + 301, 601, 599] {
+        // Con bytes detrás y con el flujo acabando justo en lo pedido.
+        for len in [expected + 600, expected] {
+            let mut whole = encoded[..len].to_vec();
+            rows.apply(&mut whole).unwrap();
+            let got = decode(&zlib_stored(&encoded[..len]), rows, expected);
+            assert!(
+                got.unwrap().unwrap() == whole[..expected],
+                "{expected} {len}"
+            );
+        }
     }
 }

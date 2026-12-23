@@ -30,6 +30,9 @@ const IN_FLIGHT: usize = 96 << 20;
 /// puede ser enorme, no se monta nunca entera.
 const SERIAL_INPUT: usize = 1 << 20;
 
+/// Las filas más cortas que esto se juntan antes de entregarlas.
+const BATCH: usize = 64 << 10;
+
 /// Recibe bytes ya deshechos con su posición; desde varios hilos, en
 /// cualquier orden y cada byte una sola vez.
 type Sink<'a> = dyn Fn(u64, &[u8]) + Sync + 'a;
@@ -44,8 +47,13 @@ struct Layout {
     stride: usize,
     /// Filas de cada bloque.
     rows: usize,
-    /// Bytes codificados que hacen falta en total.
+    /// Bytes que se entregan.
+    expected: u64,
+    /// Bytes codificados que hacen falta para darlos.
     needed: u64,
+    /// Bytes codificados que se usan si el flujo los trae: con TIFF de 16
+    /// bits, uno más cuando lo pedido acaba a media muestra, para el acarreo.
+    wanted: u64,
 }
 
 impl Layout {
@@ -57,17 +65,54 @@ impl Layout {
             0 => 0,
             rest => rest + tag as u64,
         };
+        let needed = (expected / row as u64) * stride as u64 + last;
+        let half = !predictor.png && predictor.bits == 16 && last % 2 == 1;
         Self {
             predictor,
             row,
             stride,
             rows: (BLOCK_BYTES / stride).max(1),
-            needed: (expected / row as u64) * stride as u64 + last,
+            expected,
+            needed,
+            wanted: needed + u64::from(half),
         }
     }
 
     fn block_bytes(&self) -> u64 {
         (self.rows * self.stride) as u64
+    }
+}
+
+/// Junta las filas seguidas de un bloque para no entregarlas de una en una.
+struct Batch<'a> {
+    job: &'a Job<'a>,
+    at: u64,
+    bytes: Vec<u8>,
+}
+
+impl Batch<'_> {
+    /// Añade la fila que va en `at`, a continuación de la anterior.
+    fn push(&mut self, at: u64, row: &[u8]) {
+        let left = self.job.layout.expected.saturating_sub(at);
+        let row = &row[..(row.len() as u64).min(left) as usize];
+        if row.len() >= BATCH {
+            (self.job.sink)(at, row);
+            return;
+        }
+        if self.bytes.is_empty() {
+            self.at = at;
+        }
+        self.bytes.extend_from_slice(row);
+        if self.bytes.len() >= BATCH {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.bytes.is_empty() {
+            (self.job.sink)(self.at, &self.bytes);
+            self.bytes.clear();
+        }
     }
 }
 
@@ -105,10 +150,10 @@ impl Job<'_> {
     /// Recoge un trozo de la salida inflada, que empieza en `pos`.
     fn feed(&self, mut pos: u64, mut bytes: &[u8]) {
         let size = self.layout.block_bytes();
-        while !bytes.is_empty() && pos < self.layout.needed {
+        while !bytes.is_empty() && pos < self.layout.wanted {
             let index = pos / size;
             let start = index * size;
-            let len = size.min(self.layout.needed - start) as usize;
+            let len = self.block_len(index);
             let at = (pos - start) as usize;
             let take = bytes.len().min(len - at);
             let slot = self.slot(index);
@@ -127,6 +172,28 @@ impl Job<'_> {
             }
             pos += take as u64;
             bytes = &bytes[take..];
+        }
+    }
+
+    fn block_len(&self, index: u64) -> usize {
+        let size = self.layout.block_bytes();
+        size.min(self.layout.wanted - index * size) as usize
+    }
+
+    /// Si el flujo acaba justo sin el byte de más, deshace el último bloque
+    /// sin él.
+    fn finish(&self) {
+        if self.layout.wanted == self.layout.needed {
+            return;
+        }
+        let index = (self.layout.needed - 1) / self.layout.block_bytes();
+        let Some(slot) = lock(&self.links).filling.remove(&index) else {
+            return;
+        };
+        let mut last = std::mem::take(&mut *lock(&slot));
+        if last.filled + 1 == self.block_len(index) {
+            last.bytes.truncate(last.filled);
+            self.block(index, last.bytes);
         }
     }
 
@@ -240,6 +307,11 @@ impl Job<'_> {
         let tag_len = stride - row;
         let pixel = (predictor.colors * predictor.bits).div_ceil(8);
         let count = block.len().div_ceil(stride);
+        let mut batch = Batch {
+            job: self,
+            at: 0,
+            bytes: Vec::new(),
+        };
         for y in 0..count {
             let (done, rest) = block.split_at_mut(y * stride);
             let len = stride.min(rest.len());
@@ -256,29 +328,31 @@ impl Job<'_> {
             } else {
                 predictor.apply_tiff(current);
             }
-            (self.sink)((first + y as u64) * row as u64, current);
+            batch.push((first + y as u64) * row as u64, current);
         }
+        batch.flush();
         let start = count.checked_sub(1)? * stride + tag_len;
         Some(&block[start..])
     }
 }
 
-/// Lee en serie y va entregando. Devuelve los bytes inflados que ha leído.
+/// Lee en serie y va entregando hasta el final del flujo, como el inflado en
+/// paralelo: lo que venga mal detrás de lo pedido es error en los dos.
+/// Devuelve los bytes inflados.
 fn serial(input: &[u8], job: &Job<'_>) -> Result<u64, Error> {
     let mut decoder = crate::flate::Decoder::new(input)?;
     let mut buffer = vec![0u8; 256 << 10];
     let mut pos = 0u64;
-    while pos < job.layout.needed {
+    loop {
         let read = decoder
             .read(&mut buffer)
             .map_err(|error| Error::Invalid(format!("flate: {error}")))?;
         if read == 0 {
-            break;
+            return Ok(pos);
         }
         job.feed(pos, &buffer[..read]);
         pos += read as u64;
     }
-    Ok(pos)
 }
 
 /// Infla `input`, deshace `predictor` y entrega a `sink` los primeros
@@ -289,19 +363,27 @@ pub(crate) fn inflate_predicted(
     expected: u64,
     sink: &Sink<'_>,
 ) -> Result<bool, Error> {
+    let alone = input.len() < SERIAL_INPUT || crate::pool::thread_count() < 2;
+    run(input, Layout::new(predictor, expected), alone, sink)
+}
+
+fn run(input: &[u8], layout: Layout, alone: bool, sink: &Sink<'_>) -> Result<bool, Error> {
     let job = Job {
-        layout: Layout::new(predictor, expected),
+        layout,
         links: Mutex::default(),
         bad_row: AtomicBool::new(false),
         sink,
     };
-    let total = if input.len() < SERIAL_INPUT || crate::pool::thread_count() < 2 {
+    let total = if alone {
         serial(input, &job)
     } else {
         crate::flate::inflate_chunks_windowed(input, None, IN_FLIGHT, AHEAD, |pos, bytes| {
             job.feed(pos, bytes);
         })
     };
+    if total.is_ok() {
+        job.finish();
+    }
     if job.bad_row.load(Ordering::Relaxed) {
         return Err(Error::Invalid("tipo de fila PNG desconocido".into()));
     }

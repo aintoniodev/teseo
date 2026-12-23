@@ -785,7 +785,7 @@ fn plain_data(
     bits: i64,
 ) -> Result<ImageData, Error> {
     if components == 3
-        && let Some((stream, predictor)) = large_predicted(doc, dict, input, size)?
+        && let Some((stream, predictor)) = large_predicted(doc, dict, input, size, MAX_IMAGE_BYTES)?
     {
         return flate_range(doc, stream, Some(predictor));
     }
@@ -802,7 +802,7 @@ fn plain_data(
 }
 
 /// El flujo se queda en el archivo y lo descomprime quien dibuja.
-fn flate_range(
+pub(crate) fn flate_range(
     doc: &Document,
     stream: &Stream,
     predictor: Option<Predictor>,
@@ -826,22 +826,28 @@ fn flate_range(
     })
 }
 
-/// Muestras a partir de las cuales un Flate con predictor no se deshace al
-/// leerlo sino al dibujar, fila a fila.
-const LARGE_PREDICTED: u64 = 1 << 28;
+/// Si la lectura entera acepta una imagen RGB de ese tamaño: con `limit`
+/// bytes como mucho.
+fn fits_whole((width, height): (u32, u32), limit: u64) -> bool {
+    let pixels = u64::from(width).checked_mul(u64::from(height));
+    pixels
+        .and_then(|n| n.checked_mul(3))
+        .is_some_and(|n| n <= limit)
+}
 
-/// El flujo y el predictor de una imagen RGB grande que solo lleva Flate.
-fn large_predicted<'a>(
+/// El flujo y el predictor de una imagen RGB que solo lleva Flate y que la
+/// lectura entera, con su tope de `limit` bytes, rechazaría.
+pub(crate) fn large_predicted<'a>(
     doc: &Document,
     dict: &Dict,
     input: &ImageInput<'a>,
-    (width, height): (u32, u32),
+    size: (u32, u32),
+    limit: u64,
 ) -> Result<Option<(&'a Stream, Predictor)>, Error> {
-    let bytes = u64::from(width).saturating_mul(u64::from(height));
     let ImageInput::Stream(stream) = input else {
         return Ok(None);
     };
-    if bytes.saturating_mul(3) <= LARGE_PREDICTED {
+    if fits_whole(size, limit) {
         return Ok(None);
     }
     let chain = filters::parse(dict, |obj| doc.deref(obj))?;
@@ -866,7 +872,7 @@ fn load_image(
     let too_big = || Error::Invalid("imagen demasiado grande".into());
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
-        .filter(|&n| n.checked_mul(3).is_some_and(|n| n <= MAX_IMAGE_BYTES))
+        .filter(|_| fits_whole((width, height), MAX_IMAGE_BYTES))
         .ok_or_else(too_big)? as usize;
     let width = width as usize;
     let row = (width * components * bits as usize).div_ceil(8);
