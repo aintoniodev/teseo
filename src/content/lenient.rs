@@ -24,6 +24,9 @@ pub(crate) enum Failed {
 /// como un formulario que se llama a sí mismo dos veces.
 pub(crate) const MAX_SKIPPED: u32 = 100_000;
 
+/// El error de pintar con un patrón que no se pudo leer.
+pub(crate) const LOST_PATTERN: &str = "patrón que no se pudo leer";
+
 /// Si el error es del fichero y no de lo que Teseo no sabe hacer.
 pub(crate) fn is_damage(error: &Error) -> bool {
     matches!(
@@ -38,6 +41,16 @@ pub(crate) fn is_broken_piece(error: &Error) -> bool {
     match error {
         Error::Missing(_) => true,
         Error::Invalid(why) => !why.contains("demasiado"),
+        _ => false,
+    }
+}
+
+/// Si el operador que falla es una pieza así. `gs` por sí solo no dibuja, y un
+/// patrón sin una clave obligatoria no llega a ser un patrón.
+pub(crate) fn is_piece(word: &[u8], error: &Error) -> bool {
+    match word {
+        b"sh" | b"gs" => true,
+        b"scn" | b"SCN" => matches!(error, Error::Missing(_)),
         _ => false,
     }
 }
@@ -80,7 +93,10 @@ impl Builder<'_> {
             return Err(error);
         }
         self.skips.count += 1;
-        self.skips.first.get_or_insert(error);
+        // Pintar con un patrón que ya falló no es otro daño: manda el primero.
+        if !matches!(&error, Error::Invalid(why) if why == LOST_PATTERN) {
+            self.skips.first.get_or_insert(error);
+        }
         Ok(())
     }
 
