@@ -3,11 +3,15 @@
 //! en cada subcelda del lote.
 
 use super::Worker;
+
+mod hairline;
+
 use crate::geom::{Matrix, Point, Rect};
 use crate::render::fast::flatten::Region;
 use crate::render::fast::glyphs::{GlyphBBoxes, LabelPiece};
 use crate::render::fast::rect_stroke::{Corner, RectF};
 use crate::scene::RunGlyph;
+use hairline::{HAIR_WIDTH, SPECK_SIZE};
 
 /// Radio, en píxeles, desde el que se recortan las esquinas redondas y las
 /// biseladas: el mismo de los rectángulos alineados.
@@ -180,6 +184,9 @@ fn add_segment(line: &mut [f32], lo: f32, hi: f32, dy: f32) {
 impl Worker {
     /// Suma al lote la cobertura de `outer` menos `inner`, por `density`.
     pub(super) fn add_contours(&mut self, outer: &Contour, inner: Option<&Contour>, density: f32) {
+        if inner.is_none() && self.add_speck(outer, density) {
+            return;
+        }
         let band = self.band.band_region;
         let mut acc = std::mem::take(&mut self.accumulator);
         if acc.open(outer, &band) {
@@ -190,6 +197,25 @@ impl Worker {
             self.emit(&acc, density);
         }
         self.accumulator = acc;
+    }
+
+    /// Una figura diminuta va entera a la subcelda de su centro.
+    fn add_speck(&mut self, contour: &Contour, density: f32) -> bool {
+        let p = contour.points();
+        let small = p
+            .iter()
+            .all(|q| (q.x - p[0].x).abs() <= SPECK_SIZE && (q.y - p[0].y).abs() <= SPECK_SIZE);
+        if !small {
+            return false;
+        }
+        let n = p.len() as f64;
+        let x = p.iter().map(|q| q.x).sum::<f64>() / n;
+        let y = p.iter().map(|q| q.y).sum::<f64>() / n;
+        let area = contour.signed_area().abs() * 0.5 * f64::from(density);
+        if x.is_finite() && y.is_finite() && area.is_finite() {
+            self.add_subcell(x.floor() as i32, y.floor() as i32, area as f32);
+        }
+        true
     }
 
     fn emit(&mut self, acc: &Accumulator, density: f32) {
@@ -260,9 +286,31 @@ fn outer_contour(m4: &Matrix, rect: &RectF, r: f64, corner: Corner, device_r: f6
     out
 }
 
+/// El anillo de un trazo finísimo: sus cuatro lados como segmentos. Cada
+/// par tiene su ancho en la imagen, que un sesgo hace distinto.
+fn draw_hair_ring(worker: &mut Worker, m4: &Matrix, rect: &RectF, r: f64) -> bool {
+    let det = m4.determinant().abs();
+    let along_x = 2.0 * r * det / m4.a.hypot(m4.b);
+    let along_y = 2.0 * r * det / m4.c.hypot(m4.d);
+    let (x0, y0) = (f64::from(rect.x0), f64::from(rect.y0));
+    let (x1, y1) = (f64::from(rect.x1), f64::from(rect.y1));
+    let thin = along_x <= HAIR_WIDTH && along_y <= HAIR_WIDTH;
+    if !(thin && x1 - x0 > 2.0 * r && y1 - y0 > 2.0 * r) {
+        return false;
+    }
+    let p = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| m4.apply(Point::new(x, y)));
+    for (i, width) in [along_x, along_y, along_x, along_y].into_iter().enumerate() {
+        worker.add_hairline(p[i], p[(i + 1) % 4], width);
+    }
+    true
+}
+
 /// El trazo de un rectángulo de usuario llevado por `frame`.
 pub(super) fn draw_ring(worker: &mut Worker, frame: &Matrix, rect: &RectF, r: f64, corner: Corner) {
     let m4 = to_subpixels(frame);
+    if draw_hair_ring(worker, &m4, rect, r) {
+        return;
+    }
     let device_r = r * frame.determinant().abs().sqrt();
     let outer = outer_contour(&m4, rect, r, corner, device_r);
     let (x0, y0) = (f64::from(rect.x0) + r, f64::from(rect.y0) + r);
