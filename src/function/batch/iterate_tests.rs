@@ -171,3 +171,22 @@ fn an_overflow_inside_the_loop_is_reported_like_eval() {
     let function = function(&forms, 40, None);
     assert_matches_eval(&function, 300, 5, "desbordamiento");
 }
+
+/// Un bucle caro y detrás miles de tramos que no se enrollan (periodo nueve):
+/// cada uno deja variables exteriores, y todas a la vez no caben en un trozo.
+#[test]
+fn a_program_with_too_many_variables_is_evaluated_point_by_point() {
+    let mut text = String::from("{ pop\n");
+    text.push_str(&"dup 0.5 lt {0.01 add} if\n".repeat(64));
+    for k in 0..20_000 {
+        let limit = k % 9 + 1;
+        text.push_str(&format!("dup {limit} lt {{0.00{limit} add}} if\n"));
+    }
+    text.push_str("dup dup }");
+    let domain = [[0.0, 1.0], [0.0, 1.0]];
+    let function = Function::from_type4(text.as_bytes(), &domain, &[[0.0, 1.0]; 3]).unwrap();
+    let compiled = compile::compile(&function, Options::default()).unwrap();
+    assert!(compiled.vars.len() > 90_000, "{}", compiled.vars.len());
+    assert_eq!(super::eval::chunk_len(&compiled), 0);
+    assert_matches_eval(&function, 40, 7, "demasiadas variables");
+}

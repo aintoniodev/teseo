@@ -14,6 +14,21 @@ const CHUNK: usize = 512;
 /// Con un bucle caro, más: los pocos puntos que dan todas las vueltas se
 /// juntan y llenan los carriles en vez de correr casi solos en cada trozo.
 const COSTLY_CHUNK: usize = 4096;
+/// Memoria de las variables exteriores de un trozo, por hilo.
+const CHUNK_BYTES: usize = 8 << 20;
+
+/// Puntos por trozo para que `variables × puntos × 8` quepa en `CHUNK_BYTES`,
+/// en bloques enteros. Cero si no cabe ni un bloque: el programa se evalúa
+/// punto a punto.
+pub(super) fn chunk_len(compiled: &Compiled) -> usize {
+    let wanted = if compiled.is_costly() {
+        COSTLY_CHUNK
+    } else {
+        CHUNK
+    };
+    let fits = CHUNK_BYTES / (compiled.vars.len().max(1) * 8);
+    wanted.min(fits / BLOCK * BLOCK)
+}
 
 /// Máscara vacía compartida.
 static NO_FLAGS: ArrBool = [false; BLOCK];
@@ -245,11 +260,13 @@ pub(crate) fn eval_compiled(
     let n = out.len();
     debug_assert!(flat.len() >= n * inputs);
     let mut scratch = vec![0.0f64; function.outputs()];
-    let chunk = if compiled.is_costly() {
-        COSTLY_CHUNK
-    } else {
-        CHUNK
-    };
+    let chunk = chunk_len(compiled);
+    if chunk == 0 {
+        for (input, slot) in flat.chunks_exact(inputs).zip(out) {
+            *slot = scalar_point(function, input, &mut scratch);
+        }
+        return;
+    }
     for chunk_start in (0..n).step_by(chunk) {
         let m = (n - chunk_start).min(chunk);
         let nb = m.div_ceil(BLOCK);
