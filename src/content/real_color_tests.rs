@@ -109,8 +109,17 @@ fn a_one_bit_mask_without_image_mask_is_alpha() {
 }
 
 #[test]
-fn any_other_mask_leaves_the_image_out() {
-    let scene = masked_image("/ColorSpace /DeviceGray /BitsPerComponent 8", &[0, 255]);
+fn an_eight_bit_mask_without_image_mask_is_alpha_too() {
+    let scene = masked_image("/ColorSpace /DeviceGray /BitsPerComponent 8", &[0, 200]);
+    let ImageData::Masked { alpha, .. } = &scene.images[0].data else {
+        panic!("sin máscara");
+    };
+    assert_eq!(&alpha.data[..], [0, 200]);
+}
+
+#[test]
+fn a_colour_mask_without_image_mask_leaves_the_image_out() {
+    let scene = masked_image("/ColorSpace /DeviceRGB /BitsPerComponent 8", &[0; 6]);
     assert!(is_unseen(&scene));
 }
 

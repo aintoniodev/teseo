@@ -111,9 +111,12 @@ fn a_mask_without_image_mask_never_uncovers() {
     let one_bit = masked("/ColorSpace /DeviceGray /BitsPerComponent 1", &[0x40]);
     assert_eq!(at(&one_bit, 25, 50), RED);
     assert_eq!(at(&one_bit, 75, 50), BLACK);
-    let other = masked("/ColorSpace /DeviceGray /BitsPerComponent 8", &[0, 255]);
-    assert_eq!(at(&other, 25, 50), RED);
-    assert_eq!(at(&other, 75, 50), RED);
+    let eight_bit = masked("/ColorSpace /DeviceGray /BitsPerComponent 8", &[0, 255]);
+    assert_eq!(at(&eight_bit, 25, 50), RED);
+    assert_eq!(at(&eight_bit, 75, 50), BLACK);
+    let colour = masked("/ColorSpace /DeviceRGB /BitsPerComponent 8", &[0; 6]);
+    assert_eq!(at(&colour, 25, 50), RED);
+    assert_eq!(at(&colour, 75, 50), RED);
 }
 
 #[test]

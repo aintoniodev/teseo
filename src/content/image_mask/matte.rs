@@ -2,7 +2,7 @@
 //! vienen ya mezclados con un color de fondo y hay que deshacer la mezcla.
 
 use crate::color::Space;
-use crate::content::image_budget::{AreaReducer, Size};
+use crate::content::image_budget::{AreaReducer, Shrink, Size};
 use crate::content::resources::{get_optional, parse_number_array};
 use crate::document::Document;
 use crate::error::Error;
@@ -45,9 +45,26 @@ pub(crate) fn present(doc: &Document, dict: &Dict) -> Result<bool, Error> {
     }
 }
 
-/// La imagen, ya sin la mezcla, reducida a `target` con su alfa.
-pub(crate) fn reduced(image: ImageSource, target: Size) -> ImageSource {
+/// Deshace la mezcla de una imagen ya leída entera (las JPX) y la reduce.
+pub(crate) fn finish(
+    doc: &Document,
+    dict: &Dict,
+    mut image: ImageSource,
+    wanted: Option<Shrink>,
+) -> Result<ImageSource, Error> {
     let size = (image.width, image.height);
+    if let ImageData::Masked { rgb, alpha } = &mut image.data {
+        undo(doc, dict, size, rgb, alpha)?;
+    }
+    Ok(shrunk(image, wanted))
+}
+
+/// La imagen, ya sin la mezcla, reducida con su alfa a lo que pide `wanted`.
+pub(crate) fn shrunk(image: ImageSource, wanted: Option<Shrink>) -> ImageSource {
+    let size = (image.width, image.height);
+    let Some(target) = wanted.and_then(|shrink| shrink.target(size)) else {
+        return image;
+    };
     let ImageData::Masked { rgb, alpha } = &image.data else {
         return image;
     };
@@ -103,8 +120,16 @@ fn matte_color(doc: &Document, dict: &Dict) -> Result<Option<[f32; 3]>, Error> {
         return Ok(None);
     };
     let values = parse_number_array(doc, &matte, "Matte")?;
+    // Solo una JPX puede no traer `/ColorSpace`: el espacio sale del número de
+    // componentes, como al leerla.
     let Some(space) = get_optional(doc, dict, b"ColorSpace")? else {
-        return Ok(None);
+        let space = match values.len() {
+            1 => Space::Gray,
+            3 => Space::Rgb,
+            4 => Space::Cmyk,
+            _ => return Ok(None),
+        };
+        return space.to_rgb(&values);
     };
     let space = match Space::parse(doc, &space)? {
         Space::Indexed(indexed) => indexed.base,

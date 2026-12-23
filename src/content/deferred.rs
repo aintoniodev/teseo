@@ -4,6 +4,7 @@
 
 use crate::content::damage;
 use crate::content::image_budget::Shrink;
+use crate::content::jpx_image;
 use crate::content::resources::{
     ImageInput, get_optional, image_header, parse_image_source, parse_interpolate,
 };
@@ -66,6 +67,13 @@ pub(crate) fn placeholder(
     let optional = eager.is_some();
     if let Some(spent) = eager {
         let ((width, height), _) = image_header(doc, &stream.dict)?;
+        // Una JPX mide lo que diga su fichero, no su diccionario.
+        let (width, height) = if jpx_image::is_jpx(doc, &stream.dict)? {
+            let input = ImageInput::Stream(&stream);
+            jpx_image::stored_size(doc, &stream.dict, &input, None)?
+        } else {
+            (width, height)
+        };
         let bytes = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(3);
@@ -95,11 +103,14 @@ fn pending(
     input: Input,
     optional: bool,
 ) -> Result<ImageSource, Error> {
-    let (dict, _) = input.parts();
+    let (dict, coded) = input.parts();
     let ((width, height), _) = image_header(doc, dict)?;
     let interpolate = parse_interpolate(doc, dict)?;
-    let soft =
-        get_optional(doc, dict, b"SMask")?.is_some_and(|soft| soft.as_name() != Some(b"None"));
+    // La opacidad que trae el propio JPX sustituye a la máscara del estado.
+    let own_alpha =
+        jpx_image::is_jpx(doc, dict)? && jpx_image::own_opacity(doc, dict, &coded).unwrap_or(false);
+    let soft = own_alpha
+        || get_optional(doc, dict, b"SMask")?.is_some_and(|soft| soft.as_name() != Some(b"None"));
     let opaque = !soft && get_optional(doc, dict, b"Mask")?.is_none();
     Ok(ImageSource {
         width,
@@ -168,14 +179,18 @@ pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) ->
         drawn_sizes(scene, view, &opaque)
     });
     let mut groups = group(scene, drawn.as_deref());
-    let factor = match drawn {
+    let plan = match drawn {
         Some(_) => budget::plan(doc, &mut groups)?,
-        None => None,
+        None => budget::Plan::default(),
     };
     for group in groups {
-        let shrink = factor.map(|factor| Shrink {
+        let shrink = view.map(|_| Shrink {
             shared: group.shared,
-            ..Shrink::new(group.drawn, factor)
+            coarse: plan.coarse,
+            ..plan.factor.map_or_else(
+                || Shrink::unbudgeted(group.drawn),
+                |factor| Shrink::new(group.drawn, factor),
+            )
         });
         if group.pending.stencil.is_some() {
             stencils::masks(doc, scene, &group, shrink)?;

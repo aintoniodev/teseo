@@ -5,6 +5,7 @@ use super::soft_mask::{TransferTables, parse_soft_mask};
 use crate::color::Space;
 use crate::content::image_budget::Shrink;
 use crate::content::image_mask;
+use crate::content::jpx_image;
 use crate::content::pixels;
 use crate::content::state::{
     ColorSpace, DeviceSpace, SharedSpace, clamp_unit, parse_blend_name, parse_line_cap,
@@ -753,8 +754,12 @@ pub(crate) fn parse_image_source(
     let interpolate = parse_interpolate(doc, dict)?;
     // `/Matte` se deshace con las muestras enteras; se reduce después.
     let matte = image_mask::matte::present(doc, dict)?;
-    let wanted = shrink;
+    let wanted = shrink.filter(|_| matte);
     let shrink = shrink.filter(|_| !matte);
+    if jpx_image::is_jpx(doc, dict)? {
+        let image = jpx_image::image(doc, dict, &input, interpolate, shrink)?;
+        return image_mask::matte::finish(doc, dict, image, wanted);
+    }
     let alpha = image_mask::parse(doc, dict, &input, (size, bits), shrink)?;
     // Un flujo que se descomprime al dibujar no guarda nada ahora.
     let lazy = alpha.is_none() && lazy_rgb(doc, dict, &input, (size, bits))?;
@@ -784,10 +789,7 @@ pub(crate) fn parse_image_source(
         interpolate,
         data,
     };
-    Ok(match wanted.and_then(|shrink| shrink.target(size)) {
-        Some(target) if matte => image_mask::matte::reduced(image, target),
-        _ => image,
-    })
+    Ok(image_mask::matte::shrunk(image, wanted))
 }
 
 /// Tamaño y bits de una imagen que no es una plantilla.
@@ -796,6 +798,10 @@ pub(crate) fn image_header(doc: &Document, dict: &Dict) -> Result<((u32, u32), i
         return Err(Error::Unsupported("Image /ImageMask".into()));
     }
     let size = image_size(doc, dict)?;
+    // En JPX la profundidad la da el fichero y la entrada es opcional (7.4.9).
+    if jpx_image::is_jpx(doc, dict)? {
+        return Ok((size, 8));
+    }
     let bits = match get_optional(doc, dict, b"BitsPerComponent")? {
         None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
         Some(v) => as_integer(&v, "BitsPerComponent")?,

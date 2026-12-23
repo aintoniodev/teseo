@@ -74,7 +74,7 @@ fn text_page() -> Vec<u8> {
     // Longitudes de los códigos, la del único símbolo y el relleno del byte.
     let mut head = runs.concat();
     head.push('0');
-    while head.len() % 8 != 0 {
+    while !head.len().is_multiple_of(8) {
         head.push('0');
     }
     // STRIPT, DT, FS = 0, símbolo 0 y fin de tira.
@@ -312,7 +312,7 @@ fn pseudo_random(len: usize, bias: u32) -> Vec<u8> {
     (0..len)
         .map(|_| {
             state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            u8::from((state >> 16) % bias == 0)
+            u8::from((state >> 16).is_multiple_of(bias))
         })
         .collect()
 }

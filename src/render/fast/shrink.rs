@@ -6,6 +6,7 @@
 //! así que el coste sigue a lo que todavía se ve y no a la cadena de recortes.
 
 mod band;
+mod polygon;
 mod program;
 mod shape;
 pub(crate) mod stream;
