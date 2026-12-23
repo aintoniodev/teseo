@@ -5,7 +5,6 @@
 //! los puntos salen idénticos bit a bit a los del intérprete general.
 
 use crate::content::lexer::StringKind;
-use crate::digits::swar_digits;
 
 const POW10: [f64; 16] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
@@ -225,19 +224,14 @@ fn word_end(data: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-const POW10_INT: [u64; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
-
 /// Lee las cifras desde `i`: devuelve dónde acaban y suma su valor a
 /// `mantissa` (con desbordamiento silencioso, como el léxico general; con más
 /// de quince cifras el valor se recalcula aparte).
 #[inline(always)]
 fn read_digits(data: &[u8], mut i: usize, mantissa: &mut u64) -> usize {
-    // De ocho en ocho mientras quepan en la palabra; las tiradas de ocho o más
-    // cifras y el final del bloque las acaba el bucle byte a byte.
-    if let Some((value, count)) = data.get(i..i + 8).and_then(swar_digits) {
-        *mantissa = mantissa.wrapping_mul(POW10_INT[count]).wrapping_add(value);
-        return i + count;
-    }
+    // Byte a byte a propósito: el salto del final del número se predice y el
+    // procesador sigue con el siguiente sin esperar a saber dónde acaba. De
+    // ocho en ocho son menos instrucciones y más ciclos.
     while let Some(&c) = data.get(i) {
         let d = c.wrapping_sub(b'0');
         if d > 9 {
@@ -340,8 +334,7 @@ mod tests {
         out
     }
 
-    /// Cifras de todas las longitudes, también pegadas al final del bloque:
-    /// la palabra de ocho bytes no puede leer de más ni de menos.
+    /// Cifras de todas las longitudes, también pegadas al final del bloque.
     #[test]
     fn digit_runs_of_every_length_match_the_general_lexer() {
         let digits = "1234567890123456789";
