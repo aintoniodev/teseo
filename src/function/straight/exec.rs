@@ -6,7 +6,7 @@ pub(super) const LANES: usize = 64;
 
 pub(super) type Lanes = [i32; LANES];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Binary {
     Add,
     Sub,
@@ -17,7 +17,7 @@ pub(super) enum Binary {
 }
 
 /// Con una constante a la derecha, salvo `SubFrom`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Unary {
     Add,
     /// `imm - a`.
@@ -34,7 +34,7 @@ pub(super) enum Unary {
 
 /// Divisor constante de `mod` e `idiv`, con su inverso entero (Warren,
 /// «Hacker's Delight», 10-4): exacto para todo `i32`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Divisor {
     value: i32,
     magic: i32,
@@ -81,7 +81,7 @@ impl Divisor {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Ins {
     Binary(Binary, u16, u16, u16),
     Unary(Unary, u16, u16, i32),

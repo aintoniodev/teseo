@@ -103,7 +103,9 @@ fn random_straight_programs_match_the_interpreter() {
         let mut got = vec![None; want.len()];
         straight.eval_flat(&flat, &mut got);
         assert_eq!(got, want, "semilla {seed}");
-        straight.precompute(101 * 101, 4);
+        assert_eq!(straight.wanted(101 * 101), Some(101 * 101));
+        assert_eq!(straight.wanted(101 * 101 - 1), None);
+        straight.fill(4);
         assert!(straight.table.get().is_some());
         straight.eval_flat(&flat, &mut got);
         assert_eq!(got, want, "semilla {seed}, con tabla");
@@ -176,14 +178,12 @@ fn a_long_tail_after_the_rounds_goes_to_the_straight_path() {
     );
     let f = function(&source, 100.0);
     let batch = f.batch();
-    assert!(batch.is_cell_cipher() && Straight::recognize(&f).is_some());
+    assert_eq!(batch.path(), "recto");
     let flat = points(100);
     let want = expected(&f, &flat);
     let mut got = vec![None; want.len()];
     batch.eval_flat(&flat, &mut got);
     assert_eq!(got, want);
     let uniform = source.replace(odd, known);
-    let f = function(&uniform, 100.0);
-    let rounds = super::super::rounds::Rounds::recognize(&f).expect("se reconoce");
-    assert!(rounds.tail_len() <= MAX_TAIL);
+    assert_eq!(function(&uniform, 100.0).batch().path(), "rondas");
 }

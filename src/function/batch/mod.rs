@@ -110,14 +110,55 @@ impl BatchFunction {
         self.is_cell_cipher() || self.compiled.as_ref().is_some_and(Compiled::is_costly)
     }
 
-    /// Calcula de una vez las celdas de unas rondas reconocidas, si la página
-    /// de `pixels` píxeles puede llegar a verlas casi todas.
-    pub(crate) fn precompute(&self, pixels: usize, threads: usize) {
+    /// Celdas de la tabla que conviene calcular de antemano, en una página de
+    /// `pixels` píxeles donde se van a pedir `samples` puntos de la función.
+    pub(crate) fn table_cells(&self, samples: usize, pixels: usize) -> Option<usize> {
+        match (&self.rounds, &self.straight) {
+            (Some(rounds), _) => rounds.wanted(pixels),
+            (_, Some(straight)) => straight.wanted(samples),
+            _ => None,
+        }
+    }
+
+    /// Si `other` calcula lo mismo celda a celda, comparte su tabla.
+    pub(crate) fn share_table(&mut self, other: &Self) -> bool {
+        match (
+            &mut self.rounds,
+            &mut self.straight,
+            &other.rounds,
+            &other.straight,
+        ) {
+            (Some(mine), _, Some(theirs), _) => mine.share(theirs),
+            (_, Some(mine), _, Some(theirs)) => mine.share(theirs),
+            _ => false,
+        }
+    }
+
+    /// Calcula la tabla que pidió [`Self::table_cells`].
+    pub(crate) fn fill_table(&self, pixels: usize, threads: usize) {
         if let Some(rounds) = &self.rounds {
             rounds.precompute(pixels, threads);
         }
         if let Some(straight) = &self.straight {
-            straight.precompute(pixels, threads);
+            straight.fill(threads);
+        }
+    }
+
+    /// Si ya están calculadas todas sus celdas.
+    #[cfg(test)]
+    pub(crate) fn has_table(&self) -> bool {
+        self.rounds.as_ref().is_some_and(Rounds::has_table)
+            || self.straight.as_ref().is_some_and(Straight::has_table)
+    }
+
+    /// Por dónde se calcula.
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &'static str {
+        match (&self.rounds, &self.straight, &self.compiled) {
+            (Some(_), ..) => "rondas",
+            (_, Some(_), _) => "recto",
+            (.., Some(_)) => "compilado",
+            _ => "escalar",
         }
     }
 

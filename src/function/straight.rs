@@ -23,9 +23,6 @@ const MIN_INSTRUCTIONS: usize = 2000;
 pub(super) const MAX_TAIL: usize = 2000;
 /// Con más celdas la tabla de colores ocupa demasiado.
 const MAX_CELLS: usize = 1 << 22;
-/// Muestras que puede pedir un píxel cuando hay muchas celdas en él: medido,
-/// unas 100. Con menos celdas que muestras sale más barata la tabla.
-const SAMPLES: usize = 100;
 /// Celdas recientes en las que se busca la de un punto.
 const LOOKBACK: usize = 8;
 
@@ -39,14 +36,15 @@ struct Table {
 }
 
 pub(crate) struct Straight {
-    code: Vec<Ins>,
+    code: Arc<[Ins]>,
     registers: usize,
     /// La pila con la que empieza el resto.
     exit: Vec<Slot>,
     tail: Arc<[Instr]>,
     domain: [(f64, f64); 2],
     range: Vec<(f64, f64)>,
-    table: OnceLock<Table>,
+    /// Compartida entre los sombreados con la misma función.
+    table: Arc<OnceLock<Table>>,
 }
 
 impl Straight {
@@ -97,12 +95,12 @@ impl Straight {
         }
         Some(Self {
             registers: compiler.registers(),
-            code: compiler.code,
+            code: compiler.code.into(),
             exit,
             tail: tail.into(),
             domain,
             range: range.clone(),
-            table: OnceLock::new(),
+            table: Arc::default(),
         })
     }
 
@@ -182,18 +180,41 @@ impl Straight {
         }
     }
 
-    /// Calcula todas las celdas si la página, de `pixels` píxeles, puede llegar
-    /// a pedir tantas muestras como celdas hay.
-    pub(crate) fn precompute(&self, pixels: usize, threads: usize) {
-        let span = |input: usize| {
-            let (lo, hi) = self.domain[input];
-            (lo as i32, (hi as i32 - lo as i32) as usize + 1)
-        };
-        let ((low_a, width), (low_b, height)) = (span(0), span(1));
-        let cells = width.saturating_mul(height);
-        if cells > MAX_CELLS.min(pixels.saturating_mul(SAMPLES)) {
-            return;
+    #[cfg(test)]
+    pub(crate) fn has_table(&self) -> bool {
+        self.table.get().is_some()
+    }
+
+    fn span(&self, input: usize) -> (i32, usize) {
+        let (lo, hi) = self.domain[input];
+        (lo as i32, (hi as i32 - lo as i32) as usize + 1)
+    }
+
+    /// Celdas de la tabla, si sale más barata que calcular las de `samples`
+    /// puntos que se van a pintar.
+    pub(crate) fn wanted(&self, samples: usize) -> Option<usize> {
+        let cells = self.span(0).1.saturating_mul(self.span(1).1);
+        (cells <= MAX_CELLS.min(samples)).then_some(cells)
+    }
+
+    /// Si `other` calcula lo mismo, pasa a usar su programa y su tabla.
+    pub(crate) fn share(&mut self, other: &Self) -> bool {
+        let same = self.domain == other.domain
+            && self.range == other.range
+            && self.exit == other.exit
+            && self.tail == other.tail
+            && self.code == other.code;
+        if same {
+            self.code = Arc::clone(&other.code);
+            self.table = Arc::clone(&other.table);
         }
+        same
+    }
+
+    /// Calcula todas las celdas, repartidas entre `threads` hilos.
+    pub(crate) fn fill(&self, threads: usize) {
+        let ((low_a, width), (low_b, height)) = (self.span(0), self.span(1));
+        let cells = width * height;
         self.table.get_or_init(|| {
             let mut colors = vec![None; cells];
             let queue = Mutex::new(colors.chunks_mut(LANES).enumerate());

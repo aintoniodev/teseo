@@ -41,6 +41,7 @@ mod shade_smooth;
 #[cfg(test)]
 mod shade_tests;
 mod stream;
+mod tables;
 mod tiling;
 mod tiny;
 

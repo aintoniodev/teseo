@@ -9,7 +9,7 @@ use super::super::{Instr, Op, STACK_CAP, Value};
 use super::exec::{Binary, Divisor, Ins, Unary};
 
 /// Valor de la pila.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Slot {
     /// La entrada tal cual, un real.
     Input(u8),
