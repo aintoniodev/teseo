@@ -11,7 +11,7 @@ use crate::content::state::{
 };
 use crate::document::Document;
 use crate::error::Error;
-use crate::filters::{self, Cap};
+use crate::filters::{self, Cap, Predictor};
 use crate::fonts::PdfFont;
 use crate::geom::{Matrix, Rect};
 use crate::pages::parse_group_value;
@@ -784,6 +784,11 @@ fn plain_data(
     components: usize,
     bits: i64,
 ) -> Result<ImageData, Error> {
+    if components == 3
+        && let Some((stream, predictor)) = large_predicted(doc, dict, input, size)?
+    {
+        return flate_range(doc, stream, Some(predictor));
+    }
     let lazy = match input {
         ImageInput::Stream(stream) if components == 3 => {
             is_single_flate_without_predictor(doc, dict)?.then_some(stream)
@@ -791,19 +796,24 @@ fn plain_data(
         _ => None,
     };
     match lazy {
-        Some(stream) => flate_range(doc, stream),
+        Some(stream) => flate_range(doc, stream, None),
         None => load_image(doc, dict, input, size, components, bits),
     }
 }
 
 /// El flujo se queda en el archivo y lo descomprime quien dibuja.
-fn flate_range(doc: &Document, stream: &Stream) -> Result<ImageData, Error> {
+fn flate_range(
+    doc: &Document,
+    stream: &Stream,
+    predictor: Option<Predictor>,
+) -> Result<ImageData, Error> {
     // Cifrado, los bytes del archivo no sirven: se quedan los descifrados.
     if doc.is_encrypted() {
         let plain = doc.raw_stream(stream)?.to_vec();
         return Ok(ImageData::Flate {
             range: 0..plain.len(),
             source: Source::from(plain),
+            predictor,
         });
     }
     let bad = |_| Error::Invalid("rango de imagen no válido".into());
@@ -812,7 +822,36 @@ fn flate_range(doc: &Document, stream: &Stream) -> Result<ImageData, Error> {
     Ok(ImageData::Flate {
         source: doc.source().clone(),
         range: start..end,
+        predictor,
     })
+}
+
+/// Muestras a partir de las cuales un Flate con predictor no se deshace al
+/// leerlo sino al dibujar, fila a fila.
+const LARGE_PREDICTED: u64 = 1 << 28;
+
+/// El flujo y el predictor de una imagen RGB grande que solo lleva Flate.
+fn large_predicted<'a>(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'a>,
+    (width, height): (u32, u32),
+) -> Result<Option<(&'a Stream, Predictor)>, Error> {
+    let bytes = u64::from(width).saturating_mul(u64::from(height));
+    let ImageInput::Stream(stream) = input else {
+        return Ok(None);
+    };
+    if bytes.saturating_mul(3) <= LARGE_PREDICTED {
+        return Ok(None);
+    }
+    let chain = filters::parse(dict, |obj| doc.deref(obj))?;
+    let [filter] = chain.as_slice() else {
+        return Ok(None);
+    };
+    if filter.name != b"FlateDecode" {
+        return Ok(None);
+    }
+    Ok(Predictor::parse(&filter.parms)?.map(|predictor| (*stream, predictor)))
 }
 
 /// Descomprime las muestras y las deja en RGB de 8 bits.

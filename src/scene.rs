@@ -1,6 +1,7 @@
 //! Tipos de la página ya entendida, sin lógica de dibujo.
 
 use crate::error::Error;
+use crate::filters::Predictor;
 use crate::geom::{Matrix, Point, Rect};
 use crate::shading::Shading;
 use crate::soft_mask::MaskParams;
@@ -594,6 +595,8 @@ pub enum ImageData {
     Flate {
         source: Source,
         range: Range<usize>,
+        /// El predictor que hay que deshacer tras inflar.
+        predictor: Option<Predictor>,
     },
     /// RGB ya decodificado con la máscara propia de la imagen.
     Masked {

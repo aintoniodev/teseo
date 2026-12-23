@@ -9,6 +9,9 @@ mod lzw;
 mod predictor;
 mod run_length;
 
+pub use predictor::Predictor;
+pub(crate) use predictor::parallel::inflate_predicted;
+
 #[cfg(test)]
 mod tests;
 
