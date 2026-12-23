@@ -121,23 +121,16 @@ impl Bitmap {
         Ok(out)
     }
 
-    /// Filas empaquetadas a un bit, el de mayor peso primero.
-    pub(super) fn from_packed(
-        packed: &[u8],
-        width: usize,
-        height: usize,
-        budget: &mut Budget,
-    ) -> Result<Self, Error> {
-        let mut out = Self::new(width as u64, height as u64, 0, budget)?;
-        if width == 0 {
-            return Ok(out);
+    /// Copia filas empaquetadas a un bit, el de mayor peso primero.
+    pub(super) fn unpack(&mut self, packed: &[u8]) {
+        if self.width == 0 {
+            return;
         }
-        let stride = width.div_ceil(8);
-        for (row, bytes) in out.data.chunks_mut(width).zip(packed.chunks(stride)) {
+        let stride = self.width.div_ceil(8);
+        for (row, bytes) in self.data.chunks_mut(self.width).zip(packed.chunks(stride)) {
             for (x, pixel) in row.iter_mut().enumerate() {
                 *pixel = bytes.get(x / 8).map_or(0, |b| (b >> (7 - x % 8)) & 1);
             }
         }
-        Ok(out)
     }
 }

@@ -189,9 +189,9 @@ pub(super) fn mmr(
     if width == 0 || height == 0 {
         return Ok((Bitmap::new(width, height, 0, budget)?, 0));
     }
-    // Antes de que el decodificador reserve nada.
-    let mut probe = Bitmap::new(width, height, 0, budget)?;
-    let (packed, used) = ccitt::decode_mmr(data, probe.width, probe.height)?;
-    probe = Bitmap::from_packed(&packed, probe.width, probe.height, budget)?;
-    Ok((probe, used))
+    // El mapa, con sus topes, antes de que el decodificador reserve nada.
+    let mut out = Bitmap::new(width, height, 0, budget)?;
+    let (packed, used) = ccitt::decode_mmr(data, out.width, out.height)?;
+    out.unpack(&packed);
+    Ok((out, used))
 }

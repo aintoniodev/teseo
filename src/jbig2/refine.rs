@@ -29,6 +29,8 @@ pub(super) fn decode(
     budget: &mut Budget,
 ) -> Result<Bitmap, Error> {
     let mut out = Bitmap::new(params.width, params.height, 0, budget)?;
+    // Cada píxel mira trece: cuesta varias veces lo que uno genérico.
+    budget.spend(3 * out.data.len() as u64)?;
     // El pseudocontexto es el que solo tiene el píxel central de la referencia.
     let pseudo = if params.template == 0 { 1 << 4 } else { 1 << 3 };
     let mut typical = 0;

@@ -163,6 +163,8 @@ pub(super) fn decode(
     if params.huffman {
         id_length = id_length.max(1);
     }
+    // Contextos y heredados que se copian en cada diccionario.
+    budget.spend(4 * total as u64 + (1 << 17))?;
     let statistics = match previous.filter(|_| params.reuse) {
         Some(previous) => previous.clone(),
         None => Statistics {
@@ -371,7 +373,9 @@ impl Decoder<'_> {
         let strip = if size == 0 {
             let stride = (total as usize).div_ceil(8);
             let bytes = self.bits.take(stride.saturating_mul(height as usize));
-            Bitmap::from_packed(bytes, total as usize, height as usize, budget)?
+            let mut strip = Bitmap::new(total, height, 0, budget)?;
+            strip.unpack(bytes);
+            strip
         } else {
             generic::mmr(self.bits.take(size), total, height, budget)?.0
         };

@@ -8,6 +8,9 @@ use super::{DICTIONARY, Stop};
 /// desplazar (datos de `libbrotlicommon` 1.2.1, licencia MIT).
 static CONTEXT: &[u8; 1024] = include_bytes!("context.bin");
 
+/// Órdenes que no escriben nada como mucho en un metabloque.
+const MAX_STALLS: u32 = 1 << 16;
+
 /// Bits del índice de palabra por longitud, de 0 a 24 (apéndice A).
 const WORD_BITS: [u32; 25] = [
     0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5,
@@ -373,7 +376,11 @@ impl<'a> Decoder<'a> {
 
     fn commands(&mut self, mut tables: Tables, length: usize) -> Result<(), Stop> {
         let end = self.out.len() + length;
+        // Una palabra puede quedar vacía al transformarla: con códigos de un
+        // solo símbolo, que no gastan bits, sería un bucle sin fin.
+        let mut stalls = 0;
         while self.out.len() < end {
+            let before = self.out.len();
             let command = read_command(&mut self.bits, &mut tables)?;
             self.literals(&mut tables, command.insert.min(end - self.out.len()))?;
             if self.out.len() >= end {
@@ -382,6 +389,10 @@ impl<'a> Decoder<'a> {
             let (distance, keep) = self.distance(&mut tables, &command)?;
             self.copy(distance, command.copy, keep, end)?;
             self.check_full()?;
+            stalls += u32::from(self.out.len() == before);
+            if stalls > MAX_STALLS {
+                return Err(Stop::Corrupt);
+            }
         }
         Ok(())
     }

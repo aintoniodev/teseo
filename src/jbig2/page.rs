@@ -236,7 +236,9 @@ impl Page {
             &mut self.budget,
         )?;
         let pixels: usize = dictionary.symbols.iter().map(|s| s.data.len() + 64).sum();
-        self.hold(pixels)?;
+        let kept = dictionary.statistics.as_ref();
+        let statistics = kept.map_or(0, |s| s.generic.len() + s.refine.len());
+        self.hold(pixels + statistics)?;
         self.stored
             .insert(segment.number, Stored::Symbols(Rc::new(dictionary)));
         Ok(())
@@ -357,7 +359,8 @@ impl Page {
         let mut reader = Reader::new(segment.data);
         let info = Info::read(&mut reader)?;
         let symbols = self.input_symbols(segment)?;
-        self.budget.spend(symbols.len() as u64)?;
+        // Contextos y códigos de símbolo que se montan para cada región.
+        self.budget.spend(4 * symbols.len() as u64 + (1 << 16))?;
         let custom = self.custom_tables(segment);
         let region = text_region(&mut reader, info, &symbols, &custom, &mut self.budget)?;
         self.place(segment, info, region)
