@@ -132,7 +132,7 @@ fn a_failed_text_clip_is_empty() {
         "BT /F 40 Tf 7 Tr 10 40 Td <zz> Tj ET",
         "BT /Nada 40 Tf 7 Tr 10 40 Td (A) Tj ET",
         "BT /F 40 Tf 7 Tr 10 40 Td 5 Tj ET",
-        "BT /F 40 Tf 4 Tr 10 40 Td [(A] TJ ET",
+        "BT /F 40 Tf 4 Tr 10 40 Td [/x (A)] TJ ET",
     ] {
         let image = draw(&format!("{text} {RED_PAGE}"), &fonts, &[]);
         assert_eq!(at(&image, 80, 80), WHITE, "{text}");
@@ -155,8 +155,13 @@ fn a_failed_tf_leaves_no_font() {
 
 #[test]
 fn a_layer_that_cannot_be_read_stays_hidden() {
-    let image = draw("/OC /Nada BDC 0 0 100 100 re f EMC", "/Properties 7", &[]);
+    let image = draw(
+        "/OC /Nada BDC 0 0 100 100 re f EMC 0 0 10 10 re f",
+        "/Properties 7",
+        &[],
+    );
     assert_eq!(at(&image, 50, 50), WHITE);
+    assert_eq!(at(&image, 5, 5), [0, 0, 0]);
 }
 
 #[test]
@@ -239,4 +244,63 @@ fn parallel_content_with_errors_matches_serial() {
     let many = "0 0 9 9 re f ".to_string() + &"] ".repeat(100_001);
     assert!(scene(&pdf(&many, "", &[]), None).is_err());
     assert_same(&many);
+}
+
+/// Imagen de 1×1 de gris `level`; con `bad`, sin datos suficientes.
+fn image(level: u8, bad: bool) -> String {
+    let height = if bad { 4000 } else { 1 };
+    stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width 1 /Height {height} \
+             /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode"
+        ),
+        &format!("{level:02x}>"),
+    )
+}
+
+const HALF: &str = "q 100 0 0 50 0 0 cm /Bad Do Q";
+
+#[test]
+fn a_damaged_image_is_the_only_thing_left_out() {
+    let resources = "/XObject << /Bad 5 0 R >>";
+    let bad = [image(0, true)];
+    let shown = draw(
+        &format!("1 0 0 rg 0 50 100 50 re f {HALF}"),
+        resources,
+        &bad,
+    );
+    assert_eq!(at(&shown, 50, 75), RED);
+    assert_eq!(at(&shown, 50, 25), WHITE);
+    // Sin nada más que dibujar, su error.
+    assert!(scene(&pdf(HALF, resources, &bad), None).is_err());
+}
+
+#[test]
+fn a_damaged_image_uncovers_nothing() {
+    // La que tapaba no deja ver la de debajo.
+    let resources = "/XObject << /Under 6 0 R /Bad 5 0 R >>";
+    let extras = [image(0, true), image(0, false)];
+    let shown = draw(
+        "q 100 0 0 50 0 0 cm /Under Do /Bad Do Q 0 90 10 10 re f",
+        resources,
+        &extras,
+    );
+    assert_eq!(at(&shown, 50, 25), WHITE);
+    // En una máscara suave, la máscara entera queda en blanco.
+    let group = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+         /Group << /S /Transparency /CS /DeviceGray >> \
+         /Resources << /XObject << /Bad 5 0 R >> >>",
+        &format!("1 g 0 0 100 100 re f {HALF}"),
+    );
+    let states = "/ExtGState << /G << /SMask << /S /Luminosity /G 6 0 R >> >> \
+                  /N << /SMask /None >> >>";
+    let extras = [image(0, true), group];
+    let shown = draw(
+        &format!("/G gs {RED_PAGE} /N gs 0 90 10 10 re f"),
+        states,
+        &extras,
+    );
+    assert_eq!(at(&shown, 50, 75), WHITE);
+    assert_eq!(at(&shown, 50, 25), WHITE);
 }

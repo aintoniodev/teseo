@@ -335,6 +335,8 @@ struct Session {
     counts: TableCounts,
     outputs: Vec<OutputChunk>,
     stats: ParallelStats,
+    /// Lo que `Builder` necesita de un trozo rehecho al siguiente.
+    meshes: crate::content::meshes::MeshBudget,
 }
 
 fn eq_bits(a: f64, b: f64) -> bool {
@@ -1048,6 +1050,7 @@ fn redo_chunk(
     let mut builder = Builder::new_seeded(doc, session.fonts.clone(), patterns, Scene::new());
     builder.ensure_scope(ResourceScopeId::Page, page.resources.clone());
     builder.skips = std::mem::take(&mut session.skips);
+    builder.meshes = std::mem::take(&mut session.meshes);
     let mut init = ExecStart {
         state: std::mem::take(&mut session.state),
         saved: std::mem::take(&mut session.saved),
@@ -1067,6 +1070,7 @@ fn redo_chunk(
         ));
     }
     session.skips = std::mem::take(&mut builder.skips);
+    session.meshes = std::mem::take(&mut builder.meshes);
     let (mut scene, fonts, mut patterns) = builder.into_parts();
     for (i, pattern) in patterns.iter_mut().enumerate() {
         if let PatternInfo::Shading { shading, .. } = pattern {
@@ -1128,6 +1132,7 @@ fn phase_two(
 ) -> Result<Session, Error> {
     let mut session = Session {
         skips,
+        meshes: Default::default(),
         fonts: Vec::new(),
         patterns: Vec::new(),
         shadings: Vec::new(),

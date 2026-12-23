@@ -3966,6 +3966,7 @@ mod tests {
             data: ImageData::Flate {
                 source,
                 range: 0..3,
+                predictor: None,
             },
         });
         let state = flate.add_state(State::default());

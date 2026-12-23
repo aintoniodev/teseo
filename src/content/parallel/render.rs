@@ -206,6 +206,7 @@ fn new_session() -> Session {
         counts: TableCounts::initial(),
         outputs: Vec::new(),
         stats: ParallelStats::default(),
+        meshes: Default::default(),
     }
 }
 
