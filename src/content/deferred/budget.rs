@@ -56,8 +56,7 @@ pub(super) fn totals(doc: &Document, groups: &mut [Group]) -> Result<(usize, usi
     let mut counted = HashSet::new();
     for group in groups.iter_mut() {
         group.shared = group.mask.and_then(|mask| shared.get(&mask).copied());
-        let drawn = (group.drawn, group.shared.unwrap_or(group.drawn));
-        for plane in planes(doc, &group.pending, drawn)? {
+        for plane in planes(doc, &group.pending)? {
             if plane.mask.is_some_and(|mask| !counted.insert(mask)) {
                 continue;
             }
@@ -89,11 +88,7 @@ fn mask_of(doc: &Document, pending: &PendingImage) -> Result<Option<MaskRef>, Er
 
 /// Los planos que la imagen dejará en memoria. Lo que no se pueda saber aquí se
 /// cuenta al leerla.
-fn planes(
-    doc: &Document,
-    pending: &PendingImage,
-    (drawn, mask_drawn): ((f64, f64), (f64, f64)),
-) -> Result<Vec<Plane>, Error> {
+fn planes(doc: &Document, pending: &PendingImage) -> Result<Vec<Plane>, Error> {
     let (dict, input) = pending.input.parts();
     let plane = |size, bytes, mask| Plane { size, bytes, mask };
     if pending.stencil.is_some() {
@@ -104,10 +99,9 @@ fn planes(
         return Ok(Vec::new());
     };
     let jpx = jpx_image::is_jpx(doc, dict)?;
-    let sizing = Some(Shrink::unbudgeted(drawn));
-    // Una JPX ocupa lo de su fichero al nivel que se va a leer.
+    // Una JPX ocupa lo que diga su fichero, no su diccionario.
     let size = match jpx {
-        true => match jpx_image::stored_size(doc, dict, &input, sizing) {
+        true => match jpx_image::stored_size(doc, dict, &input, None) {
             Ok(size) => size,
             Err(_) => return Ok(Vec::new()),
         },
@@ -126,7 +120,7 @@ fn planes(
             Some(Obj::Array(_)) => planes.push(plane(size, 1, None)),
             Some(mask) => {
                 if let Some(stream) = mask.as_stream()
-                    && let Ok(size) = mask_size(doc, stream, Some(Shrink::unbudgeted(mask_drawn)))
+                    && let Ok(size) = mask_size(doc, stream)
                 {
                     planes.push(plane(size, 1, Some((stream.id, key == b"SMask"))));
                 }
@@ -139,10 +133,10 @@ fn planes(
 }
 
 /// El tamaño de una máscara: el de su fichero si es JPX.
-fn mask_size(doc: &Document, stream: &Stream, sizing: Option<Shrink>) -> Result<Size, Error> {
+fn mask_size(doc: &Document, stream: &Stream) -> Result<Size, Error> {
     if jpx_image::is_jpx(doc, &stream.dict)? {
         let input = ImageInput::Stream(stream);
-        return jpx_image::stored_size(doc, &stream.dict, &input, sizing);
+        return jpx_image::stored_size(doc, &stream.dict, &input, None);
     }
     image_size(doc, &stream.dict)
 }
