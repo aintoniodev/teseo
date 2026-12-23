@@ -1,12 +1,13 @@
 //! Fuentes sin incrustar (ISO 32000, 9.6.2.2 y 9.6.6): las 14 estándar y las
-//! demás se sustituyen por LiberationSans, o por un recorte de LiberationSerif
-//! si tienen remates, con negrita y cursiva sintéticas y el glifo ajustado a su
-//! anchura. Courier y Symbol se dibujan con el diseño de LiberationSans y sus
-//! propios avances.
+//! demás se sustituyen por LiberationSans, con negrita y cursiva sintéticas;
+//! por TeX Gyre Termes si tienen remates, y por TeX Gyre Heros Condensed si son
+//! estrechas (`included`). El glifo se ajusta a su anchura. Courier y Symbol se
+//! dibujan con el diseño de LiberationSans y sus propios avances.
 
 use super::dingbats;
 use super::encoding::{BaseEncoding, name_to_unicode};
 use super::fallback::{self, SQUEEZE};
+use super::included::{self, Faces, Gid};
 use super::load::{Encoding, load_encoding};
 use super::metrics;
 use super::synthetic;
@@ -18,11 +19,9 @@ use crate::document::Document;
 use crate::error::Error;
 use crate::scene::PathData;
 use crate::syntax::{Dict, Obj};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
-const FONT_BYTES: &[u8] = include_bytes!("../../assets/liberation-sans/LiberationSans-Regular.ttf");
-const SERIF_BYTES: &[u8] = include_bytes!("../../assets/liberation-serif/TeseoSerif.ttf");
 const FIXED_PITCH: i64 = 1;
 const SERIF: i64 = 2;
 const SYMBOLIC: i64 = 4;
@@ -34,25 +33,11 @@ pub const MAX_SUBSTITUTES: usize = 4096;
 /// Avance de un glifo que solo está en las fuentes del sistema, sin `/Widths`.
 const MISSING_WIDTH: f64 = 0.5;
 
-fn serif() -> Result<&'static TrueTypeFont, Error> {
-    static FONT: OnceLock<Option<TrueTypeFont>> = OnceLock::new();
-    FONT.get_or_init(|| TrueTypeFont::parse(SERIF_BYTES.to_vec()).ok())
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("la fuente incluida no se puede leer".into()))
-}
-
 /// Contorno y avance de un carácter en la fuente incluida, si lo tiene.
 pub fn character(unicode: u32) -> Option<(PathData, f64)> {
-    let font = liberation().ok()?;
+    let font = included::sans().ok()?;
     let gid = usize::from(glyph_for_unicode(font, unicode)?);
     Some((font.outline(gid).ok()?, font.advance(gid)))
-}
-
-fn liberation() -> Result<&'static TrueTypeFont, Error> {
-    static FONT: OnceLock<Option<TrueTypeFont>> = OnceLock::new();
-    FONT.get_or_init(|| TrueTypeFont::parse(FONT_BYTES.to_vec()).ok())
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("la fuente incluida no se puede leer".into()))
 }
 
 fn glyph_for_unicode(font: &TrueTypeFont, unicode: u32) -> Option<u16> {
@@ -63,22 +48,24 @@ fn glyph_for_unicode(font: &TrueTypeFont, unicode: u32) -> Option<u16> {
 /// fuente incluida, que trae los nombres que el recorte con remates no lleva.
 fn unicode_of(name: &str) -> Option<u32> {
     name_to_unicode(name).or_else(|| {
-        let sans = liberation().ok()?;
+        let sans = included::sans().ok()?;
         let gid = sans.post_names.get(name.as_bytes())?;
         let cmap = sans.cmaps.unicode.iter().flatten();
         cmap.filter(|&(_, g)| g == gid).map(|(&u, _)| u).min()
     })
 }
 
-fn glyph_for_name(font: &TrueTypeFont, name: &str) -> Option<u16> {
-    let by_unicode = unicode_of(name).and_then(|u| glyph_for_unicode(font, u));
-    by_unicode.or_else(|| font.post_names.get(name.as_bytes()).copied())
+fn glyph_for_name(faces: &Faces, name: &str) -> Option<Gid> {
+    let by_unicode = unicode_of(name).and_then(|u| faces.by_unicode(u));
+    by_unicode.or_else(|| faces.by_name(name.as_bytes()))
 }
 
 /// Glifo de la fuente incluida para un código de StandardEncoding.
 pub fn standard_glyph(code: u8) -> Option<u32> {
     let name = BaseEncoding::Standard.glyph_name(code)?;
-    glyph_for_name(liberation().ok()?, name).map(u32::from)
+    match glyph_for_name(&Faces::plain().ok()?, name)? {
+        Gid::Main(gid) | Gid::Spare(gid) => Some(u32::from(gid)),
+    }
 }
 
 /// Codificación propia de la fuente Symbol (anexo D.5), en Unicode. Solo los
@@ -143,6 +130,8 @@ struct Face {
     bold: bool,
     italic: bool,
     serif: bool,
+    /// Estrecha y sin remates: Arial Narrow, las «Condensed» e Impact.
+    narrow: bool,
     /// Anchos sin `/Widths`, si no son los de la fuente incluida.
     widths: Option<&'static [u16; 315]>,
 }
@@ -198,6 +187,26 @@ fn family(name: &str, stem: &str, flags: i64) -> Family {
     }
 }
 
+/// Por el nombre (en minúsculas) o por `FontStretch`.
+fn is_narrow(name: &str, stretch: &[u8]) -> bool {
+    ["narrow", "condensed", "-cond", "impact"]
+        .iter()
+        .any(|w| name.contains(w))
+        || stretch.ends_with(b"Condensed")
+}
+
+impl Face {
+    fn faces(&self) -> Result<Faces, Error> {
+        if self.serif {
+            Faces::serif(self.bold, self.italic)
+        } else if self.narrow {
+            Faces::condensed(self.bold)
+        } else {
+            Faces::plain()
+        }
+    }
+}
+
 /// Qué dicen `BaseFont` y `FontDescriptor` sobre la fuente que falta.
 fn face(doc: &Document, dict: &Dict) -> Result<Face, Error> {
     let base = get_optional(doc, dict, b"BaseFont")?;
@@ -217,25 +226,31 @@ fn face(doc: &Document, dict: &Dict) -> Result<Face, Error> {
     let flags = number(b"Flags")? as i64;
     let stem = name.split([',', '-']).next().unwrap_or_default();
     let family = family(&name, stem, flags);
-    let bold = ["bold", "black", "heavy"].iter().any(|w| name.contains(w));
+    // Impact solo existe en negra.
+    let bold = ["bold", "black", "heavy", "impact"]
+        .iter()
+        .any(|w| name.contains(w));
     let italic = name.contains("italic") || name.contains("oblique");
     let bold = bold || number(b"FontWeight")? >= 600.0;
     let italic = italic || flags & ITALIC != 0 || number(b"ItalicAngle")? != 0.0;
+    let text = matches!(family, Family::Text | Family::Symbolic | Family::Marks);
+    // Times y las desconocidas que dicen tener remates.
+    let serif = text
+        && (stem.starts_with("times")
+            || (flags & SERIF != 0
+                && !stem.starts_with("helvetica")
+                && !stem.starts_with("arial")));
+    let stretch = get_optional(doc, &descriptor, b"FontStretch")?;
+    let stretch = stretch.as_ref().and_then(Obj::as_name).unwrap_or_default();
+    let narrow = family == Family::Text && !serif && is_narrow(&name, stretch);
     Ok(Face {
         family,
         bold,
         italic,
-        // Times y las desconocidas que dicen tener remates.
-        serif: match family {
-            Family::Text | Family::Symbolic | Family::Marks => {
-                stem.starts_with("times")
-                    || (flags & SERIF != 0
-                        && !stem.starts_with("helvetica")
-                        && !stem.starts_with("arial"))
-            }
-            _ => false,
-        },
-        widths: latin_widths(stem, bold, italic),
+        serif,
+        narrow,
+        // Las métricas estándar no son las de una estrecha.
+        widths: latin_widths(stem, bold, italic).filter(|_| !narrow),
     })
 }
 
@@ -269,13 +284,13 @@ enum Wanted {
     Nothing,
     /// Un carácter que la fuente incluida no tiene (0: no se sabe cuál).
     Missing(u32),
-    Glyph(u16),
+    Glyph(Gid),
     /// Una figura de ZapfDingbats, por su fila en `metrics::DINGBATS`.
     Dingbat(usize),
 }
 
-fn wanted(font: &TrueTypeFont, family: Family, encoding: &Encoding, code: u8) -> Wanted {
-    let found = |gid: Option<u16>, unicode: Option<u32>| {
+fn wanted(faces: &Faces, family: Family, encoding: &Encoding, code: u8) -> Wanted {
+    let found = |gid: Option<Gid>, unicode: Option<u32>| {
         gid.map_or_else(|| Wanted::Missing(unicode.unwrap_or(0)), Wanted::Glyph)
     };
     let name = encoding.name(code);
@@ -289,10 +304,10 @@ fn wanted(font: &TrueTypeFont, family: Family, encoding: &Encoding, code: u8) ->
             Wanted::Dingbat,
         ),
         (Family::Pictures(_), _) => Wanted::Missing(0),
-        (_, Some(name)) => found(glyph_for_name(font, name), unicode_of(name)),
+        (_, Some(name)) => found(glyph_for_name(faces, name), unicode_of(name)),
         (Family::Symbol, None) => {
             let unicode = symbol_unicode(code);
-            let gid = unicode.and_then(|u| glyph_for_unicode(font, u));
+            let gid = unicode.and_then(|u| faces.by_unicode(u));
             found(gid, unicode)
         }
         (Family::Symbolic | Family::Marks, None) => Wanted::Missing(0),
@@ -311,7 +326,7 @@ struct Cell {
 
 /// Programa de una fuente sustituida: sus glifos son los códigos.
 pub struct Substitute {
-    font: &'static TrueTypeFont,
+    faces: Faces,
     cells: Box<[Cell; 256]>,
     bold: bool,
     italic: bool,
@@ -368,25 +383,25 @@ impl Substitute {
     pub fn outline(&self, code: usize) -> Result<PathData, Error> {
         let cell = self.cells.get(code);
         let cell = cell.ok_or_else(|| Error::Invalid("código fuera de rango".into()))?;
-        let mut path = match cell.wanted {
-            Wanted::Glyph(gid) => self.font.outline(usize::from(gid))?,
-            Wanted::Dingbat(row) => dingbats::outline(row),
+        let (mut path, bold, italic) = match cell.wanted {
+            Wanted::Glyph(gid) => self.faces.outline(gid)?,
+            Wanted::Dingbat(row) => (dingbats::outline(row), true, true),
             Wanted::Nothing => return Ok(PathData::default()),
             Wanted::Missing(unicode) => return Ok(self.missing(code, unicode, cell.width)),
         };
-        if self.bold {
+        if self.bold && bold {
             synthetic::embolden(&mut path);
         }
-        synthetic::place(&mut path, cell.scale, cell.shift, self.italic);
+        synthetic::place(&mut path, cell.scale, cell.shift, self.italic && italic);
         Ok(path)
     }
 }
 
 /// `centred`: el glifo va en medio de su celda. Si no, su origen se queda en
 /// el punto de texto, aunque la anchura pida más de lo que se puede estirar.
-fn cell(font: &TrueTypeFont, wanted: Wanted, declared: Option<f64>, centred: bool) -> Cell {
+fn cell(faces: &Faces, wanted: Wanted, declared: Option<f64>, centred: bool) -> Cell {
     let natural = match wanted {
-        Wanted::Glyph(gid) => font.advance(usize::from(gid)),
+        Wanted::Glyph(gid) => faces.advance(gid),
         Wanted::Dingbat(row) => dingbats::advance(row),
         _ => 0.0,
     };
@@ -456,7 +471,7 @@ impl Declared {
 pub fn load(doc: &Document, dict: &Dict) -> Result<Arc<PdfFont>, Error> {
     let face = face(doc, dict)?;
     let slot = Slot::take(&doc.substitutes)?;
-    let font = if face.serif { serif() } else { liberation() }?;
+    let faces = face.faces()?;
     let mut encoding = load_encoding(doc, dict)?;
     if matches!(
         face.family,
@@ -469,10 +484,10 @@ pub fn load(doc: &Document, dict: &Dict) -> Result<Arc<PdfFont>, Error> {
         encoding.base = Some(BaseEncoding::Standard);
     }
     let widths = Declared::load(doc, dict)?;
-    let mut cells = Box::new([cell(font, Wanted::Nothing, None, false); 256]);
+    let mut cells = Box::new([cell(&faces, Wanted::Nothing, None, false); 256]);
     let mut table = Box::new([(None, 0.0); 256]);
     for (code, (out, entry)) in (0..=255u8).zip(cells.iter_mut().zip(table.iter_mut())) {
-        let wanted = wanted(font, face.family, &encoding, code);
+        let wanted = wanted(&faces, face.family, &encoding, code);
         let courier = face.family == Family::Courier;
         let declared = match &widths {
             Some(w) => Some(w.width(doc, code)?),
@@ -480,19 +495,19 @@ pub fn load(doc: &Document, dict: &Dict) -> Result<Arc<PdfFont>, Error> {
             // `.notdef` no se pinta pero avanza como el espacio.
             None if encoding.name(code) == Some(b".notdef") => {
                 Some(standard_width(&face, &encoding, b' ').unwrap_or_else(|| {
-                    font.advance(glyph_for_name(font, "space").map_or(0, usize::from))
+                    glyph_for_name(&faces, "space").map_or(0.0, |g| faces.advance(g))
                 }))
             }
             None => standard_width(&face, &encoding, code),
         };
         // Courier en su celda de 600: las letras estrechas van en medio.
         let centred = courier && declared == Some(COURIER_WIDTH);
-        *out = cell(font, wanted, declared, centred);
+        *out = cell(&faces, wanted, declared, centred);
         let glyph = (wanted != Wanted::Nothing).then_some(u32::from(code));
         *entry = (glyph, out.width);
     }
     let program = Program::Substitute(Substitute {
-        font,
+        faces,
         cells,
         bold: face.bold,
         italic: face.italic,
@@ -529,7 +544,7 @@ mod tests {
 
     #[test]
     fn every_standard_and_symbol_code_has_a_glyph_or_is_left_out() {
-        let font = liberation().unwrap();
+        let font = included::sans().unwrap();
         for code in 0..=255u8 {
             if BaseEncoding::Standard.glyph_name(code).is_some() {
                 assert!(standard_glyph(code).is_some(), "Standard {code:#x}");

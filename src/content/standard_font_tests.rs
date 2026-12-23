@@ -266,3 +266,27 @@ fn a_width_beyond_the_stretch_limit_leaves_the_origin_in_place() {
     assert_eq!(width, 5.0);
     assert!(bbox.x0() < 0.2 && bbox.x1() < 1.0, "{bbox:?}");
 }
+
+#[test]
+fn narrow_fonts_are_drawn_narrow_when_nothing_says_their_widths() {
+    let normal = glyph(&named("Arial"), b'O');
+    for base in ["ArialNarrow", "Impact", "HelveticaNeue-CondensedBold"] {
+        let narrow = glyph(&named(base), b'O');
+        assert!(narrow.0 < 0.9 * normal.0, "{base}");
+    }
+    let stretched = substitute(
+        "/Subtype /TrueType /BaseFont /Raro \
+         /FontDescriptor << /Flags 32 /FontStretch /ExtraCondensed >>",
+    );
+    assert!(glyph(&stretched, b'O').0 < 0.9 * normal.0);
+}
+
+#[test]
+fn times_has_real_italic_and_bold() {
+    // La «a» cursiva de Times es de un solo piso: no es la redonda inclinada.
+    let roman = glyph(&named("Times-Roman"), b'a');
+    let italic = glyph(&named("Times-Italic"), b'a');
+    assert!((italic.0 - 0.5).abs() < 1e-9 && (roman.0 - 0.444).abs() < 1e-9);
+    let height = |b: Rect| b.y1() - b.y0();
+    assert!((height(italic.1) - height(roman.1)).abs() < 0.02);
+}

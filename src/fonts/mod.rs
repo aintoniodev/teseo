@@ -10,6 +10,7 @@ pub mod cmap;
 mod dingbats;
 pub mod encoding;
 mod fallback;
+mod included;
 pub mod load;
 mod metrics;
 mod pen;

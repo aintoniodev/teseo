@@ -205,6 +205,8 @@ struct Selector {
     encoding: Encoding,
     symbolic: bool,
     truetype: bool,
+    /// Qué carácter es cada código, para los nombres que no dicen ninguno.
+    text: Option<ToUnicode>,
 }
 
 impl Selector {
@@ -253,6 +255,20 @@ impl Selector {
             let in_post = || font?.post_names.get(name.as_bytes());
             in_unicode.or_else(in_mac).or_else(in_post).copied()
         };
+        // Un nombre como `g5167`, que no está en la lista de Adobe ni en
+        // `post`, no dice qué carácter es; el `ToUnicode` sí (9.10.3).
+        let by_text = || {
+            let name = std::str::from_utf8(self.encoding.name(code)?).ok()?;
+            if name == ".notdef" || name_to_unicode(name).is_some() {
+                return None;
+            }
+            let text = self.text.as_ref()?.get(u32::from(code))?;
+            let mut letters = text.chars();
+            let (first, None) = (letters.next()?, letters.next()) else {
+                return None;
+            };
+            cmaps.unicode.as_ref()?.get(&u32::from(first)).copied()
+        };
         let by_code = || {
             let code = u32::from(code);
             let symbol = cmaps.symbol.as_ref().and_then(|m| {
@@ -266,7 +282,7 @@ impl Selector {
         let gid = if self.truetype && (self.symbolic || !self.encoding.present) {
             by_code().or_else(by_name)
         } else {
-            by_name().or_else(by_code)
+            by_name().or_else(by_text).or_else(by_code)
         };
         gid.map(usize::from)
     }
@@ -280,13 +296,17 @@ fn known_space(doc: &Document, dict: &Dict, encoding: &Encoding) -> Result<bool,
     if named {
         return Ok(true);
     }
-    let Some(stream @ Obj::Stream(_)) = get_optional(doc, dict, b"ToUnicode")? else {
-        return Ok(false);
-    };
-    // Uno que no se lee no dice nada.
-    let text = stream_bytes(doc, &stream).ok();
-    let text = text.and_then(|data| ToUnicode::parse(&data).get(32));
+    let text = to_unicode(doc, dict)?.and_then(|map| map.get(32));
     Ok(text.is_some_and(|t| !t.is_empty() && t.chars().all(char::is_whitespace)))
+}
+
+/// El `ToUnicode` de una fuente simple; uno que no se lee no dice nada.
+fn to_unicode(doc: &Document, dict: &Dict) -> Result<Option<ToUnicode>, Error> {
+    let Some(stream @ Obj::Stream(_)) = get_optional(doc, dict, b"ToUnicode")? else {
+        return Ok(None);
+    };
+    let data = stream_bytes(doc, &stream).ok();
+    Ok(data.map(|data| ToUnicode::parse(&data)))
 }
 
 fn load_simple(
@@ -301,6 +321,11 @@ fn load_simple(
         encoding: load_encoding(doc, dict)?,
         symbolic: flags & SYMBOLIC != 0,
         truetype,
+        text: if truetype {
+            to_unicode(doc, dict)?
+        } else {
+            None
+        },
     };
     let widths = load_widths(doc, dict)?;
     let missing = number_at(doc, descriptor, b"MissingWidth", 0.0)?;
