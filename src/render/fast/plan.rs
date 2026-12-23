@@ -835,18 +835,6 @@ fn band_for(scene: &Scene, batches: &[Option<BatchFunction>], band_height: usize
     }
 }
 
-/// Las tablas de los sombreados de tipo 1, antes de repartir las bandas.
-fn precompute_tables(scene: &Scene, view: &View, batches: &[Option<BatchFunction>]) {
-    let pixels = view.width as usize * view.height as usize;
-    for (shade, batch) in scene.shadings.iter().zip(batches) {
-        if let (crate::shading::ShadingKind::FunctionBased { .. }, Some(batch)) =
-            (&shade.kind, batch)
-        {
-            batch.precompute(pixels, crate::pool::thread_count());
-        }
-    }
-}
-
 pub(super) fn prepare(scene: &Scene, view: &View, band_height: usize) -> Result<Plan, Error> {
     prepare_with(scene, view, band_height, super::nest::Model::build(scene))
 }
@@ -888,7 +876,6 @@ pub(super) fn prepare_with(
             crate::shading::ShadingKind::LatticeMesh { .. } => None,
         })
         .collect();
-    precompute_tables(scene, view, &batches);
     let band_height = band_for(scene, &batches, band_height);
     let base_ops: usize = scene.nodes.iter().map(|n| n.ops.len()).sum();
     let reserved = base_ops.min(OP_BUDGET as usize);
@@ -943,6 +930,7 @@ pub(super) fn prepare_with(
     };
     plan.boxes = bbox::compute_boxes(&plan, scene, view);
     super::pair::bound_pairs(&mut plan);
+    super::tables::precompute(&mut plan, scene);
     plan.stroke_fast = prepare_stroke_fast(&plan, scene, &stroke_steps);
     check_tilings(&plan, scene, &tiling_steps, &weights, draw_count)?;
     layout_bands(&mut plan);
