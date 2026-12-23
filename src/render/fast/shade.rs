@@ -346,7 +346,7 @@ impl BandWorker<'_> {
                 self.plan.ramps[index]
                     .get_or_init(|| Ramp::new(shade, batch))
                     .as_ref()
-                    .filter(|r| r.resolves(shade.pixel_step(&paint.inv_device)))
+                    .and_then(|r| r.select(batch, shade.pixel_step(&paint.inv_device)))
             }
             _ => None,
         };

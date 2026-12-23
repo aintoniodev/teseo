@@ -8,6 +8,7 @@
 use super::{Shading, ShadingKind};
 use crate::function::BatchFunction;
 use crate::geom::{Matrix, Point};
+use std::sync::OnceLock;
 
 /// Tramos de la tabla, y los de la fina para las funciones con muchos tramos
 /// que no se pueden interpolar (muestreadas con más muestras que tramos).
@@ -25,7 +26,14 @@ pub(crate) struct Ramp {
     nodes: Vec<[f32; 3]>,
     smooth: Vec<bool>,
     /// La función tiene partes de las que no se conocen los cortes.
-    opaque: bool,
+    opaque: Option<Opaque>,
+}
+
+/// Lo que hace falta para afinar después la tabla de una función opaca.
+struct Opaque {
+    cuts: Vec<f64>,
+    /// La de `FINE_STEPS`, si algún píxel la pide.
+    fine: OnceLock<Box<Ramp>>,
 }
 
 impl Ramp {
@@ -50,16 +58,18 @@ impl Ramp {
         let at = |steps: usize| {
             let mut ramp = Self::sample(batch, low, high, steps);
             ramp.probe(batch, &cuts.at);
-            ramp.opaque = cuts.opaque;
             ramp
         };
-        let ramp = at(STEPS);
+        let mut ramp = at(STEPS);
         let rough = ramp.smooth.iter().filter(|&&smooth| !smooth).count();
-        Some(if rough > STEPS / 8 {
-            at(FINE_STEPS)
-        } else {
-            ramp
-        })
+        if rough > STEPS / 8 {
+            ramp = at(FINE_STEPS);
+        }
+        ramp.opaque = cuts.opaque.then(|| Opaque {
+            cuts: cuts.at,
+            fine: OnceLock::new(),
+        });
+        Some(ramp)
     }
 
     /// Prueba la función a los dos lados de cada corte: una franja más
@@ -81,10 +91,27 @@ impl Ramp {
         }
     }
 
-    /// Si la tabla vale donde un píxel abarca al menos `step` en `t`. De una
-    /// función opaca no se interpola si el píxel abarca menos de 1/8 de tramo.
-    pub(crate) fn resolves(&self, step: f64) -> bool {
-        !self.opaque || step * self.scale >= 0.125
+    /// La tabla que vale donde un píxel abarca al menos `step` en `t`, si
+    /// hay alguna. De una función opaca no se sabe qué hay entre muestras, así
+    /// que un tramo no puede medir más de un píxel. Solo depende de `step`: el
+    /// dibujo no cambia con el orden de las bandas.
+    pub(crate) fn select(&self, batch: &BatchFunction, step: f64) -> Option<&Self> {
+        let Some(opaque) = &self.opaque else {
+            return Some(self);
+        };
+        if step * self.scale >= 1.0 {
+            return Some(self);
+        }
+        let steps = self.smooth.len();
+        let resolved = step * self.scale * (FINE_STEPS / steps) as f64 >= 1.0;
+        (steps < FINE_STEPS && resolved).then(|| {
+            &**opaque.fine.get_or_init(|| {
+                let high = self.low + steps as f64 / self.scale;
+                let mut fine = Self::sample(batch, self.low, high, FINE_STEPS);
+                fine.probe(batch, &opaque.cuts);
+                Box::new(fine)
+            })
+        })
     }
 
     fn sample(batch: &BatchFunction, low: f64, high: f64, steps: usize) -> Self {
@@ -112,7 +139,7 @@ impl Ramp {
             scale: steps as f64 / (high - low),
             nodes,
             smooth,
-            opaque: false,
+            opaque: None,
         }
     }
 

@@ -19,13 +19,14 @@ fn check(program: &[u8], radial: bool) {
 }
 
 /// Dibuja y compara; devuelve los puntos que evaluó el dibujo en un hilo.
-/// `long` es un axial horizontal de 100 000 unidades con `t = 0,5` en `x = 0`.
-fn render(function: Function, radial: bool, long: Option<()>) -> usize {
+/// `long` es la mitad de la longitud de un axial horizontal con `t = 0,5` en
+/// `x = 0`.
+fn render(function: Function, radial: bool, long: Option<f64>) -> usize {
     let function = std::sync::Arc::new(function);
     let side = f64::from(SIDE);
-    let kind = if long.is_some() {
+    let kind = if let Some(half) = long {
         ShadingKind::Axial {
-            coords: [-50_000.0, 0.0, 50_000.0, 0.0],
+            coords: [-half, 0.0, half, 0.0],
             domain: [0.0, 1.0],
             function: function.clone(),
             extend: [true, true],
@@ -103,18 +104,36 @@ fn a_thin_stripe_of_a_long_axis_stays() {
     let function = Function::stitched_for_test(parts, vec![0.500_25, 0.500_45])
         .gray_to_rgb()
         .expect("una salida");
-    render(function, false, Some(()));
+    render(function, false, Some(50_000.0));
+}
+
+/// Gris 0,9 con una franja de 0,1 entre `from` y `from + width` unidades de un
+/// eje de `2 * half`.
+fn program_stripe(half: f64, from: f64, width: f64) {
+    let (low, high) = (
+        0.5 + from / (2.0 * half),
+        0.5 + (from + width) / (2.0 * half),
+    );
+    let program = format!("{{ dup {low} ge exch {high} lt and {{ 0.1 }} {{ 0.9 }} ifelse }}");
+    let function = Function::from_type4(program.as_bytes(), &[[0.0, 1.0]], &[[0.0, 1.0]])
+        .expect("programa válido")
+        .gray_to_rgb()
+        .expect("una salida");
+    render(function, false, Some(half));
 }
 
 /// Lo mismo con un programa, del que no se conocen los cortes.
 #[test]
 fn a_thin_stripe_of_a_long_program_stays() {
-    let program = b"{ dup 0.50025 ge exch 0.50045 lt and { 0.1 } { 0.9 } ifelse }";
-    let function = Function::from_type4(program, &[[0.0, 1.0]], &[[0.0, 1.0]])
-        .expect("programa válido")
-        .gray_to_rgb()
-        .expect("una salida");
-    render(function, false, Some(()));
+    program_stripe(50_000.0, 25.0, 20.0);
+}
+
+/// Franjas de 3 píxeles en ejes donde un tramo de 1024 mide 4 y 8 píxeles:
+/// en el segundo cabe entre dos muestras.
+#[test]
+fn a_three_pixel_stripe_of_a_program_stays() {
+    program_stripe(2000.0, 2.3, 3.0);
+    program_stripe(4000.0, 0.4, 3.0);
 }
 
 /// La tabla evalúa la función unos miles de veces, no 64 por píxel.
