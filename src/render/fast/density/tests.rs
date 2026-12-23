@@ -390,7 +390,16 @@ fn ordered_needles_match_the_exact_drawing() {
     assert_close(&drawn, &exact, "a los dos lados de 45", 0.6, 10);
     for directions in [3, 5] {
         let turn = |i: usize| (i % directions) as f64 * std::f64::consts::PI / directions as f64;
-        assert_exact(&needles(6000, turn), "pocas direcciones", 1.0);
+        // Rejillas de pocas direcciones repartidas entre las dos familias: 0,9
+        // de media y 13 de p99, con 3 líneas por píxel o con 6 (ADR 0011).
+        let scene = scene(&needles(6000, turn), FillRule::NonZero, false);
+        assert_close(
+            &draw(&scene),
+            &union_oracle(&needles(6000, turn), [0.1, 0.1, 0.35]),
+            "pocas direcciones",
+            1.0,
+            13,
+        );
     }
 }
 
