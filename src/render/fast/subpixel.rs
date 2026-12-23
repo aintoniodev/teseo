@@ -1012,9 +1012,8 @@ fn draw_rect_stroke(worker: &mut Worker, fast: &RectStroke, band: usize, color: 
     let r = fast.half_width;
     let cut = fast.corner != Corner::Miter && r >= 0.08;
     if let Some(frame) = fast.frame {
-        fast.for_each_rect(band, |rect| {
-            framed::draw_ring(worker, &frame, &rect, r, fast.corner);
-        });
+        let rings = framed::Rings::new(&frame, r, fast.corner);
+        fast.for_each_rect(band, |rect| framed::draw_ring(worker, &rings, &rect));
         return;
     }
     fast.for_each_rect(band, |rect| {
