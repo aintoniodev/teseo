@@ -230,6 +230,7 @@ fn prepare_chunk(
     if !scene_is_simple(&scene) {
         return None;
     }
+    debug_assert!(run_boxes.is_empty() || run_boxes.len() == scene.runs.len());
     let ov = path_override.as_ref().map(|(pid, data)| (*pid, data));
     let mut boxes = Vec::with_capacity(ops.len());
     let mut strokes = Vec::with_capacity(ops.len());
@@ -406,6 +407,11 @@ struct Splits {
     band_workers: usize,
 }
 
+/// Más intérpretes no caben en la ventana de bloques adelantados.
+const MAX_INTERPRETERS: usize = 8;
+/// Cada hilo de bandas guarda sus lotes y su caché de glifos.
+const MAX_BAND_WORKERS: usize = 32;
+
 /// Reparte los hilos entre interpretar y dibujar. Hay más hilos que
 /// procesadores a propósito: cada etapa espera a las otras buena parte del
 /// tiempo, y lo que fija la pared es el hilo que más tarda en acabar lo suyo.
@@ -419,8 +425,8 @@ fn split_threads(threads: usize) -> Splits {
         };
     }
     let work = threads - 2;
-    let interpreters = (work * 3 / 4).max(1);
-    let band_workers = work;
+    let interpreters = (work * 3 / 4).clamp(1, MAX_INTERPRETERS);
+    let band_workers = work.min(MAX_BAND_WORKERS);
     Splits {
         interpreters,
         band_workers,
@@ -1089,7 +1095,8 @@ mod inbox_tests {
             (4, 1, 2),
             (6, 3, 4),
             (10, 6, 8),
-            (16, 10, 14),
+            (16, 8, 14),
+            (64, 8, 32),
         ] {
             let split = split_threads(threads);
             assert_eq!(
