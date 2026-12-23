@@ -204,10 +204,10 @@ fn add_segment(line: &mut [f32], lo: f32, hi: f32, dy: f32) {
     // Lo que el lado cubre a la izquierda de la ventana entra en su primera
     // subcelda.
     let mut previous = 0.0f32;
-    for cell in first..=last {
+    for (cell, delta) in line.iter_mut().enumerate().take(last + 1).skip(first) {
         let after = ramp(cell as f32 + 1.0);
         let value = after - before;
-        line[cell] += dy * (value - previous);
+        *delta += dy * (value - previous);
         previous = value;
         before = after;
     }

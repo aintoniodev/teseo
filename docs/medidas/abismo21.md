@@ -57,10 +57,26 @@ Sin carga no se ha podido medir: el tiempo real es solo orientativo.
 - Mismos bytes con 1, 2, 3 y 10 hilos.
 - Los atajos de área, contra la cobertura exacta de los mismos polígonos:
   media 0,06, máximo 2.
-- Páginas de prueba con giros de 0,3°, 17°, 45°, 90° con reflejo y un sesgo,
-  contra `--exact --samples 16`: media 1,8 a 3,0. La misma página sin girar,
-  por la ruta recta de siempre, da 2,2: son páginas densas a propósito y la
-  ruta nueva queda a la par.
+- Páginas densas de prueba (giros de 0,3°, 17°, 45°, 90° con reflejo y un
+  sesgo) contra `--exact --samples 64`: media 0,64 a 1,13 (la de 45° pasa de
+  la tolerancia de 1). Con 16 muestras la referencia no sirve: difiere ella
+  sola de la de 64 en 1,8 a 3,1.
+
+### De dónde sale la diferencia con el exacto
+
+Por piezas, sin girar, contando solo los píxeles con tinta, contra 64
+muestras:
+
+| Pieza | Media | p99 |
+|---|---|---|
+| Rectángulos trazados de 1 px o más | 0,8 a 1,4 | 3 a 6 |
+| Trazos finísimos en celdas de 1 px | 2,2 | 9 |
+| Rectángulos menores que el píxel | 4,4 | 16 |
+| Letra de 2 a 0,05 px por em | 3,2 a 6,4 | 12 a 23 |
+
+Manda la rejilla de 4 × 4 subceldas cuando las figuras son menores que el
+píxel, y la letra diminuta por áreas. El solape de figuras no pesa: rejillas
+con trazos que se pisan, 0,13 de media en toda la página (0,07 sin pisarse).
 
 ## Límites
 
