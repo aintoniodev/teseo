@@ -24,10 +24,10 @@ use super::stream::{
     Pipeline, PipelineLimits, SinkFn, Wait, inflate_blocks, produce_blocks, take_next,
 };
 use crate::document::Document;
-use crate::geom::Rect;
 use crate::pages::PageInfo;
+use crate::render::fast::Measured;
 use crate::render::fast::font_glyphs::FontStore;
-use crate::scene::Scene;
+use crate::scene::{Op, PathId, Scene};
 use deliver::Delivery;
 pub(crate) use deliver::Tail;
 use exec::{BlockOut, Fail, run_block};
@@ -52,12 +52,13 @@ pub(crate) enum DirectEnd {
 struct Tried {
     result: Result<BlockOut, Fail>,
     block: Vec<u8>,
-    run_boxes: Vec<Option<Rect>>,
+    measured: Option<Measured>,
 }
 
-/// Quien sabe cuánto ocupa cada serie de glifos de una escena.
-pub(crate) trait RunBoxes: Sync {
-    fn run_boxes(&self, scene: &Scene) -> Vec<Option<Rect>>;
+/// Quien sabe preparar un bloque para dibujarlo. `prior` es el trazado que
+/// continúa el de los bloques anteriores, que aún no se conoce.
+pub(crate) trait Measure: Sync {
+    fn measure(&self, scene: &Scene, ops: &[Op], prior: Option<PathId>) -> Option<Measured>;
 }
 
 fn take_scene(pool: &ScenePool) -> crate::scene::Scene {
@@ -76,8 +77,8 @@ pub(crate) struct DirectSource<'a> {
     pub(crate) block: usize,
     /// Bytes entregados a partir de los que se puede dejar un final.
     pub(crate) tail_after: usize,
-    /// Mide las series en el hilo que interpreta cada bloque.
-    pub(crate) run_boxes: &'a dyn RunBoxes,
+    /// Prepara cada bloque en el hilo que lo interpreta.
+    pub(crate) measure: &'a dyn Measure,
 }
 
 /// Recorre el contenido con `interpreters` hilos de intérprete y entrega los
@@ -97,16 +98,16 @@ pub(crate) fn stream_direct(
     let work = |index: usize, block: Vec<u8>| {
         let start = Instant::now();
         let result = run_block(&res, &block, take_scene(pool), None, &mut None);
-        let run_boxes = match &result {
-            Ok(out) => source.run_boxes.run_boxes(&out.scene),
-            Err(_) => Vec::new(),
-        };
+        let measured = result.as_ref().ok().and_then(|out| {
+            let measure = source.measure;
+            measure.measure(&out.scene, &out.ops, out.path.prior_pid)
+        });
         add_phase(Phase::Interpret, start);
         count_block();
         let tried = Tried {
             result,
             block,
-            run_boxes,
+            measured,
         };
         pipeline.put_result(index, tried);
     };
@@ -125,7 +126,7 @@ pub(crate) fn stream_direct(
         loop {
             match take_next(pipeline, expected) {
                 Wait::Result(tried) => {
-                    let guessed = Some((tried.result, tried.run_boxes));
+                    let guessed = Some((tried.result, tried.measured));
                     let end = delivery.block(&tried.block, guessed);
                     pipeline.recycle(tried.block);
                     if end != DirectEnd::Completed {
