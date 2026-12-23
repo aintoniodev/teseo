@@ -65,21 +65,41 @@ pub(super) fn sample_masked(
         // máscara se integra entero.
         if (width, height) == (1, 1) {
             let mask = levels::level(mask, (max_u - min_u, max_y - min_y));
-            return integrate(&print, bytes, (1, 1), mask);
+            return integrate(inv, &print, bytes, (1, 1), mask);
         }
         return sample_points(inv, bytes, (width, height), mask, (col, row_abs));
     }
-    integrate(&print, bytes, (width, height), mask)
+    integrate(inv, &print, bytes, (width, height), mask)
+}
+
+/// Con la imagen derecha las piezas son rectángulos y basta multiplicar. Como
+/// en `sample_pixel`, en un borde o en un empate al medio se recorta, para
+/// que los bytes no cambien.
+fn integrate(
+    inv: &Matrix,
+    print: &Footprint,
+    bytes: &[u8],
+    size: (usize, usize),
+    mask: &ImageAlpha,
+) -> Option<ImagePixel> {
+    let straight = inv.b == 0.0 && inv.c == 0.0;
+    let mut sum = accumulate(print, bytes, size, mask, straight);
+    let tie = |v: f64| (v / sum.alpha - (v / sum.alpha).floor() - 0.5).abs() < 1e-6;
+    if straight && (sum.covered < print.area * (1.0 - 1e-6) || sum.color.into_iter().any(tie)) {
+        sum = accumulate(print, bytes, size, mask, false);
+    }
+    sum.pixel(print.area)
 }
 
 /// Suma exacta por áreas: cada pieza es un cruce de una celda de color con una
 /// de la máscara.
-fn integrate(
+fn accumulate(
     print: &Footprint,
     bytes: &[u8],
     (width, height): (usize, usize),
     mask: &ImageAlpha,
-) -> Option<ImagePixel> {
+    straight: bool,
+) -> Sum {
     let [min_u, max_u, min_y, max_y] = print.bounds;
     let (mw, mh) = (mask.width as usize, mask.height as usize);
     let (c0, c1) = cells(min_u, max_u, width);
@@ -106,7 +126,13 @@ fn integrate(
                     if piece[0] >= piece[1] || piece[2] >= piece[3] {
                         continue;
                     }
-                    let area = clipped_area(&print.poly, piece);
+                    let area = if straight {
+                        let wide = max_u.min(piece[1]) - min_u.max(piece[0]);
+                        let high = max_y.min(piece[3]) - min_y.max(piece[2]);
+                        wide.max(0.0) * high.max(0.0)
+                    } else {
+                        clipped_area(&print.poly, piece)
+                    };
                     if area > 0.0 {
                         sum.add(rgb, mask.data.get(mr * mw + mc).copied().unwrap_or(0), area);
                     }
@@ -114,7 +140,7 @@ fn integrate(
             }
         }
     }
-    sum.pixel(print.area)
+    sum
 }
 
 /// Una rejilla de puntos sobre el píxel.
@@ -146,4 +172,47 @@ fn sample_points(
         }
     }
     sum.pixel(f64::from(POINTS * POINTS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Multiplicar lados da las mismas sumas que recortar la huella, también
+    /// con la imagen volteada y en los bordes.
+    #[test]
+    fn straight_pieces_add_up_like_clipped_ones() {
+        let mask = ImageAlpha {
+            width: 7,
+            height: 5,
+            interpolate: false,
+            replaces_soft_mask: false,
+            data: (0..35u8).map(|i| i.wrapping_mul(37)).collect(),
+            levels: Default::default(),
+        };
+        let bytes: Vec<u8> = (0..48u8).map(|i| i.wrapping_mul(53)).collect();
+        for d in [0.11, -0.11] {
+            let inv = Matrix {
+                a: 0.17,
+                b: 0.0,
+                c: 0.0,
+                d,
+                e: -0.03,
+                f: if d < 0.0 { 1.02 } else { -0.02 },
+            };
+            for (col, row) in (0..8).flat_map(|c| (0..11).map(move |r| (c, r))) {
+                let Some(print) = footprint(&inv, col, row) else {
+                    continue;
+                };
+                let fast = accumulate(&print, &bytes, (4, 4), &mask, true);
+                let exact = accumulate(&print, &bytes, (4, 4), &mask, false);
+                let pairs = [(fast.covered, exact.covered), (fast.alpha, exact.alpha)]
+                    .into_iter()
+                    .chain(fast.color.into_iter().zip(exact.color));
+                for (a, b) in pairs {
+                    assert!((a - b).abs() < 1e-9, "píxel {col},{row}: {a} y {b}");
+                }
+            }
+        }
+    }
 }

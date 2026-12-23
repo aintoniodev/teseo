@@ -197,7 +197,14 @@ pub(crate) fn plane_rows(
     let row = &mut |samples: &[u16]| {
         line.clear();
         converter.row(samples, &mut line)?;
-        if channels < 3 {
+        if channels == 1 {
+            // Byte a byte: `copy_within` llamaba a `memmove` en cada píxel.
+            let pixels = line.len() / 3;
+            for i in 1..pixels {
+                line[i] = line[i * 3];
+            }
+            line.truncate(pixels);
+        } else if channels < 3 {
             for i in 0..line.len() / 3 {
                 line.copy_within(i * 3..i * 3 + channels, i * channels);
             }
@@ -300,12 +307,18 @@ fn unpack(row: &[u8], bits: usize, samples: &mut [u16]) {
                 *slot = u16::from_be_bytes(*pair);
             }
         }
-        _ => {
-            let mask = (1u8 << bits) - 1;
-            for (i, slot) in samples.iter_mut().enumerate() {
-                let shift = 8 - bits - (i * bits) % 8;
-                *slot = u16::from((row[i * bits / 8] >> shift) & mask);
-            }
+        1 => unpack_packed::<1>(row, samples),
+        2 => unpack_packed::<2>(row, samples),
+        _ => unpack_packed::<4>(row, samples),
+    }
+}
+
+/// Muestras de menos de un byte, de la más alta a la más baja de cada uno.
+fn unpack_packed<const BITS: usize>(row: &[u8], samples: &mut [u16]) {
+    let mask = (1u8 << BITS) - 1;
+    for (slots, &byte) in samples.chunks_mut(8 / BITS).zip(row) {
+        for (i, slot) in slots.iter_mut().enumerate() {
+            *slot = u16::from((byte >> (8 - BITS - i * BITS)) & mask);
         }
     }
 }
@@ -459,9 +472,26 @@ impl<'s> Converter<'s> {
             }
             return Ok(());
         }
+        if self.decode.len() == 1 {
+            return self.gray_row(samples, out);
+        }
         for pixel in samples.chunks_exact(self.decode.len()) {
             let rgb = self.pixel(pixel)?;
             out.extend_from_slice(&rgb);
+        }
+        Ok(())
+    }
+
+    /// Una componente: casi todo sale de la tabla, sin una llamada por píxel.
+    fn gray_row(&mut self, samples: &[u16], out: &mut Vec<u8>) -> Result<(), Error> {
+        let start = out.len();
+        out.resize(start + samples.len() * 3, 0);
+        let slots = out[start..].as_chunks_mut::<3>().0;
+        for (slot, &sample) in slots.iter_mut().zip(samples) {
+            *slot = match self.table.get(usize::from(sample)) {
+                Some(Some(rgb)) => *rgb,
+                _ => self.pixel(&[sample])?,
+            };
         }
         Ok(())
     }
@@ -510,4 +540,17 @@ fn number(doc: &Document, object: &Obj) -> Result<f64, Error> {
         .as_f64()
         .filter(|v| v.is_finite())
         .ok_or_else(|| Error::Invalid("Image /Decode no numérico".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn packed_samples_unpack_high_bits_first() {
+        let mut samples = [0u16; 10];
+        super::unpack(&[0b1010_0001, 0b1100_0000], 1, &mut samples);
+        assert_eq!(samples, [1, 0, 1, 0, 0, 0, 0, 1, 1, 1]);
+        let mut samples = [0u16; 3];
+        super::unpack(&[0x1b, 0x80], 4, &mut samples);
+        assert_eq!(samples, [1, 11, 8]);
+    }
 }

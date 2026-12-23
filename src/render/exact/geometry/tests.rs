@@ -1559,3 +1559,35 @@ fn stroke_dash_boundary_at_a_join_uses_caps_not_join() {
     let rounded_shape = StrokeShape::new(segments.into_iter(), &rounded).expect("trazo");
     assert!(point_covered(&rounded_shape, Point::new(10.0, -0.5)));
 }
+
+/// Un `Scratch` reutilizado no arrastra cruces del trazado anterior: el
+/// relleno solo borra las muestras que toca.
+#[test]
+#[allow(clippy::single_range_in_vec_init)]
+fn a_reused_scratch_covers_like_a_fresh_one() {
+    let square = |x0: f64, x1: f64| {
+        let points = [(x0, -1.0), (x1, -1.0), (x1, 1.0), (x0, 1.0)].map(|(x, y)| Point::new(x, y));
+        let mut segments = vec![Segment::Move(points[0])];
+        segments.extend(points[1..].iter().map(|&p| Segment::Line(p)));
+        FillShape::new(segments.into_iter()).expect("cuadrado")
+    };
+    let t: Vec<f64> = (0..100).map(|i| f64::from(i) + 0.5).collect();
+    let run = Run {
+        origin: Point::new(0.0, 0.0),
+        dir: Point::new(1.0, 0.0),
+        t: &t,
+    };
+    let mut scratch = Scratch::default();
+    let mut out = Vec::new();
+    // Uno que cruza el final de la fila, uno fuera y uno pequeño dentro.
+    let cases: [(f64, f64, &[std::ops::Range<usize>]); 4] = [
+        (60.0, 200.0, &[60..100]),
+        (-50.0, -10.0, &[]),
+        (10.0, 20.0, &[10..20]),
+        (-5.0, 5.0, &[0..5]),
+    ];
+    for (x0, x1, expected) in cases {
+        square(x0, x1).cover(&run, FillRule::NonZero, &mut scratch, &mut out);
+        assert_eq!(out, expected, "cuadrado de {x0} a {x1}");
+    }
+}

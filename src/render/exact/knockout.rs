@@ -72,11 +72,13 @@ impl Canvas {
         if group.isolated {
             self.init_isolated(len);
         } else {
-            self.init_non_isolated(len, parent, offset);
-            if parent.knockout {
-                let from = offset * 4..(offset + len) * 4;
-                self.rgba.copy_from_slice(&parent.initial[from]);
-            }
+            // De un padre knockout se ve su fondo inicial (11.4.6).
+            let backdrop = if parent.knockout {
+                &parent.initial
+            } else {
+                &parent.rgba
+            };
+            self.init_non_isolated(len, backdrop, offset);
         }
         if group.knockout {
             self.start_knockout();
