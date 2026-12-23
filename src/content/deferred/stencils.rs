@@ -20,14 +20,14 @@ use super::Input;
 /// Qué plantillas son la misma.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Key {
-    Object(u32, u16),
+    Object(u32, u16, bool),
     /// El diccionario y los datos de una incrustada en el contenido.
     Inline(String, Vec<u8>),
 }
 
 pub(super) fn key(pending: &PendingImage) -> Option<Key> {
     match (pending.reference, &pending.input) {
-        (Some(r), _) => Some(Key::Object(r.num, r.r#gen)),
+        (Some(r), _) => Some(Key::Object(r.num, r.r#gen, pending.device_formula)),
         (None, Input::Inline(dict, data)) if pending.stencil.is_some() => {
             Some(Key::Inline(format!("{dict:?}"), data.clone()))
         }

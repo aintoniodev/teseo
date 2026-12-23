@@ -4,11 +4,13 @@
 
 use super::{keyed_rows, stencil_rows};
 use crate::content::image_budget::{MOST_SOURCE_PIXELS, Size};
+use crate::content::jpx_image;
 use crate::content::pixels;
 use crate::content::resources::{ImageInput, as_integer, get_optional, image_size, required};
+use crate::content::stencil;
 use crate::document::Document;
 use crate::error::Error;
-use crate::syntax::{Dict, Obj};
+use crate::syntax::{Dict, Obj, Stream};
 use std::sync::Arc;
 
 /// Dos pesos por byte; solo es cero el de un píxel que no se ve.
@@ -40,6 +42,15 @@ impl Weights {
             data: Arc::new(vec![0; (pixels as usize).div_ceil(2)]),
             filled: 0,
         })
+    }
+
+    /// Los de un plano de alfa ya entero.
+    pub(crate) fn of((width, height): Size, alpha: &[u8]) -> Result<Self, Error> {
+        let mut weights = Self::new((width, height))?;
+        for row in alpha.chunks(width.max(1) as usize) {
+            weights.push(row);
+        }
+        Ok(weights)
     }
 
     fn push(&mut self, row: &[u8]) {
@@ -85,19 +96,7 @@ pub(crate) fn weights(
     if let Some(soft) = get_optional(doc, dict, b"SMask")?
         && let Some(stream) = soft.as_stream()
     {
-        let dict = &stream.dict;
-        let size = image_size(doc, dict)?;
-        let bits = required(doc, dict, b"BitsPerComponent", "SMask /BitsPerComponent")?;
-        let bits = as_integer(&bits, "BitsPerComponent")?;
-        let input = ImageInput::Stream(stream);
-        let weights = doc.image_masks.weights((stream, true), || {
-            let mut weights = Weights::new(size)?;
-            pixels::plane_rows(doc, dict, &input, (size, bits, true), 1, &mut |line| {
-                weights.push(line)
-            })?;
-            Ok(weights)
-        })?;
-        return Ok(Some(weights));
+        return gray_weights(doc, stream, true).map(Some);
     }
     match get_optional(doc, dict, b"Mask")? {
         None => Ok(None),
@@ -113,6 +112,9 @@ pub(crate) fn weights(
             let Some(stream) = mask.as_stream() else {
                 return Ok(None);
             };
+            if !stencil::is_mask(doc, &stream.dict)? {
+                return gray_weights(doc, stream, false).map(Some);
+            }
             let weights = doc.image_masks.weights((stream, false), || {
                 let mut weights = Weights::new(image_size(doc, &stream.dict)?)?;
                 stencil_rows(doc, stream, &mut |line| weights.push(line))?;
@@ -121,4 +123,24 @@ pub(crate) fn weights(
             Ok(Some(weights))
         }
     }
+}
+
+/// Los pesos de una máscara cuyas muestras son el alfa.
+fn gray_weights(doc: &Document, stream: &Stream, soft: bool) -> Result<Weights, Error> {
+    let dict = &stream.dict;
+    let input = ImageInput::Stream(stream);
+    doc.image_masks.weights((stream, soft), || {
+        if jpx_image::is_jpx(doc, dict)? {
+            let (size, alpha) = jpx_image::mask(doc, dict, &input, None)?;
+            return Weights::of(size, &alpha);
+        }
+        let bits = required(doc, dict, b"BitsPerComponent", "Mask /BitsPerComponent")?;
+        let bits = as_integer(&bits, "BitsPerComponent")?;
+        let size = image_size(doc, dict)?;
+        let mut weights = Weights::new(size)?;
+        pixels::plane_rows(doc, dict, &input, (size, bits, true), 1, &mut |line| {
+            weights.push(line)
+        })?;
+        Ok(weights)
+    })
 }

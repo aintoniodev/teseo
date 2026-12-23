@@ -22,6 +22,7 @@ use crate::syntax::ObjRef;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub(crate) mod fill_stroke;
 mod shading_pattern;
 
 pub(crate) struct PathState {
@@ -58,8 +59,8 @@ impl PathState {
             self.builder.points.clear();
             self.current = None;
             self.subpath_start = None;
-            self.pending_nonzero = false;
-            self.pending_evenodd = false;
+            // `W` puede venir antes del trazado: la marca espera al operador
+            // de pintura, que es quien deja el estado limpio.
         }
     }
 }
@@ -1679,9 +1680,7 @@ impl<'d> Builder<'d> {
     }
 
     fn apply_extgstate(&mut self, exec: &mut Exec<'_>, def: &ExtGStateDef) -> Result<(), Error> {
-        if def.ais_true {
-            return Err(Error::Unsupported("AIS".into()));
-        }
+        self.scene.alpha_is_shape |= def.ais_true;
         if let Some(lost) = &def.lost {
             self.forgive(lost.copy())?;
         }
@@ -2027,13 +2026,15 @@ impl<'d> Builder<'d> {
                 }
             }
         } else {
-            let paint = match self.resolve_paint(exec.state.fill_color, exec.depth)? {
-                ResolvedPaint::Paint(p) => p,
-                ResolvedPaint::Shading(_) => {
-                    return Err(Error::Unsupported("patrón de sombreado con texto".into()));
+            match self.resolve_paint(exec.state.fill_color, exec.depth)? {
+                ResolvedPaint::Paint(paint) => self.intern_paint(paint),
+                shading @ ResolvedPaint::Shading(_) => {
+                    self.push_shaded_run(exec, &glyphs, to_node, shading)?;
+                    glyphs.clear();
+                    exec.run_glyphs = glyphs;
+                    return Ok(());
                 }
-            };
-            self.intern_paint(paint)
+            }
         };
         let state = if SPEC {
             let state_value = exec.state.scene_state();
@@ -2465,16 +2466,13 @@ impl<'d> Builder<'d> {
                 {
                     return Ok(());
                 }
-                if exec.state.fill_alpha != 1.0
-                    || exec.state.stroke_alpha != 1.0
-                    || exec.state.blend != Blend::Normal
-                    || exec.state.soft_mask.is_some()
-                {
-                    return Err(Error::Unsupported(
-                        "B/b con transparencia: ISO 32000 11.7.4.4 forma un grupo knockout".into(),
-                    ));
-                }
-                if SPEC {
+                if fill_stroke::needs_group(&exec.state) {
+                    if SPEC {
+                        Self::spec(exec).renounced = true;
+                        return Ok(());
+                    }
+                    self.push_knockout_pair(exec, path_id, path_ctm, rule)?;
+                } else if SPEC {
                     let fill_paint = match self.spec_paint(exec, true)? {
                         Some(p) => p,
                         None => return Ok(()),

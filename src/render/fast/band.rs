@@ -226,6 +226,12 @@ impl<'a> BandWorker<'a> {
     }
 
     pub fn push_group_plan(&mut self, gp: &GroupPlan) {
+        if gp.pair.is_some() {
+            // Abajo queda la capa del trazo y arriba la del relleno.
+            self.push_group_layer(true, gp.bounds);
+            self.push_group_layer(true, gp.bounds);
+            return;
+        }
         self.push_group_layer(gp.isolated, gp.bounds);
     }
 
@@ -249,6 +255,10 @@ impl<'a> BandWorker<'a> {
     pub fn pop_group_plan(&mut self, gid: u32) -> Result<(), Error> {
         let gp = self.plan.groups[gid as usize];
         let clip = self.clip_mask_plan(gp.clip)?;
+        if gp.pair.is_some() {
+            self.composite_pair(gp, &clip);
+            return Ok(());
+        }
         self.composite_pop(gp, clip)
     }
 
@@ -511,6 +521,7 @@ impl<'a> BandWorker<'a> {
                                 bounds,
                                 in_cell,
                                 depth: depth as u16,
+                                pair: None,
                             };
                             self.push_group_plan(&gp);
                             self.render_node_direct(child, child_m, &[], in_cell, depth + 1, true)?;
@@ -609,6 +620,11 @@ fn run_band(
                         worker.break_multi();
                         let gp = plan.groups[group as usize];
                         worker.push_group_plan(&gp);
+                    }
+                    Step::PairSwap { .. } => {
+                        worker.flush_batch();
+                        worker.break_multi();
+                        worker.swap_pair();
                     }
                     Step::GroupEnd { group } => {
                         worker.flush_batch();

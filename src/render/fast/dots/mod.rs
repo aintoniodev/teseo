@@ -1,18 +1,26 @@
-//! Páginas enormes de trazos sueltos (planos de CAD pintados a puntos):
-//! millones de `x y m x y l S` con extremo redondo, cada uno un disco.
+//! Páginas enormes de figuras sueltas (planos de CAD pintados a puntos):
+//! millones de trazos `x y m x y l S`, cuadraditos `x y w h re f` y polígonos
+//! rellenos de pocos vértices.
 //!
 //! El contenido se infla en paralelo por trozos y cada hilo lee el suyo nada
 //! más inflarlo, sin guardar escena. El estado gráfico se aplica en el orden
-//! del contenido y los discos se pintan en máscaras de cobertura por color
-//! (`paint`), y la frase de cada trazo se lee por la vía corta (`quick`) si
-//! viene escrita como la escriben los productores. Lo que no sea un trazo opaco sin uniones con estado sencillo
-//! hace que la página siga por el camino general.
+//! del contenido y las figuras se pintan en máscaras de cobertura por color
+//! (`paint`, `fill`); las frases se leen por la vía corta (`quick`, `shapes`)
+//! si vienen escritas como las escriben los productores. Lo que no sea una
+//! figura opaca, pequeña y sin uniones hace que la página siga por el camino
+//! general.
 
+mod fill;
 mod paint;
 mod parse;
 mod quick;
+mod shapes;
 mod state;
 
+#[cfg(test)]
+mod figure_tests;
+#[cfg(test)]
+mod random_tests;
 #[cfg(test)]
 mod tests;
 
@@ -21,7 +29,7 @@ use crate::image::Image;
 use crate::pauses::{Point, pause_at};
 use crate::view::View;
 use paint::{Canvas, Layer, SAMPLES};
-use parse::{MAX_ITEMS, Parsed, Unsupported};
+use parse::{Kind, MAX_ITEMS, Parsed, Unsupported};
 use state::{Spec, State};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
@@ -30,7 +38,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 /// Contenido del principio que se lee antes de decidir.
 const PREFIX: usize = 64 << 10;
-/// Trazos sueltos que debe tener ese principio.
+/// Figuras sueltas que debe tener ese principio.
 const MIN_PREFIX_SEGMENTS: usize = 200;
 /// Bytes inflados en vuelo.
 const IN_FLIGHT: usize = 48 << 20;
@@ -49,6 +57,7 @@ const MAX_SIDE: usize = 1 << 14;
 struct Job {
     parsed: Arc<Parsed>,
     spec: Spec,
+    kind: Kind,
     start: usize,
     end: usize,
 }
@@ -90,9 +99,10 @@ impl Ordered {
         self.state.run(canvas, &parsed, &mut jobs)?;
         let parsed = Arc::new(parsed);
         self.jobs
-            .extend(jobs.into_iter().map(|(spec, start, end)| Job {
+            .extend(jobs.into_iter().map(|(spec, kind, start, end)| Job {
                 parsed: Arc::clone(&parsed),
                 spec,
+                kind,
                 start,
                 end,
             }));
@@ -110,8 +120,8 @@ impl Ordered {
             }
             let mut jobs = Vec::new();
             self.state.run(canvas, &parsed, &mut jobs)?;
-            for (spec, start, end) in jobs {
-                if !spec.paint(canvas, &parsed.segments[start..end]) {
+            for (spec, kind, start, end) in jobs {
+                if !spec.paint(canvas, &parsed, kind, start..end) {
                     return Err(Unsupported);
                 }
             }
@@ -212,8 +222,8 @@ impl Run<'_> {
                 return;
             };
             pause_at(Point::Start);
-            let segments = &job.parsed.segments[job.start..job.end];
-            if !job.spec.paint(self.canvas, segments) {
+            let range = job.start..job.end;
+            if !job.spec.paint(self.canvas, &job.parsed, job.kind, range) {
                 self.fail();
             }
         }
@@ -253,7 +263,7 @@ fn read_chunk(data: &[u8]) -> Result<Chunk, Unsupported> {
 
 /// Si el principio del contenido es de los de esta ruta. Así otra página no
 /// paga el inflado entero para acabar renunciando.
-fn prefix_fits(raws: &[&[u8]]) -> bool {
+fn prefix_fits(raws: &[&[u8]], canvas: &Canvas, page_to_pixel: Matrix) -> bool {
     let mut prefix = Vec::with_capacity(PREFIX);
     let mut buf = vec![0u8; PREFIX];
     for raw in raws {
@@ -275,7 +285,18 @@ fn prefix_fits(raws: &[&[u8]]) -> bool {
     let Some((_, last)) = parse::split_points(&prefix) else {
         return false;
     };
-    parse::parse(&prefix[..last]).is_ok_and(|parsed| parsed.segments.len() >= MIN_PREFIX_SEGMENTS)
+    parse::parse(&prefix[..last]).is_ok_and(|parsed| {
+        parsed.figures() >= MIN_PREFIX_SEGMENTS && state_fits(canvas, page_to_pixel, &parsed)
+    })
+}
+
+/// Ensaya el estado gráfico sobre el principio: un color que alterna figura a
+/// figura agota las capas, y es mejor saberlo antes de inflar todo.
+fn state_fits(canvas: &Canvas, page_to_pixel: Matrix, parsed: &Parsed) -> bool {
+    let mut jobs = Vec::new();
+    State::new(canvas, page_to_pixel)
+        .run(canvas, parsed, &mut jobs)
+        .is_ok()
 }
 
 /// Infla y lee todos los flujos; `false` si hubo que renunciar.
@@ -363,7 +384,16 @@ impl<'c> Run<'c> {
             .ordered
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        Some(compose(self.canvas, &ordered.state.layers))
+        let state = ordered.state;
+        let clipped: usize = state
+            .clip_sides
+            .iter()
+            .map(|side| side.seen(self.canvas, &state.layers))
+            .sum();
+        if !self.canvas.charge_edges(clipped as f64) {
+            return None;
+        }
+        Some(compose(self.canvas, &state.layers))
     }
 }
 
@@ -371,7 +401,11 @@ impl<'c> Run<'c> {
 /// seguir por el camino general.
 pub(super) fn render(raws: &[&[u8]], view: &View) -> Option<Image> {
     let (width, height) = (view.width as usize, view.height as usize);
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || !prefix_fits(raws) {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return None;
+    }
+    // El ensayo gasta teselas y presupuesto de un lienzo que se tira.
+    if !prefix_fits(raws, &Canvas::new(width, height), view.page_to_pixel) {
         return None;
     }
     let canvas = Canvas::new(width, height);

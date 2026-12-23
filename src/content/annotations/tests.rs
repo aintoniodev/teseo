@@ -251,27 +251,15 @@ fn malformed_annotations_are_skipped() {
 /// Apariencias que Teseo no sabe dibujar.
 fn unsupported_appearances() -> Vec<(&'static str, Vec<u8>)> {
     let group = "/BBox [0 0 10 10] /Group << /S /Otro >>";
-    let jpx = "/BBox [0 0 10 10] /Resources << /XObject << /I 6 0 R >> >>";
-    vec![
-        ("grupo desconocido", form(group, "1 0 0 rg 0 0 10 10 re f")),
-        (
-            "imagen JPX",
-            form(jpx, "1 0 0 rg 0 0 10 10 re f q 10 0 0 10 0 0 cm /I Do Q"),
-        ),
-    ]
+    vec![("grupo desconocido", form(group, "1 0 0 rg 0 0 10 10 re f"))]
 }
 
 #[test]
 fn what_is_not_supported_is_skipped_without_a_trace() {
-    let jpx = stream(
-        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /Filter /JPXDecode \
-         /ColorSpace /DeviceRGB /BitsPerComponent 8",
-        b"jp2",
-    );
     let good = annot("60 60 90 90", 5, "");
     let scene_of = |annots: &str, bad: &[u8]| {
         let page = format!("/Annots [{annots}]");
-        let objects = vec![bad.to_vec(), solid("0 0 1"), jpx.clone()];
+        let objects = vec![bad.to_vec(), solid("0 0 1")];
         let doc = document("", &page, objects);
         build_scene(&doc, &page_info(&doc)).unwrap()
     };
@@ -290,6 +278,24 @@ fn what_is_not_supported_is_skipped_without_a_trace() {
         assert_eq!(both.images.len(), 0, "{name}");
         assert_eq!(both.paths.spans.len(), alone.paths.spans.len(), "{name}");
     }
+}
+
+#[test]
+fn a_broken_image_in_an_appearance_leaves_the_rest() {
+    // Como en la página: la imagen rota se salta, lo demás se pinta y donde
+    // estaba queda en gris.
+    let jpx = stream(
+        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /Filter /JPXDecode \
+         /ColorSpace /DeviceRGB /BitsPerComponent 8",
+        b"jp2",
+    );
+    let appearance = form(
+        "/BBox [0 0 10 10] /Resources << /XObject << /I 5 0 R >> >>",
+        "1 0 0 rg 0 0 10 10 re f q 10 0 0 10 0 0 cm /I Do Q",
+    );
+    let page = format!("/Annots [{}]", annot("10 10 90 90", 4, ""));
+    let doc = document("", &page, vec![appearance, jpx]);
+    assert_eq!(at(&draw(&doc).unwrap(), 50, 50), [191; 3]);
 }
 
 #[test]

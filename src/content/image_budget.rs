@@ -11,7 +11,7 @@ use std::sync::Arc;
 /// Bytes decodificados a partir de los que la página reduce.
 pub(crate) const BUDGET: usize = 128 << 20;
 /// Bytes que puede llegar a pedir el doble de lo dibujado.
-const CEILING: usize = 512 << 20;
+pub(crate) const CEILING: usize = 512 << 20;
 /// Píxeles de una imagen que se lee para reducirla, y su mayor lado.
 pub(crate) const MOST_SOURCE_PIXELS: u64 = 1 << 30;
 const MOST_SOURCE_SIDE: u32 = 1 << 24;
@@ -27,6 +27,11 @@ pub(crate) struct Shrink {
     pub factor: f64,
     /// A cuánto se dibuja su máscara, si la comparte con imágenes mayores.
     pub shared: Option<(f64, f64)>,
+    /// Si la página supera el presupuesto. Si no, nada se reduce.
+    pub budgeted: bool,
+    /// Ni el tope admite las imágenes enteras: las JPX se leen a menor
+    /// resolución, que ya no es exacta.
+    pub coarse: bool,
 }
 
 impl Shrink {
@@ -35,6 +40,16 @@ impl Shrink {
             drawn,
             factor,
             shared: None,
+            budgeted: true,
+            coarse: false,
+        }
+    }
+
+    /// El de una página cuyas imágenes caben enteras.
+    pub(crate) fn unbudgeted(drawn: (f64, f64)) -> Self {
+        Self {
+            budgeted: false,
+            ..Self::new(drawn, 1.0)
         }
     }
 
@@ -42,7 +57,7 @@ impl Shrink {
     /// entera, también cuando reducirla apenas ahorraría.
     pub(crate) fn target(&self, (width, height): Size) -> Option<Size> {
         let pixels = u64::from(width) * u64::from(height);
-        if pixels > MOST_SOURCE_PIXELS || width.max(height) > MOST_SOURCE_SIDE {
+        if !self.budgeted || pixels > MOST_SOURCE_PIXELS || width.max(height) > MOST_SOURCE_SIDE {
             return None;
         }
         let (w, h) = self.least((width, height));

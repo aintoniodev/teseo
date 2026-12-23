@@ -53,7 +53,7 @@ fn indexed_with_string_and_stream_tables() {
     ])
     .unwrap();
     assert_eq!(color(&space, &[0.0]), [255, 255, 255]);
-    assert_eq!(color(&space, &[1.0]), [128, 128, 128]);
+    assert_eq!(color(&space, &[1.0]), [145, 143, 144]);
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn separation_and_device_n_use_their_function() {
     ])
     .unwrap();
     assert_eq!(space.initial(), [1.0]);
-    assert_eq!(color(&space, &[1.0]), [255, 0, 0]);
+    assert_eq!(color(&space, &[1.0]), [237, 29, 36]);
     assert_eq!(color(&space, &[0.0]), [255, 255, 255]);
     // Tipo 3 de tipo 0 y tipo 2.
     let space = parse(&[

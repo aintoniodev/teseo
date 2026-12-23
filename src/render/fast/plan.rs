@@ -48,6 +48,10 @@ pub(super) struct GroupPlan {
     pub bounds: Option<Rect>,
     pub in_cell: bool,
     pub depth: u16,
+    /// Relleno y trazo de un `B` translúcido: el alfa del trazo (ver [`pair`]).
+    ///
+    /// [`pair`]: super::pair
+    pub pair: Option<f32>,
 }
 
 type ContextKey = ([u64; 6], bool, u16, Option<[u64; 4]>);
@@ -62,9 +66,21 @@ pub(super) struct Context {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Step {
-    Draw { op: Op, ctx: u32, clip: u32 },
-    GroupStart { group: u32 },
-    GroupEnd { group: u32 },
+    Draw {
+        op: Op,
+        ctx: u32,
+        clip: u32,
+    },
+    GroupStart {
+        group: u32,
+    },
+    /// Entre el relleno y el trazo de una pareja.
+    PairSwap {
+        group: u32,
+    },
+    GroupEnd {
+        group: u32,
+    },
 }
 
 /// Estado por defecto de los generadores de escenas.
@@ -392,7 +408,12 @@ impl<'a> Expander<'a> {
             base_clips
         };
         let ctx = self.intern_context(node_to_device, in_cell, depth, bounds);
-        for op in &node.ops {
+        let pair = node.group.is_some_and(|g| g.knockout);
+        let group = self.groups.len().saturating_sub(1) as u32;
+        for (index, op) in node.ops.iter().enumerate() {
+            if pair && index == 1 {
+                self.steps.push(Step::PairSwap { group });
+            }
             self.expand_op(*op, ctx, clips, node_to_device, in_cell, depth, bounds)?;
         }
         Ok(())
@@ -465,9 +486,18 @@ impl<'a> Expander<'a> {
                         }
                     }
                     Some(group) => {
-                        if group.knockout {
+                        // La pareja se compone a mano: fuera, nada que mezclar.
+                        let pair = group.knockout && super::pair::is_pair(scene, child_node);
+                        let plain = state.blend == Blend::Normal
+                            && state.fill_alpha == 1.0
+                            && state.soft_mask.is_none();
+                        if group.knockout && !(pair && plain) {
                             return Err(Error::Unsupported("grupo knockout".into()));
                         }
+                        let stroke_alpha = pair.then(|| {
+                            let stroke = op_state(&child_node.ops[1]);
+                            scene.states[stroke.index()].stroke_alpha
+                        });
                         let base_alpha = state.fill_alpha;
                         if base_alpha <= 0.0 {
                             return Ok(());
@@ -495,6 +525,7 @@ impl<'a> Expander<'a> {
                             bounds,
                             in_cell,
                             depth: depth as u16,
+                            pair: stroke_alpha,
                         });
                         let start = self.steps.len();
                         self.steps.push(Step::GroupStart { group: gid });
@@ -750,6 +781,7 @@ fn layout_bands(plan: &mut Plan) {
                         }
                     }
                 }
+                Step::PairSwap { .. } => {}
                 Step::GroupStart { group } => stack.push(group),
                 Step::GroupEnd { .. } => {
                     stack.pop();
@@ -772,7 +804,7 @@ fn layout_bands(plan: &mut Plan) {
                     slot.push(i as u32);
                 }
             }
-            Step::GroupStart { group } | Step::GroupEnd { group } => {
+            Step::GroupStart { group } | Step::PairSwap { group } | Step::GroupEnd { group } => {
                 let bits = &group_bands[group as usize];
                 for band in 0..band_count {
                     if bits[band / 64] & (1u64 << (band % 64)) != 0 {
@@ -910,6 +942,7 @@ pub(super) fn prepare_with(
         nest,
     };
     plan.boxes = bbox::compute_boxes(&plan, scene, view);
+    super::pair::bound_pairs(&mut plan);
     plan.stroke_fast = prepare_stroke_fast(&plan, scene, &stroke_steps);
     check_tilings(&plan, scene, &tiling_steps, &weights, draw_count)?;
     layout_bands(&mut plan);

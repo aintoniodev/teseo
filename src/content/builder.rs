@@ -1,9 +1,10 @@
 //! Construcción de la `Scene`, deduplicación de nodos y estado, y caché de
 //! recursos.
 
+use crate::color::cmyk;
 use crate::content::deferred;
 use crate::content::extgstate::parse_extgstate;
-use crate::content::lenient::{Failed, Skips};
+use crate::content::lenient::{Failed, Skips, is_damage};
 use crate::content::meshes::{MeshBudget, is_lattice};
 use crate::content::optional::{self, OptionalContent};
 use crate::content::resources::{
@@ -11,6 +12,7 @@ use crate::content::resources::{
     SoftMaskAction, parse_color_space_name, parse_color_space_obj, parse_font, parse_form_def,
     parse_pattern_header,
 };
+use crate::content::room;
 use crate::content::state::{
     ColorSpace, ColorValue, ColorValueKey, FontDefId, GraphicsState, PatternColor, PatternColorKey,
     PatternDefId, StateKey, StrokeMap, blend_code, clip_key, line_cap_code, line_join_code,
@@ -38,9 +40,9 @@ pub struct ResourceTable {
     pub dict: Arc<Dict>,
     pub fonts: HashMap<Vec<u8>, FontDefId>,
     pub extgstates: HashMap<Vec<u8>, Arc<ExtGStateDef>>,
-    pub patterns: Vec<(Vec<u8>, PatternDefId)>,
+    pub patterns: Vec<((Vec<u8>, bool), PatternDefId)>,
     pub colorspaces: HashMap<Vec<u8>, ColorSpace>,
-    pub shadings: HashMap<Vec<u8>, ShadingId>,
+    pub shadings: HashMap<(Vec<u8>, bool), ShadingId>,
     pub xobjects: HashMap<Vec<u8>, Obj>,
 }
 
@@ -74,6 +76,9 @@ pub enum PatternInfo {
         ext_gstate: Option<Arc<ExtGStateDef>>,
         shading: ShadingId,
         matrix: Matrix,
+        /// El `/Background` del sombreado: al rehacer un trozo en paralelo,
+        /// `shading` puede no estar en la escena que se construye.
+        background: Option<[f32; 3]>,
     },
 }
 
@@ -202,7 +207,11 @@ pub struct Builder<'d> {
     /// Capas ocultas, leídas la primera vez que hacen falta.
     optional_content: Option<OptionalContent>,
     resource_tables: HashMap<ResourceScopeId, ResourceTable>,
-    node_cache: HashMap<NodeKey, NodeId>,
+    /// La clave dice además si es de una máscara de luminosidad, donde CMYK se
+    /// convierte de otra forma; igual en las otras cachés con color.
+    node_cache: HashMap<(NodeKey, bool), NodeId>,
+    /// Hasta qué escala valen las cajas de los nodos de formulario.
+    pub(crate) room: room::Room,
     state_cache: HashMap<StateKey, StateId>,
     last_matrix: Option<(Matrix, MatrixId)>,
     last_paint: Option<(Paint, PaintId)>,
@@ -216,8 +225,8 @@ pub struct Builder<'d> {
     fonts: Vec<FontDef>,
     font_refs: HashMap<ObjRef, FontDefId>,
     patterns: Vec<PatternInfo>,
-    shading_refs: HashMap<ObjRef, ShadingId>,
-    image_refs: HashMap<ObjRef, ImageId>,
+    shading_refs: HashMap<(ObjRef, bool), ShadingId>,
+    image_refs: HashMap<(ObjRef, bool), Option<ImageId>>,
     /// Las plantillas pendientes ya puestas en la escena, por objeto y color.
     pub(crate) stencil_refs: HashMap<(ObjRef, [u32; 3]), ImageId>,
     /// Si lo de ahora son anotaciones, los bytes de imagen que han leído.
@@ -264,6 +273,7 @@ impl<'d> Builder<'d> {
             optional_content: None,
             resource_tables: HashMap::new(),
             node_cache: HashMap::new(),
+            room: room::Room::default(),
             state_cache: HashMap::new(),
             last_matrix: Some((Matrix::identity(), MatrixId(0))),
             last_paint: None,
@@ -555,7 +565,7 @@ impl<'d> Builder<'d> {
         if let Some(&id) = self
             .resource_tables
             .get(&scope)
-            .and_then(|t| t.shadings.get(name))
+            .and_then(|t| t.shadings.get(&(name.to_vec(), cmyk::device_formula())))
         {
             return Ok(id);
         }
@@ -573,23 +583,29 @@ impl<'d> Builder<'d> {
         })?;
         let id = self.get_shading_from_obj(raw)?;
         if let Some(table) = self.resource_tables.get_mut(&scope) {
-            table.shadings.insert(name.to_vec(), id);
+            table
+                .shadings
+                .insert((name.to_vec(), cmyk::device_formula()), id);
         }
         Ok(id)
     }
 
     pub fn get_shading_from_obj(&mut self, raw: &Obj) -> Result<ShadingId, Error> {
         let reference = raw.as_ref();
+        let formula = cmyk::device_formula();
         if let Some(r) = reference
-            && let Some(&id) = self.shading_refs.get(&r)
+            && let Some(&id) = self.shading_refs.get(&(r, formula))
         {
             return Ok(id);
         }
-        let prefetched = reference.and_then(|r| self.prefetched_shadings.remove(&r));
+        // Lo anticipado se convirtió con los colores de la página.
+        let prefetched = reference
+            .filter(|_| !formula)
+            .and_then(|r| self.prefetched_shadings.remove(&r));
         let shading = self.meshes.take(self.doc, raw, prefetched)?;
         let id = self.scene.add_shading(shading);
         if let Some(r) = reference {
-            self.shading_refs.insert(r, id);
+            self.shading_refs.insert((r, formula), id);
         }
         Ok(id)
     }
@@ -645,13 +661,19 @@ impl<'d> Builder<'d> {
     }
 
     pub fn get_image_id(&mut self, reference: ObjRef) -> Result<ImageId, Error> {
-        if let Some(&id) = self.image_refs.get(&reference) {
-            return Ok(id);
+        let key = (reference, cmyk::device_formula());
+        if let Some(&id) = self.image_refs.get(&key) {
+            // `None`: ya se intentó y está rota; no se vuelve a decodificar.
+            return id.ok_or(Error::Missing("XObject Image roto"));
         }
-        self.remembered(reference, |b| b.read_image(reference))
+        let loaded = self.load_image_id(reference);
+        if loaded.as_ref().map_err(is_damage).err() != Some(false) {
+            self.image_refs.insert(key, loaded.as_ref().ok().copied());
+        }
+        loaded
     }
 
-    fn read_image(&mut self, reference: ObjRef) -> Result<ImageId, Error> {
+    fn load_image_id(&mut self, reference: ObjRef) -> Result<ImageId, Error> {
         let resolved = self.doc.resolve(reference)?;
         let stream = resolved
             .as_stream()
@@ -660,9 +682,7 @@ impl<'d> Builder<'d> {
             .ok_or_else(|| Error::Invalid("XObject Image no es un flujo".into()))?;
         let image =
             deferred::placeholder(self.doc, reference, stream, self.annotation_bytes.as_mut())?;
-        let id = self.scene.add_image(image);
-        self.image_refs.insert(reference, id);
-        Ok(id)
+        Ok(self.scene.add_image(image))
     }
 
     /// Si se está construyendo ya el formulario `object`.
@@ -686,7 +706,13 @@ impl<'d> Builder<'d> {
         if let Some(id) = self
             .resource_tables
             .get(&scope)
-            .and_then(|t| t.patterns.iter().find(|(key, _)| key.as_slice() == name))
+            .and_then(|t| {
+                let formula = cmyk::device_formula();
+                let same = |((key, of), _): &&((Vec<u8>, bool), PatternDefId)| {
+                    key.as_slice() == name && *of == formula
+                };
+                t.patterns.iter().find(same)
+            })
             .map(|(_, id)| *id)
         {
             return Ok(id);
@@ -744,7 +770,9 @@ impl<'d> Builder<'d> {
             } => self.add_shading_pattern(&shading, matrix, ext_gstate)?,
         };
         if let Some(table) = self.resource_tables.get_mut(&scope) {
-            table.patterns.push((name.to_vec(), id));
+            table
+                .patterns
+                .push(((name.to_vec(), cmyk::device_formula()), id));
         }
         Ok(id)
     }
@@ -764,8 +792,10 @@ impl<'d> Builder<'d> {
             )?)),
             None => None,
         };
+        let background = self.scene.shadings[shading.index()].background;
         let id = PatternDefId(self.patterns.len() as u32);
         self.patterns.push(PatternInfo::Shading {
+            background,
             shading,
             matrix,
             ext_gstate,
@@ -793,16 +823,24 @@ impl<'d> Builder<'d> {
             FormResources::Inherit => caller_scope,
         };
         let (key, initial) = form_inputs(def, effective_scope, parent_state, placement);
-        if let Some(&id) = self.node_cache.get(&key) {
+        let key = (key, cmyk::device_formula());
+        let outer = self.room.enter(placement);
+        if let Some(&id) = self.node_cache.get(&key)
+            && self.room.fits(id)
+        {
+            self.room.leave(outer);
             self.reuse_node(id);
             return Ok(id);
         }
+        // Un error perdonado sigue: la escala vuelve a ser la de fuera.
         if depth > MAX_DEPTH {
+            self.room.leave(outer);
             return Err(Error::Invalid(format!(
                 "más de {MAX_DEPTH} niveles de anidamiento"
             )));
         }
         if self.active.contains(&def.object) {
+            self.room.leave(outer);
             return Err(Error::Invalid(
                 "ciclo en formularios, patrones o máscaras".into(),
             ));
@@ -815,8 +853,11 @@ impl<'d> Builder<'d> {
         self.active.push(def.object);
         let before = self.skips.count();
         let source = (def.object, &*def.stream);
+        let boxed = self.room.boxed();
         let result = self.execute_stream(source, None, effective_scope, initial, depth);
         self.active.pop();
+        self.room.mark(boxed, node_id);
+        self.room.leave(outer);
         self.built_node(node_id, before);
         let ops = result?;
         self.scene.nodes[node_id.index()].ops = ops;
@@ -859,6 +900,7 @@ impl<'d> Builder<'d> {
             resources: effective_scope,
             color: color_key,
         });
+        let key = (key, cmyk::device_formula());
         if let Some(&id) = self.node_cache.get(&key) {
             self.reuse_node(id);
             return Ok(id);
@@ -890,7 +932,10 @@ impl<'d> Builder<'d> {
         let decoded = self.prefetched_streams.remove(&object);
         let before = self.skips.count();
         let source = (object, &*stream);
+        // La celda se repite a la escala del patrón: sin cajas dentro.
+        let outer = self.room.unknown();
         let result = self.execute_stream(source, decoded, effective_scope, initial, depth);
+        self.room.leave(outer);
         self.active.pop();
         self.built_node(node_id, before);
         let ops = result?;
@@ -1143,6 +1188,8 @@ impl<'d> Builder<'d> {
                 Ok(())
             }
             SoftMaskAction::Mask { form, params } => {
+                let luminosity = MaskParams::luminosity(params.as_deref());
+                let _formula = cmyk::use_device_formula(luminosity);
                 let built = self.whole_mask(*form, state, scope, ctm, depth)?;
                 state.soft_mask = Some(match built {
                     Some((node, to_node)) => SoftMask {

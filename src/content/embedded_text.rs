@@ -2,14 +2,14 @@
 //! (también Type 3) y los modos de render distintos de relleno.
 
 use crate::content::builder::Builder;
-use crate::content::interp::{Exec, ResolvedPaint};
+use crate::content::interp::{Exec, fill_stroke};
 use crate::content::resources::{FontDef, FormDef};
 use crate::content::text;
 use crate::error::Error;
 use crate::font;
 use crate::fonts::{Kind, PdfFont, Shown, Type3Font};
 use crate::geom::Matrix;
-use crate::scene::{Blend, FillRule, GlyphId, Op, Paint, PathBuilder, PathData, PathId, State};
+use crate::scene::{FillRule, GlyphId, Op, PathBuilder, PathData, PathId, State};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -173,14 +173,20 @@ impl Builder<'_> {
             return Ok(());
         };
         // En una capa oculta no se pinta, pero el recorte se acumula igual.
-        if matches!(style.mode, 2 | 6) && !exec.hidden() {
-            check_opaque(exec)?;
+        let grouped = matches!(style.mode, 2 | 6)
+            && Self::shows_fill(exec)
+            && Self::shows_stroke(exec)
+            && fill_stroke::needs_group(&exec.state);
+        if grouped {
+            let id = self.glyph_path((style.key(), glyph), &path);
+            let placed = self.text.place(&path, to_user)?;
+            self.knockout_glyph(exec, (id, to_node), placed)?;
         }
-        if matches!(style.mode, 0 | 2 | 4 | 6) && Self::shows_fill(exec) {
+        if !grouped && matches!(style.mode, 0 | 2 | 4 | 6) && Self::shows_fill(exec) {
             let id = self.glyph_path((style.key(), glyph), &path);
             self.fill_glyph(exec, id, to_node)?;
         }
-        if matches!(style.mode, 1 | 2 | 5 | 6) && Self::shows_stroke(exec) {
+        if !grouped && matches!(style.mode, 1 | 2 | 5 | 6) && Self::shows_stroke(exec) {
             // El ancho de línea va en unidades de usuario, no de em.
             let placed = self.text.place(&path, to_user)?;
             self.stroke_glyph(exec, placed)?;
@@ -204,18 +210,20 @@ impl Builder<'_> {
         id
     }
 
-    fn glyph_paint(&mut self, exec: &Exec<'_>, fill: bool) -> Result<Paint, Error> {
-        let color = if fill {
-            exec.state.fill_color
-        } else {
-            exec.state.stroke_color
-        };
-        match self.resolve_paint(color, exec.depth)? {
-            ResolvedPaint::Paint(paint) => Ok(paint),
-            ResolvedPaint::Shading { .. } => {
-                Err(Error::Unsupported("patrón de sombreado con texto".into()))
-            }
-        }
+    /// Relleno y trazo de un glifo como los de `B` (ISO 32000-1, 11.7.4.4).
+    fn knockout_glyph(
+        &mut self,
+        exec: &mut Exec<'_>,
+        (id, to_node): (PathId, Matrix),
+        outline: PathData,
+    ) -> Result<(), Error> {
+        let placed = self.scene.add_path_slice(&outline.verbs, &outline.points);
+        let style = exec.state.stroke_style();
+        let bbox = self.painted_box(placed, exec.state.ctm, style);
+        self.push_knockout_group(exec, bbox, |builder, exec| {
+            builder.fill_glyph(exec, id, to_node)?;
+            builder.stroke_glyph(exec, outline)
+        })
     }
 
     fn fill_glyph(
@@ -224,35 +232,14 @@ impl Builder<'_> {
         path: PathId,
         to_node: Matrix,
     ) -> Result<(), Error> {
-        let paint = self.glyph_paint(exec, true)?;
-        let paint = self.intern_paint(paint);
-        let state = self.intern_state(exec.state.scene_state());
-        let to_node = self.intern_matrix(to_node);
-        exec.ops.push(Op::Fill {
-            path,
-            to_node,
-            rule: FillRule::NonZero,
-            paint,
-            state,
-        });
-        Ok(())
+        let paint = self.resolve_paint(exec.state.fill_color, exec.depth)?;
+        self.push_fill(exec, path, to_node, FillRule::NonZero, paint)
     }
 
     fn stroke_glyph(&mut self, exec: &mut Exec<'_>, path: PathData) -> Result<(), Error> {
-        let paint = self.glyph_paint(exec, false)?;
-        let paint = self.intern_paint(paint);
-        let style = self.intern_stroke(exec.state.stroke_style());
-        let state = self.intern_state(exec.state.scene_state());
-        let to_node = self.intern_matrix(exec.state.ctm);
+        let paint = self.resolve_paint(exec.state.stroke_color, exec.depth)?;
         let path = self.scene.add_path_slice(&path.verbs, &path.points);
-        exec.ops.push(Op::Stroke {
-            path,
-            to_node,
-            style,
-            paint,
-            state,
-        });
-        Ok(())
+        self.push_stroke(exec, path, exec.state.ctm, paint)
     }
 
     /// Un glifo Type 3 es un formulario sin caja cuya matriz es `FontMatrix`.
@@ -359,19 +346,4 @@ fn advance(exec: &mut Exec<'_>, style: &TextStyle, shown: &Shown) {
             0.0,
         ),
     }
-}
-
-/// Relleno y trazo con transparencia forman un grupo aparte, como `B`.
-fn check_opaque(exec: &Exec<'_>) -> Result<(), Error> {
-    let state = &exec.state;
-    if state.fill_alpha != 1.0
-        || state.stroke_alpha != 1.0
-        || state.blend != Blend::Normal
-        || state.soft_mask.is_some()
-    {
-        return Err(Error::Unsupported(
-            "Tr 2 con transparencia: ISO 32000 11.7.4.4 forma un grupo knockout".into(),
-        ));
-    }
-    Ok(())
 }

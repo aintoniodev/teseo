@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::color::{MAX_COMPONENTS, Space};
 use crate::content::image_budget::{AreaReducer, MOST_SOURCE_PIXELS, Shrink, Size};
+use crate::content::jpx_image;
 use crate::content::pixels;
 use crate::content::resources::{
     ImageInput, as_integer, get_optional, image_size, parse_interpolate, required,
@@ -17,6 +18,7 @@ use crate::error::Error;
 use crate::scene::ImageAlpha;
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 
+pub(crate) mod matte;
 mod weights;
 pub(crate) use weights::{Weights, weights};
 
@@ -106,7 +108,7 @@ pub(crate) fn parse(
         let stream = soft
             .as_stream()
             .ok_or_else(|| Error::Invalid("Image /SMask no es un flujo".into()))?;
-        let target = target_of(doc, &stream.dict, shrink)?;
+        let target = target_of(doc, stream, shrink)?;
         let masks = &doc.image_masks;
         return masks
             .get((stream, true, target), || soft_mask(doc, stream, target))
@@ -122,11 +124,15 @@ pub(crate) fn parse(
             let stream = mask
                 .as_stream()
                 .ok_or_else(|| Error::Invalid("Image /Mask no válida".into()))?;
-            let target = target_of(doc, &stream.dict, shrink)?;
+            let target = target_of(doc, stream, shrink)?;
             let masks = &doc.image_masks;
+            // Sin `/ImageMask` los lectores maduros la toman por alfa: como
+            // plantilla destaparía justo lo que oculta.
+            let stencil = stencil::is_mask(doc, &stream.dict)?;
             masks
-                .get((stream, false, target), || {
-                    explicit_mask(doc, stream, target)
+                .get((stream, false, target), || match stencil {
+                    true => explicit_mask(doc, stream, target),
+                    false => alpha_mask(doc, stream, target),
                 })
                 .map(Some)
         }
@@ -134,33 +140,71 @@ pub(crate) fn parse(
 }
 
 /// El tamaño al que se lee la máscara de diccionario `dict`.
-fn target_of(doc: &Document, dict: &Dict, shrink: Option<Shrink>) -> Result<Option<Size>, Error> {
+fn target_of(
+    doc: &Document,
+    stream: &Stream,
+    shrink: Option<Shrink>,
+) -> Result<Option<Size>, Error> {
+    let dict = &stream.dict;
     let Some(shrink) = shrink else {
         return Ok(None);
     };
     let drawn = shrink.shared.unwrap_or(shrink.drawn);
-    Ok(Shrink { drawn, ..shrink }.target(image_size(doc, dict)?))
+    let shrink = Shrink { drawn, ..shrink };
+    if jpx_image::is_jpx(doc, dict)? {
+        // Su tamaño sale del fichero y se elige siempre, quepa o no.
+        let input = ImageInput::Stream(stream);
+        let stored = jpx_image::stored_size(doc, dict, &input, Some(shrink))?;
+        return Ok(Some(shrink.target(stored).unwrap_or(stored)));
+    }
+    Ok(shrink.target(image_size(doc, dict)?))
 }
 
 /// Una imagen `DeviceGray` cuyo valor, tras `/Decode`, es el alfa.
 fn soft_mask(doc: &Document, stream: &Stream, target: Option<Size>) -> Result<ImageAlpha, Error> {
     let dict = &stream.dict;
-    // Deshacer el color de fondo pide las muestras antes de convertirlas.
-    if get_optional(doc, dict, b"Matte")?.is_some() {
-        return Err(Error::Unsupported("Image /SMask con /Matte".into()));
+    if !jpx_image::is_jpx(doc, dict)? {
+        let space = required(doc, dict, b"ColorSpace", "SMask /ColorSpace")?;
+        if space.as_name() != Some(b"DeviceGray") {
+            return Err(Error::Unsupported(
+                "Image /SMask que no es DeviceGray".into(),
+            ));
+        }
     }
-    let space = required(doc, dict, b"ColorSpace", "SMask /ColorSpace")?;
-    if space.as_name() != Some(b"DeviceGray") {
-        return Err(Error::Unsupported(
-            "Image /SMask que no es DeviceGray".into(),
-        ));
+    gray_alpha(doc, stream, target)
+}
+
+/// Una `/Mask` sin `/ImageMask`, de una componente: su valor es el alfa, pero
+/// no sustituye a la máscara del estado. Con más componentes no se sabe qué
+/// tapa y la imagen se omite.
+fn alpha_mask(doc: &Document, stream: &Stream, target: Option<Size>) -> Result<ImageAlpha, Error> {
+    let dict = &stream.dict;
+    if !jpx_image::is_jpx(doc, dict)? {
+        let space = required(doc, dict, b"ColorSpace", "Image /Mask /ColorSpace")?;
+        if Space::parse(doc, &space)?.components() != 1 {
+            return Err(Error::Invalid("Image /Mask que no es plantilla".into()));
+        }
     }
-    let (width, height) = image_size(doc, dict)?;
-    let bits = required(doc, dict, b"BitsPerComponent", "SMask /BitsPerComponent")?;
-    let bits = as_integer(&bits, "BitsPerComponent")?;
+    let alpha = gray_alpha(doc, stream, target)?;
+    Ok(ImageAlpha {
+        replaces_soft_mask: false,
+        ..alpha
+    })
+}
+
+/// El plano de alfa que son las muestras de una imagen gris.
+fn gray_alpha(doc: &Document, stream: &Stream, target: Option<Size>) -> Result<ImageAlpha, Error> {
+    let dict = &stream.dict;
     let input = ImageInput::Stream(stream);
-    let data = pixels::decode_plane(doc, dict, &input, ((width, height), bits, target), 1)?;
-    let (width, height) = target.unwrap_or((width, height));
+    let ((width, height), data) = if jpx_image::is_jpx(doc, dict)? {
+        jpx_image::mask(doc, dict, &input, target)?
+    } else {
+        let size = image_size(doc, dict)?;
+        let bits = required(doc, dict, b"BitsPerComponent", "Mask /BitsPerComponent")?;
+        let bits = as_integer(&bits, "BitsPerComponent")?;
+        let data = pixels::decode_plane(doc, dict, &input, (size, bits, target), 1)?;
+        (target.unwrap_or(size), data)
+    };
     Ok(ImageAlpha {
         width,
         height,
@@ -238,9 +282,6 @@ fn keyed_rows(
 /// El alfa de una plantilla, fila a fila. Las muestras que falten no pintan.
 fn stencil_rows(doc: &Document, stream: &Stream, sink: &mut dyn FnMut(&[u8])) -> Result<(), Error> {
     let dict = &stream.dict;
-    if !stencil::is_mask(doc, dict)? {
-        return Err(Error::Invalid("Image /Mask sin /ImageMask".into()));
-    }
     let (width, height) = stencil::size(doc, dict)?;
     let painted = stencil::painted_bit(doc, dict)?;
     let samples = stencil::stream_samples(doc, stream)?;

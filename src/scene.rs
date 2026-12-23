@@ -680,6 +680,9 @@ pub struct Scene {
     pub tilings: Vec<Tiling>,
     pub runs: Vec<GlyphRun>,
     pub glyphs: Vec<RunGlyph>,
+    /// Algún `/ExtGState` puso `/AIS true`: el alfa y las máscaras son forma.
+    /// Solo se distingue de la opacidad dentro de un grupo knockout.
+    pub alpha_is_shape: bool,
     /// Texto que no se pudo dibujar al construirla.
     pub lost_text: LostText,
     /// Piezas de un fichero dañado que se han omitido al construirla.
@@ -746,6 +749,7 @@ impl Scene {
             tilings: Vec::new(),
             runs: Vec::new(),
             glyphs: Vec::new(),
+            alpha_is_shape: false,
             lost_text: LostText::default(),
             skipped: 0,
         }
@@ -857,6 +861,10 @@ impl Scene {
             return Err(Error::Invalid("la escena no tiene nodo raíz".into()));
         }
         self.check_id(self.root, self.nodes.len(), "raíz")?;
+        let knockout = |node: &Node| node.group.is_some_and(|group| group.knockout);
+        if self.alpha_is_shape && self.nodes.iter().any(knockout) {
+            return Err(Error::Unsupported("AIS con un grupo knockout".into()));
+        }
         if self.matrices.first() != Some(&Matrix::identity()) {
             return Err(Error::Invalid(
                 "la tabla de matrices no empieza por la identidad".into(),

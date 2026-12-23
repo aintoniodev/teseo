@@ -87,7 +87,11 @@ fn check_shade(shading: Vec<u8>, extra: &[Vec<u8>], points: &[(u32, u32, [u8; 3]
 }
 
 fn shade_error(shading: Vec<u8>) -> Error {
-    draw("/Shading << /Sh 5 0 R >>", "/Sh sh", &[shading], Mode::Fast).unwrap_err()
+    // Como patrón: `sh` omite un sombreado roto y sigue.
+    let pattern = b"<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>".to_vec();
+    let content = "/Pattern cs /P scn 0 0 100 100 re f";
+    let objects = [pattern, shading];
+    draw("/Pattern << /P 5 0 R >>", content, &objects, Mode::Fast).unwrap_err()
 }
 
 /// Coordenada de 8 bits con `Decode` 0 a 255: el byte es la coordenada.
@@ -186,7 +190,13 @@ fn degenerate_axis_and_bad_coords() {
         &[(50, 50, WHITE)],
     );
     let objects = [axial("/Coords [0 0 1]"), function];
-    assert!(draw("/Shading << /Sh 5 0 R >>", "/Sh sh", &objects, Mode::Fast).is_err());
+    let skipped = draw(
+        "/Shading << /Sh 5 0 R >>",
+        "/Sh sh 0 0 1 1 re f",
+        &objects,
+        Mode::Fast,
+    );
+    assert!(skipped.is_ok());
 }
 
 #[test]
@@ -227,6 +237,18 @@ fn free_triangle_interpolates_the_colors() {
     ]
     .concat();
     check_shade(mesh(4, "", &data), &[], &[(50, 10, [126, 0, 129])]);
+}
+
+#[test]
+fn an_indexed_mesh_interpolates_in_its_base_space() {
+    // Paleta rojo, verde, azul: entre los índices 0 y 2 no asoma el verde.
+    let data = [[0u8, 0, 0, 0], [0, 100, 0, 2], [0, 0, 100, 0]].concat();
+    let shading = stream(
+        "/ShadingType 4 /ColorSpace [/Indexed /DeviceRGB 2 <FF0000 00FF00 0000FF>] \
+         /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 255 0 255 0 255]",
+        &data,
+    );
+    check_shade(shading, &[], &[(50, 10, [126, 0, 129])]);
 }
 
 #[test]
