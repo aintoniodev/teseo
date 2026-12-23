@@ -16,6 +16,9 @@ use hairline::{HAIR_WIDTH, SPECK_SIZE};
 /// Radio, en píxeles, desde el que se recortan las esquinas redondas y las
 /// biseladas: el mismo de los rectángulos alineados.
 const CUT_RADIUS: f64 = 0.08;
+/// Cobertura de una subcelda hasta la que no hay tinta: es el redondeo de
+/// restar el hueco.
+const COVER_FLOOR: f32 = 1e-5;
 /// Tramos como mucho del arco de una esquina redonda.
 const MAX_ARC_STEPS: usize = 16;
 /// Puntos como mucho de un contorno: cuatro arcos y sus extremos.
@@ -209,10 +212,17 @@ fn add_segment(line: &mut [f32], lo: f32, hi: f32, dy: f32) {
 
 impl Worker {
     /// Suma al lote la cobertura de `outer` menos `inner`, por `density`.
+    #[inline]
     pub(super) fn add_contours(&mut self, outer: &[Point], inner: Option<&[Point]>, density: f32) {
         if inner.is_none() && self.add_speck(outer, density) {
             return;
         }
+        self.add_window(outer, inner, density);
+    }
+
+    /// Lo que no es una mota: con su ventana de diferencias.
+    #[inline(never)]
+    fn add_window(&mut self, outer: &[Point], inner: Option<&[Point]>, density: f32) {
         let band = self.band.band_region;
         let mut acc = std::mem::take(&mut self.accumulator);
         if acc.open(outer, &band) {
@@ -226,6 +236,7 @@ impl Worker {
     }
 
     /// Una figura diminuta va entera a la subcelda de su centro.
+    #[inline]
     fn add_speck(&mut self, p: &[Point], density: f32) -> bool {
         let small = p
             .iter()
@@ -249,6 +260,10 @@ impl Worker {
         for (row, lines) in acc.delta.chunks_exact(stride * 4).enumerate() {
             let mut running = [0.0f32; 4];
             for column in 0..acc.width / 4 {
+                // La caja de una tira inclinada está casi toda vacía.
+                if quiet(lines, stride, column * 4, &running) {
+                    continue;
+                }
                 let cells = unpack_cells(lines, stride, column * 4, &mut running, density);
                 if cells.iter().any(|&a| a > 0.0) {
                     self.add_batch_cells(px0 + column as i32, py0 + row as i32, &cells);
@@ -256,6 +271,18 @@ impl Worker {
             }
         }
     }
+}
+
+/// Si el píxel no tiene ningún lado ni le llega tinta de su izquierda.
+#[inline]
+fn quiet(lines: &[f32], stride: usize, first: usize, running: &[f32; 4]) -> bool {
+    let mut edges = false;
+    for row in lines.chunks_exact(stride) {
+        for &delta in &row[first..first + 4] {
+            edges |= delta != 0.0;
+        }
+    }
+    !edges && running.iter().all(|&total| total <= COVER_FLOOR)
 }
 
 /// Las 16 subceldas de un píxel a partir de sus cuatro subfilas de
@@ -269,14 +296,17 @@ fn unpack_cells(
     density: f32,
 ) -> [f32; 16] {
     let mut cells = [0.0f32; 16];
-    for (sub, total) in running.iter_mut().enumerate() {
-        for i in 0..4 {
-            *total += lines[sub * stride + first + i];
-            // Por debajo es el redondeo de restar el hueco.
+    let rows: [&[f32]; 4] = std::array::from_fn(|sub| &lines[sub * stride + first..][..4]);
+    // Las cuatro subfilas avanzan a la vez: cada una suma en su orden.
+    for i in 0..4 {
+        for (sub, total) in running.iter_mut().enumerate() {
+            *total += rows[sub][i];
             let cover = total.clamp(0.0, 1.0);
-            if cover > 1e-5 {
-                cells[sub * 4 + i] = cover * density;
-            }
+            cells[sub * 4 + i] = if cover > COVER_FLOOR {
+                cover * density
+            } else {
+                0.0
+            };
         }
     }
     cells
@@ -400,11 +430,12 @@ pub(super) fn draw_label_run(
     tables: &GlyphBBoxes,
     items: &[RunGlyph],
     r: &Matrix,
+    px_per_em: f64,
     color: [f32; 3],
 ) {
     worker.ensure_batch_color(color);
     let m4 = to_subpixels(r);
-    tables.label_pieces(items, em_scale(r), |piece| draw_piece(worker, &m4, piece));
+    tables.label_pieces(items, px_per_em, |piece| draw_piece(worker, &m4, piece));
 }
 
 /// Letra diminuta con matriz no alineada: la rejilla de áreas de cada glifo,
@@ -606,9 +637,16 @@ mod tests {
     }
 
     /// La vía de los anillos que caen enteros en la banda deja, bit a bit, lo
-    /// que sus cuatro lados pintados uno a uno; también los que asoman fuera.
+    /// que sus cuatro lados pintados uno a uno; también los que asoman fuera y
+    /// los que tocan justo el margen de dos subceldas.
     #[test]
     fn a_hair_ring_is_its_four_sides_bit_for_bit() {
+        let band = Region {
+            x0: 0,
+            y0: 16,
+            x1: SIDE as i32,
+            y1: 40,
+        };
         let bits = |draw: &dyn Fn(&mut Worker)| {
             let mut worker = Worker::default();
             worker.reset_region(SIDE, 16, 24);
@@ -617,29 +655,101 @@ mod tests {
             let cov: Vec<u32> = worker.batch_cov.iter().map(|c| c.to_bits()).collect();
             (cov, worker.batch_touched.clone())
         };
-        let mut inked = 0;
+        // Pinta por las dos vías y dice si el anillo cayó en la de dentro.
+        let same = |m: &Matrix, square: RectF| {
+            let rings = Rings::new(m, 0.004, Corner::Miter);
+            let widths = rings.hair.expect("finísimo");
+            let (x0, y0) = (f64::from(square.x0), f64::from(square.y0));
+            let (x1, y1) = (f64::from(square.x1), f64::from(square.y1));
+            let p = quad(&rings.m4, x0, y0, x1, y1);
+            let sides = bits(&|w| {
+                for i in 0..4 {
+                    w.add_hairline(p[i], p[(i + 1) % 4], widths[i % 2]);
+                }
+            });
+            let drawn = bits(&|w| draw_ring(w, &rings, &square));
+            assert_eq!(drawn, sides, "{m:?} {square:?}");
+            (hairline::well_inside(&p, &band), !sides.1.is_empty())
+        };
+        // Anillos con tinta fuera y dentro de la vía sin recorte.
+        let mut seen = [0usize; 2];
+        let mut outside = 0;
         for m in matrices() {
             for step in 0..400 {
                 let t = step as f32;
                 let (x, y) = (t * 0.173 - 6.0, t * 0.119 - 4.0);
                 let side = 0.6 + (step % 7) as f32 * 1.9;
                 let square = rect(x, y, x + side, y + side * 0.7);
-                let r = 0.004;
-                let rings = Rings::new(&m, r, Corner::Miter);
-                let widths = rings.hair.expect("finísimo");
-                let (x0, y0) = (f64::from(square.x0), f64::from(square.y0));
-                let (x1, y1) = (f64::from(square.x1), f64::from(square.y1));
-                let p = quad(&rings.m4, x0, y0, x1, y1);
-                let sides = bits(&|w| {
-                    for i in 0..4 {
-                        w.add_hairline(p[i], p[(i + 1) % 4], widths[i % 2]);
-                    }
-                });
-                let drawn = bits(&|w| draw_ring(w, &rings, &square));
-                assert_eq!(drawn, sides, "{m:?} {step}");
-                inked += usize::from(!sides.1.is_empty());
+                let (inside, inked) = same(&m, square);
+                seen[usize::from(inside)] += usize::from(inked);
+                outside += usize::from(!inked);
             }
         }
-        assert!(inked > 500, "{inked}");
+        assert!(seen[0] > 100 && seen[1] > 100, "{seen:?}");
+        // Y bastantes fuera de la banda, que no llegan a recorrerse.
+        assert!(outside > 100, "{outside}");
+        // Las esquinas a dos subceldas justas de los cuatro bordes entran; a
+        // una más hacia fuera por cualquiera de ellos, ya no.
+        let exact = [0.5, 16.5, 63.5, 39.5];
+        let identity = Matrix::identity();
+        let edged = |v: [f32; 4]| same(&identity, rect(v[0], v[1], v[2], v[3])).0;
+        assert!(edged(exact));
+        for side in 0..4 {
+            let mut out = exact;
+            out[side] += if side < 2 { -0.25 } else { 0.25 };
+            assert!(!edged(out), "{out:?}");
+            let mut within = exact;
+            within[side] -= if side < 2 { -0.25 } else { 0.25 };
+            assert!(edged(within), "{within:?}");
+        }
+    }
+
+    /// Saltar los píxeles vacíos y sumar las subfilas a la vez da, bit a bit,
+    /// la suma corrida de cada subfila sola.
+    #[test]
+    fn emitted_cells_are_the_running_sum_of_each_row() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (columns, density) = (9, 0.7f32);
+        let stride = columns * 4 + 1;
+        let (mut skipped, mut lit) = (0, 0);
+        for _ in 0..2_000 {
+            // Casi todo ceros, como la caja de una tira inclinada.
+            let lines: Vec<f32> = (0..stride * 4)
+                .map(|_| match next() % 24 {
+                    0 => (next() % 2001) as f32 / 1000.0 - 1.0,
+                    _ => 0.0,
+                })
+                .collect();
+            let mut running = [0.0f32; 4];
+            let mut totals = [0.0f32; 4];
+            for column in 0..columns {
+                let mut want = [0u32; 16];
+                for sub in 0..4 {
+                    for i in 0..4 {
+                        totals[sub] += lines[sub * stride + column * 4 + i];
+                        let cover = totals[sub].clamp(0.0, 1.0);
+                        if cover > 1e-5 {
+                            want[sub * 4 + i] = (cover * density).to_bits();
+                        }
+                    }
+                }
+                let got = if quiet(&lines, stride, column * 4, &running) {
+                    skipped += 1;
+                    [0.0; 16]
+                } else {
+                    unpack_cells(&lines, stride, column * 4, &mut running, density)
+                };
+                assert_eq!(got.map(f32::to_bits), want);
+                assert_eq!(running.map(f32::to_bits), totals.map(f32::to_bits));
+                lit += usize::from(want != [0; 16]);
+            }
+        }
+        assert!(skipped > 1000 && lit > 1000, "{skipped} {lit}");
     }
 }

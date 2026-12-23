@@ -2,6 +2,7 @@
 //! finísimos, largo por ancho a lo largo de su eje; las figuras diminutas,
 //! entera en la subcelda de su centro. La tinta total es la misma.
 
+use super::super::SUB;
 use super::Worker;
 use crate::geom::Point;
 use crate::render::fast::flatten::Region;
@@ -36,26 +37,85 @@ impl Worker {
     /// recortar cada lado ni comprobar cada subcelda.
     #[inline]
     pub(super) fn add_hair_quad(&mut self, corners: &[Point; 4], widths: [f64; 2]) {
-        let inside = well_inside(corners, &self.band.band_region);
-        for i in 0..4 {
-            let (a, b, width) = (corners[i], corners[(i + 1) % 4], widths[i % 2]);
-            if !inside {
+        let band = self.band.band_region;
+        // Una rejilla girada reparte filas enteras a cada banda que cruzan:
+        // muchos de sus anillos caen fuera.
+        if wholly_outside(corners, &band) {
+            return;
+        }
+        let sides = (0..4).map(|i| (corners[i], corners[(i + 1) % 4], widths[i % 2]));
+        if !well_inside(corners, &band) {
+            for (a, b, width) in sides {
                 self.add_hairline(a, b, width);
-                continue;
             }
+            return;
+        }
+        let mut lot = Lot::new(self);
+        for (a, b, width) in sides {
             // El extremo tal como lo deja el recorte, redondeo incluido.
             let end = Point::new(a.x + (b.x - a.x), a.y + (b.y - a.y));
-            walk(a, end, width, |x, y, area| {
-                self.add_batch_ready(x >> 2, y >> 2, ((y & 3) * 4 + (x & 3)) as usize, area);
-            });
+            walk(a, end, width, |x, y, area| lot.add(x, y, area));
         }
     }
+}
+
+/// El lote a mano mientras se recorre una figura que no se sale de la banda.
+struct Lot<'a> {
+    cov: &'a mut [[f32; SUB]],
+    marked: &'a mut [bool],
+    touched: &'a mut Vec<usize>,
+    top: i32,
+    width: usize,
+    /// El último píxel apuntado: casi siempre es el siguiente.
+    last: usize,
+}
+
+impl<'a> Lot<'a> {
+    #[inline]
+    fn new(worker: &'a mut Worker) -> Self {
+        Self {
+            cov: worker.batch_cov.as_chunks_mut::<SUB>().0,
+            marked: &mut worker.batch_marked,
+            touched: &mut worker.batch_touched,
+            top: worker.band.band_top,
+            width: worker.band.width,
+            last: usize::MAX,
+        }
+    }
+
+    /// `add_batch_ready` para la subcelda `(x, y)`, que está en la banda.
+    #[inline(always)]
+    fn add(&mut self, x: i32, y: i32, area: f32) {
+        if area <= 0.0 {
+            return;
+        }
+        let pixel = ((y >> 2) - self.top) as usize * self.width + (x >> 2) as usize;
+        if pixel != self.last {
+            if !self.marked[pixel] {
+                self.marked[pixel] = true;
+                self.touched.push(pixel);
+            }
+            self.last = pixel;
+        }
+        self.cov[pixel][((y & 3) * 4 + (x & 3)) as usize] += area.clamp(0.0, 1.0);
+    }
+}
+
+/// Si todos los puntos quedan al mismo lado de la banda: no dejan tinta.
+#[inline]
+pub(super) fn wholly_outside(points: &[Point; 4], band: &Region) -> bool {
+    let (left, top) = (f64::from(band.x0) * 4.0, f64::from(band.y0) * 4.0);
+    let (right, bottom) = (f64::from(band.x1) * 4.0, f64::from(band.y1) * 4.0);
+    points.iter().all(|p| p.y < top)
+        || points.iter().all(|p| p.y >= bottom)
+        || points.iter().all(|p| p.x < left)
+        || points.iter().all(|p| p.x >= right)
 }
 
 /// Si los puntos distan al menos dos subceldas de los bordes de la banda: ni el
 /// redondeo del recorrido se sale de ella. Con `NaN`, no.
 #[inline]
-fn well_inside(points: &[Point; 4], band: &Region) -> bool {
+pub(super) fn well_inside(points: &[Point; 4], band: &Region) -> bool {
     let (left, top) = (f64::from(band.x0) * 4.0, f64::from(band.y0) * 4.0);
     let (right, bottom) = (f64::from(band.x1) * 4.0, f64::from(band.y1) * 4.0);
     points
@@ -89,7 +149,9 @@ fn walk(start: Point, end: Point, width: f64, mut deposit: impl FnMut(i32, i32, 
     // redondeo de `t`.
     let cells = dx.abs() as usize + dy.abs() as usize + 4;
     for _ in 0..cells {
-        let until = tx.min(ty).min(1.0);
+        // Sin `NaN` posible, comparar es `min` con menos instrucciones.
+        let nearest = if ty < tx { ty } else { tx };
+        let until = if nearest > 1.0 { 1.0 } else { nearest };
         deposit(x, y, (ink * (until - t)) as f32);
         t = until;
         if t >= 1.0 {

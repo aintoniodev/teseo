@@ -302,7 +302,7 @@ impl GlyphBBoxes {
     }
 
     /// Tabla de área del glifo, si tiene tinta.
-    #[inline]
+    #[inline(always)]
     pub fn area(&self, glyph: GlyphId) -> Option<&GlyphAreaInfo> {
         if !self.has_areas {
             return None;
@@ -310,14 +310,12 @@ impl GlyphBBoxes {
         if glyph.0 >= FONT_GLYPH_BASE {
             return self.fonts.as_ref()?.get(glyph).map(|g| &g.area);
         }
-        if let Some(base) = self.base {
-            return base.area(glyph);
-        }
-        let idx = glyph.0 as usize;
-        if let Some(slot) = self.dense_areas.get(idx) {
+        // La tabla de base no tiene otra debajo.
+        let tables = self.base.unwrap_or(self);
+        if let Some(slot) = tables.dense_areas.get(glyph.0 as usize) {
             return slot.as_ref();
         }
-        self.sparse_areas.get(&glyph)
+        tables.sparse_areas.get(&glyph)
     }
 }
 
