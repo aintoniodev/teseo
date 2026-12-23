@@ -345,6 +345,13 @@ fn prepare_stroke_any(
     general_stroke_fits(scene, path, ov, pending).then_some((None, false))
 }
 
+/// El trazado sustituido, solo si es el de esta operación y no el de otro
+/// trazo del mismo bloque.
+fn own_override<'a>(op: &Op, ov: Option<(PathId, &'a PathData)>) -> Option<&'a PathData> {
+    ov.filter(|(pid, _)| matches!(*op, Op::Stroke { path, .. } if path == *pid))
+        .map(|(_, data)| data)
+}
+
 /// Plan de un trazo de rectángulos. Con `spill`, los rectángulos ya leídos
 /// del trazado sustituido se dibujan desde la rejilla y la caja del trazo es
 /// la página entera (segundo valor `true`).
@@ -381,11 +388,13 @@ fn prepare_stroke(
         band_height,
         view.width,
         view.height,
-        // El trazado sustituido es solo el de su operación, no el de otros
-        // trazos del mismo bloque.
-        ov.filter(|(pid, _)| matches!(*op, Op::Stroke { path, .. } if path == *pid))
-            .map(|(_, data)| data),
-    )?;
+        own_override(op, ov),
+    )
+    .or_else(|| {
+        let m = &view.page_to_pixel;
+        let data = own_override(op, ov);
+        plan::build_framed_stroke(scene, op, m, band_count, band_height, view, data)
+    })?;
     Some((fast, false))
 }
 
@@ -597,13 +606,11 @@ impl PathSpill {
             return true;
         }
         let m = open.ctm.then(view.page_to_pixel);
-        if !invertible(&open.ctm) || !plan::grid_matrix(&m) {
+        if !(plan::grid_matrix(&m) || plan::tilted_matrix(&m)) || !invertible(&open.ctm) {
             return self.spill.is_none();
         }
         let spill = self.spill.get_or_insert_with(|| GridSpill::new(&m));
-        let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
-        let sm = spill.matrix();
-        if !(same(m.a, sm.a) && same(m.d, sm.d) && same(m.e, sm.e) && same(m.f, sm.f)) {
+        if !plan::same_matrix(&m, &spill.matrix()) {
             return false;
         }
         let verbs = &open.builder.verbs;

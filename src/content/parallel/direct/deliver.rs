@@ -178,6 +178,7 @@ impl<'a, 'd, F: FnMut(OutputChunk, OpenPath<'_>) -> bool> Delivery<'a, 'd, F> {
         let Ok((chunk, reset)) = self.session.accept(out, exact) else {
             return DirectEnd::Unsupported;
         };
+        self.res.set_ctm_hint(self.session.state.ctm);
         let open = OpenPath {
             builder: &mut self.session.path,
             ctm: self.session.path_ctm,

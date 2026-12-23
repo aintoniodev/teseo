@@ -1025,14 +1025,66 @@ fn rect_stroke_setup(
         return None;
     }
     let m = to_mat.then(*node_to_device);
-    if !grid_matrix(&m) {
-        return None;
-    }
-    let half_width = style.width * 0.5 * m.a.abs();
-    if !half_width.is_finite() {
+    // Con la matriz alineada, el medio ancho va en píxeles; si no, en unidades
+    // de usuario, como los rectángulos.
+    let scale = if grid_matrix(&m) { m.a.abs() } else { 1.0 };
+    let half_width = style.width * 0.5 * scale;
+    if !half_width.is_finite() || !(grid_matrix(&m) || tilted_matrix(&m)) {
         return None;
     }
     Some((m, half_width, rect_stroke::corner_for(style)))
+}
+
+/// Una matriz invertible y finita que no lleva ejes a ejes con la misma escala.
+pub(super) fn tilted_matrix(m: &Matrix) -> bool {
+    !grid_matrix(m) && invertible(m) && m.e.is_finite() && m.f.is_finite()
+}
+
+/// Las dos matrices, bit a bit.
+pub(super) fn same_matrix(a: &Matrix, b: &Matrix) -> bool {
+    let bits = |m: &Matrix| [m.a, m.b, m.c, m.d, m.e, m.f].map(f64::to_bits);
+    bits(a) == bits(b)
+}
+
+/// Como `build_rect_stroke`, para una rejilla con la matriz girada, sesgada o
+/// reflejada. Solo la dibuja el camino de subpíxeles.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_framed_stroke(
+    scene: &Scene,
+    op: &Op,
+    node_to_device: &Matrix,
+    band_count: usize,
+    band_height: usize,
+    view: &View,
+    path_override: Option<&crate::scene::PathData>,
+) -> Option<Arc<RectStroke>> {
+    let (m, half_width, corner) = rect_stroke_setup(scene, op, node_to_device)?;
+    let Op::Stroke { path, .. } = *op else {
+        return None;
+    };
+    if !tilted_matrix(&m) {
+        return None;
+    }
+    let data = match path_override {
+        Some(data) => data.path_ref(),
+        None => scene.paths.get(path)?,
+    };
+    let (bands, frame) = rect_stroke::parse_grid(
+        data,
+        &m,
+        half_width,
+        band_count,
+        band_height,
+        view.width,
+        view.height,
+    )?;
+    Some(Arc::new(RectStroke {
+        half_width,
+        corner,
+        bands,
+        compact: None,
+        frame,
+    }))
 }
 
 /// La matriz lleva rectángulos alineados a rectángulos alineados, con la
@@ -1064,6 +1116,9 @@ pub(super) fn build_rect_stroke(
         return None;
     }
     let (m, half_width, corner) = rect_stroke_setup(scene, op, node_to_device)?;
+    if !grid_matrix(&m) {
+        return None;
+    }
     let Op::Stroke { path, .. } = *op else {
         return None;
     };
@@ -1071,9 +1126,10 @@ pub(super) fn build_rect_stroke(
         Some(data) => data.path_ref(),
         None => scene.paths.get(path)?,
     };
-    let bands =
+    let (bands, frame) =
         rect_stroke::parse_grid(data, &m, half_width, band_count, band_height, width, height)?;
     Some(Arc::new(RectStroke {
+        frame,
         half_width,
         corner,
         bands,
@@ -1096,18 +1152,17 @@ pub(super) fn build_spilled_rect_stroke(
     height: u32,
 ) -> Option<Arc<RectStroke>> {
     let (m, half_width, corner) = rect_stroke_setup(scene, op, node_to_device)?;
-    let same = |x: f64, y: f64| x.to_bits() == y.to_bits();
-    let sm = spill.matrix();
-    if !(same(m.a, sm.a) && same(m.d, sm.d) && same(m.e, sm.e) && same(m.f, sm.f)) {
+    if !same_matrix(&m, &spill.matrix()) {
         return None;
     }
-    let compact =
+    let (compact, frame) =
         spill.finish_compact(rest.path_ref(), half_width, band_count, band_height, height)?;
     Some(Arc::new(RectStroke {
         half_width,
         corner,
         bands: Vec::new(),
         compact: Some(compact),
+        frame,
     }))
 }
 

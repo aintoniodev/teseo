@@ -20,6 +20,8 @@ use crate::view::View;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+mod framed;
+
 const LABEL_MAX: f64 = 0.15;
 pub(super) const MIN_OPS: usize = 20_000;
 pub(super) const SIMPLE_BAND_HEIGHT: usize = 16;
@@ -150,7 +152,18 @@ fn prepare_strokes(
                 view.width,
                 view.height,
                 None,
-            );
+            )
+            .or_else(|| {
+                super::plan::build_framed_stroke(
+                    scene,
+                    &node.ops[op_index],
+                    &view.page_to_pixel,
+                    band_count,
+                    band_height,
+                    view,
+                    None,
+                )
+            });
             (op_index, fast)
         });
     let mut stroke_fast = HashMap::with_capacity(prepared.len());
@@ -580,6 +593,7 @@ struct Worker {
     /// Píxeles con cobertura en el lote y, por píxel, si ya está apuntado.
     batch_touched: Vec<usize>,
     batch_marked: Vec<bool>,
+    accumulator: framed::Accumulator,
 }
 
 impl Worker {
@@ -995,6 +1009,12 @@ fn draw_rect_stroke(worker: &mut Worker, fast: &RectStroke, band: usize, color: 
     let region = worker.band.band_region;
     let r = fast.half_width;
     let cut = fast.corner != Corner::Miter && r >= 0.08;
+    if let Some(frame) = fast.frame {
+        fast.for_each_rect(band, |rect| {
+            framed::draw_ring(worker, &frame, &rect, r, fast.corner);
+        });
+        return;
+    }
     fast.for_each_rect(band, |rect| {
         let Some(span) = RingSpan::new(&rect, r, &region) else {
             return;
@@ -1146,6 +1166,17 @@ fn draw_glyphs(
             }
             return Ok(());
         }
+    }
+    let rotated = (r.b != 0.0 || r.c != 0.0) && glyph_bbox.has_areas();
+    let em = framed::em_scale(&r).max(r.c.hypot(r.d));
+    if rotated && em > 0.0 && em < TINY_GLYPH_MAX {
+        let items = &scene.glyphs[start..end];
+        if em < LABEL_MAX {
+            framed::draw_label_run(worker, glyph_bbox, items, &r, color);
+        } else {
+            framed::draw_tiny_glyphs(worker, glyph_bbox, items, &r, color);
+        }
+        return Ok(());
     }
     for &item in &scene.glyphs[start..end] {
         draw_one_glyph(worker, item, &r, color, &region)?;
