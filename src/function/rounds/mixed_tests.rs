@@ -112,7 +112,7 @@ fn kinds(rounds: &Rounds) -> String {
 
 const ALL_MIXES: [&str; 3] = ["add", "xor", "or"];
 const MODULAR: (&[&str], &[&str]) = (&["add"], &["4093 mod"]);
-const MASKED: (&[&str], &[&str]) = (&ALL_MIXES, &["4095 and", "4096 mod", "255 and", "0 and"]);
+const MASKED: (&[&str], &[&str]) = (&["add", "xor"], &["4095 and", "4096 mod"]);
 
 /// Primera mitad modular y segunda binaria, como tramos propios.
 fn halves(seed: u64) -> String {
@@ -139,6 +139,23 @@ fn each_half_gets_its_kernel() {
     for seed in [1, 2, 3] {
         assert_eq!(kinds(&check(&halves(seed), TOP)), "mb");
     }
+}
+
+#[test]
+fn a_change_of_mask_changes_the_stage() {
+    let rounds = check(
+        &program(
+            5,
+            &[
+                (40, &["add", "xor"], &["4095 and"]),
+                (41, &["xor", "add"], &["255 and"]),
+                (39, &["xor"], &["1023 and"]),
+                (38, &["or"], &["4095 and"]),
+            ],
+        ),
+        TOP,
+    );
+    assert_eq!(kinds(&rounds), "bbbg");
 }
 
 #[test]

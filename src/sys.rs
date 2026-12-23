@@ -1260,13 +1260,16 @@ fn rounds_block<const CANONICAL: bool, const FACTOR: bool, const CONSTANT: bool>
     }
 }
 
-/// Ronda con máscara de 16 bits: `[k, c, a, w, mask, _, _, _]`, que aplica
-/// `(x, y) → (y, ((x ^ s) + w (x & s)) & mask)` con `s = k + y (a y + c)`.
+/// Ronda con máscara de 16 bits: `[k, c, a, sum, mask, _, _, _]`, que aplica
+/// `(x, y) → (y, t & mask)` con `s = k + y (a y + c)` y `t` la suma `x + s` si
+/// `sum` es `0xFFFF` o `x ^ s` si es cero. Todas las de una tabla comparten
+/// `mask`, así que solo se recorta al final: los bits de arriba no cambian los
+/// de abajo.
 pub type MaskRound = [u16; 8];
 
-/// Ronda general: `[k, c, a, w, m, inv, mask, _]`. La mezcla `t` es la de
-/// [`MaskRound`], sin truncar, y el resultado `(t mod m) & mask`, con
-/// `inv = round(2^31 / m)`.
+/// Ronda general: `[k, c, a, w, m, inv, mask, _]`, con `s` como en
+/// [`MaskRound`], la mezcla `t = (x ^ s) + w (x & s)` sin truncar y el
+/// resultado `(t mod m) & mask`, con `inv = round(2^31 / m)`.
 pub type GeneralRound = [i32; 8];
 
 fn assert_blocks(x: &[i32], y: &[i32]) {
@@ -1275,7 +1278,7 @@ fn assert_blocks(x: &[i32], y: &[i32]) {
 }
 
 /// Rondas con máscara sobre cada par, de 16 en 16 bits: solo cuentan los bits
-/// bajos. Con al menos dos rondas los dos valores salen enmascarados.
+/// bajos. Los dos valores salen recortados.
 ///
 /// Las longitudes son iguales y múltiplos de [`ROUND_LANES`].
 pub fn mask_rounds(table: &[MaskRound], x: &mut [i32], y: &mut [i32]) {
@@ -1315,12 +1318,10 @@ fn mask_block<const LANES: usize, const VECTORS: usize>(
             let e = vld1q_u16(entry.as_ptr());
             let k = vdupq_laneq_u16::<0>(e);
             let c = vdupq_laneq_u16::<1>(e);
-            let mask = vdupq_laneq_u16::<4>(e);
+            let sum = vdupq_laneq_u16::<3>(e);
             for (t, &s) in target.iter_mut().zip(source) {
                 let value = vmlaq_u16(k, s, vmlaq_laneq_u16::<2>(c, s, e));
-                let carried = vandq_u16(*t, value);
-                let mixed = vmlaq_laneq_u16::<3>(veorq_u16(*t, value), carried, e);
-                *t = vandq_u16(mixed, mask);
+                *t = vbslq_u16(sum, vaddq_u16(*t, value), veorq_u16(*t, value));
             }
         }
     }
@@ -1344,10 +1345,12 @@ fn mask_block<const LANES: usize, const VECTORS: usize>(
         step(last, &mut x, &y);
         std::mem::swap(&mut x, &mut y);
     }
+    let mask = table.first().map_or(u16::MAX, |r| r[4]);
     for (values, lanes) in [(a, x), (b, y)] {
         for (i, v) in lanes.into_iter().enumerate() {
             // SAFETY: como en la carga.
             unsafe {
+                let v = vandq_u16(v, vdupq_n_u16(mask));
                 let at = values.as_mut_ptr().add(8 * i).cast::<u32>();
                 vst1q_u32(at, vmovl_u16(vget_low_u16(v)));
                 vst1q_u32(at.add(4), vmovl_high_u16(v));
@@ -1362,14 +1365,18 @@ fn mask_block<const LANES: usize, const VECTORS: usize>(
     a: &mut [i32; LANES],
     b: &mut [i32; LANES],
 ) {
-    for &[k, c, square, weight, mask, ..] in table {
+    for &[k, c, square, sum, ..] in table {
         for (a, b) in a.iter_mut().zip(b.iter_mut()) {
             let (x, y) = (*a as u16, *b as u16);
             let s = y.wrapping_mul(y.wrapping_mul(square).wrapping_add(c));
             let s = s.wrapping_add(k);
-            let mixed = (x ^ s).wrapping_add((x & s).wrapping_mul(weight));
-            (*a, *b) = (*b, i32::from(mixed & mask));
+            let mixed = if sum != 0 { x.wrapping_add(s) } else { x ^ s };
+            (*a, *b) = (*b, i32::from(mixed));
         }
+    }
+    let mask = table.first().map_or(u16::MAX, |r| r[4]);
+    for v in a.iter_mut().chain(b) {
+        *v &= i32::from(mask);
     }
 }
 
@@ -1537,7 +1544,7 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
 // Rondas con máscara: solo cuentan los 16 bits bajos.
 #define MASKED(to, from, r) { ushort4 e = table[2 * (r)]; \
     ushort4 s = from * (from * e.z + e.y) + e.x; \
-    to = ((to ^ s) + (to & s) * e.w) & table[2 * (r) + 1].x; }
+    to = select(to ^ s, to + s, e.w != ushort(0)); }
 
 kernel void mask_rounds(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
     const device ushort4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
@@ -1555,8 +1562,9 @@ kernel void mask_rounds(device int *a [[buffer(0)]], device int *b [[buffer(1)]]
         x = y;
         y = last;
     }
-    *pa = int4(x);
-    *pb = int4(y);
+    ushort mask = table[1].x;
+    *pa = int4(x & mask);
+    *pb = int4(y & mask);
 }
 
 kernel void general_rounds(device int *a [[buffer(0)]], device int *b [[buffer(1)]],

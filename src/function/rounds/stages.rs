@@ -6,9 +6,10 @@
 //!   desplazado, `u = t + d (mod m)`, con un `d` por ronda que se calcula una
 //!   vez y que absorbe la constante: el núcleo hace `u = u_x + u_y (a u_y +
 //!   c')` y al final se resta `d`.
-//! - Máscara: resto `2^n - 1`, con `n ≤ 16`. Los bits bajos del resultado solo
-//!   dependen de los bits bajos de los operandos, con cualquier mezcla, así que
-//!   basta aritmética de 16 bits: el doble de carriles y sin reducción.
+//! - Máscara: `add` o `xor` y el mismo resto `2^n - 1`, con `n ≤ 16`, en todo
+//!   el tramo. Los bits bajos del resultado solo dependen de los bits bajos de
+//!   los operandos, así que basta aritmética de 16 bits, el doble de carriles,
+//!   sin reducción y recortando solo al final.
 //! - General: cualquier combinación, en 32 bits y sin saltos por ronda. Sirve
 //!   también para las rachas demasiado cortas para un tramo propio.
 
@@ -43,14 +44,19 @@ pub(super) enum Stage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Modular,
-    Mask,
+    /// Con la máscara del tramo.
+    Mask(i64),
     General,
 }
 
 fn kind(round: &Round) -> Kind {
     match (round.mix, round.rest) {
         (Mix::Add, Rest::Modulo(_)) => Kind::Modular,
-        (_, Rest::Mask(mask)) if mask < 1 << 16 && (mask + 1).count_ones() == 1 => Kind::Mask,
+        (Mix::Add | Mix::Xor, Rest::Mask(mask))
+            if mask < 1 << 16 && (mask + 1).count_ones() == 1 =>
+        {
+            Kind::Mask(mask)
+        }
         _ => Kind::General,
     }
 }
@@ -87,7 +93,7 @@ impl Stage {
     fn new(kind: Kind, run: &[Round], top: i64) -> Self {
         match kind {
             Kind::Modular => Self::modular(run, top),
-            Kind::Mask => Self::Mask(run.iter().map(mask_entry).collect()),
+            Kind::Mask(_) => Self::Mask(run.iter().map(mask_entry).collect()),
             Kind::General => Self::General(run.iter().map(general_entry).collect()),
         }
     }
@@ -188,9 +194,9 @@ fn mask_entry(round: &Round) -> sys::MaskRound {
         unreachable!("un tramo de máscara solo lleva máscaras");
     };
     let low = |v: i64| v as u16;
-    let weight = u16::from(carries(round.mix));
+    let sum = if round.mix == Mix::Add { u16::MAX } else { 0 };
     let [k, c, a] = [round.k, round.c, round.a].map(low);
-    [k, c, a, weight, low(mask), 0, 0, 0]
+    [k, c, a, sum, low(mask), 0, 0, 0]
 }
 
 /// Con `and` no hay cociente: un módulo de 2^30 deja todo como está.
