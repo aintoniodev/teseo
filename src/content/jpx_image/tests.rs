@@ -1,3 +1,4 @@
+use crate::color::cmyk;
 use crate::content::image_budget::Shrink;
 use crate::content::images::tests::{file, page, stream};
 use crate::content::resources::{ImageInput, parse_image_source};
@@ -270,6 +271,36 @@ fn striped(extra: &str, values: [i32; 2], data: impl Fn(Vec<u8>) -> Vec<u8>) -> 
     });
     let input = ImageInput::Stream(stream);
     parse_image_source(&doc, &stream.dict, input, shrink).unwrap()
+}
+
+/// En una máscara de luminosidad el negro CMYK vale cero, también en las filas
+/// que convierten otros hilos.
+#[test]
+fn every_thread_converts_cmyk_as_the_caller_asks() {
+    let (width, height) = (64, 4096);
+    let setup = Setup {
+        size: (width, height),
+        levels: 1,
+        components: 4,
+        colour: false,
+        ..BASE
+    };
+    let planes: Vec<Vec<i32>> = [0, 0, 0, 255].map(|v| vec![v; width * height]).into();
+    let dict = format!(
+        "/Type /XObject /Subtype /Image /Width {width} /Height {height} \
+         /Filter /JPXDecode /ColorSpace /DeviceCMYK"
+    );
+    let image = stream(&dict, &codestream(&setup, &planes));
+    let doc = Document::from_bytes(file("", b"", "<< >>", &[image])).unwrap();
+    let object = doc.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap();
+    let stream = object.as_stream().unwrap();
+    for (formula, black) in [(true, [0; 3]), (false, [35, 31, 32])] {
+        let _formula = cmyk::use_device_formula(formula);
+        let input = ImageInput::Stream(stream);
+        let image = parse_image_source(&doc, &stream.dict, input, None).unwrap();
+        let (rgb, _) = image.decoded().unwrap();
+        assert!(rgb.as_chunks::<3>().0.iter().all(|p| *p == black));
+    }
 }
 
 /// Entrada 0 negra, la 200 blanca y las demás rojas.

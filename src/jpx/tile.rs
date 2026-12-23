@@ -1,8 +1,6 @@
 //! Decodificación de una tesela: bloques en paralelo, cuantización (anexo E),
 //! ondículas, transformada de color (anexo G) y desplazamiento de nivel.
 
-use std::sync::{Mutex, PoisonError};
-
 use super::block::{self, BandKind, BlockInput};
 use super::dwt;
 use super::geometry::{
@@ -15,7 +13,7 @@ use crate::pool;
 /// de uno en uno, para no tenerlos todos a la vez.
 const TOGETHER: usize = 1 << 24;
 /// Bloques que se decodifican antes de colocarlos y soltarlos.
-const BATCH: usize = 256;
+const BATCH: usize = 2048;
 
 /// Coeficientes de una tesela: enteros con la ondícula 5/3, reales con 9/7.
 pub(crate) enum Values {
@@ -219,23 +217,22 @@ impl Job<'_> {
             if r == 0 {
                 continue;
             }
-            let locked: Vec<Mutex<&mut Values>> = current.iter_mut().map(Mutex::new).collect();
-            pool::parallel_map(components.len(), |slot| {
+            // Uno tras otro: cada nivel ya se reparte entre los hilos.
+            for (slot, &c) in components.iter().enumerate() {
                 if r > keep[slot] {
-                    return;
+                    continue;
                 }
-                let component = &parts[components[slot]];
+                let component = &parts[c];
                 let rect = component.resolutions[r].rect;
                 let (size, origin) = (
                     (rect.width(), rect.height()),
                     (rect.x0 as usize, rect.y0 as usize),
                 );
-                let mut values = locked[slot].lock().unwrap_or_else(PoisonError::into_inner);
-                match &mut **values {
+                match &mut current[slot] {
                     Values::Int(v) => dwt::inverse(v, size, origin),
                     Values::Float(v) => dwt::inverse(v, size, origin),
                 }
-            });
+            }
         }
         components
             .iter()

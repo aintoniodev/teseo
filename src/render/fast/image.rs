@@ -137,6 +137,55 @@ pub(super) fn cells(low: f64, high: f64, count: usize) -> (usize, usize) {
     (at(low), at(high))
 }
 
+/// La huella de un píxel y las celdas de la imagen que toca.
+struct Covered {
+    poly: [Point; 4],
+    bounds: [f64; 4],
+    /// `[c0, c1, r0, r1]`, ambos extremos dentro.
+    cells: [usize; 4],
+    size: (usize, usize),
+}
+
+impl Covered {
+    /// El área cubierta y el color sumado por áreas.
+    fn sum(&self, bytes: &[u8], straight: bool) -> (f64, [f64; 3]) {
+        let (width, height) = self.size;
+        let [c0, c1, r0, r1] = self.cells;
+        let [min_u, max_u, min_y, max_y] = self.bounds;
+        let overlap =
+            |low: f64, high: f64, from: f64, to: f64| (to.min(high) - from.max(low)).max(0.0);
+        let mut total = 0.0f64;
+        let mut sums = [0.0f64; 3];
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                let cell = [
+                    c as f64 / width as f64,
+                    (c + 1) as f64 / width as f64,
+                    r as f64 / height as f64,
+                    (r + 1) as f64 / height as f64,
+                ];
+                let area = if straight {
+                    let [x0, x1, y0, y1] = cell;
+                    overlap(min_u, max_u, x0, x1) * overlap(min_y, max_y, y0, y1)
+                } else {
+                    clipped_area(&self.poly, cell)
+                };
+                if area <= 0.0 {
+                    continue;
+                }
+                total += area;
+                let off = (r * width + c) * 3;
+                if off + 2 < bytes.len() {
+                    sums[0] += f64::from(bytes[off]) * area;
+                    sums[1] += f64::from(bytes[off + 1]) * area;
+                    sums[2] += f64::from(bytes[off + 2]) * area;
+                }
+            }
+        }
+        (total, sums)
+    }
+}
+
 /// Muestrea un píxel en coordenadas absolutas de dispositivo.
 pub(super) fn sample_pixel(
     inv: &Matrix,
@@ -157,28 +206,20 @@ pub(super) fn sample_pixel(
     if count > 4096 {
         return sample_pixel_supersampled(inv, bytes, width, height, col, row_abs);
     }
-    let mut total = 0.0f64;
-    let mut sums = [0.0f64; 3];
-    for r in r0..=r1 {
-        for c in c0..=c1 {
-            let cell = [
-                c as f64 / width as f64,
-                (c + 1) as f64 / width as f64,
-                r as f64 / height as f64,
-                (r + 1) as f64 / height as f64,
-            ];
-            let area = clipped_area(&poly, cell);
-            if area <= 0.0 {
-                continue;
-            }
-            total += area;
-            let off = (r * width + c) * 3;
-            if off + 2 < bytes.len() {
-                sums[0] += f64::from(bytes[off]) * area;
-                sums[1] += f64::from(bytes[off + 1]) * area;
-                sums[2] += f64::from(bytes[off + 2]) * area;
-            }
-        }
+    let footprint = Covered {
+        poly,
+        bounds: [min_u, max_u, min_y, max_y],
+        cells: [c0, c1, r0, r1],
+        size: (width, height),
+    };
+    // Con la imagen derecha la huella es un rectángulo y basta multiplicar.
+    // Redondea distinto que el recorte, así que en un borde o en un empate al
+    // medio se recorta: los bytes no cambian.
+    let straight = inv.b == 0.0 && inv.c == 0.0;
+    let (mut total, mut sums) = footprint.sum(bytes, straight);
+    let tie = |sum: f64| (sum / total - (sum / total).floor() - 0.5).abs() < 1e-6;
+    if straight && (total < pixel_area * (1.0 - 1e-6) || sums.into_iter().any(tie)) {
+        (total, sums) = footprint.sum(bytes, false);
     }
     if total <= 0.0 {
         return None;
