@@ -16,7 +16,7 @@
 //! mucho). Solo ramifica por hijo el recorte, que se hace como mucho una vez, o
 //! cuatro si son nodos de una tabla, y cada uno con `PIXEL_WORK` de trabajo.
 
-use super::area::{Coverage, PIXEL_WORK, Polygon, affordable, walkable};
+use super::area::{Coverage, FIGURE_WORK, PIXEL_WORK, Polygon, affordable, walkable};
 use super::leaf::{self, MIN_WIDTH, MIN_WIDTH_PERIODIC, Table};
 use super::model::{Cell, Model, STOP_AREA, Slot};
 use crate::geom::Matrix;
@@ -371,7 +371,11 @@ impl<'a> Instance<'a> {
             return cell.mean.map(f64::from);
         }
         let polygon = Polygon::parallelogram((x, y), footprint);
-        let mut work = PIXEL_WORK;
+        let mut work = if cell.ranges.is_empty() {
+            PIXEL_WORK
+        } else {
+            FIGURE_WORK
+        };
         Coverage::mean(self.cells, index, area, &polygon, &mut work)
     }
 

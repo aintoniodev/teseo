@@ -304,19 +304,17 @@ fn case(levels: usize) -> (Scene, TilingId, Slow) {
 
 #[test]
 fn mean_of_a_cell_with_shapes_is_its_area() {
-    for levels in 1..2 {
-        let (scene, tiling, slow) = case(levels);
-        let model = Model::build_at(&scene, &Matrix::identity());
-        let root = model.root(tiling).expect("se compila");
-        let mean = model.cells[root as usize].mean;
-        for (got, want) in mean.iter().zip(slow.mean) {
-            assert!(
-                (f64::from(*got) - want).abs() < 6e-3,
-                "{mean:?} contra {:?}",
-                slow.mean
-            );
-        }
-        println!("L{levels} {mean:?} {:?}", slow.mean);
+    let (scene, tiling, slow) = case(1);
+    let model = Model::build_at(&scene, &Matrix::identity());
+    let root = model.root(tiling).expect("se compila");
+    let mean = model.cells[root as usize].mean;
+    // El hijo pesa su media aunque las figuras tapen parte de sus periodos.
+    for (got, want) in mean.iter().zip(slow.mean) {
+        assert!(
+            (f64::from(*got) - want).abs() < 6e-3,
+            "{mean:?} contra {:?}",
+            slow.mean
+        );
     }
 }
 
@@ -356,20 +354,76 @@ fn difference(scene: &Scene, tiling: TilingId, slow: &Slow, to_device: Matrix) -
 
 #[test]
 fn shapes_match_the_slow_model_at_every_size() {
-    for levels in 1..3 {
+    // Celdas de 80, 31 y 320 píxeles; rectas, giradas y sesgadas.
+    let views = [
+        Matrix::new(0.8, 0.0, 0.0, 0.8, 3.3, 1.9),
+        Matrix::new(0.31, 0.0, 0.0, -0.31, 0.4, 70.2),
+        Matrix::new(2.9, 1.3, -1.3, 2.9, 40.0, -17.0),
+        Matrix::new(0.9, 0.2, 0.5, 0.7, -11.0, 5.0),
+    ];
+    // Con dos niveles se suma lo que el modelo aproxima con cualquier celda:
+    // un hijo visto a medias pesa su media (con solo cajas, hasta 1,2 y 6,5).
+    for (levels, mean_limit, p99_limit) in [(1, 1.1, 8.0), (2, 2.6, 13.0)] {
         let (scene, tiling, slow) = case(levels);
-        // Celdas de 80, 31 y 320 píxeles; rectas, giradas y sesgadas.
-        let views = [
-            Matrix::new(0.8, 0.0, 0.0, 0.8, 3.3, 1.9),
-            Matrix::new(0.31, 0.0, 0.0, -0.31, 0.4, 70.2),
-            Matrix::new(2.9, 1.3, -1.3, 2.9, 40.0, -17.0),
-            Matrix::new(0.9, 0.2, 0.5, 0.7, -11.0, 5.0),
-        ];
         for view in views {
             let (mean, p99) = difference(&scene, tiling, &slow, view);
-            println!("L{levels} {view:?}: media {mean:.3} p99 {p99:.2}");
+            assert!(
+                mean <= mean_limit && p99 <= p99_limit,
+                "{levels} niveles, {view:?}: media {mean:.3} p99 {p99:.2}"
+            );
         }
     }
+}
+
+/// Una celda con `count` triángulos finos cruzados entre sí.
+fn needles(count: usize) -> Figure {
+    let contours = (0..count)
+        .map(|i| {
+            let a = i as f64 * 7.0 % 97.0;
+            polygon(&[(a, 1.0), (99.0 - a, 99.0), (99.5 - a, 98.0)])
+        })
+        .collect();
+    Figure {
+        contours,
+        rule: FillRule::EvenOdd,
+        color: [0.0; 3],
+    }
+}
+
+#[test]
+fn a_cell_with_too_many_crossing_edges_falls_back() {
+    let mut scene = Scene::new();
+    let bbox = Rect::new(0.0, 0.0, CELL, CELL);
+    let node = scene.add_node(Node {
+        bbox: Some(bbox),
+        group: None,
+        ops: Vec::new(),
+    });
+    let rect = rect_path(&mut scene, bbox);
+    let white = Paint::Rgb([1.0; 3]);
+    push_fill(
+        &mut scene,
+        node,
+        rect,
+        FillRule::NonZero,
+        white,
+        State::default(),
+    );
+    let figure = needles(2000);
+    let path = path(&mut scene, &figure);
+    let black = Paint::Rgb(figure.color);
+    push_fill(&mut scene, node, path, figure.rule, black, State::default());
+    scene.add_tiling(Tiling {
+        cell: node,
+        to_node: Matrix::identity(),
+        bbox,
+        x_step: CELL,
+        y_step: CELL,
+    });
+    let start = std::time::Instant::now();
+    let model = Model::build_at(&scene, &Matrix::identity());
+    assert!(model.cells.is_empty(), "pasado el tope, no se compila");
+    assert!(start.elapsed().as_secs() < 5);
 }
 
 #[test]

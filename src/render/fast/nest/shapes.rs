@@ -19,8 +19,11 @@ const MAX_STEPS: f64 = 128.0;
 /// Bordes y capas de una celda, como mucho.
 const MAX_EDGES: usize = 4096;
 const MAX_LAYERS: usize = 256;
-/// Cortes por eje que añaden las figuras inclinadas a la cuadrícula.
-const SPLIT: usize = 64;
+/// Partes en que se divide cada eje donde hay bordes inclinados. Más fina
+/// (32, 64) gasta más en tramos cortos y en casillas que mirar.
+const SPLIT: usize = 16;
+/// Lados rectos por eje que la cuadrícula sigue al pie de la letra.
+const MAX_STRAIGHT: usize = 128;
 
 /// Un borde no horizontal: cubre las alturas `[y0, y1]`.
 #[derive(Clone, Copy)]
@@ -52,10 +55,17 @@ pub(super) struct Trapezoid {
 }
 
 impl Cell {
+    /// Los trapecios de la casilla mixta `index`.
+    pub(super) fn shapes(&self, index: u32) -> &[Trapezoid] {
+        let (from, to) = self.ranges[index as usize];
+        &self.trapezoids[from as usize..to as usize]
+    }
+
     /// El contenido único de la caja `[x0, y0, x1, y1]`, que toca las casillas
     /// `ix0..=ix1` × `iy0..=iy1` de una celda con figuras, y hasta dónde llega.
     /// En una casilla mixta vale si la caja cabe en un solo trapecio.
     #[allow(clippy::type_complexity)]
+    #[inline(never)]
     pub(super) fn slot_over(
         &self,
         (ix0, ix1): (usize, usize),
@@ -76,11 +86,7 @@ impl Cell {
                             x1.min(self.xs[ix + 1]),
                             y1.min(self.ys[iy + 1]),
                         ];
-                        let (from, to) = self.ranges[k as usize];
-                        self.trapezoids[from as usize..to as usize]
-                            .iter()
-                            .find(|t| t.holds(part))?
-                            .slot
+                        self.shapes(k).iter().find(|t| t.holds(part))?.slot
                     }
                     slot => slot,
                 };
@@ -482,7 +488,7 @@ fn cuts(layers: &[Outline], bbox: &Rect, axis: usize) -> Vec<f64> {
     straight.sort_by(f64::total_cmp);
     straight.dedup();
     // Demasiados lados rectos no caben: los sobrantes van por trapecios.
-    if straight.len() > 2 * SPLIT {
+    if straight.len() > MAX_STRAIGHT {
         straight = vec![lo, hi];
         slanted = [true; SPLIT];
     }

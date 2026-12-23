@@ -24,6 +24,8 @@ const MAX_SKEW: f64 = 144.0;
 /// desplazados que parten cada trozo en cuatro dan `4^niveles` trozos. El
 /// recorrido es siempre el mismo, así que el color no depende de los hilos.
 pub(super) const PIXEL_WORK: u32 = 4096;
+/// El de un píxel de una celda con figuras, que la parten en muchos más trozos.
+pub(super) const FIGURE_WORK: u32 = 4 * PIXEL_WORK;
 /// Lo mismo para una textura entera, sumados sus téxeles. Agotado, la celda se
 /// queda sin textura: no se guarda un téxel a medias. Construir texturas va
 /// aparte de `PIXEL_WORK`: cada una se intenta una vez, pero un modelo hostil
@@ -296,7 +298,7 @@ impl<'a> Coverage<'a> {
         let cells = self.cells;
         let cell = &cells[index as usize];
         // Una huella que la textura resuelve no recorre piezas. Pedirla puede
-        // pedir la del nieto y así hasta el fondo (`raster.rs`, `slot_color`):
+        // pedir la del nieto y así hasta el fondo (`raster.rs`, `child_color`):
         // los topes son 128 niveles y 384 texturas.
         let size = 0.5 * polygon.twice_area().abs();
         if size > MIN_SPAN * MIN_SPAN * cell.area
@@ -461,6 +463,7 @@ impl<'a> Coverage<'a> {
 
     /// Una casilla atravesada por bordes inclinados: cada uno de sus
     /// trapecios es un contenido más.
+    #[inline(never)]
     fn mixed(
         &mut self,
         cell: &Cell,
@@ -469,8 +472,7 @@ impl<'a> Coverage<'a> {
         part: &Polygon,
         weight: f64,
     ) {
-        let (from, to) = cell.ranges[index as usize];
-        let shapes = &cell.trapezoids[from as usize..to as usize];
+        let shapes = cell.shapes(index);
         if !self.spend(1 + (shapes.len() / 16) as u32) {
             return self.add(cell.mean, weight * part.size());
         }

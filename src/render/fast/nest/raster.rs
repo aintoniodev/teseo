@@ -11,6 +11,7 @@
 use super::area::{MAX_VERTICES, Polygon, TEXTURE_WORK};
 use super::model::{Cell, Slot};
 use super::pieces::Piece;
+use super::shapes::Trapezoid;
 use std::sync::OnceLock;
 
 /// Téxeles a lo ancho de la textura de una celda, filas del nivel más fino y
@@ -323,21 +324,43 @@ fn paint(
                 cell.bbox.y0() + high / sy,
             ];
             let texel = &mut texels[j * SIDE + i];
-            let whole = Polygon::rectangle(rect);
-            let Slot::Mixed(mixed) = piece.slot else {
-                let color = slot_color(cells, cell, area, piece.slot, &whole, work);
-                accumulate(texel, color, cover);
-                continue;
-            };
-            let (from, to) = cell.ranges[mixed as usize];
-            for shape in &cell.trapezoids[from as usize..to as usize] {
-                let inside = whole.within(rect, shape, (0.0, 0.0));
-                let cover = inside.size() * sx * sy;
-                if cover > 0.0 {
-                    let color = slot_color(cells, cell, area, shape.slot, &inside, work);
+            match piece.slot {
+                Slot::Solid(color) => accumulate(texel, color.map(f64::from), cover),
+                Slot::Child(index) => {
+                    let whole = Polygon::rectangle(rect);
+                    let color = child_color(cells, cell, area, index, &whole, work);
                     accumulate(texel, color, cover);
                 }
+                Slot::Mixed(mixed) => {
+                    let shapes = cell.shapes(mixed);
+                    paint_shapes(cells, cell, area, (shapes, rect, (sx, sy)), work, texel);
+                }
             }
+        }
+    }
+}
+
+/// Pinta en un téxel los trapecios de una casilla mixta.
+#[inline(never)]
+fn paint_shapes(
+    cells: &[Cell],
+    cell: &Cell,
+    area: f64,
+    (shapes, rect, (sx, sy)): (&[Trapezoid], [f64; 4], (f64, f64)),
+    work: &mut u32,
+    texel: &mut [f32; 4],
+) {
+    let whole = Polygon::rectangle(rect);
+    for shape in shapes {
+        let inside = whole.within(rect, shape, (0.0, 0.0));
+        let cover = inside.size() * sx * sy;
+        if cover > 0.0 {
+            let color = match shape.slot {
+                Slot::Child(index) => child_color(cells, cell, area, index, &inside, work),
+                Slot::Solid(color) => color.map(f64::from),
+                Slot::Mixed(_) => unreachable!("un trapecio no es mixto"),
+            };
+            accumulate(texel, color, cover);
         }
     }
 }
@@ -348,20 +371,15 @@ fn accumulate(texel: &mut [f32; 4], color: [f64; 3], cover: f64) {
     }
 }
 
-/// Color del contenido `slot` sobre el trozo `polygon` de la celda.
-fn slot_color(
+/// Color del hijo `index` sobre el trozo `polygon` de la celda.
+fn child_color(
     cells: &[Cell],
     cell: &Cell,
     area: f64,
-    slot: Slot,
+    index: u32,
     polygon: &Polygon,
     work: &mut u32,
 ) -> [f64; 3] {
-    let index = match slot {
-        Slot::Solid(color) => return color.map(f64::from),
-        Slot::Child(index) => index,
-        Slot::Mixed(_) => unreachable!("un trapecio no es mixto"),
-    };
     let child = &cell.children[index as usize];
     if area > child.stop_area {
         return child.mean.map(f64::from);
