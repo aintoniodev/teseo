@@ -19,6 +19,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod over_budget;
 mod placed;
 #[cfg(test)]
 mod predicted_tests;
@@ -42,6 +43,9 @@ const _: () = assert!(255u64 * 4 * WEIGHT_ONE * WEIGHT_ONE < u64::MAX);
 /// Límite del decodificador en memoria del camino rápido para casos no
 /// separables.
 const FAST_MEMORY_LIMIT: usize = 512 << 20;
+/// Bytes que suman como mucho las imágenes Flate de una página decodificadas
+/// a la vez; la primera sola puede llegar a `FAST_MEMORY_LIMIT`.
+const FAST_TOTAL_LIMIT: u64 = 256 << 20;
 /// Límite del modo exacto.
 const EXACT_LIMIT: usize = 1 << 30;
 /// Tope de píxeles del resultado de una reducción de emergencia para el
@@ -1430,17 +1434,30 @@ fn materialize_within(scene: &Scene, view: &View, limit: u64) -> Result<Option<S
     }
     let used = used_images(scene);
     let mut cloned: Option<Scene> = None;
+    let crowded = over_budget::crowded(scene, view, FAST_TOTAL_LIMIT)?;
+    if crowded.is_some() {
+        // Lo que el inflado de antes dejó guardado se sumaría a lo que viene.
+        crate::flate::clear_pools();
+    }
     for index in used {
         let image = &scene.images[index];
-        if matches!(&image.data, ImageData::Flate { .. })
-            && expected_bytes(image.width, image.height)? > limit
+        let lazy = matches!(&image.data, ImageData::Flate { .. });
+        let expected = expected_bytes(image.width, image.height)?;
+        let replacement = if let Some(plan) = &crowded
+            && over_budget::plain(image)
+            && expected <= limit
         {
-            let target = cloned.get_or_insert_with(|| scene.clone());
-            if placed::place(target, index, view)? {
-                continue;
+            Some(over_budget::load(image, plan.shrink(index))?)
+        } else {
+            if lazy && expected > limit {
+                let target = cloned.get_or_insert_with(|| scene.clone());
+                if placed::place(target, index, view)? {
+                    continue;
+                }
             }
-        }
-        let Some(replacement) = replacement_for_fast(index, scene, view, limit)? else {
+            replacement_for_fast(index, scene, view, limit)?
+        };
+        let Some(replacement) = replacement else {
             continue;
         };
         let target = cloned.get_or_insert_with(|| scene.clone());

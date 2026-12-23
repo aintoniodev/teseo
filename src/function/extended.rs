@@ -3,6 +3,7 @@
 use super::{Function, optional, pairs, parse_numbers, required};
 use crate::document::Document;
 use crate::error::Error;
+use crate::filters::Cap;
 use crate::syntax::{Dict, Obj, ObjRef};
 
 /// Entradas de una función muestreada: cada evaluación lee `2^m` esquinas.
@@ -13,6 +14,8 @@ const MAX_OUTPUTS: usize = 32;
 const MAX_NESTING: usize = 8;
 /// Funciones que puede sumar todo un árbol de tipo 3.
 const MAX_PARTS: usize = 1024;
+/// Bytes de la tabla de una función de muestras como mucho.
+const MAX_TABLE_BYTES: usize = 256 << 20;
 
 #[derive(Debug, Clone)]
 pub(crate) enum Extended {
@@ -104,13 +107,18 @@ fn parse_sampled(doc: &Document, resolved: &Obj, dict: &Dict) -> Result<Sampled,
     let stream = resolved
         .as_stream()
         .ok_or_else(|| Error::Invalid("función tipo 0 sin flujo".into()))?;
-    let data = doc.stream_data_vec(stream)?;
     let needed = size
         .iter()
         .try_fold(range.len() as u64 * u64::from(bits), |total, &s| {
             total.checked_mul(s as u64)
         })
         .ok_or_else(|| Error::Invalid("tabla de tipo 0 demasiado grande".into()))?;
+    // Solo se leen las muestras que pide `/Size`.
+    let bytes = usize::try_from(needed.div_ceil(8))
+        .ok()
+        .filter(|&n| n <= MAX_TABLE_BYTES)
+        .ok_or_else(|| Error::Unsupported("tabla de tipo 0 demasiado grande".into()))?;
+    let data = doc.stream_data_capped(stream, Cap::truncated(bytes))?;
     if needed > data.len() as u64 * 8 {
         return Err(Error::Invalid("tabla de tipo 0 truncada".into()));
     }
