@@ -194,9 +194,17 @@ fn decode_one(filter: &Filter, input: &[u8], cap: Cap) -> Result<Vec<u8>, Error>
         b"Crypt" => input.to_vec(),
         b"FlateDecode" => return flate(input, parms, cap),
         b"LZWDecode" => return lzw_predicted(input, parms, cap),
+        b"BrotliDecode" => return brotli(input, parms, cap),
         b"ASCIIHexDecode" => ascii::hex(input, cap.bytes)?,
         b"ASCII85Decode" => ascii::base85(input, cap.bytes)?,
         b"RunLengthDecode" => run_length::decode(input, cap.bytes),
+        b"JBIG2Decode" => {
+            let globals = match parms.get(b"JBIG2Globals") {
+                Some(Obj::Str(bytes)) => &bytes[..],
+                _ => &[],
+            };
+            crate::jbig2::decode(input, globals, cap.bytes)?
+        }
         b"CCITTFaxDecode" => ccitt::decode(input, &ccitt::Params::parse(parms)?, cap.bytes)?,
         other => {
             return Err(Error::Unsupported(format!(
@@ -225,6 +233,13 @@ fn flate(input: &[u8], parms: &Dict, cap: Cap) -> Result<Vec<u8>, Error> {
             Ok(part)
         }
     })?;
+    unpredict(data, predictor, cap)
+}
+
+fn brotli(input: &[u8], parms: &Dict, cap: Cap) -> Result<Vec<u8>, Error> {
+    let predictor = predictor::Predictor::parse(parms)?;
+    let limit = predictor.map_or(cap.bytes, |p| p.encoded_limit(cap.bytes));
+    let data = crate::brotli::decode(input, limit)?;
     unpredict(data, predictor, cap)
 }
 

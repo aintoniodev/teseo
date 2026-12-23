@@ -2,6 +2,7 @@
 //! bytes a CID.
 
 use super::bytes::invalid;
+use super::predefined::Predefined;
 use crate::error::Error;
 use std::collections::HashMap;
 
@@ -32,6 +33,8 @@ pub struct CMap {
     singles: HashMap<(usize, u32), u32>,
     /// Los códigos sin rango propio valen como CID (`Identity`).
     identity: bool,
+    /// CMap predefinido del que parte, si lo hay.
+    predefined: Option<Predefined>,
     pub vertical: bool,
 }
 
@@ -54,6 +57,7 @@ impl CMap {
             ranges: Vec::new(),
             singles: HashMap::new(),
             identity: true,
+            predefined: None,
             vertical,
         }
     }
@@ -64,6 +68,7 @@ impl CMap {
             ranges: Vec::new(),
             singles: HashMap::new(),
             identity: false,
+            predefined: None,
             vertical: false,
         };
         let mut items: Vec<Item> = Vec::new();
@@ -92,7 +97,7 @@ impl CMap {
                 return Err(invalid("CMap demasiado grande"));
             }
         }
-        if map.spaces.is_empty() {
+        if map.spaces.is_empty() && map.predefined.is_none() {
             map.spaces = Self::identity(false).spaces;
         }
         // Ordenados para buscar en tiempo logarítmico.
@@ -113,17 +118,43 @@ impl CMap {
         let Some(Item::Name(name)) = items.pop() else {
             return Err(invalid("usecmap sin nombre"));
         };
-        if !matches!(name.as_slice(), b"Identity-H" | b"Identity-V") {
+        let identity = matches!(name.as_slice(), b"Identity-H" | b"Identity-V");
+        if identity {
+            let base = Self::identity(name.ends_with(b"V"));
+            (self.identity, self.vertical) = (true, base.vertical);
+            self.spaces.extend(base.spaces);
+        } else if let Some((base, vertical)) = Predefined::by_name(&name) {
+            (self.predefined, self.vertical) = (Some(base), vertical);
+        } else {
             return Err(Error::Unsupported(format!(
                 "usecmap /{}",
                 String::from_utf8_lossy(&name)
             )));
         }
-        let base = Self::identity(name.ends_with(b"V"));
-        (self.identity, self.vertical) = (true, base.vertical);
-        self.spaces.extend(base.spaces);
         items.clear();
         Ok(())
+    }
+
+    /// Un CMap predefinido que no es `Identity`.
+    pub fn predefined(name: &[u8]) -> Option<Self> {
+        let (base, vertical) = Predefined::by_name(name)?;
+        let mut map = Self::identity(vertical);
+        map.spaces.clear();
+        map.identity = false;
+        map.predefined = Some(base);
+        Some(map)
+    }
+
+    pub fn is_predefined(&self) -> bool {
+        self.predefined.is_some()
+    }
+
+    pub fn has_japan1_cids(&self) -> bool {
+        self.predefined.is_some_and(Predefined::is_japanese)
+    }
+
+    pub fn predefined_unicode(&self, code: &[u8]) -> Option<u32> {
+        self.predefined?.unicode(code)
     }
 
     fn add_spaces(&mut self, items: &mut Vec<Item>) -> Result<(), Error> {
@@ -185,14 +216,21 @@ impl CMap {
                 .get(..s.len)
                 .is_some_and(|code| (0..s.len).all(|i| (s.low[i]..=s.high[i]).contains(&code[i])))
         };
-        // Un código fuera de todo espacio consume lo que el más corto.
+        let own = self.spaces.iter().find(fits).map(|s| s.len);
+        // Un código fuera de todo espacio consume lo que el más corto, o lo que
+        // diga el CMap predefinido.
         let shortest = self.spaces.iter().map(|s| s.len).min().unwrap_or(1);
-        let len = self.spaces.iter().find(fits).map_or(shortest, |s| s.len);
+        let len = own.unwrap_or_else(|| self.predefined.map_or(shortest, |p| p.len(bytes)));
         let len = len.min(bytes.len());
         let code = code_value(&bytes[..len]);
         let listed = self.singles.get(&(len, code)).copied();
         let cid = listed.or_else(|| self.in_range(len, code));
-        let cid = cid.unwrap_or(if self.identity { code } else { 0 });
+        let cid = cid.unwrap_or_else(|| match self.predefined {
+            // `u32::MAX`: CID sin calcular, que toma la anchura por defecto.
+            Some(map) => map.cid(&bytes[..len]).unwrap_or(u32::MAX),
+            None if self.identity => code,
+            None => 0,
+        });
         (code, len, cid)
     }
 
