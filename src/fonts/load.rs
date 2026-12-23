@@ -447,7 +447,7 @@ fn load_composite(doc: &Document, dict: &Dict) -> Result<Kind, Error> {
     };
     Ok(Kind::Outline(Box::new(OutlineFont {
         program,
-        mapping: Mapping::Composite(composite),
+        mapping: Mapping::Composite(Box::new(composite)),
     })))
 }
 

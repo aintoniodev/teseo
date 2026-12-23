@@ -130,10 +130,20 @@ fn raw_usage() -> Option<[i64; 18]> {
 }
 
 /// La memoria residente máxima que ha usado el proceso.
+#[cfg(target_os = "macos")]
 pub fn peak_resident_bytes() -> Option<u64> {
-    // `ru_maxrss` va tras los dos tiempos; macOS la da en bytes y Linux en KiB.
-    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
-    raw_usage().map(|usage| usage[4].max(0) as u64 * unit)
+    // `ru_maxrss` va tras los dos tiempos, en bytes.
+    raw_usage().map(|usage| usage[4].max(0) as u64)
+}
+
+/// Ver la versión de macOS. En Linux, `ru_maxrss` conserva tras `exec` el
+/// máximo del proceso que lanzó a este; `VmHWM` es solo el suyo.
+#[cfg(target_os = "linux")]
+pub fn peak_resident_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+    let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
+    Some(kib * 1024)
 }
 
 /// Tiempo de CPU del proceso (usuario más sistema), para los bancos de medida.

@@ -165,7 +165,7 @@ impl Composite {
 pub enum Mapping {
     /// Un byte por código: glifo y avance en em de cada uno.
     Simple(Box<[(Option<u32>, f64); 256]>),
-    Composite(Composite),
+    Composite(Box<Composite>),
 }
 
 /// Fuente con contornos.

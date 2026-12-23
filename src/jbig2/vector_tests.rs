@@ -212,7 +212,7 @@ fn hostile(case: &str) -> Vec<u8> {
 fn hostile_probe() {
     let case = std::env::var("TESEO_JBIG2_CASE").expect("caso");
     let error = decode(&hostile(&case), &[], 1 << 20).err();
-    let peak = crate::sys::peak_resident_bytes().unwrap_or(0);
+    let peak = crate::sys::peak_resident_bytes().expect("memoria del proceso");
     println!(
         "PROBE:{peak}:{}",
         error.map_or_else(String::new, |e| e.to_string())
