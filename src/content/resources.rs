@@ -887,11 +887,14 @@ fn load_image(
     if bits != 8 {
         decoded = unpack_gray(&decoded, width, row, bits as usize);
     }
-    let mut rgb = Vec::with_capacity(pixels * 3);
-    for &g in &decoded[..pixels] {
-        rgb.extend_from_slice(&[g, g, g]);
+    // Directo en el `Arc`: montarlo en un `Vec` y copiarlo doblaba el pico.
+    let mut rgb: Arc<[u8]> = std::iter::repeat_n(0, pixels * 3).collect();
+    if let Some(rgb) = Arc::get_mut(&mut rgb) {
+        for (out, &g) in rgb.chunks_exact_mut(3).zip(&decoded[..pixels]) {
+            out.fill(g);
+        }
     }
-    Ok(ImageData::Rgb(Arc::from(rgb)))
+    Ok(ImageData::Rgb(rgb))
 }
 
 /// Muestras de 1, 2 o 4 bits escaladas a 8; cada fila empieza en un byte.
