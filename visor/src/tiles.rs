@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
-use teseo::content::{build_scene, render_page_streaming};
+use teseo::content::{build_scene_for, render_page_streaming};
 use teseo::document::Document;
 use teseo::pages::PageTree;
 use teseo::render::{self, Mode, Options};
@@ -84,7 +84,7 @@ fn draw(doc: &Doc, page: &PageInfo, view: &View) -> Result<teseo::Image, String>
     if let Some(image) = streamed {
         return Ok(image);
     }
-    let scene = build_scene(&doc.document, page).map_err(|e| e.to_string())?;
+    let scene = build_scene_for(&doc.document, page, view).map_err(|e| e.to_string())?;
     render::render(&scene, view, &fast).map_err(|e| e.to_string())
 }
 

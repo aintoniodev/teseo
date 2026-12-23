@@ -15,6 +15,7 @@ use crate::content::resources::{
 };
 use crate::document::Document;
 use crate::error::Error;
+use crate::filters::Cap;
 use crate::syntax::{Dict, Obj, ObjRef};
 use crate::text::tounicode::ToUnicode;
 use std::sync::Arc;
@@ -70,7 +71,7 @@ fn stream_bytes(doc: &Document, obj: &Obj) -> Result<Vec<u8>, Error> {
     let stream = obj
         .as_stream()
         .ok_or_else(|| invalid("se esperaba un flujo en la fuente"))?;
-    let data = doc.stream_data_vec(stream)?;
+    let data = doc.stream_data_capped(stream, Cap::truncated(MAX_PROGRAM_BYTES + 1))?;
     if data.len() > MAX_PROGRAM_BYTES {
         return Err(invalid("flujo de fuente demasiado grande"));
     }

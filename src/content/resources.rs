@@ -3,6 +3,7 @@
 
 use super::soft_mask::{TransferTables, parse_soft_mask};
 use crate::color::Space;
+use crate::content::image_budget::Shrink;
 use crate::content::image_mask;
 use crate::content::pixels;
 use crate::content::state::{
@@ -11,7 +12,7 @@ use crate::content::state::{
 };
 use crate::document::Document;
 use crate::error::Error;
-use crate::filters::{self, Cap};
+use crate::filters::{self, Cap, Predictor};
 use crate::fonts::PdfFont;
 use crate::geom::{Matrix, Rect};
 use crate::pages::parse_group_value;
@@ -722,13 +723,14 @@ fn masked_data(
     doc: &Document,
     dict: &Dict,
     input: &ImageInput<'_>,
-    size: (u32, u32),
-    bits: i64,
-    alpha: ImageAlpha,
+    (size, bits, target): ((u32, u32), i64, Option<(u32, u32)>),
+    (alpha, weights): (ImageAlpha, Option<image_mask::Weights>),
 ) -> Result<ImageData, Error> {
     let data = match plain_components(doc, dict, bits)? {
-        Some(components) => load_image(doc, dict, input, size, components, bits)?,
-        None => pixels::decode_image(doc, dict, input, size, bits)?,
+        Some(components) if target.is_none() => {
+            load_image(doc, dict, input, size, components, bits)?
+        }
+        _ => pixels::decode_image(doc, dict, input, (size, bits, target), weights)?,
     };
     match data {
         ImageData::Rgb(rgb) => Ok(ImageData::Masked { rgb, alpha }),
@@ -736,42 +738,75 @@ fn masked_data(
     }
 }
 
-pub fn parse_image(
-    doc: &Document,
-    _reference: ObjRef,
-    stream: Arc<Stream>,
-) -> Result<ImageSource, Error> {
-    parse_image_source(doc, &stream.dict, ImageInput::Stream(&stream))
-}
-
+/// Lee una imagen; con `shrink`, reducida a lo que pide lo que se dibuja.
 pub(crate) fn parse_image_source(
     doc: &Document,
     dict: &Dict,
     input: ImageInput<'_>,
+    shrink: Option<Shrink>,
 ) -> Result<ImageSource, Error> {
-    if crate::content::stencil::is_mask(doc, dict)? {
-        return Err(Error::Unsupported("Image /ImageMask".into()));
-    }
-    let (width, height) = image_size(doc, dict)?;
-    let bits = match get_optional(doc, dict, b"BitsPerComponent")? {
-        None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
-        Some(v) => as_integer(&v, "BitsPerComponent")?,
-    };
+    let (size, bits) = image_header(doc, dict)?;
+    let (width, height) = size;
     let interpolate = parse_interpolate(doc, dict)?;
-    let size = (width, height);
-    let data = match image_mask::parse(doc, dict, &input, size, bits)? {
-        Some(alpha) => masked_data(doc, dict, &input, size, bits, alpha)?,
+    let alpha = image_mask::parse(doc, dict, &input, (size, bits), shrink)?;
+    // Un flujo que se descomprime al dibujar no guarda nada ahora.
+    let lazy = alpha.is_none() && lazy_rgb(doc, dict, &input, (size, bits))?;
+    let target = shrink
+        .filter(|_| !lazy)
+        .and_then(|shrink| shrink.target(size));
+    let data = match alpha {
+        Some(alpha) => {
+            let weights = match target {
+                Some(_) => image_mask::weights(doc, dict, &input, (size, bits))?,
+                None => None,
+            };
+            let shape = (size, bits, target);
+            masked_data(doc, dict, &input, shape, (alpha, weights))?
+        }
         None => match plain_components(doc, dict, bits)? {
-            Some(components) => plain_data(doc, dict, &input, size, components, bits)?,
-            None => pixels::decode_image(doc, dict, &input, size, bits)?,
+            Some(components) if target.is_none() => {
+                plain_data(doc, dict, &input, size, components, bits)?
+            }
+            _ => pixels::decode_image(doc, dict, &input, (size, bits, target), None)?,
         },
     };
+    let (width, height) = target.unwrap_or((width, height));
     Ok(ImageSource {
         width,
         height,
         interpolate,
         data,
     })
+}
+
+/// Tamaño y bits de una imagen que no es una plantilla.
+pub(crate) fn image_header(doc: &Document, dict: &Dict) -> Result<((u32, u32), i64), Error> {
+    if crate::content::stencil::is_mask(doc, dict)? {
+        return Err(Error::Unsupported("Image /ImageMask".into()));
+    }
+    let size = image_size(doc, dict)?;
+    let bits = match get_optional(doc, dict, b"BitsPerComponent")? {
+        None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
+        Some(v) => as_integer(&v, "BitsPerComponent")?,
+    };
+    Ok((size, bits))
+}
+
+/// Si la imagen, sin máscara, se queda comprimida hasta que se dibuje.
+pub(crate) fn lazy_rgb(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (size, bits): ((u32, u32), i64),
+) -> Result<bool, Error> {
+    Ok(plain_components(doc, dict, bits)? == Some(3)
+        && (is_lazy(doc, dict, input)?
+            || large_predicted(doc, dict, input, size, MAX_IMAGE_BYTES)?.is_some()))
+}
+
+/// Un flujo de fichero que solo lleva Flate, sin predictor.
+fn is_lazy(doc: &Document, dict: &Dict, input: &ImageInput<'_>) -> Result<bool, Error> {
+    Ok(matches!(input, ImageInput::Stream(_)) && is_single_flate_without_predictor(doc, dict)?)
 }
 
 /// Gris o RGB sin conversión de color. Un flujo RGB que solo lleva Flate se
@@ -784,26 +819,36 @@ fn plain_data(
     components: usize,
     bits: i64,
 ) -> Result<ImageData, Error> {
+    if components == 3
+        && let Some((stream, predictor)) = large_predicted(doc, dict, input, size, MAX_IMAGE_BYTES)?
+    {
+        return flate_range(doc, stream, Some(predictor));
+    }
     let lazy = match input {
         ImageInput::Stream(stream) if components == 3 => {
-            is_single_flate_without_predictor(doc, dict)?.then_some(stream)
+            is_lazy(doc, dict, input)?.then_some(stream)
         }
         _ => None,
     };
     match lazy {
-        Some(stream) => flate_range(doc, stream),
+        Some(stream) => flate_range(doc, stream, None),
         None => load_image(doc, dict, input, size, components, bits),
     }
 }
 
 /// El flujo se queda en el archivo y lo descomprime quien dibuja.
-fn flate_range(doc: &Document, stream: &Stream) -> Result<ImageData, Error> {
+pub(crate) fn flate_range(
+    doc: &Document,
+    stream: &Stream,
+    predictor: Option<Predictor>,
+) -> Result<ImageData, Error> {
     // Cifrado, los bytes del archivo no sirven: se quedan los descifrados.
     if doc.is_encrypted() {
         let plain = doc.raw_stream(stream)?.to_vec();
         return Ok(ImageData::Flate {
             range: 0..plain.len(),
             source: Source::from(plain),
+            predictor,
         });
     }
     let bad = |_| Error::Invalid("rango de imagen no válido".into());
@@ -812,7 +857,42 @@ fn flate_range(doc: &Document, stream: &Stream) -> Result<ImageData, Error> {
     Ok(ImageData::Flate {
         source: doc.source().clone(),
         range: start..end,
+        predictor,
     })
+}
+
+/// Si la lectura entera acepta una imagen RGB de ese tamaño: con `limit`
+/// bytes como mucho.
+fn fits_whole((width, height): (u32, u32), limit: u64) -> bool {
+    let pixels = u64::from(width).checked_mul(u64::from(height));
+    pixels
+        .and_then(|n| n.checked_mul(3))
+        .is_some_and(|n| n <= limit)
+}
+
+/// El flujo y el predictor de una imagen RGB que solo lleva Flate y que la
+/// lectura entera, con su tope de `limit` bytes, rechazaría.
+pub(crate) fn large_predicted<'a>(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'a>,
+    size: (u32, u32),
+    limit: u64,
+) -> Result<Option<(&'a Stream, Predictor)>, Error> {
+    let ImageInput::Stream(stream) = input else {
+        return Ok(None);
+    };
+    if fits_whole(size, limit) {
+        return Ok(None);
+    }
+    let chain = filters::parse(dict, |obj| doc.deref(obj))?;
+    let [filter] = chain.as_slice() else {
+        return Ok(None);
+    };
+    if filter.name != b"FlateDecode" {
+        return Ok(None);
+    }
+    Ok(Predictor::parse(&filter.parms)?.map(|predictor| (*stream, predictor)))
 }
 
 /// Descomprime las muestras y las deja en RGB de 8 bits.
@@ -827,7 +907,7 @@ fn load_image(
     let too_big = || Error::Invalid("imagen demasiado grande".into());
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
-        .filter(|&n| n.checked_mul(3).is_some_and(|n| n <= MAX_IMAGE_BYTES))
+        .filter(|_| fits_whole((width, height), MAX_IMAGE_BYTES))
         .ok_or_else(too_big)? as usize;
     let width = width as usize;
     let row = (width * components * bits as usize).div_ceil(8);

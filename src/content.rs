@@ -3,12 +3,15 @@
 mod annotations;
 pub(crate) mod builder;
 pub mod compare;
+pub mod deferred;
 mod embedded_text;
+pub(crate) mod image_budget;
 pub(crate) mod image_mask;
 mod images;
 mod inline;
 mod interp;
 mod lexer;
+pub(crate) mod meshes;
 mod operands;
 pub(crate) mod optional;
 pub(crate) mod parallel;
@@ -30,28 +33,26 @@ mod tests;
 use crate::document::Document;
 use crate::error::Error;
 use crate::pages::PageInfo;
-use crate::scene::{Op, Scene};
+use crate::scene::Scene;
+use crate::view::View;
 use builder::Builder;
 pub use compare::same_scene;
 
 /// Construye la escena de una página: su contenido, sus recursos y, encima, sus
-/// anotaciones.
+/// anotaciones. Las imágenes quedan enteras: es la referencia de los atajos.
 pub fn build_scene(doc: &Document, page: &PageInfo) -> Result<Scene, Error> {
-    let scene = Builder::new(doc).build_page_scene(page)?;
-    complete(doc, page, scene)
+    finish(Builder::new(doc), page, None, |builder| {
+        builder.build_page_scene(page)
+    })
 }
 
-/// Añade las anotaciones. Una página en blanco porque se saltó todo su texto es
-/// un error: se vuelve a interpretar, en serie, solo para saber si fue así.
-fn complete(doc: &Document, page: &PageInfo, scene: Scene) -> Result<Scene, Error> {
-    let scene = annotations::append(doc, page, scene)?;
-    let mut ops = scene.nodes.iter().flat_map(|node| &node.ops);
-    if ops.all(|op| matches!(op, Op::Child { .. })) && Builder::new(doc).loses_text(page)? {
-        return Err(Error::Unsupported(
-            "texto sin letra con que dibujarlo".into(),
-        ));
-    }
-    Ok(scene)
+/// La escena para dibujarla con `view`: las imágenes que no caben se leen al
+/// doble de los píxeles a los que se dibujan, y las que caen fuera apenas se
+/// guardan. Para otra vista hay que construirla de nuevo.
+pub fn build_scene_for(doc: &Document, page: &PageInfo, view: &View) -> Result<Scene, Error> {
+    finish(Builder::new(doc), page, Some(view), |builder| {
+        builder.build_page_scene(page)
+    })
 }
 
 /// Construye la escena forzando el camino paralelo con la configuración dada,
@@ -61,8 +62,21 @@ pub fn build_scene_with_options(
     page: &PageInfo,
     options: ParallelOptions,
 ) -> Result<Scene, Error> {
-    let scene = Builder::new(doc).build_page_scene_with_options(page, options)?;
-    complete(doc, page, scene)
+    finish(Builder::new(doc), page, None, |builder| {
+        builder.build_page_scene_with_options(page, options)
+    })
+}
+
+/// Como `build_scene_for`, por el camino de `build_scene_with_options`.
+pub fn build_scene_with_options_for(
+    doc: &Document,
+    page: &PageInfo,
+    options: ParallelOptions,
+    view: &View,
+) -> Result<Scene, Error> {
+    finish(Builder::new(doc), page, Some(view), |builder| {
+        builder.build_page_scene_with_options(page, options)
+    })
 }
 
 /// Igual que `build_scene_with_options`, devolviendo además el recuento de
@@ -72,8 +86,28 @@ pub fn build_scene_with_options_stats(
     page: &PageInfo,
     options: ParallelOptions,
 ) -> Result<(Scene, ParallelStats), Error> {
-    let (scene, stats) = Builder::new(doc).build_page_scene_with_options_stats(page, options)?;
-    Ok((complete(doc, page, scene)?, stats))
+    let mut counts = ParallelStats::default();
+    let scene = finish(Builder::new(doc), page, None, |builder| {
+        let (scene, stats) = builder.build_page_scene_with_options_stats(page, options)?;
+        counts = stats;
+        Ok(scene)
+    })?;
+    Ok((scene, counts))
+}
+
+/// Construye el contenido con `build`, le pone las anotaciones y lee las
+/// imágenes que hayan quedado pendientes.
+fn finish<'d>(
+    builder: Builder<'d>,
+    page: &PageInfo,
+    view: Option<&View>,
+    build: impl FnOnce(Builder<'d>) -> Result<Scene, Error>,
+) -> Result<Scene, Error> {
+    let doc = builder.doc;
+    let scene = build(builder)?;
+    let mut scene = annotations::append(doc, page, scene)?;
+    deferred::resolve(doc, &mut scene, view)?;
+    Ok(scene)
 }
 
 /// Intenta dibujar la página en flujo directamente a píxeles, sin escena.
@@ -81,7 +115,7 @@ pub fn build_scene_with_options_stats(
 pub fn render_page_streaming(
     doc: &Document,
     page: &PageInfo,
-    view: &crate::view::View,
+    view: &View,
 ) -> Result<Option<crate::image::Image>, Error> {
     let builder = Builder::new(doc);
     let Some(raws) = builder.raw_flate_contents(page) else {
