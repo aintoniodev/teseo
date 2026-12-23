@@ -137,10 +137,15 @@ fn two_fine_combs_do_not_cost_edges_times_spans() {
     let a = clip(&mut scene, None, first, FillRule::NonZero);
     let b = clip(&mut scene, Some(a), second, FillRule::NonZero);
     fill(&mut scene, page, Some(b), [0.2, 0.5, 0.2], 1.0);
+    // Solo el modo rápido: el exacto con el que se compara tarda mucho más.
     let start = Instant::now();
-    check(&scene);
+    let image = recognize_with(&scene, &view_at(1), 1)
+        .expect("reconocida")
+        .render();
     let spent = start.elapsed();
+    assert!(image.is_some());
     assert!(spent < Duration::from_secs(20), "tardó {spent:?}");
+    check(&scene);
 }
 
 /// El tope de lados es de la página entera: si no caben, no se guarda ninguno
