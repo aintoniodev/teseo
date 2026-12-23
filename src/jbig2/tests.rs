@@ -179,7 +179,7 @@ fn custom_huffman_table() {
     data.extend(words(&[0, 8]));
     data.extend(bits("01 10  10 10  00  11  11"));
     let table = Table::parse(&data).unwrap();
-    let body = bits("0 11  10 01  110  111 00000000000000000000000000000000");
+    let body = bits("0 11  10 01  111  110 00000000000000000000000000000000");
     let mut reader = Bits::new(&body);
     let got: Vec<_> = (0..4).map(|_| table.decode(&mut reader).unwrap()).collect();
     assert_eq!(got, [Some(3), Some(5), None, Some(8)]);

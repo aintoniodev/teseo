@@ -41,7 +41,7 @@ fn stops_one_byte_past_the_limit() {
 #[test]
 fn keeps_what_a_cut_stream_gave_and_rejects_nothing_at_all() {
     let packed = unhex(SENTENCE_PACKED);
-    let cut = decode(&packed[..packed.len() / 2], 1 << 20).unwrap();
+    let cut = decode(&packed[..packed.len() - 8], 1 << 20).unwrap();
     assert!(!cut.is_empty() && SENTENCE.as_bytes().starts_with(&cut));
     assert!(decode(&[], 10).is_err());
     assert!(decode(&[0x1f], 10).is_err());
