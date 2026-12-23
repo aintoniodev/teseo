@@ -8,7 +8,7 @@ use super::load::parse_program;
 use super::truetype::TrueTypeFont;
 use super::type1::{Type1Font, encrypt};
 use super::{type1_cs, type2};
-use crate::content::build_scene;
+use crate::content::{ParallelOptions, build_scene, build_scene_with_options};
 use crate::document::Document;
 use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
@@ -780,21 +780,38 @@ fn a_cid_font_without_program_is_drawn_by_character() {
     let unicode = font("UniJIS-UCS2-H", "");
     let scene = page(text, &unicode, &[descendant("Japan1")]).unwrap();
     assert_eq!(fills(&scene).len(), 2);
-    // Sin forma de saber qué dice, una página sin más es un error; con algo
-    // más que dibujar, se salta el texto.
+    // Sin forma de saber qué dice, queda el hueco y la página lo avisa.
     let blind = font("Identity-H", "");
-    let lost = page(text, &blind, &[descendant("Identity")]);
-    assert!(matches!(lost, Err(Error::Unsupported(_))));
-    let with_box = format!("5 5 5 5 re f {text}");
-    let scene = page(&with_box, &blind, &[descendant("Identity")]).unwrap();
-    assert_eq!(fills(&scene).len(), 1);
+    let scene = page(text, &blind, &[descendant("Identity")]).unwrap();
+    assert!(fills(&scene).is_empty());
+    assert_eq!(
+        scene.warnings(),
+        ["2 caracteres sin letra que dibujar: fuentes Arial"]
+    );
     // Un espacio no es texto perdido.
     let space = page(
         "BT /F 10 Tf <0020> Tj ET",
         &identity,
         &[descendant("Identity")],
     );
-    assert!(fills(&space.unwrap()).is_empty());
+    assert!(space.unwrap().warnings().is_empty());
+}
+
+#[test]
+fn lost_text_survives_the_parallel_path() {
+    let font = "<< /Type /Font /Subtype /Type0 /BaseFont /Arial /Encoding /Identity-H \
+                /DescendantFonts [6 0 R] >>";
+    let descendant = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Arial >>".to_vec();
+    let text = "BT /F 10 Tf 10 50 Td <0041> Tj ET\n".repeat(400);
+    let doc = page_document(&text, font, &[descendant]).unwrap();
+    let tree = PageTree::open(&doc).unwrap();
+    let page = tree.page(&doc, 1).unwrap();
+    let options = ParallelOptions {
+        threads: 4,
+        chunk_bytes: 512,
+    };
+    let scene = build_scene_with_options(&doc, &page, options).unwrap();
+    assert_eq!(scene.lost_text.chars, 400);
 }
 
 /// Contornos rellenos de la página.
@@ -894,18 +911,34 @@ fn a_cid_cff_without_cmap_is_drawn_by_japan1_cid() {
 
 #[test]
 fn a_symbolic_truetype_shows_notdef_except_for_the_space() {
-    let font = "<< /Type /Font /Subtype /TrueType /BaseFont /T /FontDescriptor 6 0 R >>";
-    let extra = [
-        b"<< /Type /FontDescriptor /FontName /T /Flags 4 /FontFile2 7 0 R >>".to_vec(),
-        stream("", &truetype(&[(3, 0, format6(0xf041, &[2]))])),
-    ];
-    let doc = page_document("", font, &extra).unwrap();
-    let reference = Obj::Ref(ObjRef { num: 5, r#gen: 0 });
-    let font = crate::content::resources::parse_font(&doc, &reference).unwrap();
-    let font = font.embedded.unwrap();
+    let load = |rest: &str| {
+        let font = format!(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /T /FontDescriptor 6 0 R {rest} >>"
+        );
+        let extra = [
+            b"<< /Type /FontDescriptor /FontName /T /Flags 4 /FontFile2 7 0 R >>".to_vec(),
+            stream("", &truetype(&[(3, 0, format6(0xf041, &[2]))])),
+            stream("", b"1 beginbfchar <20> <0020> endbfchar"),
+            stream("", b"1 beginbfchar <20> <00E4> endbfchar"),
+        ];
+        let doc = page_document("", &font, &extra).unwrap();
+        let reference = Obj::Ref(ObjRef { num: 5, r#gen: 0 });
+        let font = crate::content::resources::parse_font(&doc, &reference).unwrap();
+        font.embedded.unwrap()
+    };
+    let font = load("");
     assert_eq!(font.show(b"A").glyph, Some(2));
     assert_eq!(font.show(b"z").glyph, Some(0));
-    assert_eq!(font.show(b" ").glyph, None);
+    // Sin nada que diga qué es, el 32 es un código cualquiera.
+    assert_eq!(font.show(b" ").glyph, Some(0));
+    assert_eq!(load("/ToUnicode 9 0 R").show(b" ").glyph, Some(0));
+    for space in [
+        "/ToUnicode 8 0 R",
+        "/Encoding /WinAnsiEncoding",
+        "/Encoding << /Differences [32 /space] >>",
+    ] {
+        assert_eq!(load(space).show(b" ").glyph, None, "{space}");
+    }
 }
 
 #[test]

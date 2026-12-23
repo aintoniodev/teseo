@@ -29,7 +29,7 @@ use crate::content::resources::FormResources;
 use crate::error::Error;
 use crate::geom::Matrix;
 use crate::scene::PathData;
-use crate::syntax::ObjRef;
+use crate::syntax::{Dict, Obj, ObjRef};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -203,6 +203,8 @@ pub struct Shown {
 
 pub struct PdfFont {
     pub kind: Kind,
+    /// `BaseFont`, para nombrarla en los avisos.
+    pub name: Arc<[u8]>,
     cache: Mutex<(HashMap<u32, Arc<PathData>>, usize)>,
 }
 
@@ -220,8 +222,17 @@ impl PdfFont {
     pub fn new(kind: Kind) -> Self {
         Self {
             kind,
+            name: Arc::default(),
             cache: Mutex::default(),
         }
+    }
+
+    /// La fuente, con el `BaseFont` de su diccionario.
+    pub fn named(mut self, dict: &Dict) -> Self {
+        if let Some(Obj::Name(name)) = dict.get(b"BaseFont") {
+            self.name = name.clone();
+        }
+        self
     }
 
     pub fn is_vertical(&self) -> bool {

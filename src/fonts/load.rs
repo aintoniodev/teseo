@@ -45,7 +45,7 @@ pub fn load(doc: &Document, dict: &Dict, subtype: &[u8]) -> Result<Option<Arc<Pd
         }
         _ => return Ok(None),
     };
-    Ok(Some(Arc::new(PdfFont::new(kind))))
+    Ok(Some(Arc::new(PdfFont::new(kind).named(dict))))
 }
 
 fn dict_at(doc: &Document, dict: &Dict, key: &[u8]) -> Result<Option<Arc<Dict>>, Error> {
@@ -232,8 +232,7 @@ impl Selector {
                 let no_cmap = font.cmaps.unicode.is_none()
                     && font.cmaps.symbol.is_none()
                     && font.cmaps.mac.is_none();
-                // El espacio no: un subconjunto sin él pintaría cajas.
-                let by_code = (self.symbolic || !self.encoding.present) && code != 32;
+                let by_code = self.symbolic || !self.encoding.present;
                 found
                     .or_else(|| no_cmap.then_some(usize::from(code)))
                     .or_else(|| by_code.then_some(0))
@@ -273,6 +272,23 @@ impl Selector {
     }
 }
 
+/// Si el PDF dice que el código 32 es un espacio.
+fn known_space(doc: &Document, dict: &Dict, encoding: &Encoding) -> Result<bool, Error> {
+    let named = encoding
+        .name(32)
+        .is_some_and(|name| matches!(name, b"space" | b"nbspace" | b"uni0020" | b"uni00A0"));
+    if named {
+        return Ok(true);
+    }
+    let Some(stream @ Obj::Stream(_)) = get_optional(doc, dict, b"ToUnicode")? else {
+        return Ok(false);
+    };
+    // Uno que no se lee no dice nada.
+    let text = stream_bytes(doc, &stream).ok();
+    let text = text.and_then(|data| ToUnicode::parse(&data).get(32));
+    Ok(text.is_some_and(|t| !t.is_empty() && t.chars().all(char::is_whitespace)))
+}
+
 fn load_simple(
     doc: &Document,
     dict: &Dict,
@@ -288,13 +304,16 @@ fn load_simple(
     };
     let widths = load_widths(doc, dict)?;
     let missing = number_at(doc, descriptor, b"MissingWidth", 0.0)?;
+    let space = known_space(doc, dict, &selector.encoding)?;
     let mut table = Box::new([(None, 0.0); 256]);
     for (code, slot) in (0..=255u8).zip(table.iter_mut()) {
         // El glifo 0 es `.notdef`: en CFF no se pinta.
         let gid = selector.gid(&program, code).filter(|&g| {
             g != 0
                 || matches!(program, Program::Type1(_))
-                || (matches!(program, Program::TrueType(_)) && code != 32)
+                // Un subconjunto sin espacio pintaría cajas; donde el 32 es
+                // un código cualquiera, se pinta.
+                || (matches!(program, Program::TrueType(_)) && !(code == 32 && space))
         });
         let width = match (&widths, gid) {
             (Some(w), _) => width_of(w, code).unwrap_or(missing) / 1000.0,

@@ -93,9 +93,14 @@ Teseo incluye material de terceros.
    assets/cmaps/generar.py preguntando carácter a carácter a los códecs de
    CPython (Hye-Shik Chang; Python Software Foundation License 2,
    https://docs.python.org/3/license.html, Copyright (c) 2001 Python Software
-   Foundation). No se incluye código de Python, solo los pares de códigos, que
-   CPython genera a partir de las tablas de unicode.org/Public/MAPPINGS
-   (Tools/unicode/genmap_*.py). Esos datos se distribuyen con la licencia
+   Foundation). No se incluye código de Python, solo los pares de códigos.
+   Comprobado contra unicode.org/Public/MAPPINGS/VENDORS/MICSFT/WINDOWS: las
+   tablas de GBK y UHC son exactamente CP936.TXT y CP949.TXT; las de CP932 y
+   CP950 contienen CP932.TXT y CP950.TXT sin ningún par distinto y añaden 1880
+   y 249 códigos que esos ficheros no traen. CPython genera sus tablas a partir
+   de las de unicode.org salvo la de GB2312 (parte del códec gbk), que descarga
+   de una página personal sin licencia declarada; sus pares coinciden con los
+   de CP936.TXT. Los datos de unicode.org se distribuyen con la licencia
    Unicode (https://www.unicode.org/license.txt):
 
    UNICODE LICENSE V3

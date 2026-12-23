@@ -23,8 +23,6 @@ pub(crate) struct OutlineText {
     paths: HashMap<(usize, u32), PathId>,
     /// Recorte que acumula el texto con modo 4 a 7 hasta `ET`.
     clip: Option<PathBuilder>,
-    /// Se saltó texto por no haber con qué dibujarlo.
-    lost: bool,
     /// Dentro de un glifo `d1`.
     pub(crate) uncolored: bool,
     placed_points: usize,
@@ -88,12 +86,6 @@ impl TextStyle {
     }
 }
 
-impl OutlineText {
-    pub(crate) fn lost(&self) -> bool {
-        self.lost
-    }
-}
-
 impl Builder<'_> {
     /// Si el texto actual no puede ir como serie de glifos de la fuente incluida.
     pub(crate) fn needs_outlines(&self, exec: &Exec<'_>) -> bool {
@@ -132,9 +124,9 @@ impl Builder<'_> {
             let font = style.font.embedded.as_ref();
             if !matches!(style.mode, 3 | 7)
                 && !exec.hidden()
-                && font.is_some_and(|f| f.lost(shown.glyph))
+                && let Some(font) = font.filter(|f| f.lost(shown.glyph))
             {
-                self.text.lost = true;
+                self.scene.lost_text.add(&font.name);
             }
             if let Some(glyph) = shown.glyph {
                 self.paint_glyph(exec, &style, &shown, glyph)?;

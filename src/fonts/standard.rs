@@ -502,12 +502,11 @@ pub fn load(doc: &Document, dict: &Dict) -> Result<Arc<PdfFont>, Error> {
         },
         _slot: slot,
     });
-    Ok(Arc::new(PdfFont::new(Kind::Outline(Box::new(
-        OutlineFont {
-            program,
-            mapping: Mapping::Simple(table),
-        },
-    )))))
+    let kind = Kind::Outline(Box::new(OutlineFont {
+        program,
+        mapping: Mapping::Simple(table),
+    }));
+    Ok(Arc::new(PdfFont::new(kind).named(dict)))
 }
 
 #[cfg(test)]
