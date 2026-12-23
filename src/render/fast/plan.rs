@@ -13,9 +13,10 @@ use crate::function::BatchFunction;
 use crate::geom::{Matrix, Rect};
 use crate::pool;
 use crate::scene::{Blend, ClipId, FillRule, NodeId, Op, Paint, Scene, StateId, TilingId};
+use crate::shading::Ramp;
 use crate::view::View;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) const MAX_DEPTH: usize = 300;
 /// Presupuesto de operaciones al expandir hijos y mosaicos.
@@ -99,6 +100,8 @@ pub(super) struct Plan {
     pub height: u32,
     pub glyph_bbox: GlyphBBoxes,
     pub batches: Vec<Option<BatchFunction>>,
+    /// Tabla de color de cada sombreado axial o radial, hecha al pintarlo.
+    pub ramps: Vec<OnceLock<Option<Ramp>>>,
     pub mesh_cache: Mutex<HashMap<MeshKey, Arc<MeshPartition>>>,
     pub stroke_fast: HashMap<u32, Arc<RectStroke>>,
     /// Mosaicos anidados que se pintan con `nest` en vez de celda a celda.
@@ -923,6 +926,7 @@ pub(super) fn prepare_with(
         width: view.width,
         height: view.height,
         glyph_bbox,
+        ramps: scene.shadings.iter().map(|_| OnceLock::new()).collect(),
         batches,
         mesh_cache: Mutex::new(HashMap::new()),
         stroke_fast: HashMap::new(),
