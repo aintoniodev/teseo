@@ -81,9 +81,11 @@ pub(super) fn build(rounds: &[Round], top: i64) -> Vec<Stage> {
             let (run, rest) = left.split_at(len);
             left = rest;
             let stage = Stage::new(kind, run, top);
-            // Los dos valores que entran en el tramo siguiente.
+            // Los dos valores que entran en el tramo siguiente. Tras un tramo
+            // de una sola ronda, uno de ellos ya entraba en este.
             let last = run.iter().rev().take(2).map(|r| r.rest.max());
-            top = last.max().unwrap_or(top);
+            let kept = if run.len() < 2 { top } else { 0 };
+            top = last.fold(kept, i64::max);
             stage
         })
         .collect()
@@ -233,8 +235,10 @@ fn absorb_constants(table: &mut [[i32; 4]]) -> [i32; 2] {
     [dx as i32, dy as i32]
 }
 
-/// Si reducir solo a la mitad del rango dejaría alguna suma fuera de la cota o
-/// restos de un módulo como entrada de otro. `top` es el mayor valor que entra.
+/// Si reducir solo a la mitad del rango dejaría alguna suma fuera de la cota, o
+/// hay más de un módulo y cada ronda tiene que dejar su resto en `[0, m)`.
+/// `top` es el mayor valor que puede entrar en el tramo, de cualquiera de los
+/// dos carriles.
 fn needs_exact(table: &[[i32; 4]], top: i64) -> bool {
     let m = table[0][3];
     // Los restos sin ajustar no pasan de 0,6 m.

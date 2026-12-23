@@ -247,7 +247,7 @@ fn gpu_stages_match_cpu_stages() {
         let words = table::gpu_stages(&rounds.stages).unwrap_or_default();
         // Los módulos diminutos dejan la GPU fuera.
         let Some(mut gpu) = (!words.is_empty())
-            .then(|| sys::metal::Gpu::open(&words, lanes))
+            .then(|| super::tests::gpu(&words, lanes))
             .flatten()
         else {
             continue;
@@ -265,4 +265,24 @@ fn gpu_stages_match_cpu_stages() {
             );
         }
     }
+}
+
+/// Tras un tramo general de una ronda entra también el valor anterior a ella,
+/// que aquí es mucho mayor: la cota del tramo modular lo tiene que contar.
+#[test]
+fn the_older_value_bounds_the_stage_after_a_single_round() {
+    let big = "dup 1 mul 3 -1 roll xor 65535 and ";
+    let small = "dup 1 mul 3 -1 roll or 7 and ";
+    let modular = "dup dup mul 5 add 3 -1 roll add 251 mod ";
+    let source = format!(
+        "{{ cvi exch cvi exch {}{small}{}exch 65535 div exch 65535 div dup }}",
+        big.repeat(70),
+        modular.repeat(40),
+    );
+    let rounds = check(&source, TOP);
+    assert_eq!(kinds(&rounds), "bgm");
+    assert!(matches!(
+        rounds.stages[2],
+        Stage::Modular { exact: true, .. }
+    ));
 }

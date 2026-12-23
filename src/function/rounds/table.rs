@@ -1,8 +1,8 @@
 //! Estado final de todas las celdas de entrada de unas rondas, repartido entre
 //! la CPU y, si la hay, la GPU.
 //!
-//! Las rondas son una permutación de los pares, sin nada que saltarse, así que
-//! solo queda hacerlas deprisa. Las dos aritméticas son enteras y exactas: el
+//! Con mezclas y restos cualesquiera las rondas no siempre son reversibles,
+//! pero no hay atajo conocido para saltarse ninguna: solo queda hacerlas deprisa. Las dos aritméticas son enteras y exactas: el
 //! resultado, reducido a `[0, m)`, no depende de quién calcule cada celda.
 
 use super::Rounds;
@@ -161,7 +161,7 @@ impl Rounds {
         let opener = Opener(Arc::clone(gate));
         std::thread::Builder::new()
             .spawn(move || {
-                if let Some(gpu) = Gpu::open(&stages, GPU_CELLS) {
+                if let Ok(gpu) = Gpu::open(&stages, GPU_CELLS) {
                     // Si nadie escucha es que la CPU ya ha terminado.
                     sender.send(gpu).ok();
                 }

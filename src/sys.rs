@@ -1544,7 +1544,7 @@ kernel void mixed_modulus(device int *a [[buffer(0)]], device int *b [[buffer(1)
 // Rondas con máscara: solo cuentan los 16 bits bajos.
 #define MASKED(to, from, r) { ushort4 e = table[2 * (r)]; \
     ushort4 s = from * (from * e.z + e.y) + e.x; \
-    to = select(to ^ s, to + s, e.w != ushort(0)); }
+    to = select(to ^ s, to + s, bool4(e.w != 0)); }
 
 kernel void mask_rounds(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
     const device ushort4 *table [[buffer(2)]], constant uint &count [[buffer(3)]],
@@ -1711,6 +1711,15 @@ kernel void settle(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
         stride: usize,
     }
 
+    /// Por qué no hay GPU.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum OpenError {
+        /// No hay Metal o no hay ningún dispositivo.
+        NoDevice,
+        /// Hay GPU, pero la biblioteca no compila o no se puede preparar.
+        Build,
+    }
+
     /// GPU preparada para unas rondas concretas.
     pub(crate) struct Gpu {
         api: Api,
@@ -1742,26 +1751,32 @@ kernel void settle(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
     unsafe impl Send for Gpu {}
 
     impl Gpu {
-        /// `capacity` es el máximo de carriles de un `run`. `None` si no hay
-        /// GPU o no compila.
-        pub(crate) fn open(stages: &[GpuStage], capacity: usize) -> Option<Self> {
-            let api = Api::load()?;
+        /// `capacity` es el máximo de carriles de un `run`.
+        pub(crate) fn open(stages: &[GpuStage], capacity: usize) -> Result<Self, OpenError> {
+            let api = Api::load().ok_or(OpenError::NoDevice)?;
             // SAFETY: los selectores y sus firmas son los de `Metal.h`; los
             // búferes se crean con el tamaño que luego se copia en ellos.
             unsafe {
                 let pool = (api.pool_push)();
-                let gpu = Self::build(api, stages, capacity);
+                let device = Self::first_device(&api);
+                let gpu = device
+                    .ok_or(OpenError::NoDevice)
+                    .and_then(|d| Self::build(api, d, stages, capacity).ok_or(OpenError::Build));
                 (api.pool_pop)(pool);
                 gpu
             }
         }
 
         /// # Safety
-        /// Necesita un `autoreleasepool` abierto.
-        unsafe fn build(api: Api, stages: &[GpuStage], capacity: usize) -> Option<Self> {
+        /// Necesita un `autoreleasepool` abierto y un `device` propio.
+        unsafe fn build(
+            api: Api,
+            device: Id,
+            stages: &[GpuStage],
+            capacity: usize,
+        ) -> Option<Self> {
             // SAFETY: ver `open`.
             unsafe {
-                let device = Self::first_device(&api)?;
                 let library = Self::compile(&api, device)?;
                 let buffer = |bytes: usize| {
                     let made = send!(api, device, c"newBufferWithLength:options:",
@@ -1957,6 +1972,8 @@ kernel void settle(device int *a [[buffer(0)]], device int *b [[buffer(1)]],
 
 /// Sin Metal no hay GPU: todo va por la CPU.
 #[cfg(not(target_os = "macos"))]
+// Sin Metal los tramos se construyen igual, pero nadie los lee.
+#[allow(dead_code)]
 pub(crate) mod metal {
     pub(crate) struct GpuStage {
         pub(crate) kernel: GpuKernel,
@@ -1972,11 +1989,17 @@ pub(crate) mod metal {
         Settle,
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum OpenError {
+        NoDevice,
+        Build,
+    }
+
     pub(crate) struct Gpu;
 
     impl Gpu {
-        pub(crate) fn open(_: &[GpuStage], _: usize) -> Option<Self> {
-            None
+        pub(crate) fn open(_: &[GpuStage], _: usize) -> Result<Self, OpenError> {
+            Err(OpenError::NoDevice)
         }
 
         pub(crate) fn run(&mut self, _: &mut [i32], _: &mut [i32]) -> bool {

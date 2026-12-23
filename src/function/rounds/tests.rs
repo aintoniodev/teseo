@@ -134,6 +134,16 @@ fn inputs_must_be_integers() {
     );
 }
 
+/// La GPU con esos tramos, o `None` si la máquina no tiene. Si la tiene y la
+/// biblioteca no compila, falla: callarlo apagaría la GPU sin avisar.
+pub(super) fn gpu(words: &[sys::metal::GpuStage], lanes: usize) -> Option<sys::metal::Gpu> {
+    match sys::metal::Gpu::open(words, lanes) {
+        Ok(gpu) => Some(gpu),
+        Err(sys::metal::OpenError::NoDevice) => None,
+        Err(sys::metal::OpenError::Build) => panic!("la biblioteca Metal no compila"),
+    }
+}
+
 /// Las rondas en la GPU dan, reducidas, lo mismo que en la CPU. Sin GPU no hay
 /// nada que comparar.
 #[test]
@@ -172,7 +182,7 @@ fn gpu_rounds_match_cpu_rounds() {
             shift: [0, 0],
         };
         let words = table::gpu_stages(std::slice::from_ref(&stage)).unwrap();
-        let Some(mut gpu) = sys::metal::Gpu::open(&words, lanes) else {
+        let Some(mut gpu) = gpu(&words, lanes) else {
             return;
         };
         let mut a: Vec<i32> = (0..lanes as i32).map(|i| i % 1001).collect();
