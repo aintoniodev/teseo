@@ -32,8 +32,8 @@ impl Calibrated {
     }
 
     /// Las componentes llegan ya recortadas a `[0, 1]`.
-    pub(super) fn to_rgb(self, [a, b, c]: [f64; 3]) -> [f32; 3] {
-        match self {
+    pub(super) fn rgb(&self, [a, b, c]: [f64; 3]) -> [f32; 3] {
+        match *self {
             // El punto blanco se adapta a D65: queda un gris neutro.
             Calibrated::Gray { gamma } => [srgb_encode(a.powf(gamma)); 3],
             Calibrated::Rgb {
@@ -59,7 +59,7 @@ pub(super) fn parse_gray(doc: &Document, raw: Option<&Obj>) -> Result<Space, Err
         None => Some(1.0),
     };
     Ok(match gamma {
-        Some(gamma) => Space::Calibrated(Calibrated::Gray { gamma }),
+        Some(gamma) => Space::Calibrated(Box::new(Calibrated::Gray { gamma })),
         None => Space::Gray,
     })
 }
@@ -79,19 +79,22 @@ pub(super) fn parse_rgb(doc: &Document, raw: Option<&Obj>) -> Result<Space, Erro
     if !gamma.iter().all(|&g| usable(g)) {
         return Ok(Space::Rgb);
     }
-    Ok(Space::Calibrated(Calibrated::Rgb {
+    Ok(Space::Calibrated(Box::new(Calibrated::Rgb {
         white,
         gamma,
         matrix: [[m[0], m[1], m[2]], [m[3], m[4], m[5]], [m[6], m[7], m[8]]],
-    }))
+    })))
 }
 
 fn usable(gamma: f64) -> bool {
     gamma.is_finite() && gamma > 0.0
 }
 
-/// El diccionario y su punto blanco, si los hay y son válidos.
-fn calibration(doc: &Document, raw: Option<&Obj>) -> Result<Option<(Arc<Dict>, [f64; 3])>, Error> {
+/// El diccionario de calibración y su punto blanco.
+type Calibration = (Arc<Dict>, [f64; 3]);
+
+/// `None` si faltan o el punto blanco no es positivo.
+fn calibration(doc: &Document, raw: Option<&Obj>) -> Result<Option<Calibration>, Error> {
     let Some(raw) = raw else {
         return Ok(None);
     };

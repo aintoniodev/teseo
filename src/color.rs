@@ -31,7 +31,7 @@ pub enum Space {
     Cmyk,
     Lab(Lab),
     /// `CalGray` o `CalRGB` con punto blanco.
-    Calibrated(Calibrated),
+    Calibrated(Box<Calibrated>),
     Indexed(Box<Indexed>),
     /// `Separation` o `DeviceN`.
     Tint(Box<Tint>),
@@ -161,7 +161,7 @@ impl Space {
             Space::Rgb => Some([unit(0), unit(1), unit(2)]),
             Space::Cmyk => Some(cmyk::to_rgb([unit(0), unit(1), unit(2), unit(3)])),
             Space::Lab(lab) => Some(lab_to_rgb(lab.white, [at(0), at(1), at(2)])),
-            Space::Calibrated(space) => Some(space.to_rgb([at(0), at(1), at(2)])),
+            Space::Calibrated(space) => Some(space.rgb([at(0), at(1), at(2)])),
             Space::Indexed(indexed) => indexed.lookup(at(0).round() as usize)?,
             Space::Tint(tint) => tint.to_rgb(components)?,
         })
