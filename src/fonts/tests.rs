@@ -942,6 +942,31 @@ fn a_symbolic_truetype_shows_notdef_except_for_the_space() {
 }
 
 #[test]
+fn a_name_that_says_nothing_is_looked_up_by_its_text() {
+    // `/g2` no está en la lista de Adobe ni hay `post`: el ToUnicode dice que
+    // el código 0x41 es la «B», que la `cmap` tiene en el glifo 2. Por código
+    // saldría el 1.
+    let glyph = |rest: &str| {
+        let font = format!(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /T /FontDescriptor 6 0 R \
+             /Encoding << /Differences [65 /g2] >> {rest} >>"
+        );
+        let cmap = format6(0x41, &[1, 2]);
+        let extra = [
+            b"<< /Type /FontDescriptor /FontName /T /Flags 32 /FontFile2 7 0 R >>".to_vec(),
+            stream("", &truetype(&[(3, 1, cmap)])),
+            stream("", b"1 beginbfchar <41> <0042> endbfchar"),
+        ];
+        let doc = page_document("", &font, &extra).unwrap();
+        let reference = Obj::Ref(ObjRef { num: 5, r#gen: 0 });
+        let font = crate::content::resources::parse_font(&doc, &reference).unwrap();
+        font.embedded.unwrap().show(b"A").glyph
+    };
+    assert_eq!(glyph(""), Some(1));
+    assert_eq!(glyph("/ToUnicode 8 0 R"), Some(2));
+}
+
+#[test]
 fn a_damaged_program_leaves_the_substitute() {
     let extra = [
         b"<< /Type /FontDescriptor /FontName /Arial /Flags 32 /FontFile2 7 0 R >>".to_vec(),

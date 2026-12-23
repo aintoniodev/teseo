@@ -4,7 +4,7 @@ Lector de PDF escrito en Rust para sobrevivir a los monstruos de [pdf-arena](htt
 
 En construcción. El [encargo](docs/encargo.md) dice qué tiene que cumplir y la [arquitectura](docs/arquitectura.md), cómo se reparte el trabajo.
 
-La fuente incluida es Liberation Sans 2.1.5 (`assets/liberation-sans/LiberationSans-Regular.ttf`), con licencia SIL Open Font License 1.1 (`assets/liberation-sans/LICENSE`).
+La fuente incluida es Liberation Sans 2.1.5 (`assets/liberation-sans/LiberationSans-Regular.ttf`), con licencia SIL Open Font License 1.1 (`assets/liberation-sans/LICENSE`). Para las fuentes sin incrustar con remates, las estrechas y la negrita de Helvetica y Arial hay además recortes de TeX Gyre (`assets/tex-gyre/LEEME.md`).
 
 ## Visor
 
@@ -48,6 +48,7 @@ Código propio, sin dependencias. Lo que se tomó de fuera:
 - **Fractal e infinito:** el orden de la composición (cada nivel sobre texturas con la media del anterior, de abajo arriba, sin guardar su varianza) sigue `_fractal_grupo` en `medir/referencia.py` de pdf-arena (`src/render/fast/memo/pyramid/`). Las fórmulas de mezcla son las de ISO 32000 y son propios la pirámide, las muestras por píxel y el reparto de la página en tramos.
 - **Adobe Glyph List:** un extracto de los nombres de glifo en `src/fonts/encoding.rs` y `src/text/unicode.rs`, con su aviso en la cabecera de cada tabla (BSD de 3 cláusulas); ver `NOTICE`.
 - **Liberation Sans 2.1.5:** SIL Open Font License 1.1; ver `NOTICE` y `assets/liberation-sans/LICENSE`.
+- **TeX Gyre Termes, Heros Condensed y Heros Bold:** recortes para las fuentes sin incrustar con remates, estrechas y la negrita de Helvetica y Arial, GUST Font License; ver `NOTICE` y `assets/tex-gyre/LEEME.md`.
 - **Pliego:** `pliego/motor` es un port de papero-engine (© 2026 Josh Puckett, licencia MIT, commit 1092297); ver `NOTICE`. Son propios el remuestreo, el reparto en hilos, el codificador JPEG, el escritor de PDF y el informe.
 
 ## Licencia

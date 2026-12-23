@@ -205,6 +205,8 @@ struct Selector {
     encoding: Encoding,
     symbolic: bool,
     truetype: bool,
+    /// Qué carácter es cada código, para los nombres que no dicen ninguno.
+    text: Option<ToUnicode>,
 }
 
 impl Selector {
@@ -253,6 +255,20 @@ impl Selector {
             let in_post = || font?.post_names.get(name.as_bytes());
             in_unicode.or_else(in_mac).or_else(in_post).copied()
         };
+        // Un nombre como `g5167`, que no está en la lista de Adobe ni en
+        // `post`, no dice qué carácter es; el `ToUnicode` sí (9.10.3).
+        let by_text = || {
+            let name = std::str::from_utf8(self.encoding.name(code)?).ok()?;
+            if name == ".notdef" || name_to_unicode(name).is_some() {
+                return None;
+            }
+            let text = self.text.as_ref()?.get(u32::from(code))?;
+            let mut letters = text.chars();
+            let (first, None) = (letters.next()?, letters.next()) else {
+                return None;
+            };
+            cmaps.unicode.as_ref()?.get(&u32::from(first)).copied()
+        };
         let by_code = || {
             let code = u32::from(code);
             let symbol = cmaps.symbol.as_ref().and_then(|m| {
@@ -266,27 +282,31 @@ impl Selector {
         let gid = if self.truetype && (self.symbolic || !self.encoding.present) {
             by_code().or_else(by_name)
         } else {
-            by_name().or_else(by_code)
+            by_name().or_else(by_text).or_else(by_code)
         };
         gid.map(usize::from)
     }
 }
 
 /// Si el PDF dice que el código 32 es un espacio.
-fn known_space(doc: &Document, dict: &Dict, encoding: &Encoding) -> Result<bool, Error> {
+fn known_space(doc: &Document, dict: &Dict, encoding: &Encoding) -> bool {
     let named = encoding
         .name(32)
         .is_some_and(|name| matches!(name, b"space" | b"nbspace" | b"uni0020" | b"uni00A0"));
     if named {
-        return Ok(true);
+        return true;
     }
-    let Some(stream @ Obj::Stream(_)) = get_optional(doc, dict, b"ToUnicode")? else {
-        return Ok(false);
+    let text = to_unicode(doc, dict).and_then(|map| map.get(32));
+    text.is_some_and(|t| !t.is_empty() && t.chars().all(char::is_whitespace))
+}
+
+/// El `ToUnicode` de una fuente simple; uno que no se lee no dice nada.
+fn to_unicode(doc: &Document, dict: &Dict) -> Option<ToUnicode> {
+    let Ok(Some(stream @ Obj::Stream(_))) = get_optional(doc, dict, b"ToUnicode") else {
+        return None;
     };
-    // Uno que no se lee no dice nada.
-    let text = stream_bytes(doc, &stream).ok();
-    let text = text.and_then(|data| ToUnicode::parse(&data).get(32));
-    Ok(text.is_some_and(|t| !t.is_empty() && t.chars().all(char::is_whitespace)))
+    let data = stream_bytes(doc, &stream).ok()?;
+    Some(ToUnicode::parse(&data))
 }
 
 fn load_simple(
@@ -301,10 +321,11 @@ fn load_simple(
         encoding: load_encoding(doc, dict)?,
         symbolic: flags & SYMBOLIC != 0,
         truetype,
+        text: truetype.then(|| to_unicode(doc, dict)).flatten(),
     };
     let widths = load_widths(doc, dict)?;
     let missing = number_at(doc, descriptor, b"MissingWidth", 0.0)?;
-    let space = known_space(doc, dict, &selector.encoding)?;
+    let space = known_space(doc, dict, &selector.encoding);
     let mut table = Box::new([(None, 0.0); 256]);
     for (code, slot) in (0..=255u8).zip(table.iter_mut()) {
         // El glifo 0 es `.notdef`: en CFF no se pinta.

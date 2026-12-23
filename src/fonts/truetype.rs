@@ -290,7 +290,7 @@ impl TrueTypeFont {
     }
 }
 
-fn read_advances(sfnt: &Sfnt<'_>, num_glyphs: usize) -> Vec<u16> {
+pub(crate) fn read_advances(sfnt: &Sfnt<'_>, num_glyphs: usize) -> Vec<u16> {
     let (Some(hhea), Some(hmtx)) = (sfnt.table(b"hhea"), sfnt.table(b"hmtx")) else {
         return Vec::new();
     };
