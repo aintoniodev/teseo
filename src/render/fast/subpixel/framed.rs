@@ -56,6 +56,42 @@ impl Contour {
         &self.points[..self.len]
     }
 
+    /// Caja de la parte del contorno entre las alturas `top` y `bottom`: la
+    /// de una figura larga e inclinada en una banda es mucho menor que la
+    /// suya.
+    fn bounds_between(&self, top: f64, bottom: f64) -> [f64; 4] {
+        let mut out = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let points = self.points();
+        let mut previous = points[points.len() - 1];
+        for &next in points {
+            let (a, b) = (previous, next);
+            previous = next;
+            if a.y.max(b.y) < top || a.y.min(b.y) > bottom {
+                continue;
+            }
+            // El x del lado a la altura `y`, sin salirse de sus extremos.
+            let at = |y: f64| {
+                let t = ((y - a.y) / (b.y - a.y)).clamp(0.0, 1.0);
+                a.x + (b.x - a.x) * t
+            };
+            let (from, to) = if a.y == b.y {
+                (a.x, b.x)
+            } else {
+                (at(top), at(bottom))
+            };
+            out[0] = out[0].min(from.min(to));
+            out[1] = out[1].min(a.y.min(b.y));
+            out[2] = out[2].max(from.max(to));
+            out[3] = out[3].max(a.y.max(b.y));
+        }
+        out
+    }
+
     /// El doble del área con signo.
     fn signed_area(&self) -> f64 {
         let p = self.points();
@@ -84,12 +120,8 @@ pub(super) struct Accumulator {
 impl Accumulator {
     /// Prepara la ventana de los píxeles que toca `outer` dentro de la banda.
     fn open(&mut self, outer: &Contour, band: &Region) -> bool {
-        let (mut x0, mut y0) = (f64::INFINITY, f64::INFINITY);
-        let (mut x1, mut y1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for p in outer.points() {
-            (x0, y0) = (x0.min(p.x), y0.min(p.y));
-            (x1, y1) = (x1.max(p.x), y1.max(p.y));
-        }
+        let (top, bottom) = (f64::from(band.y0) * 4.0, f64::from(band.y1) * 4.0);
+        let [x0, y0, x1, y1] = outer.bounds_between(top, bottom);
         let low = |v: f64, limit: i32| (v / 4.0).floor().max(f64::from(limit)) as i32;
         let high = |v: f64, limit: i32| (v / 4.0).ceil().min(f64::from(limit)) as i32;
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
@@ -305,13 +337,22 @@ fn draw_hair_ring(worker: &mut Worker, m4: &Matrix, rect: &RectF, r: f64) -> boo
     true
 }
 
+/// Lo más que la matriz estira una longitud (su mayor valor singular): con
+/// escalas muy distintas, un radio pequeño en un eje es grande en el otro.
+fn max_stretch(m: &Matrix) -> f64 {
+    let sum = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d;
+    let det = m.determinant();
+    let gap = (sum * sum - 4.0 * det * det).max(0.0).sqrt();
+    ((sum + gap) * 0.5).sqrt()
+}
+
 /// El trazo de un rectángulo de usuario llevado por `frame`.
 pub(super) fn draw_ring(worker: &mut Worker, frame: &Matrix, rect: &RectF, r: f64, corner: Corner) {
     let m4 = to_subpixels(frame);
     if draw_hair_ring(worker, &m4, rect, r) {
         return;
     }
-    let device_r = r * frame.determinant().abs().sqrt();
+    let device_r = r * max_stretch(frame);
     let outer = outer_contour(&m4, rect, r, corner, device_r);
     let (x0, y0) = (f64::from(rect.x0) + r, f64::from(rect.y0) + r);
     let (x1, y1) = (f64::from(rect.x1) - r, f64::from(rect.y1) - r);
@@ -474,5 +515,67 @@ mod tests {
         assert!((drawn - 16.0).abs() < 1e-3, "{drawn}");
         let hair = ink(|w| w.add_hairline(Point::new(-40.0, 2.0), Point::new(400.0, 2.0), 0.1));
         assert!((hair - 256.0 * 0.1 / 16.0).abs() < 1e-3, "{hair}");
+    }
+
+    /// Una línea que sale de un fichero hostil: se recorta antes de
+    /// recorrerla, así que acaba aunque mida 1e18 subceldas.
+    #[test]
+    fn a_hairline_with_huge_coordinates_ends() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let far = 4e17;
+            let lines = [
+                (Point::new(-far, 100.0), Point::new(far, 130.0)),
+                (Point::new(30.0, -far), Point::new(31.0, far)),
+                (Point::new(-far, 40.0), Point::new(far, 40.000_001)),
+                (Point::new(-far, -far), Point::new(far, far)),
+                (Point::new(f64::NAN, 1.0), Point::new(far, 2.0)),
+                (Point::new(1.0, 1.0), Point::new(f64::INFINITY, 2.0)),
+                (Point::new(-f64::MAX, 3.0), Point::new(f64::MAX, 3.0)),
+            ];
+            let mut inks: Vec<f64> = lines
+                .iter()
+                .map(|&(a, b)| ink(|w| w.add_hairline(a, b, 0.1)))
+                .collect();
+            let m = Matrix::new(1.0, 0.01, -0.01, 1.0, 0.0, 0.0);
+            let huge = rect(-1e17, 20.0, 1e17, 40.0);
+            inks.push(ink(|w| draw_ring(w, &m, &huge, 0.0005, Corner::Miter)));
+            done.send(inks).unwrap();
+        });
+        let inks = wait
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("la línea no acaba");
+        // Nada pinta más que cruzar la banda entera con su ancho.
+        assert!(inks.iter().all(|i| (0.0..4.0).contains(i)), "{inks:?}");
+    }
+
+    /// La ventana de una tira inclinada es la de su trozo en la banda, no la
+    /// de la tira entera.
+    #[test]
+    fn a_long_thin_strip_opens_only_what_crosses_the_band() {
+        let (sin, cos) = 45f64.to_radians().sin_cos();
+        let m4 = to_subpixels(&Matrix::new(cos, sin, -sin, cos, 0.0, 0.0));
+        let strip = Contour::quad(&m4, 0.0, 0.0, 2000.0, 1.0);
+        let band = Region {
+            x0: 0,
+            y0: 512,
+            x1: 2048,
+            y1: 528,
+        };
+        let mut acc = Accumulator::default();
+        assert!(acc.open(&strip, &band));
+        assert!(acc.width <= 24 * 4, "{}", acc.width);
+    }
+
+    /// Con escalas muy distintas, una esquina redonda se recorta aunque la
+    /// raíz del determinante diga que su radio no llega a un píxel.
+    #[test]
+    fn a_round_corner_under_a_very_uneven_scale_is_cut() {
+        let m = Matrix::new(100.0, 0.0, 0.0, 0.04, 0.0, 0.0);
+        let r = 0.03;
+        let area = |corner| ink(|w| draw_ring(w, &m, &rect(0.1, 300.0, 0.4, 900.0), r, corner));
+        let cut = area(Corner::Miter) - area(Corner::Round);
+        let expected = (4.0 - std::f64::consts::PI) * r * r * m.determinant();
+        assert!((cut - expected).abs() < expected * 0.2, "{cut} {expected}");
     }
 }

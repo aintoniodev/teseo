@@ -877,6 +877,65 @@ fn check_blocks(label: &str, content: &str, needs_direct: bool) {
     }
 }
 
+/// La matriz que se supone al empezar un bloque es la del último aceptado.
+/// Aquí falla a propósito: un `cm` a mitad, matrices anidadas y `Q` que
+/// cierran en otro bloque. El dibujo es el del lector general.
+#[test]
+fn a_wrong_guess_of_the_matrix_redoes_the_block() {
+    // Cada pintado con su color: dos figuras del mismo color que se pisan y
+    // caen en bloques distintos se componen en lotes distintos.
+    let mut color = 0;
+    let mut next = || {
+        color += 1;
+        let (r, g) = (color % 7, color % 5);
+        format!("{0}.{r} .{g} .{1} rg .{g} .{r} .{1} RG", 0, color % 9)
+    };
+    let mut content = String::from("2 w\n");
+    for (i, cm) in ["0.9 0.3 -0.3 0.9 40 0", "1 0 0.4 1 5 5", "0 1 -1 0 190 3"]
+        .iter()
+        .enumerate()
+    {
+        content.push_str(&format!("q {cm} cm\n"));
+        for k in 0..6 {
+            let (x, y) = (k * 22 + i * 3, 20 + i * 30);
+            content.push_str(&format!("{} {x} {y} 14 11 re f\n", next()));
+        }
+        let stroke = "q 1 0 0 1 3 7 cm 10 10 30 20 re 60 10 30 20 re S Q";
+        content.push_str(&format!("{} {stroke}\n", next()));
+        content.push_str(&format!("{} 50 60 40 25 re f\n", next()));
+        let scaled = "0.5 0 0 0.5 20 20 cm 80 80 60 40 re S Q";
+        content.push_str(&format!("{} {scaled}\n", next()));
+        content.push_str(&format!("{} 15 120 25 18 re f\n", next()));
+    }
+    let mut rng = Rng::new(7);
+    let pdf = page_pdf(content.as_bytes(), &[], &mut rng, false);
+    let doc = Document::from_bytes(pdf).unwrap();
+    let page = PageTree::open(&doc).unwrap().page(&doc, 1).unwrap();
+    let view = View::new(&page, SIDE);
+    let raws = raw_contents(&doc, &page);
+    let expected = reference_image(&doc, &page, &view);
+    assert!(matches!(expected, Ok(Some(_))));
+    for block in (8..400).step_by(7) {
+        for threads in [1, 2, 3, 10] {
+            let tuning = StreamTuning {
+                threads,
+                direct: true,
+                block,
+                min_ops: 0,
+                early_min_ops: 0,
+                ..StreamTuning::default()
+            };
+            let (got, direct) = render_streaming_tuned(&doc, &page, &raws, &view, tuning);
+            assert!(
+                direct && got.is_some(),
+                "{threads} hilos, bloques de {block}"
+            );
+            let label = format!("matriz supuesta, {threads} hilos, bloques de {block}");
+            check_streamed(&label, got.as_ref(), &expected);
+        }
+    }
+}
+
 #[test]
 fn direct_checks_each_inherited_field() {
     for (index, case) in FIELD_CASES.iter().enumerate() {
