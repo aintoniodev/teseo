@@ -992,9 +992,10 @@ fn draw_stroke_op(
     let m = target.scene.matrices[target.to_node.index()].then(target.node_to_device);
     // El tono de los guiones más finos que el píxel multiplica la cobertura.
     let tone = super::stroke::stroke(target.data, style, &m, &region, &mut worker.lines)?;
-    worker.rasterizer.fill(
+    worker.rasterizer.fill_stroke(
+        target.data,
+        &m,
         &worker.lines,
-        FillRule::NonZero,
         &region,
         &mut worker.coverage,
     );
