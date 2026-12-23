@@ -6,11 +6,13 @@
 //! cobertura en `x` es exacta. El error máximo está en los bordes casi
 //! horizontales y es de media sublínea, 4 niveles de 255.
 
-use super::{Coverage, RowEdge};
+use super::{Coverage, RowEdge, open};
 use crate::geom::{Matrix, Point};
 use crate::scene::{FillRule, PathRef, Segment};
 
 const SUBLINES: usize = 32;
+/// Desplazamientos por arista que se toleran al ordenar por inserción.
+const SHIFTS: usize = 8;
 /// Segmentos de un trazado corto como mucho.
 const SHORT_PATH: usize = 16;
 /// Lado de la caja de un trazado pequeño como mucho, en píxeles.
@@ -49,6 +51,7 @@ pub(super) struct Sublines {
     area: Vec<f64>,
     /// Cambio de la cobertura llena al entrar en cada columna.
     step: Vec<f64>,
+    events: Vec<(f64, i32)>,
 }
 
 impl Sublines {
@@ -62,16 +65,13 @@ impl Sublines {
         out: &mut Coverage,
     ) {
         let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-        // Vueltas que quedan abiertas a la derecha: las aristas de más allá
-        // del borde no llegan, y entonces la fila se rellena hasta él.
-        let mut open = 0.0;
         for e in edges {
             low = low.min(e.xmin);
             high = high.max(e.xmax);
-            open += f64::from(e.dir) * (e.yb - e.ya);
         }
         let first = low.floor().clamp(0.0, width as f64) as usize;
-        let last = if open.abs() > 1e-6 {
+        let spans = edges.iter().map(|e| (e.ya, e.yb, e.dir));
+        let last = if open::right_open(&mut self.events, spans) {
             width
         } else {
             high.ceil().clamp(0.0, width as f64) as usize
@@ -87,7 +87,7 @@ impl Sublines {
         self.order.clear();
         self.order.extend((0..edges.len() as u32).map(|i| (0.0, i)));
         for k in 0..SUBLINES {
-            self.sort_at(edges, (k as f64 + 0.5) / SUBLINES as f64);
+            self.sort_at(edges, (k as f64 + 0.5) / SUBLINES as f64, k == 0);
             self.walk(
                 edges,
                 (k as f64 + 0.5) / SUBLINES as f64,
@@ -106,13 +106,22 @@ impl Sublines {
     }
 
     /// Ordena por `x` en la altura `ys`. De una sublínea a la siguiente el
-    /// orden casi no cambia y la inserción es lineal.
-    fn sort_at(&mut self, edges: &[RowEdge], ys: f64) {
+    /// orden casi no cambia y la inserción es lineal; la primera vez, o si los
+    /// desplazamientos pasan de `SHIFTS` por arista, ordena entero.
+    fn sort_at(&mut self, edges: &[RowEdge], ys: f64, first: bool) {
         for slot in &mut self.order {
             let e = &edges[slot.1 as usize];
             // `max` y `min` y no `clamp`: con un NaN no hay pánico.
             slot.0 = (e.xa + (ys - e.ya) * e.slope).max(e.xmin).min(e.xmax);
         }
+        if !first && self.insert(self.order.len() * SHIFTS) {
+            return;
+        }
+        self.order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+
+    /// Ordena por inserción; falso si haría más de `budget` desplazamientos.
+    fn insert(&mut self, mut budget: usize) -> bool {
         for i in 1..self.order.len() {
             let v = self.order[i];
             let mut j = i;
@@ -121,7 +130,12 @@ impl Sublines {
                 j -= 1;
             }
             self.order[j] = v;
+            let Some(left) = budget.checked_sub(i - j) else {
+                return false;
+            };
+            budget = left;
         }
+        true
     }
 
     /// Suma los intervalos interiores de la sublínea `ys`.

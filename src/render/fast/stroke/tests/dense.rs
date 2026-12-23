@@ -20,7 +20,9 @@ impl Random {
 }
 
 /// Diferencia media y percentil 99, sobre 255, en los píxeles con tinta.
-fn errors(builder: &PathBuilder, style: &StrokeStyle, region: &Region) -> (f64, f64) {
+/// El último valor dice si la cobertura difiere de la del cálculo exacto, o
+/// sea, si el trazo se ha muestreado.
+fn errors(builder: &PathBuilder, style: &StrokeStyle, region: &Region) -> (f64, f64, bool) {
     let mut store = PathStore::new();
     let id = store.add(builder.clone().finish());
     let path = store.get(id).expect("trazado");
@@ -32,6 +34,9 @@ fn errors(builder: &PathBuilder, style: &StrokeStyle, region: &Region) -> (f64, 
     );
     let mut cov = Coverage::new();
     Rasterizer::new().fill_stroke(path, &matrix, &lines, region, &mut cov);
+    let mut analytic = Coverage::new();
+    Rasterizer::new().fill(&lines, FillRule::NonZero, region, &mut analytic);
+    let sampled = cov.alphas() != analytic.alphas();
     let width = region.width() as usize;
     let mut ours = vec![0.0; width * region.height() as usize];
     for span in cov.spans() {
@@ -49,15 +54,14 @@ fn errors(builder: &PathBuilder, style: &StrokeStyle, region: &Region) -> (f64, 
         .collect();
     diffs.sort_by(f64::total_cmp);
     let mean = diffs.iter().sum::<f64>() / diffs.len().max(1) as f64;
-    (
-        mean,
-        diffs.get(diffs.len() * 99 / 100).copied().unwrap_or(0.0),
-    )
+    let p99 = diffs.get(diffs.len() * 99 / 100).copied().unwrap_or(0.0);
+    (mean, p99, sampled)
 }
 
 #[test]
 fn random_dashed_curves_match_exact() {
     let mut random = Random(7);
+    let mut sampled_cases = 0;
     for case in 0..12 {
         let mut b = PathBuilder::new();
         b.move_to(random.point(40.0));
@@ -76,9 +80,12 @@ fn random_dashed_curves_match_exact() {
             x1: 48,
             y1: 48,
         };
-        let (mean, p99) = errors(&b, &st, &region);
+        let (mean, p99, sampled) = errors(&b, &st, &region);
         assert!(mean <= 1.0 && p99 <= 8.0, "caso {case}: {mean} {p99}");
+        sampled_cases += usize::from(sampled);
     }
+    // Sin filas densas la comparación no diría nada del muestreo.
+    assert!(sampled_cases >= 3, "muestreados: {sampled_cases}");
 }
 
 /// El trazo sigue más allá del borde derecho: las filas densas se rellenan
@@ -102,6 +109,37 @@ fn dense_rows_fill_up_to_the_right_edge() {
         x1: 50,
         y1: 16,
     };
-    let (mean, p99) = errors(&b, &st, &region);
+    let (mean, p99, sampled) = errors(&b, &st, &region);
+    assert!(
+        mean <= 1.0 && p99 <= 8.0 && sampled,
+        "{mean} {p99} {sampled}"
+    );
+}
+
+/// Rectas que repasan la misma fila con guiones de 1 px y puntas redondas:
+/// miles de aristas por fila. Con 16 segmentos el trazo se muestrea.
+#[test]
+fn thousands_of_edges_in_a_row_match_the_analytic_fill() {
+    let mut b = PathBuilder::new();
+    b.move_to(Point::new(1.0, 4.0));
+    for i in 0..15 {
+        let x = if i % 2 == 0 { 300.0 } else { 1.0 };
+        b.line_to(Point::new(x, 4.0 + f64::from(i) * 0.05));
+    }
+    let st = style(
+        3.0,
+        LineCap::Round,
+        LineJoin::Round,
+        10.0,
+        vec![1.0, 1.0],
+        0.0,
+    );
+    let region = Region {
+        x0: 0,
+        y0: 0,
+        x1: 304,
+        y1: 8,
+    };
+    let (mean, p99, _) = errors(&b, &st, &region);
     assert!(mean <= 1.0 && p99 <= 8.0, "{mean} {p99}");
 }

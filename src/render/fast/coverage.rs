@@ -9,6 +9,9 @@ use super::flatten::clip_line_raw;
 pub use super::flatten::{Line, Region};
 use crate::geom::Matrix;
 use crate::scene::{FillRule, PathRef};
+mod open;
+#[cfg(test)]
+mod open_tests;
 mod sublines;
 
 /// Cobertura total de un píxel.
@@ -849,6 +852,8 @@ struct Work {
     /// El contorno es de un trazo: sus filas densas van por sublíneas.
     stroke: bool,
     sublines: sublines::Sublines,
+    /// Alturas donde cambia el giro de una fila densa.
+    events: Vec<(f64, i32)>,
     edges: Vec<Edge>,
     active: Vec<ActiveEdge>,
     pos: Vec<u32>,
@@ -1382,7 +1387,11 @@ impl Work {
         }
         let (offset, ncols) = if small_active {
             let lo = (min_x.floor() as i64).clamp(0, width as i64) as usize;
-            let hi = (max_x.ceil() as i64).clamp(0, width as i64) as usize;
+            let mut hi = (max_x.ceil() as i64).clamp(0, width as i64) as usize;
+            let spans = active.iter().map(|e| (e.ya, e.yb(), e.dir()));
+            if hi < width && open::right_open(&mut self.events, spans) {
+                hi = width;
+            }
             if hi > lo { (lo, hi - lo) } else { (0, width) }
         } else {
             (0, width)
