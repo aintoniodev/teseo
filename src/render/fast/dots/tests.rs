@@ -142,8 +142,8 @@ fn anything_it_cannot_draw_falls_back() {
     for odd in [
         "[2 1] 0 d 1 1 m 9 9 l S",
         "/GS0 gs",
-        "1 1 4 4 re f",
-        "0 J 1 1 m 9 9 l S",
+        "1 1 39 39 re f",
+        "0 J 0.01 w 1 1 m 9 9 l S",
         "2 0 0 1 0 0 cm 1 1 m 1 1 l S",
         "1 J 0 w 1 1 m 1 1 l S",
         "1 J 0.15 w 1 1 m 9 9 l S",

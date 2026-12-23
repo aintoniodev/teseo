@@ -3,6 +3,7 @@
 //! conmutativo, así que el resultado no depende del reparto entre hilos; el
 //! orden entre colores lo dan las capas.
 
+use super::fill::dust;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -117,7 +118,7 @@ impl Layer {
     /// macizas casi todos los discos caen así y no hay más que hacer. Solo
     /// mira cajas de hasta dos píxeles por lado.
     #[inline(always)]
-    fn holds(&self, area: SampleRect) -> bool {
+    pub(super) fn holds(&self, area: SampleRect) -> bool {
         let (x0, x1) = (area.x0 / SAMPLES, (area.x1 - 1) / SAMPLES);
         let (y0, y1) = (area.y0 / SAMPLES, (area.y1 - 1) / SAMPLES);
         if x1 - x0 > 1 || y1 - y0 > 1 {
@@ -140,7 +141,7 @@ impl Layer {
     }
 
     /// Apunta la muestra `(i, j)` de un disco que no cubrió ningún centro.
-    fn touch(&self, canvas: &Canvas, i: i64, j: i64) {
+    pub(super) fn touch(&self, canvas: &Canvas, i: i64, j: i64) {
         let (x, y) = ((i / SAMPLES) as usize, (j / SAMPLES) as usize);
         let slot = &self.dust[y / TILE * self.across + x / TILE];
         if let Some(tile) = slot.get_or_init(|| canvas.new_tile()) {
@@ -178,7 +179,7 @@ impl Layer {
 }
 
 /// Acumula las filas de una figura y escribe una vez por píxel seguido.
-struct Writer<'a> {
+pub(super) struct Writer<'a> {
     canvas: &'a Canvas,
     layer: &'a Layer,
     x: usize,
@@ -187,7 +188,7 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(canvas: &'a Canvas, layer: &'a Layer) -> Self {
+    pub(super) fn new(canvas: &'a Canvas, layer: &'a Layer) -> Self {
         Self {
             canvas,
             layer,
@@ -199,7 +200,7 @@ impl<'a> Writer<'a> {
 
     /// Muestras `[i0, i1)` de la fila `j`, ya recortadas al lienzo.
     #[inline(always)]
-    fn span(&mut self, j: i64, i0: i64, i1: i64) {
+    pub(super) fn span(&mut self, j: i64, i0: i64, i1: i64) {
         let y = (j / SAMPLES) as usize;
         let shift = (j % SAMPLES) * SAMPLES;
         let mut i = i0;
@@ -218,7 +219,7 @@ impl<'a> Writer<'a> {
     }
 
     #[inline(always)]
-    fn flush(&mut self) {
+    pub(super) fn flush(&mut self) {
         if self.mask != 0 {
             self.layer.or(self.canvas, self.x, self.y, self.mask);
             self.mask = 0;
@@ -228,13 +229,13 @@ impl<'a> Writer<'a> {
 
 /// Primera muestra cuyo centro está en `lo` o después.
 #[inline(always)]
-fn first_sample(lo: f64) -> i64 {
+pub(super) fn first_sample(lo: f64) -> i64 {
     (lo - 0.5).ceil() as i64
 }
 
 /// Muestra siguiente a la última cuyo centro está en `hi` o antes.
 #[inline(always)]
-fn end_sample(hi: f64) -> i64 {
+pub(super) fn end_sample(hi: f64) -> i64 {
     ((hi - 0.5).floor() as i64).saturating_add(1)
 }
 
@@ -270,13 +271,7 @@ pub(super) fn disc(canvas: &Canvas, layer: &Layer, clip: SampleRect, c: [f64; 2]
     }
     writer.flush();
     if !hit && r < MIN_RADIUS {
-        // La muestra que contiene el centro, si el recorte la deja.
-        // Se compara en `f64`: un centro que no es un número no cae dentro.
-        if (clip.x0 as f64..clip.x1 as f64).contains(&c[0])
-            && (clip.y0 as f64..clip.y1 as f64).contains(&c[1])
-        {
-            layer.touch(canvas, c[0] as i64, c[1] as i64);
-        }
+        dust(canvas, layer, clip, c);
     }
 }
 
@@ -308,6 +303,20 @@ pub(super) fn capsule(
     let (ux, uy) = (dx / len, dy / len);
     let top = first_sample(p[1].min(q[1]) - r).max(clip.y0);
     let bottom = end_sample(p[1].max(q[1]) + r).min(clip.y1);
+    let left = first_sample(p[0].min(q[0]) - r).max(clip.x0);
+    let right = end_sample(p[0].max(q[0]) + r).min(clip.x1);
+    if left < right
+        && top < bottom
+        && layer.holds(SampleRect {
+            x0: left,
+            y0: top,
+            x1: right,
+            y1: bottom,
+        })
+    {
+        return;
+    }
+    let mut hit = false;
     let mut writer = Writer::new(canvas, layer);
     for j in top..bottom {
         let y = j as f64 + 0.5;
@@ -335,11 +344,20 @@ pub(super) fn capsule(
             let i0 = first_sample(lo).max(clip.x0);
             let i1 = end_sample(hi).min(clip.x1);
             if i0 < i1 {
+                hit = true;
                 writer.span(j, i0, i1);
             }
         }
     }
     writer.flush();
+    if !hit && r < MIN_RADIUS {
+        dust(
+            canvas,
+            layer,
+            clip,
+            [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5],
+        );
+    }
 }
 
 #[cfg(test)]

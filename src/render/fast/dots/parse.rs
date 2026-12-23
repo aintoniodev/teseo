@@ -3,7 +3,7 @@
 //! operador de los de esta ruta se rechaza y la página va por el camino
 //! general (ISO 32000, 8.4 y 8.5).
 
-use super::quick;
+use super::{quick, shapes};
 use crate::content::state::DeviceSpace;
 
 /// Cifras que caben exactas en un `f64`; con más, el número no se lee aquí.
@@ -26,6 +26,11 @@ pub(super) enum Op {
     /// Componentes del color de trazo y cuántos son.
     StrokeColor([f32; 4], u8),
     StrokeDevice(DeviceSpace, [f32; 4]),
+    FillSpace(DeviceSpace),
+    FillColor([f32; 4], u8),
+    FillDevice(DeviceSpace, [f32; 4]),
+    /// Relleno del trazado; `true` con la regla par-impar.
+    Fill(bool),
     Move(f64, f64),
     Line(f64, f64),
     Close,
@@ -35,18 +40,78 @@ pub(super) enum Op {
     Stroke,
 }
 
-/// Parte de un trozo: una racha de trazos sueltos o un operador.
+/// Clase de figura suelta.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(super) enum Kind {
+    /// Trazo de un segmento, `[x0, y0, x1, y1]`.
+    #[default]
+    Segment,
+    /// Rectángulo relleno por dos esquinas opuestas.
+    Box,
+    /// Polígono relleno.
+    Polygon,
+}
+
+/// Parte de un trozo: una racha de figuras sueltas o un operador.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Item {
-    /// Trazos `[x0, y0, x1, y1]` del índice `.0` al `.1`, sin incluirlo.
-    Segments(usize, usize),
+    /// Figuras de una clase del índice `.1` al `.2`, sin incluirlo.
+    Run(Kind, usize, usize),
     Op(Op),
 }
 
 #[derive(Default)]
 pub(super) struct Parsed {
     pub(super) segments: Vec<[f64; 4]>,
+    pub(super) boxes: Vec<[f64; 4]>,
+    /// Vértices de todos los polígonos, seguidos.
+    pub(super) vertices: Vec<[f64; 2]>,
+    /// Por polígono, dónde acaban sus vértices y si usa la regla par-impar.
+    pub(super) polygons: Vec<(usize, bool)>,
     pub(super) items: Vec<Item>,
+}
+
+impl Parsed {
+    fn count(&self, kind: Kind) -> usize {
+        match kind {
+            Kind::Segment => self.segments.len(),
+            Kind::Box => self.boxes.len(),
+            Kind::Polygon => self.polygons.len(),
+        }
+    }
+
+    /// Figuras sueltas leídas.
+    pub(super) fn figures(&self) -> usize {
+        self.segments.len() + self.boxes.len() + self.polygons.len()
+    }
+}
+
+/// La racha de figuras abierta: su clase y dónde empezó.
+#[derive(Default)]
+pub(super) struct Runs {
+    kind: Kind,
+    start: usize,
+}
+
+impl Runs {
+    /// Apunta la racha leída desde el último operador o cambio de clase.
+    fn close(&mut self, out: &mut Parsed) {
+        let end = out.count(self.kind);
+        if end > self.start {
+            out.items.push(Item::Run(self.kind, self.start, end));
+            self.start = end;
+        }
+    }
+
+    /// Antes de guardar una figura de la clase `kind`.
+    #[inline(always)]
+    pub(super) fn switch(&mut self, out: &mut Parsed, kind: Kind) {
+        if self.kind != kind {
+            self.close(out);
+            self.kind = kind;
+            self.start = out.count(kind);
+        }
+    }
 }
 
 /// El contenido usa algo que esta ruta no sabe leer.
@@ -59,7 +124,7 @@ pub(super) fn is_white(b: u8) -> bool {
 }
 
 #[inline(always)]
-fn is_delimiter(b: u8) -> bool {
+pub(super) fn is_delimiter(b: u8) -> bool {
     is_white(b)
         || matches!(
             b,
@@ -68,7 +133,7 @@ fn is_delimiter(b: u8) -> bool {
 }
 
 #[inline(always)]
-fn skip_white(data: &[u8], mut pos: usize) -> usize {
+pub(super) fn skip_white(data: &[u8], mut pos: usize) -> usize {
     while pos < data.len() && is_white(data[pos]) {
         pos += 1;
     }
@@ -77,7 +142,7 @@ fn skip_white(data: &[u8], mut pos: usize) -> usize {
 
 /// Número que empieza en `pos`: su valor y dónde acaba.
 #[inline(always)]
-fn number(data: &[u8], pos: usize) -> Option<(f64, usize)> {
+pub(super) fn number(data: &[u8], pos: usize) -> Option<(f64, usize)> {
     let mut i = pos;
     let negative = match data.get(i) {
         Some(b'-') => true,
@@ -196,12 +261,12 @@ impl Operands<'_> {
         }
     }
 
-    fn device_color(&self, space: DeviceSpace) -> Result<Op, Unsupported> {
+    fn device_color(&self, space: DeviceSpace) -> Result<[f32; 4], Unsupported> {
         let (comps, count) = self.components()?;
         if usize::from(count) != space.components() {
             return Err(Unsupported);
         }
-        Ok(Op::StrokeDevice(space, comps))
+        Ok(comps)
     }
 }
 
@@ -216,9 +281,19 @@ fn operator(word: &[u8], args: &Operands<'_>) -> Result<Option<Op>, Unsupported>
             v @ (0.0 | 1.0 | 2.0) => Op::Cap(v as u8),
             _ => return Err(Unsupported),
         },
-        b"RG" => args.device_color(DeviceSpace::Rgb)?,
-        b"G" => args.device_color(DeviceSpace::Gray)?,
-        b"K" => args.device_color(DeviceSpace::Cmyk)?,
+        b"RG" => Op::StrokeDevice(DeviceSpace::Rgb, args.device_color(DeviceSpace::Rgb)?),
+        b"G" => Op::StrokeDevice(DeviceSpace::Gray, args.device_color(DeviceSpace::Gray)?),
+        b"K" => Op::StrokeDevice(DeviceSpace::Cmyk, args.device_color(DeviceSpace::Cmyk)?),
+        b"rg" => Op::FillDevice(DeviceSpace::Rgb, args.device_color(DeviceSpace::Rgb)?),
+        b"g" => Op::FillDevice(DeviceSpace::Gray, args.device_color(DeviceSpace::Gray)?),
+        b"k" => Op::FillDevice(DeviceSpace::Cmyk, args.device_color(DeviceSpace::Cmyk)?),
+        b"cs" => Op::FillSpace(args.device_space()?),
+        b"sc" | b"scn" => {
+            let (comps, count) = args.components()?;
+            Op::FillColor(comps, count)
+        }
+        b"f" | b"F" => Op::Fill(false),
+        b"f*" => Op::Fill(true),
         b"CS" => Op::StrokeSpace(args.device_space()?),
         b"SC" | b"SCN" => {
             let (comps, count) = args.components()?;
@@ -240,17 +315,8 @@ fn operator(word: &[u8], args: &Operands<'_>) -> Result<Option<Op>, Unsupported>
         b"W" | b"W*" => Op::Clip,
         b"n" => Op::EndPath,
         b"S" => Op::Stroke,
-        // El relleno, la unión, el inglete y el contenido marcado no
-        // cambian un trazo de un solo segmento.
-        b"rg" | b"g" | b"k" => return Ok(None),
-        b"cs" => {
-            args.device_space()?;
-            return Ok(None);
-        }
-        b"sc" | b"scn" => {
-            args.components()?;
-            return Ok(None);
-        }
+        // La unión, el inglete y el contenido marcado no cambian un trazo
+        // de un solo segmento ni un relleno.
         b"j" | b"M" | b"i" => {
             args.exact::<1>()?;
             return Ok(None);
@@ -270,18 +336,23 @@ fn operator(word: &[u8], args: &Operands<'_>) -> Result<Option<Op>, Unsupported>
 pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
     let mut out = Parsed {
         segments: Vec::with_capacity(data.len() / 24),
-        items: Vec::new(),
+        ..Parsed::default()
     };
     let mut args = Operands::default();
-    let mut run = 0usize;
+    let mut runs = Runs::default();
     let mut pos = skip_white(data, 0);
     while pos < data.len() {
-        if args.is_empty()
-            && let Some((seg, end)) = quick::segment(data, pos).or_else(|| segment(data, pos))
-        {
-            out.segments.push(seg);
-            pos = skip_white(data, end);
-            continue;
+        if args.is_empty() {
+            if let Some((seg, end)) = quick::segment(data, pos).or_else(|| segment(data, pos)) {
+                runs.switch(&mut out, Kind::Segment);
+                out.segments.push(seg);
+                pos = skip_white(data, end);
+                continue;
+            }
+            if let Some(end) = shapes::read(data, pos, &mut out, &mut runs) {
+                pos = end;
+                continue;
+            }
         }
         let start = pos;
         match data[pos] {
@@ -315,7 +386,7 @@ pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
                     pos += 1;
                 }
                 if let Some(op) = operator(&data[start..pos], &args)? {
-                    close_run(&mut out, &mut run);
+                    runs.close(&mut out);
                     out.items.push(Item::Op(op));
                     if out.items.len() > MAX_ITEMS {
                         return Err(Unsupported);
@@ -329,29 +400,26 @@ pub(super) fn parse(data: &[u8]) -> Result<Parsed, Unsupported> {
     if !args.is_empty() {
         return Err(Unsupported);
     }
-    close_run(&mut out, &mut run);
+    runs.close(&mut out);
     Ok(out)
 }
 
-/// Apunta la racha de trazos leída desde el último operador.
-fn close_run(out: &mut Parsed, run: &mut usize) {
-    if out.segments.len() > *run {
-        out.items.push(Item::Segments(*run, out.segments.len()));
-        *run = out.segments.len();
-    }
-}
-
-/// Posiciones justo después del primer y del último operador `S` rodeado de
-/// blancos: ahí se puede cortar, porque no queda operando ni trazado abierto.
+/// Posiciones justo después del primer y del último operador que pinta (`S`,
+/// `f`, `F` o `f*`) rodeado de blancos: ahí se puede cortar, porque no queda
+/// operando ni trazado abierto.
 pub(super) fn split_points(data: &[u8]) -> Option<(usize, usize)> {
     let cut = |i: usize| {
-        data[i] == b'S'
-            && i > 0
-            && is_white(data[i - 1])
-            && data.get(i + 1).is_some_and(|&c| is_white(c))
+        let len = match data[i] {
+            b'S' | b'F' => 1,
+            b'f' if data.get(i + 1) == Some(&b'*') => 2,
+            b'f' => 1,
+            _ => return None,
+        };
+        (i > 0 && is_white(data[i - 1]) && data.get(i + len).is_some_and(|&c| is_white(c)))
+            .then_some(i + len)
     };
-    let first = (0..data.len()).find(|&i| cut(i))? + 1;
-    let last = (first - 1..data.len()).rev().find(|&i| cut(i))? + 1;
+    let first = (0..data.len()).find_map(cut)?;
+    let last = (0..data.len()).rev().find_map(cut)?;
     Some((first, last))
 }
 
@@ -371,7 +439,7 @@ mod tests {
                 [3.0, 4.0, 5.0, 6.0]
             ]
         );
-        assert!(matches!(parsed.items[..], [Item::Segments(0, 3)]));
+        assert!(matches!(parsed.items[..], [Item::Run(Kind::Segment, 0, 3)]));
     }
 
     #[test]
@@ -383,8 +451,7 @@ mod tests {
     #[test]
     fn anything_else_is_rejected() {
         for text in [
-            &b"1 0 0 rg 0 0 1 1 re f"[..],
-            b"(a) Tj",
+            &b"(a) Tj"[..],
             b"% c\n1 2 m 1 2 l S",
             b"[3 1] 0 d",
             b"/GS0 gs",

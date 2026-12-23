@@ -8,9 +8,11 @@
 //! viene escrita como la escriben los productores. Lo que no sea un trazo opaco sin uniones con estado sencillo
 //! hace que la página siga por el camino general.
 
+mod fill;
 mod paint;
 mod parse;
 mod quick;
+mod shapes;
 mod state;
 
 #[cfg(test)]
@@ -21,7 +23,7 @@ use crate::image::Image;
 use crate::pauses::{Point, pause_at};
 use crate::view::View;
 use paint::{Canvas, Layer, SAMPLES};
-use parse::{Parsed, Unsupported};
+use parse::{Kind, Parsed, Unsupported};
 use state::{Spec, State};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
@@ -30,7 +32,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 /// Contenido del principio que se lee antes de decidir.
 const PREFIX: usize = 64 << 10;
-/// Trazos sueltos que debe tener ese principio.
+/// Figuras sueltas que debe tener ese principio.
 const MIN_PREFIX_SEGMENTS: usize = 200;
 /// Bytes inflados en vuelo.
 const IN_FLIGHT: usize = 48 << 20;
@@ -48,6 +50,7 @@ const MAX_SIDE: usize = 1 << 14;
 struct Job {
     parsed: Arc<Parsed>,
     spec: Spec,
+    kind: Kind,
     start: usize,
     end: usize,
 }
@@ -82,9 +85,10 @@ impl Ordered {
         self.state.run(canvas, &parsed, &mut jobs)?;
         let parsed = Arc::new(parsed);
         self.jobs
-            .extend(jobs.into_iter().map(|(spec, start, end)| Job {
+            .extend(jobs.into_iter().map(|(spec, kind, start, end)| Job {
                 parsed: Arc::clone(&parsed),
                 spec,
+                kind,
                 start,
                 end,
             }));
@@ -156,8 +160,8 @@ impl Run<'_> {
                 return;
             };
             pause_at(Point::Start);
-            let segments = &job.parsed.segments[job.start..job.end];
-            if !job.spec.paint(self.canvas, segments) {
+            let range = job.start..job.end;
+            if !job.spec.paint(self.canvas, &job.parsed, job.kind, range) {
                 self.fail();
             }
         }
@@ -210,7 +214,7 @@ fn prefix_fits(raws: &[&[u8]]) -> bool {
     let Some((_, last)) = parse::split_points(&prefix) else {
         return false;
     };
-    parse::parse(&prefix[..last]).is_ok_and(|parsed| parsed.segments.len() >= MIN_PREFIX_SEGMENTS)
+    parse::parse(&prefix[..last]).is_ok_and(|parsed| parsed.figures() >= MIN_PREFIX_SEGMENTS)
 }
 
 /// Infla y lee todos los flujos; `false` si hubo que renunciar.
