@@ -5,20 +5,23 @@
 //! sale de un recorte ya no vuelve y toma su color en ese momento.
 
 use super::{Pixels, Rgb, Simple};
-use crate::render::fast::shrink::polygon::{Cut, Edge, LiveBox, Marks, Polygon, Relation};
+use crate::render::fast::shrink::polygon::{
+    Cut, Edge, LiveBox, MAX_WORK, Marks, Polygon, Relation,
+};
 use crate::render::fast::shrink::shape::Shape;
 
 /// Memoria de trabajo de los recortes poligonales de una banda.
 #[derive(Default)]
 pub(super) struct Scratch {
     near: Vec<Edge>,
+    turns: Vec<(f32, i32)>,
     marks: Marks,
     pieces: Vec<(f32, f32)>,
 }
 
 impl Scratch {
-    pub(super) fn near(&mut self) -> &mut Vec<Edge> {
-        &mut self.near
+    pub(super) fn relate(&mut self, polygon: &Polygon, edges: &[Edge], live: &LiveBox) -> Relation {
+        polygon.relate(edges, live, &mut self.near, &mut self.turns)
     }
 }
 
@@ -33,8 +36,9 @@ impl Simple {
         }
     }
 
-    /// Recorta con un polígono; falso si alguna subfila quedaría partida, y
-    /// entonces no ha cambiado nada.
+    /// Recorta con un polígono; falso si hay que ir por filas, porque alguna
+    /// subfila quedaría partida o el cruce sale caro. Entonces no ha cambiado
+    /// nada.
     pub(super) fn polygon_clip(
         &mut self,
         polygon: &Polygon,
@@ -44,13 +48,16 @@ impl Simple {
         pixels: &mut Pixels,
     ) -> bool {
         let range = self.first..self.end;
-        match polygon.relate(edges, &self.live(ys), &mut work.near) {
+        match work.relate(polygon, edges, &self.live(ys)) {
             Relation::Covers => return true,
             Relation::Misses => {
                 self.next_lo[range.clone()].copy_from_slice(&self.lo[range.clone()]);
                 self.next_hi[range.clone()].copy_from_slice(&self.lo[range]);
             }
             Relation::Crosses => {
+                if work.near.len() * range.len() > MAX_WORK {
+                    return false;
+                }
                 let (lo, hi) = (&self.lo[range.clone()], &self.hi[range.clone()]);
                 work.marks.scan(&work.near, &ys[range.clone()], lo, hi);
                 if work.marks.untouched(lo, hi, polygon.rule) {
@@ -183,9 +190,12 @@ impl Multi {
                     }
                 });
             }
-            Shape::Polygon(polygon) => match polygon.relate(edges, &live, &mut work.near) {
+            Shape::Polygon(polygon) => match work.relate(&polygon, edges, &live) {
                 Relation::Covers => {}
                 Relation::Misses => self.rebuild(pixels, |_, _, _| (0.0, 0.0)),
+                Relation::Crosses if work.near.len().saturating_mul(self.len()) > MAX_WORK => {
+                    return false;
+                }
                 Relation::Crosses => self.cross(&polygon, work, pixels),
             },
             Shape::Path { .. } => return false,
@@ -208,11 +218,40 @@ impl Multi {
         std::mem::swap(&mut self.live, &mut self.next);
     }
 
+    /// Recorta con los intervalos ya calculados de cada subfila, en una sola
+    /// pasada por los de ambos.
+    pub(super) fn clip_rows(
+        &mut self,
+        rows: &[Vec<(f32, f32)>],
+        work: &mut Scratch,
+        pixels: &mut Pixels,
+    ) {
+        self.begin();
+        let (mut row, mut next) = (usize::MAX, 0);
+        for i in 0..self.len() {
+            if row != self.live.row[i] as usize {
+                (row, next) = (self.live.row[i] as usize, 0);
+            }
+            let (lo, hi) = (self.live.lo[i], self.live.hi[i]);
+            let spans = &rows[row];
+            while spans.get(next).is_some_and(|s| s.1 <= lo) {
+                next += 1;
+            }
+            let inside = spans[next..].iter().take_while(|s| s.0 < hi);
+            work.pieces.clear();
+            work.pieces
+                .extend(inside.map(|s| (s.0.max(lo), s.1.min(hi))));
+            self.replace(i, &work.pieces, pixels);
+        }
+        std::mem::swap(&mut self.live, &mut self.next);
+    }
+
     fn cross(&mut self, polygon: &Polygon, work: &mut Scratch, pixels: &mut Pixels) {
         let Scratch {
             near,
             marks,
             pieces,
+            ..
         } = work;
         marks.scan(near, &self.live.ys, &self.live.lo, &self.live.hi);
         if marks.untouched(&self.live.lo, &self.live.hi, polygon.rule) {

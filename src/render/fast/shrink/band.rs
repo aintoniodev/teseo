@@ -464,16 +464,15 @@ impl Band<'_> {
                 self.simple.commit(&mut self.pixels);
                 true
             }
-            Shape::Polygon(polygon) => {
-                let edges = &self.program.edges;
-                let (ys, work) = (&self.ys, &mut self.work);
-                if !self
-                    .simple
-                    .polygon_clip(&polygon, edges, ys, work, &mut self.pixels)
-                {
-                    self.multi = Some(Multi::from_simple(&self.simple, &self.ys));
-                    return self.clip_multi(shape);
-                }
+            Shape::Polygon(polygon)
+                if self.simple.polygon_clip(
+                    &polygon,
+                    &self.program.edges,
+                    &self.ys,
+                    &mut self.work,
+                    &mut self.pixels,
+                ) =>
+            {
                 true
             }
             _ => {
@@ -482,26 +481,31 @@ impl Band<'_> {
                     self.simple.commit(&mut self.pixels);
                     return true;
                 }
-                self.multi = Some(Multi::from_simple(&self.simple, &self.ys));
-                self.clip_multi(shape)
+                let mut multi = Multi::from_simple(&self.simple, &self.ys);
+                multi.clip_rows(&self.spans.rows, &mut self.work, &mut self.pixels);
+                self.multi = Some(multi);
+                true
             }
         }
     }
 
+    /// Recorte sobre la lista de tramos, que ya no vuelve a filas completas.
     fn clip_multi(&mut self, shape: &Shape) -> bool {
         let Some(multi) = &mut self.multi else {
             return false;
         };
-        let top = f64::from(self.region.y0);
         if let Some(live) = multi.live() {
             let ys = (f64::from(live.top), f64::from(live.bottom));
-            debug_assert!(ys.0 >= top);
             if contains(shape, (live.left, live.right), ys) {
                 return true;
             }
         }
         let edges = &self.program.edges;
-        multi.clip(shape, edges, &mut self.work, &mut self.pixels)
+        if !multi.clip(shape, edges, &mut self.work, &mut self.pixels) {
+            self.spans.compute(self.scene, edges, shape, &self.region);
+            multi.clip_rows(&self.spans.rows, &mut self.work, &mut self.pixels);
+        }
+        true
     }
 
     /// Relleno sobre una banda de un solo color: verdadero si se resuelve sin
@@ -528,8 +532,7 @@ impl Band<'_> {
         };
         let covers = match *shape {
             Shape::Polygon(polygon) => {
-                let edges = &self.program.edges;
-                match polygon.relate(edges, &live, self.work.near()) {
+                match self.work.relate(&polygon, &self.program.edges, &live) {
                     Relation::Misses => return true,
                     relation => relation == Relation::Covers,
                 }

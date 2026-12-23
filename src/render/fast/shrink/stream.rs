@@ -1,7 +1,6 @@
 //! Construcción en flujo del programa de `shrink` para evitar materializar
 //! una `Scene` con cientos de miles de `PathData`.
 
-use super::polygon::MAX_EDGES;
 use super::program::{self, Program};
 use super::shape::{Outlines, Shape};
 use super::{MIN_CLIPS, render_program};
@@ -144,9 +143,8 @@ impl Collector {
             self.fills
                 .push((*color, st.fill_alpha.clamp(0.0, 1.0), st.clip, shape_id));
         }
-        let fits = outlines.edges.len() <= MAX_EDGES;
         self.outlines = Some(outlines);
-        fits
+        true
     }
 
     fn covers_page(&self, shape: u32, view: &View) -> bool {

@@ -5,6 +5,8 @@ use super::polygon::{self, Edge, Polygon};
 use crate::geom::{Matrix, Point};
 use crate::render::fast::flatten::{self, Line, Region};
 use crate::scene::{FillRule, PathId, PathRef, Scene, Segment};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 /// Subfilas de muestreo por píxel; a lo ancho la cobertura es exacta.
 pub(super) const SUBROWS: usize = 4;
@@ -44,11 +46,18 @@ pub(super) struct Outlines {
     page: Region,
     lines: Vec<Line>,
     pub edges: Vec<Edge>,
+    /// Lados de toda la página, compartido entre quienes la preparan.
+    used: Arc<AtomicUsize>,
 }
 
 impl Outlines {
     pub fn new(width: u32, height: u32) -> Self {
+        Self::sharing(width, height, Arc::default())
+    }
+
+    pub fn sharing(width: u32, height: u32, used: Arc<AtomicUsize>) -> Self {
         Self {
+            used,
             page: Region {
                 x0: 0,
                 y0: 0,
@@ -88,8 +97,13 @@ impl Shape {
         if let Some(shape) = circle_ref(data, to_device).or_else(|| rect_ref(data, to_device)) {
             return shape;
         }
-        let Outlines { page, lines, edges } = outlines;
-        polygon::build(data, to_device, page, rule, lines, edges).map_or(
+        let Outlines {
+            page,
+            lines,
+            edges,
+            used,
+        } = outlines;
+        polygon::build(data, to_device, page, rule, lines, edges, used).map_or(
             Shape::Path {
                 path,
                 to_device: *to_device,

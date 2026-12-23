@@ -7,10 +7,14 @@ use super::shape::inside;
 use crate::geom::{Matrix, Point};
 use crate::render::fast::flatten::{self, Line, Region};
 use crate::scene::{FillRule, PathBuilder, PathData, PathRef, Segment};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Lados guardados como mucho por página (unos 80 MB). Lo que no quepa se
-/// vuelve a aplanar en cada banda.
+/// Lados guardados como mucho por página (unos 80 MB). Si no caben todos, no
+/// se guarda ninguno y cada figura se aplana en cada banda.
 pub(super) const MAX_EDGES: usize = 1 << 22;
+/// Lados por tramos vivos a partir de los que el cruce, que es su producto,
+/// sale más caro que ordenar los cortes de cada subfila.
+pub(super) const MAX_WORK: usize = 1 << 18;
 /// Separación máxima de un control respecto a la cuerda, en unidades del
 /// trazado al cuadrado y relativa a su longitud, para tomar la curva por recta.
 const STRAIGHT: f64 = 1.0e-18;
@@ -62,6 +66,10 @@ impl Edge {
 /// Indica si el control `c` cae sobre la cuerda de `a` a `b`.
 fn on_chord(a: Point, b: Point, c: Point) -> bool {
     let (d, e) = (b - a, c - a);
+    // Una curva que acaba donde empieza solo es recta si no se mueve.
+    if d.x == 0.0 && d.y == 0.0 {
+        return e.x == 0.0 && e.y == 0.0;
+    }
     let length = d.x * d.x + d.y * d.y;
     let cross = d.x * e.y - d.y * e.x;
     let along = d.x * e.x + d.y * e.y;
@@ -99,8 +107,8 @@ fn straighten(data: PathRef<'_>) -> PathData {
     builder.finish()
 }
 
-/// Añade a `edges` los lados del trazado recortados a la página. `None` si no
-/// caben.
+/// Añade a `edges` los lados del trazado recortados a la página. `None` si la
+/// página entera, cuyos lados cuenta `used`, pasa del tope.
 pub(super) fn build(
     data: PathRef<'_>,
     to_device: &Matrix,
@@ -108,9 +116,14 @@ pub(super) fn build(
     rule: FillRule,
     lines: &mut Vec<Line>,
     edges: &mut Vec<Edge>,
+    used: &AtomicUsize,
 ) -> Option<Polygon> {
+    if used.load(Ordering::Relaxed) > MAX_EDGES {
+        return None;
+    }
     flatten::flatten(straighten(data).path_ref(), to_device, page, lines);
-    if edges.len() + lines.len() > MAX_EDGES {
+    let count = lines.iter().filter(|l| l.y0 != l.y1).count();
+    if used.fetch_add(count, Ordering::Relaxed) + count > MAX_EDGES {
         return None;
     }
     let start = edges.len();
@@ -168,8 +181,19 @@ impl Polygon {
 
     /// Relación con lo vivo. `near` recibe los lados que pueden contar: los
     /// que alcanzan sus alturas y no quedan enteros a su derecha.
-    pub fn relate(&self, all: &[Edge], live: &LiveBox, near: &mut Vec<Edge>) -> Relation {
+    ///
+    /// Si ningún lado entra en la caja, las vueltas solo pueden cambiar de una
+    /// altura a otra por los que quedan a la izquierda: `turns` recoge dónde
+    /// empiezan y acaban, y en cada altura se tienen que compensar.
+    pub fn relate(
+        &self,
+        all: &[Edge],
+        live: &LiveBox,
+        near: &mut Vec<Edge>,
+        turns: &mut Vec<(f32, i32)>,
+    ) -> Relation {
         near.clear();
+        turns.clear();
         let [x0, y0, x1, y1] = self.bbox;
         if x0 >= live.right || x1 <= live.left || y0 > live.bottom || y1 <= live.top {
             return Relation::Misses;
@@ -188,16 +212,31 @@ impl Polygon {
             near.push(*edge);
             if a.max(b) >= live.left {
                 touched = true;
-            } else if edge.y0 <= live.top && edge.y1 > live.top {
+                continue;
+            }
+            if edge.y0 <= live.top {
                 winding += edge.dir;
+            } else {
+                turns.push((edge.y0, edge.dir));
+            }
+            if edge.y1 <= live.bottom {
+                turns.push((edge.y1, -edge.dir));
             }
         }
-        match (touched, inside(winding, self.rule)) {
+        match (touched || !balanced(turns), inside(winding, self.rule)) {
             (true, _) => Relation::Crosses,
             (false, true) => Relation::Covers,
             (false, false) => Relation::Misses,
         }
     }
+}
+
+/// Indica si en cada altura los lados que empiezan y acaban se compensan.
+fn balanced(turns: &mut [(f32, i32)]) -> bool {
+    turns.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    turns
+        .chunk_by(|a, b| a.0 == b.0)
+        .all(|level| level.iter().map(|t| t.1).sum::<i32>() == 0)
 }
 
 /// Lo que los lados hacen en cada tramo vivo.

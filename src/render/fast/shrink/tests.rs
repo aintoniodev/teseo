@@ -7,6 +7,8 @@ use crate::render::{self, Mode, Options};
 use crate::scene::{Clip, ClipId, FillRule, Op, Paint, PathBuilder, PathId, Scene, State};
 use crate::view::View;
 
+mod limits;
+
 const SIDE: u32 = 64;
 
 fn polygon(scene: &mut Scene, points: &[(f64, f64)]) -> PathId {
@@ -72,6 +74,14 @@ fn fill(scene: &mut Scene, path: PathId, clip: Option<ClipId>, color: [f32; 3], 
     });
 }
 
+fn view_at(scale: u32) -> View {
+    View {
+        width: SIDE * scale,
+        height: SIDE * scale,
+        page_to_pixel: Matrix::scale(f64::from(scale), f64::from(scale)),
+    }
+}
+
 /// Compara con el modo exacto: media ≤ 1 y p99 ≤ 8 sobre 255.
 fn check(scene: &Scene) {
     check_at(scene, 1);
@@ -80,11 +90,7 @@ fn check(scene: &Scene) {
 /// Como `check`, con la página ampliada: en 64 px casi todo es borde y el
 /// error de muestrear cuatro subfilas pasa del p99.
 fn check_at(scene: &Scene, scale: u32) {
-    let view = View {
-        width: SIDE * scale,
-        height: SIDE * scale,
-        page_to_pixel: Matrix::scale(f64::from(scale), f64::from(scale)),
-    };
+    let view = view_at(scale);
     let fast: Image = recognize_with(scene, &view, 1)
         .expect("reconocida")
         .render()

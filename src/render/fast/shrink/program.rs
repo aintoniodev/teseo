@@ -5,7 +5,8 @@ use super::shape::{Outlines, Shape};
 use crate::pool;
 use crate::scene::{Blend, ClipId, Op, Paint, Scene};
 use crate::view::View;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Marca de la raíz: sin recorte.
 pub(super) const ROOT: u32 = u32::MAX;
@@ -132,9 +133,10 @@ fn shapes_of(scene: &Scene, ops: &[Op], clips: &[ClipId], view: &View) -> (Vec<S
         .chunks_mut(chunk)
         .map(|part| Mutex::new((part, Vec::new())))
         .collect();
+    let used = Arc::new(AtomicUsize::new(0));
     pool::parallel_chunks(total, chunk, |_, range| {
         let mut part = parts[range.start / chunk].lock().expect("figuras");
-        let mut outlines = Outlines::new(view.width, view.height);
+        let mut outlines = Outlines::sharing(view.width, view.height, Arc::clone(&used));
         for (slot, i) in part.0.iter_mut().zip(range) {
             *slot = match ops.get(i) {
                 Some(op) => shape_of_fill(scene, op, view, &mut outlines),
@@ -151,56 +153,60 @@ fn shapes_of(scene: &Scene, ops: &[Op], clips: &[ClipId], view: &View) -> (Vec<S
         .into_iter()
         .map(|part| part.into_inner().expect("figuras").1)
         .collect();
-    let edges = gather(&mut shapes, chunk, locals, scene, ops, clips, view);
+    // El total no depende del reparto, así que la decisión tampoco.
+    if used.load(Ordering::Relaxed) > MAX_EDGES {
+        drop(locals);
+        flatten_per_band(&mut shapes, scene, ops, clips, view);
+        return (shapes, Vec::new());
+    }
+    let edges = gather(&mut shapes, chunk, locals);
     (shapes, edges)
 }
 
-/// Junta los lados de cada tanda, en su orden. Los de las tandas que ya no
-/// caben se aplanarán en cada banda.
-fn gather(
+/// Junta los lados de cada tanda, en su orden.
+fn gather(shapes: &mut [Shape], chunk: usize, locals: Vec<Vec<Edge>>) -> Vec<Edge> {
+    let mut edges: Vec<Edge> = Vec::with_capacity(locals.iter().map(Vec::len).sum());
+    for (part, local) in shapes.chunks_mut(chunk).zip(locals) {
+        let base = edges.len() as u32;
+        for shape in part {
+            if let Shape::Polygon(polygon) = shape {
+                polygon.start += base;
+            }
+        }
+        edges.extend(local);
+    }
+    edges
+}
+
+/// Cambia cada polígono por su trazado.
+fn flatten_per_band(
     shapes: &mut [Shape],
-    chunk: usize,
-    locals: Vec<Vec<Edge>>,
     scene: &Scene,
     ops: &[Op],
     clips: &[ClipId],
     view: &View,
-) -> Vec<Edge> {
-    let mut edges: Vec<Edge> = Vec::new();
-    for (index, (part, local)) in shapes.chunks_mut(chunk).zip(locals).enumerate() {
-        let fits = edges.len() + local.len() <= MAX_EDGES;
-        let base = edges.len() as u32;
-        for (k, shape) in part.iter_mut().enumerate() {
-            let Shape::Polygon(polygon) = shape else {
-                continue;
-            };
-            if fits {
-                polygon.start += base;
-                continue;
+) {
+    for (i, shape) in shapes.iter_mut().enumerate() {
+        let Shape::Polygon(polygon) = shape else {
+            continue;
+        };
+        let rule = polygon.rule;
+        let (path, to_device) = match ops.get(i) {
+            Some(&Op::Fill { path, to_node, .. }) => {
+                let matrix = scene.matrices.get(to_node.index());
+                (path, matrix.map(|m| m.then(view.page_to_pixel)))
             }
-            let i = index * chunk + k;
-            let rule = polygon.rule;
-            let (path, to_device) = match ops.get(i) {
-                Some(&Op::Fill { path, to_node, .. }) => {
-                    let matrix = scene.matrices.get(to_node.index());
-                    (path, matrix.map(|m| m.then(view.page_to_pixel)))
-                }
-                _ => {
-                    let clip = &scene.clips[clips[i - ops.len()].index()];
-                    (clip.path, Some(clip.to_node.then(view.page_to_pixel)))
-                }
-            };
-            *shape = to_device.map_or(Shape::Empty, |to_device| Shape::Path {
-                path,
-                to_device,
-                rule,
-            });
-        }
-        if fits {
-            edges.extend(local);
-        }
+            _ => {
+                let clip = &scene.clips[clips[i - ops.len()].index()];
+                (clip.path, Some(clip.to_node.then(view.page_to_pixel)))
+            }
+        };
+        *shape = to_device.map_or(Shape::Empty, |to_device| Shape::Path {
+            path,
+            to_device,
+            rule,
+        });
     }
-    edges
 }
 
 /// Construye el programa a partir de rellenos y recortes ya extraídos de
