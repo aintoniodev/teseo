@@ -2,7 +2,7 @@
 //! dibuja cada una: el resultado no depende del orden de pintado ni de cuántos
 //! hilos la hayan construido.
 
-use crate::color::cmyk;
+use crate::color::Space;
 use crate::content::image_budget::Shrink;
 use crate::content::jpx_image;
 use crate::content::resources::{
@@ -115,6 +115,7 @@ fn pending(
     let soft = own_alpha
         || get_optional(doc, dict, b"SMask")?.is_some_and(|soft| soft.as_name() != Some(b"None"));
     let opaque = !soft && get_optional(doc, dict, b"Mask")?.is_none();
+    let formula = Space::formula_matters(doc, dict);
     Ok(ImageSource {
         width,
         height,
@@ -126,7 +127,7 @@ fn pending(
             opaque,
             optional,
             stencil: None,
-            device_formula: cmyk::device_formula(),
+            device_formula: formula,
         })),
     })
 }
@@ -154,7 +155,8 @@ pub(crate) fn stencil_placeholder(
             opaque: false,
             optional,
             stencil: Some(color),
-            device_formula: cmyk::device_formula(),
+            // El color ya viene convertido.
+            device_formula: false,
         })),
     })
 }
