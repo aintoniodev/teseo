@@ -11,6 +11,9 @@ use tables::{BLACK, LUT_BITS, WHITE};
 
 /// Anchura máxima de una fila.
 const MAX_COLUMNS: usize = 1 << 20;
+/// La de un bloque de JBIG2, que junta en una tira todos los símbolos de una
+/// altura; sus píxeles los acota quien llama. También la de una carrera.
+const MAX_STRIP: usize = 1 << 28;
 
 /// Parámetros de la tabla 11 de ISO 32000-1.
 #[derive(Debug, Clone, Copy)]
@@ -146,7 +149,7 @@ impl Bits<'_> {
             if run < 64 {
                 return Ok(total);
             }
-            if total > MAX_COLUMNS {
+            if total > MAX_STRIP {
                 return Err(Stop::Bad);
             }
         }
@@ -312,7 +315,7 @@ pub(crate) fn decode_mmr(
     columns: usize,
     rows: usize,
 ) -> Result<(Vec<u8>, usize), Error> {
-    if columns == 0 || columns > MAX_COLUMNS {
+    if columns == 0 || columns > MAX_STRIP {
         return Err(Error::Invalid("JBIG2Decode: anchura MMR no válida".into()));
     }
     let params = Params {

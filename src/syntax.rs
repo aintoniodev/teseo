@@ -1,6 +1,7 @@
 //! Léxico y objetos del PDF.
 
 use crate::error::Error;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -97,10 +98,16 @@ impl Obj {
     }
 }
 
+/// Con más claves que estas, un diccionario las busca por su índice.
+const INDEX_FROM: usize = 32;
+
 /// Diccionario PDF con las claves en orden de inserción.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Dict {
     entries: Vec<(Arc<[u8]>, Obj)>,
+    /// Posición de cada clave en `entries`; solo en los diccionarios grandes,
+    /// donde compararlas de una en una cuesta un tiempo cuadrático.
+    index: Option<HashMap<Arc<[u8]>, usize>>,
 }
 
 impl Dict {
@@ -111,19 +118,31 @@ impl Dict {
     /// Inserta o sustituye el valor de una clave.
     pub fn insert(&mut self, key: impl Into<Arc<[u8]>>, value: Obj) {
         let key = key.into();
-        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
-            *existing = value;
-        } else {
-            self.entries.push((key, value));
+        if let Some(at) = self.position(&key) {
+            self.entries[at].1 = value;
+            return;
+        }
+        let at = self.entries.len();
+        if let Some(index) = &mut self.index {
+            index.insert(key.clone(), at);
+        }
+        self.entries.push((key, value));
+        if at == INDEX_FROM {
+            let keys = self.entries.iter().enumerate();
+            self.index = Some(keys.map(|(i, (k, _))| (k.clone(), i)).collect());
+        }
+    }
+
+    fn position(&self, key: &[u8]) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.get(key).copied(),
+            None => self.entries.iter().position(|(k, _)| k.as_ref() == key),
         }
     }
 
     /// Busca una clave por sus bytes, sin barra inicial.
     pub fn get(&self, key: &[u8]) -> Option<&Obj> {
-        self.entries
-            .iter()
-            .find(|(k, _)| k.as_ref() == key)
-            .map(|(_, v)| v)
+        self.position(key).map(|at| &self.entries[at].1)
     }
 
     /// Recorre los pares clave y valor.
@@ -633,6 +652,23 @@ mod tests {
             Obj::Name(b"Foo".to_vec().into()).as_name(),
             Some(&b"Foo"[..])
         );
+    }
+
+    #[test]
+    fn a_wide_dictionary_keeps_order_and_replaces_repeated_keys() {
+        let mut d = Dict::new();
+        for k in 0..200_000i64 {
+            d.insert(format!("N{k}").into_bytes(), Obj::Int(k));
+        }
+        for k in [0, 31, 32, 33, 199_999i64] {
+            d.insert(format!("N{k}").into_bytes(), Obj::Int(-k - 1));
+            assert_eq!(d.get(format!("N{k}").as_bytes()), Some(&Obj::Int(-k - 1)));
+        }
+        assert_eq!(d.len(), 200_000);
+        assert_eq!(d.get(b"N34"), Some(&Obj::Int(34)));
+        assert_eq!(d.get(b"M"), None);
+        let first: Vec<_> = d.iter().take(2).map(|(k, _)| k.to_vec()).collect();
+        assert_eq!(first, [b"N0".to_vec(), b"N1".to_vec()]);
     }
 
     fn tokens(input: &[u8]) -> Vec<Token> {

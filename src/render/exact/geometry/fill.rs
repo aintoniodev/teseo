@@ -116,8 +116,12 @@ impl FillShape {
         if n == 0 {
             return;
         }
-        scratch.diffs.clear();
-        scratch.diffs.resize(n, 0);
+        // Siempre a cero entre llamadas: así cada una solo toca lo suyo, y
+        // un trazado pequeño no paga el ancho de la fila.
+        if scratch.crossings.len() < n {
+            scratch.crossings.resize(n, 0);
+        }
+        let (mut first, mut past) = (n, 0);
         let last_t = run.t[n - 1];
         let ox = run.origin.x;
         let oy = run.origin.y;
@@ -127,7 +131,7 @@ impl FillShape {
         let edges = &self.edges;
         let t = run.t;
         {
-            let diffs = &mut scratch.diffs;
+            let diffs = &mut scratch.crossings;
             let side = |p: Point| dx * (p.y - oy) - dy * (p.x - ox);
             self.index.query(
                 run.origin,
@@ -153,6 +157,8 @@ impl FillShape {
                     let index = first_greater(t, crossing_t);
                     if index < n {
                         diffs[index] += sign;
+                        first = first.min(index);
+                        past = past.max(index + 1);
                     }
                 },
             );
@@ -161,8 +167,14 @@ impl FillShape {
         let mut winding = 0i32;
         let mut inside = false;
         let mut start = 0usize;
-        for (i, &delta) in scratch.diffs.iter().enumerate() {
-            winding += delta;
+        let touched = scratch
+            .crossings
+            .iter_mut()
+            .enumerate()
+            .take(past)
+            .skip(first);
+        for (i, delta) in touched {
+            winding += std::mem::take(delta);
             let now = match rule {
                 FillRule::NonZero => winding != 0,
                 FillRule::EvenOdd => winding & 1 != 0,
