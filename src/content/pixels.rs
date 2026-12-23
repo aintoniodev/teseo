@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::color::{MAX_COMPONENTS, Space};
+use crate::content::image_budget::{AreaReducer, MOST_SOURCE_PIXELS, Size};
+use crate::content::image_mask::Weights;
 use crate::content::resources::{ImageInput, get_optional, required};
 use crate::document::Document;
 use crate::error::Error;
@@ -32,37 +34,132 @@ pub fn is_dct(doc: &Document, dict: &Dict) -> Result<bool, Error> {
     Ok(matches!(last.as_name(), Some(b"DCTDecode" | b"DCT")))
 }
 
-/// Lee una imagen de `width` x `height` a RGB.
+/// Lee una imagen de `width` x `height` a RGB; con `target`, reducida a ese
+/// tamaño mientras se lee, pesando el color por `weights` si tiene máscara.
 pub(crate) fn decode_image(
     doc: &Document,
     dict: &Dict,
     input: &ImageInput<'_>,
-    (width, height): (u32, u32),
-    bits: i64,
+    (size, bits, target): (Size, i64, Option<Size>),
+    weights: Option<Weights>,
 ) -> Result<ImageData, Error> {
+    let reducer = target.map(|target| AreaReducer::new(size, target, 3).weighted(weights));
+    let rgb = read_plane(doc, dict, input, (size, bits), (3, reducer))?;
+    Ok(ImageData::Rgb(rgb))
+}
+
+/// Como `decode_image`, quedándose con las `channels` primeras componentes de
+/// cada píxel RGB: con una, el plano de alfa de una `/SMask`.
+pub(crate) fn decode_plane(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (size, bits, target): (Size, i64, Option<Size>),
+    channels: usize,
+) -> Result<Arc<[u8]>, Error> {
+    let reducer = target.map(|target| AreaReducer::new(size, target, channels));
+    read_plane(doc, dict, input, (size, bits), (channels, reducer))
+}
+
+fn read_plane(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (size, bits): (Size, i64),
+    (channels, mut reducer): (usize, Option<AreaReducer>),
+) -> Result<Arc<[u8]>, Error> {
+    let pixels = u64::from(size.0) * u64::from(size.1);
+    let shape = (size, bits, reducer.is_some());
+    let mut plane = Vec::new();
+    plane_rows(doc, dict, input, shape, channels, &mut |line| {
+        match &mut reducer {
+            Some(reducer) => reducer.push(line),
+            None => {
+                // Se reserva con la primera fila: las muestras ya se han comprobado.
+                if plane.is_empty() {
+                    plane.reserve_exact(pixels as usize * channels);
+                }
+                plane.extend_from_slice(line);
+            }
+        }
+    })?;
+    Ok(reducer.map_or_else(|| Arc::from(plane), AreaReducer::finish))
+}
+
+/// Las filas de la imagen ya convertidas; con `streamed`, sin guardar entero lo
+/// que se pueda leer por filas.
+pub(crate) fn plane_rows(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    (size, bits, streamed): (Size, i64, bool),
+    channels: usize,
+    sink: &mut dyn FnMut(&[u8]),
+) -> Result<(), Error> {
+    let (width, height) = size;
     let pixels = u64::from(width) * u64::from(height);
-    if pixels > jpeg::MAX_PIXELS {
+    let most = if streamed {
+        MOST_SOURCE_PIXELS
+    } else {
+        jpeg::MAX_PIXELS
+    };
+    if pixels > most {
         return Err(Error::Invalid("imagen demasiado grande".into()));
     }
     let raw_space = required(doc, dict, b"ColorSpace", "Image /ColorSpace")?;
     let space = Space::parse(doc, &raw_space)?;
-    let size = (width as usize, height as usize);
     let bits = if is_dct(doc, dict)? {
         8
     } else {
         checked_bits(bits)?
     };
     let mut converter = Converter::new(doc, dict, &space, bits as u32)?;
-    let mut rgb = Vec::new();
-    let components = space.components();
-    sample_rows(doc, dict, input, (components, size, bits), &mut |samples| {
-        // Se reserva con la primera fila: las muestras ya se han comprobado.
-        if rgb.is_empty() {
-            rgb.reserve_exact(pixels as usize * 3);
+    let (mut line, components) = (Vec::new(), space.components());
+    let shape = (components, (width as usize, height as usize), bits);
+    let row = &mut |samples: &[u16]| {
+        line.clear();
+        converter.row(samples, &mut line)?;
+        if channels < 3 {
+            for i in 0..line.len() / 3 {
+                line.copy_within(i * 3..i * 3 + channels, i * channels);
+            }
+            line.truncate(line.len() / 3 * channels);
         }
-        converter.row(samples, &mut rgb)
-    })?;
-    Ok(ImageData::Rgb(Arc::from(rgb)))
+        sink(&line);
+        Ok(())
+    };
+    if streamed {
+        reduced_rows(doc, dict, input, shape, row)
+    } else {
+        sample_rows(doc, dict, input, shape, row)
+    }
+}
+
+/// Como `sample_rows`, sin guardar entero lo que se pueda leer por filas: un
+/// Flate con o sin predictor. Lo demás se decodifica como siempre.
+pub(crate) fn reduced_rows(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+    shape: (usize, (usize, usize), usize),
+    row: &mut dyn FnMut(&[u16]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let (components, (width, height), bits) = shape;
+    if !is_dct(doc, dict)? {
+        let per_row = width * components;
+        let mut samples = vec![0u16; per_row];
+        let chain = filters::parse(dict, |obj| doc.deref(obj))?;
+        let raw = input.raw(doc)?;
+        let row_bytes = (per_row * bits).div_ceil(8);
+        let streamed = filters::for_each_row(&chain, raw, (row_bytes, height), &mut |packed| {
+            unpack(packed, bits, &mut samples);
+            row(&samples)
+        })?;
+        if streamed {
+            return Ok(());
+        }
+    }
+    sample_rows(doc, dict, input, shape, row)
 }
 
 pub(crate) fn checked_bits(bits: i64) -> Result<usize, Error> {
@@ -225,6 +322,8 @@ struct Converter<'s> {
     /// Con un componente, el RGB de cada valor posible ya visto.
     table: Vec<Option<[u8; 3]>>,
     cache: HashMap<Vec<u16>, [u8; 3]>,
+    /// Gris o RGB de 8 bits sin `/Decode` propio: cada muestra ya es su byte.
+    direct: bool,
 }
 
 impl<'s> Converter<'s> {
@@ -233,7 +332,7 @@ impl<'s> Converter<'s> {
         if count == 0 || count > MAX_COMPONENTS {
             return Err(Error::Invalid("componentes de imagen no válidas".into()));
         }
-        let decode = match get_optional(doc, dict, b"Decode")? {
+        let decode: Vec<(f64, f64)> = match get_optional(doc, dict, b"Decode")? {
             None => (0..count).map(|i| space.default_decode(i, bits)).collect(),
             Some(Obj::Array(items)) if items.len() == count * 2 => items
                 .as_chunks::<2>()
@@ -248,8 +347,12 @@ impl<'s> Converter<'s> {
         } else {
             Vec::new()
         };
+        let direct = bits == 8
+            && matches!(space, Space::Gray | Space::Rgb)
+            && decode.iter().all(|&range| range == (0.0, 1.0));
         Ok(Self {
             space,
+            direct,
             decode,
             max: f64::from((1u32 << bits) - 1),
             table,
@@ -258,6 +361,13 @@ impl<'s> Converter<'s> {
     }
 
     fn row(&mut self, samples: &[u16], out: &mut Vec<u8>) -> Result<(), Error> {
+        if self.direct {
+            match self.decode.len() {
+                1 => out.extend(samples.iter().flat_map(|&v| [v as u8; 3])),
+                _ => out.extend(samples.iter().map(|&v| v as u8)),
+            }
+            return Ok(());
+        }
         for pixel in samples.chunks_exact(self.decode.len()) {
             let rgb = self.pixel(pixel)?;
             out.extend_from_slice(&rgb);
