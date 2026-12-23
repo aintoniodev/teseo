@@ -1,5 +1,7 @@
 //! Ondículas inversas 5/3 y 9/7 (ISO/IEC 15444-1, anexo F).
 
+use crate::pool;
+
 /// Muestras de extensión simétrica a cada lado.
 const EXTEND: usize = 4;
 
@@ -111,8 +113,120 @@ fn filter<T: Sample, const L: usize>(
     }
 }
 
+/// Filas que se filtran a la vez en horizontal, una por carril.
+const ROWS: usize = 8;
+
+/// Filas mínimas de una banda: con menos no compensa otro hilo.
+const BAND: usize = 64;
+
+/// Filtra las filas de `rows`, de `width` muestras que empiezan en `x0`.
+fn horizontal<T: Sample>(rows: &mut [T], width: usize, x0: usize) {
+    let mut line: Vec<[T; ROWS]> = Vec::new();
+    let mut copy = vec![T::default(); width * ROWS];
+    let mut blocks = rows.chunks_exact_mut(width * ROWS);
+    for block in &mut blocks {
+        copy.copy_from_slice(block);
+        filter(
+            &mut line,
+            (x0, width),
+            |i| std::array::from_fn(|r| copy[r * width + i]),
+            |i, lane: [T; ROWS]| {
+                for (r, value) in lane.into_iter().enumerate() {
+                    block[r * width + i] = value;
+                }
+            },
+        );
+    }
+    let mut line: Vec<[T; 1]> = Vec::new();
+    for row in blocks.into_remainder().chunks_exact_mut(width) {
+        copy[..width].copy_from_slice(row);
+        filter(&mut line, (x0, width), |i| [copy[i]], |i, [v]| row[i] = v);
+    }
+}
+
+/// Las filas `from..` de la imagen, con copia de las `EXTEND` vecinas de arriba
+/// y de abajo tal como estaban antes de filtrar.
+struct Band<'a, T> {
+    rows: &'a mut [T],
+    from: usize,
+    above: Vec<T>,
+    below: Vec<T>,
+}
+
+/// Filtra las columnas de una banda de una imagen de `height` filas que empieza
+/// en la fila `y0`. Da lo mismo que filtrarlas enteras: lo que se estropea en
+/// los extremos de cada tramo no pasa de los márgenes.
+fn vertical<T: Sample>(band: Band<'_, T>, width: usize, (y0, height): (usize, usize)) {
+    let Band {
+        rows,
+        from,
+        above,
+        below,
+    } = band;
+    let count = rows.len() / width;
+    if height == 1 {
+        for value in rows.iter_mut() {
+            if y0 % 2 == 1 {
+                *value = value.lone_odd();
+            }
+        }
+        return;
+    }
+    let mut line: Vec<[T; LANES]> = Vec::with_capacity(count + 2 * EXTEND);
+    for left in (0..width).step_by(LANES) {
+        let lanes = LANES.min(width - left);
+        line.clear();
+        for k in 0..count + 2 * EXTEND {
+            let at = (from + k) as isize - EXTEND as isize;
+            let y = reflect(at, height);
+            let source = if y < from {
+                &above[(y + above.len() / width - from) * width..]
+            } else if y >= from + count {
+                &below[(y - from - count) * width..]
+            } else {
+                &rows[(y - from) * width..]
+            };
+            let mut lane = [T::default(); LANES];
+            lane[..lanes].copy_from_slice(&source[left..left + lanes]);
+            line.push(lane);
+        }
+        T::lift(&mut line, y0 + from + EXTEND);
+        for (row, lane) in rows.chunks_exact_mut(width).zip(&line[EXTEND..]) {
+            row[left..left + lanes].copy_from_slice(&lane[..lanes]);
+        }
+    }
+}
+
+/// Parte la imagen en bandas de al menos `rows` filas.
+fn bands<T: Sample>(data: &mut [T], width: usize, rows: usize) -> Vec<Band<'_, T>> {
+    let height = data.len() / width;
+    let mut out = Vec::new();
+    let (mut rest, mut from) = (data, 0);
+    let mut above = Vec::new();
+    while from < height {
+        // La última se queda con el resto, para que ninguna sea diminuta.
+        let count = if height - from < 2 * rows {
+            height - from
+        } else {
+            rows
+        };
+        let (mine, after) = rest.split_at_mut(count * width);
+        let below = after[..after.len().min(EXTEND * width)].to_vec();
+        let next = mine[mine.len().saturating_sub(EXTEND * width)..].to_vec();
+        out.push(Band {
+            rows: mine,
+            from,
+            above: std::mem::replace(&mut above, next),
+            below,
+        });
+        (rest, from) = (after, from + count);
+    }
+    out
+}
+
 /// Deshace un nivel sobre `data`, ya entrelazado, de `width` x `height` cuya
-/// esquina está en `(x0, y0)`: primero las filas y luego las columnas.
+/// esquina está en `(x0, y0)`: primero las filas y luego las columnas, por
+/// bandas entre los hilos.
 pub(crate) fn inverse<T: Sample>(
     data: &mut [T],
     (width, height): (usize, usize),
@@ -121,29 +235,17 @@ pub(crate) fn inverse<T: Sample>(
     if width == 0 || height == 0 {
         return;
     }
-    let mut line: Vec<[T; 1]> = Vec::new();
-    for row in data.chunks_exact_mut(width).take(height) {
-        let copy = row.to_vec();
-        filter(&mut line, (x0, width), |i| [copy[i]], |i, [v]| row[i] = v);
-    }
-    let mut line: Vec<[T; LANES]> = Vec::new();
-    let mut columns = vec![[T::default(); LANES]; height];
-    for left in (0..width).step_by(LANES) {
-        let count = LANES.min(width - left);
-        for (y, lane) in columns.iter_mut().enumerate() {
-            let at = y * width + left;
-            lane[..count].copy_from_slice(&data[at..at + count]);
-        }
-        filter(
-            &mut line,
-            (y0, height),
-            |i| columns[i],
-            |i, lane| {
-                let at = i * width + left;
-                data[at..at + count].copy_from_slice(&lane[..count]);
-            },
-        );
-    }
+    let data = &mut data[..width * height];
+    let rows = BAND.max(
+        height
+            .div_ceil(pool::thread_count() * 2)
+            .next_multiple_of(ROWS),
+    );
+    let jobs: Vec<&mut [T]> = data.chunks_mut(width * rows).collect();
+    pool::for_each_job(jobs, |band| horizontal(band, width, x0));
+    pool::for_each_job(bands(data, width, rows), |band| {
+        vertical(band, width, (y0, height));
+    });
 }
 
 #[cfg(test)]
@@ -189,6 +291,32 @@ mod tests {
             for (a, b) in data.iter().zip(&image) {
                 assert!((a - b).abs() < 0.01, "{width}x{height}: {a} {b}");
             }
+        }
+    }
+
+    #[test]
+    fn bands_give_the_same_as_whole_columns() {
+        let (width, height) = (35, 101);
+        let image: Vec<f32> = (0..width * height)
+            .map(|i| ((i * 7919) % 511) as f32 - 255.0)
+            .collect();
+        for y0 in [0, 1] {
+            let mut whole = image.clone();
+            let mut split = image.clone();
+            for part in super::bands(&mut whole, width, height) {
+                super::vertical(part, width, (y0, height));
+            }
+            let parts = super::bands(&mut split, width, 8);
+            assert!(parts.len() > 8);
+            for part in parts.into_iter().rev() {
+                super::vertical(part, width, (y0, height));
+            }
+            assert!(
+                whole
+                    .iter()
+                    .zip(&split)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
         }
     }
 }
