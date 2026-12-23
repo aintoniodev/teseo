@@ -1,5 +1,6 @@
 //! Pila fija de operandos y análisis de arrays y diccionarios de contenido.
 
+use crate::content::interp::is_known_operator;
 use crate::content::lexer::{Lexer, StringKind, TokenKind};
 use crate::error::Error;
 
@@ -133,8 +134,9 @@ pub fn parse_array<'a, const B: bool>(
     lex: &mut Lexer<'a, B>,
     arena: &mut Vec<ArrayItem<'a>>,
     offset: u64,
-) -> Result<(usize, usize), Error> {
+) -> Result<(usize, usize, bool), Error> {
     let start = arena.len();
+    let mut flawed = false;
     loop {
         let Some(tok) = lex.next_common()? else {
             if lex.at_limit() {
@@ -159,17 +161,23 @@ pub fn parse_array<'a, const B: bool>(
                 skip_dict(lex)?;
                 arena.push(ArrayItem::Other);
             }
-            TokenKind::DictEnd => {}
+            TokenKind::DictEnd => flawed = true,
             TokenKind::Keyword(word) => match word {
                 b"true" | b"false" => arena.push(ArrayItem::Bool),
                 b"null" => arena.push(ArrayItem::Null),
+                // Falta el `]`: se cierra aquí y el operador se ejecuta.
+                _ if is_known_operator(word) => {
+                    lex.unread(word.len());
+                    flawed = true;
+                    break;
+                }
                 // Basura dentro del array: se salta.
-                _ => {}
+                _ => flawed = true,
             },
         }
     }
     let len = arena.len() - start;
-    Ok((start, len))
+    Ok((start, len, flawed))
 }
 
 /// Descarta un array anidado cuyo `[` ya se consumió.

@@ -3,18 +3,21 @@
 
 use crate::content::builder::Builder;
 use crate::content::lexer::Lexer;
+use crate::content::marks::is_mark;
 use crate::content::resources::ResourceScopeId;
 use crate::content::state::GraphicsState;
 use crate::error::Error;
 use crate::geom::Matrix;
 use crate::scene::{Node, NodeId, Op, Scene, SoftMask};
-use crate::syntax::ObjRef;
+use crate::syntax::{ObjRef, Stream};
 
 /// El recurso que falló.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Failed {
     Object(ObjRef),
     Named(&'static str, ResourceScopeId, Vec<u8>),
+    /// Los datos de un formulario o de una celda.
+    Content(ObjRef),
 }
 
 /// Fallos que se perdonan como mucho. Acota lo que cuesta un fichero hostil,
@@ -37,13 +40,24 @@ pub(crate) struct Skips {
 }
 
 impl Skips {
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Cuenta algo que falta o está a medias y no es un error de por sí.
+    pub(crate) fn add(&mut self, pieces: u32) {
+        self.count = self.count.saturating_add(pieces);
+    }
+
     /// El error queda para cuando no hay nada que dibujar: entonces se
     /// devuelve el primero que se perdonó.
     pub(crate) fn check_something_drawn(&self, scene: &mut Scene) -> Result<(), Error> {
         scene.skipped = self.count;
         let mut ops = scene.nodes.iter().flat_map(|node| &node.ops);
         match &self.first {
-            Some(first) if ops.all(|op| matches!(op, Op::Child { .. })) => Err(first.copy()),
+            Some(first) if ops.all(|op| matches!(op, Op::Child { .. }) || is_mark(scene, op)) => {
+                Err(first.copy())
+            }
             _ => Ok(()),
         }
     }
@@ -101,6 +115,45 @@ impl Builder<'_> {
             self.failed.insert(key, error.copy());
         }
         result
+    }
+
+    /// Como `remembered`, para descomprimir los datos de `object`.
+    pub(crate) fn remembered_content(
+        &mut self,
+        object: ObjRef,
+        read: impl FnOnce(&mut Self) -> Result<Vec<u8>, Error>,
+    ) -> Result<Vec<u8>, Error> {
+        let key = Failed::Content(object);
+        if let Some(error) = self.failed.get(&key) {
+            return Err(error.copy());
+        }
+        let result = read(self);
+        if let Err(error) = &result {
+            self.failed.insert(key, error.copy());
+        }
+        result
+    }
+
+    /// Un flujo cortado se usa hasta donde llega, pero se avisa.
+    pub(crate) fn note_partial(&mut self, stream: &Stream) {
+        if self.doc.is_partial(stream) {
+            self.skips.add(1);
+        }
+    }
+
+    /// Recuerda que a `node` le falta algo.
+    pub(crate) fn built_node(&mut self, node: NodeId, before: u32) {
+        let missing = self.skips.count - before;
+        if missing > 0 {
+            self.torn_nodes.insert(node, missing);
+        }
+    }
+
+    /// Usar otra vez un nodo incompleto cuenta como volver a construirlo.
+    pub(crate) fn reuse_node(&mut self, node: NodeId) {
+        if let Some(&missing) = self.torn_nodes.get(&node) {
+            self.skips.add(missing);
+        }
     }
 
     /// Una máscara suave que vale 0 en todas partes.

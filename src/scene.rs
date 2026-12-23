@@ -463,6 +463,8 @@ pub struct Tiling {
 pub enum Paint {
     Rgb([f32; 3]),
     Tiling(TilingId),
+    /// El sitio de una pieza omitida; se decide al acabar la escena.
+    Mark,
 }
 
 /// Serie de glifos: una por cada `Tj`, `TJ`, `'` o `"`.

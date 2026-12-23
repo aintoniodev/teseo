@@ -174,6 +174,20 @@ where
     Ok(out)
 }
 
+thread_local! {
+    /// El último filtro de este hilo solo pudo entregar una parte.
+    static PARTIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn note_partial() {
+    PARTIAL.set(true);
+}
+
+/// Si desde la última llamada algún flujo se quedó a medias.
+pub(crate) fn take_partial() -> bool {
+    PARTIAL.replace(false)
+}
+
 /// Aplica la cadena de filtros a `raw`.
 pub fn decode(filters: &[Filter], raw: &[u8], cap: Cap) -> Result<Vec<u8>, Error> {
     let Some((first, rest)) = filters.split_first() else {
@@ -226,10 +240,13 @@ fn flate(input: &[u8], parms: &Dict, cap: Cap) -> Result<Vec<u8>, Error> {
     };
     // Un flujo dañado vale hasta donde se entienda.
     let data = inflated.or_else(|error| {
-        let part = crate::flate::salvage(input, limit);
+        let (part, complete) = crate::flate::salvage(input, limit);
         if part.is_empty() {
             Err(error)
         } else {
+            if !complete {
+                note_partial();
+            }
             Ok(part)
         }
     })?;

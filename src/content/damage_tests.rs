@@ -277,7 +277,7 @@ fn a_damaged_image_is_the_only_thing_left_out() {
 
 #[test]
 fn a_damaged_image_uncovers_nothing() {
-    // La que tapaba no deja ver la de debajo.
+    // La que tapaba no deja ver la de debajo: donde estaban queda en gris.
     let resources = "/XObject << /Under 6 0 R /Bad 5 0 R >>";
     let extras = [image(0, true), image(0, false)];
     let shown = draw(
@@ -285,7 +285,7 @@ fn a_damaged_image_uncovers_nothing() {
         resources,
         &extras,
     );
-    assert_eq!(at(&shown, 50, 25), WHITE);
+    assert_eq!(at(&shown, 50, 25), [191; 3]);
     // En una máscara suave, la máscara entera queda en blanco.
     let group = stream(
         "/Type /XObject /Subtype /Form /BBox [0 0 100 100] \

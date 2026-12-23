@@ -367,6 +367,7 @@ impl Builder<'_> {
                             children.push(child);
                             LayerPaint::Child(children.len() as u32 - 1)
                         }
+                        Paint::Mark => return None,
                     };
                     layers.push(Layer { rects, rule, paint });
                 }

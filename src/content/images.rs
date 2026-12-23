@@ -46,8 +46,14 @@ impl Builder<'_> {
         }
         let rest = lex.rest();
         let scope = exec.scope();
-        let Inline { dict, data, end } =
-            inline::read(rest, |dict| self.resolve_inline_space(scope, dict))?;
+        let read = inline::read(rest, |dict| self.resolve_inline_space(scope, dict));
+        let Inline { dict, data, end } = match read {
+            Ok(read) => read,
+            Err(error) => {
+                lex.advance(inline::past_end(rest));
+                return Err(error);
+            }
+        };
         lex.advance(end);
         if exec.hidden() {
             return Ok(());

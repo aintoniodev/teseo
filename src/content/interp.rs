@@ -2,6 +2,7 @@
 
 use crate::color::{MAX_COMPONENTS, Space};
 use crate::content::builder::{Builder, PatternInfo};
+use crate::content::lenient::is_damage;
 use crate::content::lexer::{Lexer, StringKind, TokenKind, decode_name, decode_string};
 use crate::content::operands::{ArrayItem, Operand, OperandStack, parse_array, skip_dict};
 use crate::content::optional::MarkedContent;
@@ -31,6 +32,8 @@ pub(crate) struct PathState {
     pub(crate) subpath_start: Option<Point>,
     pub(crate) pending_nonzero: bool,
     pub(crate) pending_evenodd: bool,
+    /// Se ha perdido algún trozo: como recorte no vale.
+    pub(crate) broken: bool,
 }
 
 impl PathState {
@@ -43,6 +46,7 @@ impl PathState {
             subpath_start: None,
             pending_nonzero: false,
             pending_evenodd: false,
+            broken: false,
         }
     }
 
@@ -341,6 +345,13 @@ impl RunBuilder {
     }
 }
 
+fn flawed_array(offset: u64) -> Error {
+    Error::Syntax {
+        offset,
+        what: "array sin cerrar o con basura",
+    }
+}
+
 /// Un camino por pintar, ya guardado en la escena.
 struct PaintedPath {
     mode: PaintMode,
@@ -364,7 +375,7 @@ pub struct Exec<'a> {
     pub(crate) spec: Option<Box<SpecControl>>,
     run_glyphs: Vec<RunGlyph>,
     last_font: Option<(Vec<u8>, crate::content::state::FontDefId)>,
-    marks: MarkedContent,
+    pub(crate) marks: MarkedContent,
 }
 
 impl<'a> Exec<'a> {
@@ -449,7 +460,7 @@ impl<'d> Builder<'d> {
                 Ok(Some(tok)) => tok,
                 Ok(None) => break,
                 Err(e) => {
-                    self.skip_token(&exec, &mut lex, e)?;
+                    self.skip_token(&mut exec, &mut lex, e)?;
                     continue;
                 }
             };
@@ -459,15 +470,18 @@ impl<'d> Builder<'d> {
                 TokenKind::Literal(s) => exec.operands.push(Operand::Str(s, StringKind::Literal)),
                 TokenKind::Hex(s) => exec.operands.push(Operand::Str(s, StringKind::Hex)),
                 TokenKind::ArrayStart => match parse_array(&mut lex, &mut exec.arena, tok.offset) {
-                    Ok((start, len)) => exec.operands.push(Operand::Array {
-                        start: start as u32,
-                        len: len as u32,
-                    }),
-                    Err(e) => self.skip_token(&exec, &mut lex, e)?,
+                    Ok((start, len, flawed)) => {
+                        let (start, len) = (start as u32, len as u32);
+                        exec.operands.push(Operand::Array { start, len });
+                        if flawed {
+                            self.forgive(flawed_array(tok.offset))?;
+                        }
+                    }
+                    Err(e) => self.skip_token(&mut exec, &mut lex, e)?,
                 },
                 TokenKind::DictStart => match skip_dict(&mut lex) {
                     Ok(()) => exec.operands.push(Operand::Dict),
-                    Err(e) => self.skip_token(&exec, &mut lex, e)?,
+                    Err(e) => self.skip_token(&mut exec, &mut lex, e)?,
                 },
                 // Cierres sueltos.
                 TokenKind::ArrayEnd | TokenKind::DictEnd => {
@@ -485,7 +499,7 @@ impl<'d> Builder<'d> {
                             self.operator::<false, false>(&mut exec, &mut lex, word, tok.offset)
                         };
                         if let Err(e) = done {
-                            self.forgive_operator(&mut exec, &mut lex, word, e)?;
+                            self.forgive_operator(&mut exec, word, e)?;
                         }
                         exec.operands.reset();
                         exec.arena.clear();
@@ -595,10 +609,17 @@ impl<'d> Builder<'d> {
                 TokenKind::Literal(s) => exec.operands.push(Operand::Str(s, StringKind::Literal)),
                 TokenKind::Hex(s) => exec.operands.push(Operand::Str(s, StringKind::Hex)),
                 TokenKind::ArrayStart => match parse_array(lex, &mut exec.arena, tok.offset) {
-                    Ok((start, len)) => exec.operands.push(Operand::Array {
-                        start: start as u32,
-                        len: len as u32,
-                    }),
+                    Ok((start, len, flawed)) => {
+                        let (start, len) = (start as u32, len as u32);
+                        exec.operands.push(Operand::Array { start, len });
+                        if flawed {
+                            let error = flawed_array(tok.offset);
+                            if SPEC {
+                                return Err(error);
+                            }
+                            self.forgive(error)?;
+                        }
+                    }
                     Err(e) => {
                         if lex.boundary_bad() {
                             return Ok(true);
@@ -635,7 +656,7 @@ impl<'d> Builder<'d> {
                             if SPEC {
                                 return Err(e);
                             }
-                            self.forgive_operator(exec, lex, word, e)?;
+                            self.forgive_operator(exec, word, e)?;
                         }
                         exec.operands.reset();
                         exec.arena.clear();
@@ -651,13 +672,33 @@ impl<'d> Builder<'d> {
 
     fn skip_token<const B: bool>(
         &mut self,
-        exec: &Exec<'_>,
+        exec: &mut Exec<'_>,
         lex: &mut Lexer<'_, B>,
         error: Error,
     ) -> Result<(), Error> {
         self.forgive_token(lex, error)?;
         self.lose_text_clip(exec);
+        exec.path.broken |= exec.path.has_path;
         Ok(())
+    }
+
+    /// Si `scn` nombraba un patrón, queda uno que no se puede pintar: el
+    /// relleno dejará su marca.
+    fn lose_pattern(exec: &mut Exec<'_>, fill: bool) {
+        let (space, color) = if fill {
+            (&exec.state.fill_space, &mut exec.state.fill_color)
+        } else {
+            (&exec.state.stroke_space, &mut exec.state.stroke_color)
+        };
+        if matches!(
+            space,
+            ColorSpace::Pattern(_) | ColorSpace::PatternSpecial(_)
+        ) {
+            *color = ColorValue::Pattern {
+                def: PatternDefId(u32::MAX),
+                color: None,
+            };
+        }
     }
 
     /// En los modos que recortan, lo que se salta puede ser texto del recorte:
@@ -669,15 +710,16 @@ impl<'d> Builder<'d> {
     }
 
     /// Un operador que falla por el fichero no hace nada.
-    fn forgive_operator<const B: bool>(
+    fn forgive_operator(
         &mut self,
         exec: &mut Exec<'_>,
-        lex: &mut Lexer<'_, B>,
         word: &[u8],
         error: Error,
     ) -> Result<(), Error> {
         self.forgive(error)?;
         self.lose_text_clip(exec);
+        let builds_path = matches!(word, b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re");
+        exec.path.broken |= builds_path || exec.path.has_path;
         match word {
             // Su `EMC` no debe cerrar la secuencia de fuera. Si no se sabe qué
             // capa es, no se enseña.
@@ -691,8 +733,10 @@ impl<'d> Builder<'d> {
                 exec.state.font = None;
                 exec.last_font = None;
             }
-            // Sin final de imagen, el resto son sus datos.
-            b"BI" => lex.advance(lex.rest().len()),
+            b"BI" => self.mark_square(exec, exec.state.ctm),
+            b"sh" => self.mark_clip(exec),
+            // Un patrón que no se lee no deja el color anterior.
+            b"scn" | b"SCN" => Self::lose_pattern(exec, word == b"scn"),
             _ => {}
         }
         Ok(())
@@ -2056,7 +2100,11 @@ impl<'d> Builder<'d> {
         if membership.is_some_and(|object| self.is_hidden(object)) {
             return Ok(());
         }
-        self.do_xobject(exec, name)
+        let result = self.do_xobject(exec, name);
+        if result.as_ref().is_err_and(is_damage) {
+            self.mark_xobject(exec, name);
+        }
+        result
     }
 
     fn marked_content(&mut self, exec: &mut Exec<'_>, word: &[u8]) -> Result<(), Error> {
@@ -2167,6 +2215,9 @@ impl<'d> Builder<'d> {
             ColorValue::Rgb(rgb) => Ok(ResolvedPaint::Paint(Paint::Rgb(rgb))),
             ColorValue::UnsetPattern | ColorValue::Invisible => {
                 Err(Error::Invalid("color de patrón sin seleccionar".into()))
+            }
+            ColorValue::Pattern { def, .. } if def.0 == u32::MAX => {
+                Err(Error::Invalid("patrón que no se pudo leer".into()))
             }
             ColorValue::Pattern { def, color } => match self.pattern_info(def).clone() {
                 PatternInfo::Tiling {
@@ -2316,9 +2367,17 @@ impl<'d> Builder<'d> {
         } else {
             Ok(())
         };
-        if (path.pending_nonzero || path.pending_evenodd)
-            && let Some(id) = path_id
+        if let Some(id) = path_id
+            && painted.as_ref().is_err_and(is_damage)
         {
+            self.mark_paint(exec, mode, id, path.path_ctm, rule);
+        }
+        if (path.pending_nonzero || path.pending_evenodd)
+            && let Some(mut id) = path_id
+        {
+            if path.broken {
+                id = self.scene.add_path_slice(&[], &[]);
+            }
             if path.pending_nonzero {
                 let clip = if SPEC {
                     let clip = self.intern_spec_clip(exec, id, stored_ctm, dual, FillRule::NonZero);
@@ -2519,8 +2578,11 @@ impl<'d> Builder<'d> {
         let dual = SPEC && spec_prior;
         let stored_ctm = if dual { spec_local_ctm } else { path.path_ctm };
         if (path.pending_nonzero || path.pending_evenodd)
-            && let Some(id) = path_id
+            && let Some(mut id) = path_id
         {
+            if path.broken {
+                id = self.scene.add_path_slice(&[], &[]);
+            }
             if path.pending_nonzero {
                 let clip = if SPEC {
                     let clip = self.intern_spec_clip(exec, id, stored_ctm, dual, FillRule::NonZero);

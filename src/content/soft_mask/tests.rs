@@ -235,7 +235,7 @@ fn non_isolated_group_blends_with_the_backdrop_color() {
 }
 
 #[test]
-fn transfer_that_is_not_one_to_one_is_identity() {
+fn transfer_that_is_not_one_to_one_blanks_the_mask() {
     let form = group("0 0 50 50", "/CS /DeviceGray", "", "1 g 0 0 30 30 re f");
     let two = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0] /C1 [1 1] /N 1 >>";
     let mask = format!("/S /Luminosity /G 5 0 R /TR {two}");
@@ -244,7 +244,7 @@ fn transfer_that_is_not_one_to_one_is_identity() {
         &mask,
         &[form],
     );
-    check(&bytes, &[(15, 15, 1.0), (40, 40, 0.0), (75, 75, 0.0)]);
+    check(&bytes, &[(15, 15, 0.0), (75, 75, 0.0)]);
 }
 
 #[test]

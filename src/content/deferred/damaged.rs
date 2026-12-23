@@ -1,20 +1,19 @@
 //! Imágenes dañadas que se descubren al leerlas, con la escena ya construida.
 //! Se omite cada una sin destapar lo que ocultaba.
 
-use super::footprint::hidden_ops;
 use super::{PendingImage, unseen};
 use crate::content::lenient::is_damage;
+use crate::content::marks::{is_mark, mark_op, unit_square};
 use crate::error::Error;
 use crate::geom::Matrix;
 use crate::scene::{Node, Op, Paint, Scene, SoftMask};
 use std::collections::HashSet;
 
-/// Las imágenes que no se han podido leer.
+/// Las imágenes que no se han podido leer, o solo a medias.
 #[derive(Default)]
 pub(super) struct Failures {
     ids: HashSet<usize>,
-    /// De ellas, las que tapaban lo que tuvieran justo debajo.
-    opaque: HashSet<usize>,
+    partial: HashSet<usize>,
     /// El error de la primera que no sea de una anotación.
     first: Option<Error>,
 }
@@ -38,31 +37,53 @@ impl Failures {
         for &id in ids {
             scene.images[id] = unseen();
             self.ids.insert(id);
-            if pending.opaque {
-                self.opaque.insert(id);
-            }
         }
         Ok(())
     }
 
-    /// Con todas leídas: máscaras incompletas en blanco, lo tapado sigue sin
-    /// verse y, si no queda nada dibujado, el error.
+    /// Los huecos `ids` se pintan con lo que se ha podido leer.
+    pub(super) fn cut(&mut self, ids: &[usize]) {
+        self.partial.extend(ids);
+    }
+
+    /// Con todas leídas: máscaras incompletas en blanco, una marca en el sitio
+    /// de cada omitida y, si no queda nada dibujado, el error.
     pub(super) fn settle(self, scene: &mut Scene) -> Result<(), Error> {
-        if self.ids.is_empty() {
+        let missing = self.ids.len() + self.partial.len();
+        if missing == 0 {
             return Ok(());
         }
-        scene.skipped = scene.skipped.saturating_add(self.ids.len() as u32);
+        scene.skipped = scene.skipped.saturating_add(missing as u32);
         self.blank_masks(scene);
-        self.keep_hidden(scene);
+        self.mark(scene);
         let mut ops = scene.nodes.iter().flat_map(|node| &node.ops);
-        let nothing = ops.all(|op| match op {
-            Op::Child { .. } => true,
-            Op::Image { image, .. } => self.ids.contains(&image.index()),
-            _ => false,
-        });
+        let nothing = ops.all(|op| matches!(op, Op::Child { .. }) || is_mark(scene, op));
         match self.first {
             Some(error) if nothing => Err(error),
             _ => Ok(()),
+        }
+    }
+
+    fn mark(&self, scene: &mut Scene) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let square = unit_square(scene);
+        for node in 0..scene.nodes.len() {
+            for at in 0..scene.nodes[node].ops.len() {
+                let Op::Image {
+                    image,
+                    to_node,
+                    state,
+                } = scene.nodes[node].ops[at]
+                else {
+                    continue;
+                };
+                if self.ids.contains(&image.index()) {
+                    let to_node = scene.matrices[to_node.index()];
+                    scene.nodes[node].ops[at] = mark_op(scene, square, to_node, state);
+                }
+            }
         }
     }
 
@@ -99,23 +120,10 @@ impl Failures {
     }
 
     fn draws_failed(&self, node: &Node) -> bool {
-        node.ops
-            .iter()
-            .any(|op| matches!(op, Op::Image { image, .. } if self.ids.contains(&image.index())))
-    }
-
-    fn keep_hidden(&self, scene: &mut Scene) {
-        let opaque = |image: usize| self.opaque.contains(&image);
-        for i in 0..scene.nodes.len() {
-            let hidden = hidden_ops(scene, &scene.nodes[i], &opaque);
-            if !hidden.is_empty() {
-                let mut at = 0;
-                scene.nodes[i].ops.retain(|_| {
-                    at += 1;
-                    !hidden.contains(&(at - 1))
-                });
-            }
-        }
+        node.ops.iter().any(|op| {
+            matches!(op, Op::Image { image, .. }
+                if self.ids.contains(&image.index()) || self.partial.contains(&image.index()))
+        })
     }
 }
 

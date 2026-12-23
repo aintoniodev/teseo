@@ -214,6 +214,11 @@ impl<'a, const B: bool> Lexer<'a, B> {
         data.get(self.pos..).unwrap_or(&[])
     }
 
+    /// Devuelve a `rest` los últimos `count` bytes leídos del flujo actual.
+    pub(crate) fn unread(&mut self, count: usize) {
+        self.pos = self.pos.saturating_sub(count);
+    }
+
     /// Salta `count` bytes de `rest`.
     pub fn advance(&mut self, count: usize) {
         self.pos += count.min(self.rest().len());

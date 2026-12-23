@@ -614,6 +614,7 @@ impl<'a> BandWorker<'a> {
             return Ok(());
         }
         match paint_copy {
+            Paint::Mark => return Err(Error::Invalid("marca sin resolver".into())),
             Paint::Rgb(color) => {
                 let cov = std::mem::take(&mut self.st.coverage);
                 self.composite_coverage(
@@ -723,6 +724,7 @@ impl<'a> BandWorker<'a> {
             return Ok(());
         }
         match paint_copy {
+            Paint::Mark => return Err(Error::Invalid("marca sin resolver".into())),
             Paint::Rgb(color) => {
                 let cov = std::mem::take(&mut self.st.coverage);
                 self.composite_coverage(
@@ -1162,6 +1164,7 @@ impl<'a> BandWorker<'a> {
             }
         }
         match paint {
+            Paint::Mark => return Err(Error::Invalid("marca sin resolver".into())),
             Paint::Rgb(color) => {
                 self.composite_coverage(
                     &cov,

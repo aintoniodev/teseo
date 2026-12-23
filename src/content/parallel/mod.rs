@@ -489,7 +489,8 @@ impl Session {
         mut chunk: SpecChunk,
         predicted: &Predicted,
     ) -> Option<AcceptedChunk> {
-        if self.bx_depth != 0 {
+        // Un camino roto solo lo lleva bien el intérprete en serie.
+        if self.bx_depth != 0 || self.path.broken {
             return None;
         }
         let spec = &*chunk.spec;
@@ -789,6 +790,7 @@ impl Session {
                     subpath_start: chunk.path.subpath_start,
                     pending_nonzero: new_pending_nz,
                     pending_evenodd: new_pending_eo,
+                    broken: false,
                 };
             }
             self.path.pending_nonzero = new_pending_nz;
@@ -1016,8 +1018,8 @@ fn range_end_ok(chunks: &[Vec<u8>], start: u64, end: u64, total: u64) -> bool {
             | TokenKind::Literal(_)
             | TokenKind::Hex(_) => has_operands = true,
             TokenKind::ArrayStart => match parse_array(&mut lex, &mut arena, tok.offset) {
-                Ok(_) => has_operands = true,
-                Err(_) => return false,
+                Ok((_, _, false)) => has_operands = true,
+                _ => return false,
             },
             TokenKind::DictStart => match skip_dict(&mut lex) {
                 Ok(()) => has_operands = true,

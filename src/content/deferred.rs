@@ -185,6 +185,11 @@ pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) ->
         let (dict, input) = group.pending.input.parts();
         match parse_image_source(doc, dict, input, shrink) {
             Ok(image) => {
+                if let Input::Stream(stream) = &group.pending.input
+                    && doc.is_partial(stream)
+                {
+                    failed.cut(&group.ids);
+                }
                 for id in group.ids {
                     scene.images[id] = image.clone();
                 }

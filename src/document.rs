@@ -10,7 +10,7 @@ use crate::pool::{parallel_chunks, parallel_map};
 use crate::source::Source;
 use crate::syntax::{Dict, Lexer, Obj, ObjRef, Stream, Token};
 use crate::sys::Advice;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -542,10 +542,12 @@ pub struct Document {
     /// El mismo fichero con el índice reconstruido, cuando un objeto no
     /// cuadra con su xref.
     repair: OnceLock<Option<Box<Document>>>,
-    /// Bytes que quedan para buscar finales de flujo sin `/Length`.
-    search_budget: AtomicU64,
-    /// Finales de flujo ya buscados, por donde empiezan sus datos.
-    stream_ends: Mutex<HashMap<usize, Option<usize>>>,
+    /// Dónde hay un `endstream` o un `endobj`, para los flujos sin `/Length`
+    /// que valga. Se busca todo de una vez: lo que se encuentra no depende
+    /// del orden en que se pidan.
+    stream_marks: OnceLock<Vec<usize>>,
+    /// Flujos que solo se han podido descomprimir en parte.
+    partial: Mutex<HashSet<u64>>,
     /// Páginas bajo cada nodo del árbol sin `/Count`.
     page_counts: Mutex<HashMap<ObjRef, u32>>,
 }
@@ -1105,6 +1107,11 @@ impl Document {
         }
     }
 
+    /// Si `stream`, ya descomprimido, estaba cortado.
+    pub(crate) fn is_partial(&self, stream: &Stream) -> bool {
+        self.partial.lock().unwrap().contains(&stream.range.start)
+    }
+
     pub(crate) fn page_count_of(&self, node: ObjRef) -> Option<u32> {
         self.page_counts.lock().unwrap().get(&node).copied()
     }
@@ -1119,7 +1126,6 @@ impl Document {
     }
 
     fn new(source: Source, xref: XrefTable, trailer: Dict) -> Self {
-        let search_bytes = (source.len() as u64).saturating_mul(4) + (1 << 20);
         Self {
             source,
             xref,
@@ -1135,8 +1141,8 @@ impl Document {
             substitutes: Default::default(),
             lenient: false,
             repair: OnceLock::new(),
-            search_budget: AtomicU64::new(search_bytes),
-            stream_ends: Mutex::default(),
+            stream_marks: OnceLock::new(),
+            partial: Mutex::default(),
             page_counts: Mutex::default(),
         }
     }
@@ -1463,21 +1469,11 @@ impl Document {
         if let Some(end) = end {
             return Ok(end);
         }
-        let known = self.stream_ends.lock().unwrap().get(&data_start).copied();
-        let end = known.unwrap_or_else(|| self.search_end(data_start));
-        end.ok_or_else(|| syntax(data_start, "falta endstream"))
-    }
-
-    fn search_end(&self, data_start: usize) -> Option<usize> {
-        let data: &[u8] = &self.source;
-        let budget = self.search_budget.load(Ordering::Relaxed);
-        let limit = usize::try_from(budget).unwrap_or(usize::MAX);
-        let end = recover::search_stream_end(data, data_start.min(data.len()), limit);
-        let spent = end.map_or(budget, |end| end.saturating_sub(data_start) as u64);
-        self.search_budget
-            .store(budget.saturating_sub(spent), Ordering::Relaxed);
-        self.stream_ends.lock().unwrap().insert(data_start, end);
-        end
+        let marks = self
+            .stream_marks
+            .get_or_init(|| recover::stream_marks(data));
+        let end = recover::stream_end_at(data, marks, data_start.min(data.len()));
+        Ok(end)
     }
 
     fn read_compressed(
@@ -1696,7 +1692,11 @@ impl Document {
         let raw_len = raw.len();
         let mut chain = filters::parse(&stream.dict, |obj| self.deref_obj(obj, stack, depth + 1))?;
         self.load_jbig2_globals(&mut chain, stack, depth)?;
+        filters::take_partial();
         let mut decoded = filters::decode(&chain, raw, cap)?;
+        if filters::take_partial() {
+            self.partial.lock().unwrap().insert(stream.range.start);
+        }
         if raw_len >= filters::PARALLEL_INFLATE_THRESHOLD
             && decoded.capacity() > decoded.len().saturating_add(1 << 20)
         {

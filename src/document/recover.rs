@@ -354,25 +354,30 @@ pub(super) fn recover(source: &Source, known: Option<&XrefTable>) -> Result<Docu
     Ok(doc)
 }
 
-/// Fin de los datos de un flujo cuya `/Length` no vale: antes de `endstream`,
-/// de `endobj` o del fin del fichero.
-pub(super) fn search_stream_end(data: &[u8], start: usize, limit: usize) -> Option<usize> {
-    let window = &data[..data.len().min(start.saturating_add(limit))];
-    // Una sola pasada: el presupuesto de quien llama cuenta lo recorrido.
+/// Dónde empieza cada `endstream` y cada `endobj`.
+pub(super) fn stream_marks(data: &[u8]) -> Vec<usize> {
     let mark = |at: &usize| {
-        let rest = &window[*at..];
+        let rest = &data[*at..];
         rest.starts_with(b"endstream") || rest.starts_with(b"endobj")
     };
-    let cut = (start..window.len())
-        .find(mark)
-        .or((window.len() == data.len()).then_some(data.len()))?;
+    (0..data.len())
+        .filter(|&at| data[at] == b'e')
+        .filter(mark)
+        .collect()
+}
+
+/// Fin de los datos de un flujo cuya `/Length` no vale: antes del primer
+/// `endstream` o `endobj`, o del fin del fichero.
+pub(super) fn stream_end_at(data: &[u8], marks: &[usize], start: usize) -> usize {
+    let next = marks.partition_point(|&at| at < start);
+    let cut = marks.get(next).copied().unwrap_or(data.len());
     let body = &data[start..cut];
     let body = body
         .strip_suffix(b"\r\n")
         .or_else(|| body.strip_suffix(b"\n"))
         .or_else(|| body.strip_suffix(b"\r"))
         .unwrap_or(body);
-    Some(start + body.len())
+    start + body.len()
 }
 
 /// Si tras `end` viene `endstream`.

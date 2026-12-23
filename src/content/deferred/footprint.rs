@@ -164,11 +164,7 @@ fn parents_first(scene: &Scene) -> Vec<usize> {
 }
 
 /// Las imágenes de `node` que otra opaca, puesta después justo encima, tapa.
-pub(super) fn hidden_ops(
-    scene: &Scene,
-    node: &Node,
-    opaque: &dyn Fn(usize) -> bool,
-) -> HashSet<usize> {
+fn hidden_ops(scene: &Scene, node: &Node, opaque: &dyn Fn(usize) -> bool) -> HashSet<usize> {
     let (mut covered, mut hidden) = (HashSet::new(), HashSet::new());
     for (at, op) in node.ops.iter().enumerate().rev() {
         let Op::Image {

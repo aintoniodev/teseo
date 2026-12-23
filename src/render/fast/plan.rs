@@ -152,7 +152,7 @@ fn op_is_tiling(scene: &Scene, op: &Op) -> Option<TilingId> {
     match *op {
         Op::Fill { paint, .. } | Op::Stroke { paint, .. } => match &scene.paints[paint.index()] {
             Paint::Tiling(t) => Some(*t),
-            Paint::Rgb(_) => None,
+            Paint::Rgb(_) | Paint::Mark => None,
         },
         _ => None,
     }

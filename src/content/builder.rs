@@ -233,6 +233,8 @@ pub struct Builder<'d> {
     pub(crate) text: crate::content::embedded_text::OutlineText,
     /// Fallos del fichero ya perdonados y el primero de ellos.
     pub(crate) skips: Skips,
+    /// Nodos a los que les falta algo, con cuánto se saltó al construirlos.
+    pub(crate) torn_nodes: HashMap<NodeId, u32>,
     /// Recursos que ya fallaron, con su error.
     pub(crate) failed: HashMap<Failed, Error>,
     /// Máscaras suaves que no se pudieron construir enteras.
@@ -282,6 +284,7 @@ impl<'d> Builder<'d> {
             live_content: 0,
             skips: Skips::default(),
             failed: HashMap::new(),
+            torn_nodes: HashMap::new(),
             broken_masks: HashMap::new(),
             prefetched_shadings: HashMap::new(),
             meshes: Default::default(),
@@ -662,6 +665,11 @@ impl<'d> Builder<'d> {
         Ok(id)
     }
 
+    /// Si se está construyendo ya el formulario `object`.
+    pub(crate) fn is_active(&self, object: ObjRef) -> bool {
+        self.active.contains(&object)
+    }
+
     pub fn get_pattern_def(
         &mut self,
         scope: ResourceScopeId,
@@ -786,6 +794,7 @@ impl<'d> Builder<'d> {
         };
         let (key, initial) = form_inputs(def, effective_scope, parent_state, placement);
         if let Some(&id) = self.node_cache.get(&key) {
+            self.reuse_node(id);
             return Ok(id);
         }
         if depth > MAX_DEPTH {
@@ -804,8 +813,11 @@ impl<'d> Builder<'d> {
             ops: Vec::new(),
         });
         self.active.push(def.object);
-        let result = self.execute_stream(&def.stream, None, effective_scope, initial, depth);
+        let before = self.skips.count();
+        let source = (def.object, &*def.stream);
+        let result = self.execute_stream(source, None, effective_scope, initial, depth);
         self.active.pop();
+        self.built_node(node_id, before);
         let ops = result?;
         self.scene.nodes[node_id.index()].ops = ops;
         self.node_cache.insert(key, node_id);
@@ -848,6 +860,7 @@ impl<'d> Builder<'d> {
             color: color_key,
         });
         if let Some(&id) = self.node_cache.get(&key) {
+            self.reuse_node(id);
             return Ok(id);
         }
         if depth > MAX_DEPTH {
@@ -875,8 +888,11 @@ impl<'d> Builder<'d> {
         }
         self.active.push(object);
         let decoded = self.prefetched_streams.remove(&object);
-        let result = self.execute_stream(&stream, decoded, effective_scope, initial, depth);
+        let before = self.skips.count();
+        let source = (object, &*stream);
+        let result = self.execute_stream(source, decoded, effective_scope, initial, depth);
         self.active.pop();
+        self.built_node(node_id, before);
         let ops = result?;
         self.scene.nodes[node_id.index()].ops = ops;
         self.node_cache.insert(key, node_id);
@@ -896,7 +912,7 @@ impl<'d> Builder<'d> {
     /// descomprimido (`decoded`) o por descomprimir.
     fn execute_stream(
         &mut self,
-        stream: &Stream,
+        (object, stream): (ObjRef, &Stream),
         decoded: Option<Vec<u8>>,
         scope: ResourceScopeId,
         initial: Box<GraphicsState>,
@@ -904,8 +920,10 @@ impl<'d> Builder<'d> {
     ) -> Result<Vec<Op>, Error> {
         let bytes = match decoded {
             Some(bytes) => bytes,
-            None => self.load_content(stream)?,
+            // Un flujo que no se descomprime se intenta una sola vez.
+            None => self.remembered_content(object, |b| b.load_content(stream))?,
         };
+        self.note_partial(stream);
         let len = bytes.len();
         let ops = self.execute_content(&[bytes], scope, initial, depth);
         self.live_content = self.live_content.saturating_sub(len);
@@ -917,7 +935,9 @@ impl<'d> Builder<'d> {
         let stream = resolved
             .as_stream()
             .ok_or_else(|| Error::Invalid("Contents no es un flujo".into()))?;
-        self.load_content(stream)
+        let content = self.load_content(stream)?;
+        self.note_partial(stream);
+        Ok(content)
     }
 
     fn load_content_chunks(&mut self, page: &PageInfo) -> Result<Vec<Vec<u8>>, Error> {

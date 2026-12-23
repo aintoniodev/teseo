@@ -9,34 +9,35 @@ const STEP: usize = 32 << 10;
 
 /// Descomprime pidiendo trozos grandes hasta `careful` y mínimos desde ahí,
 /// porque el trozo en que falla se pierde. Para al pasar de `limit`.
-fn decode(payload: &[u8], careful: usize, limit: usize) -> Vec<u8> {
+fn decode(payload: &[u8], careful: usize, limit: usize) -> (Vec<u8>, bool) {
     let mut core = InflateCore::new(payload);
     let mut output = Vec::new();
     loop {
         let start = output.len();
         let step = careful.saturating_sub(start).min(STEP) + HUFFMAN_SLACK;
         if output.try_reserve(step).is_err() {
-            return output;
+            return (output, false);
         }
         output.resize(start + step, 0);
         let Ok(chunk) = core.decode_chunk(&mut output, start) else {
             output.truncate(start);
-            return output;
+            return (output, false);
         };
         output.truncate(chunk.end);
         if chunk.finished || chunk.end > limit || chunk.end == start {
-            return output;
+            return (output, chunk.finished);
         }
     }
 }
 
 /// Lo que se entiende de `input`, hasta un byte más de `limit`. Vacío si no se
-/// saca nada.
-pub(crate) fn salvage(input: &[u8], limit: usize) -> Vec<u8> {
+/// saca nada. El segundo valor dice si está entero: a veces solo falta o
+/// falla la suma de comprobación.
+pub(crate) fn salvage(input: &[u8], limit: usize) -> (Vec<u8>, bool) {
     let Ok(payload) = parse_zlib_header(input) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    let reached = decode(payload, usize::MAX, limit).len();
+    let reached = decode(payload, usize::MAX, limit).0.len();
     decode(payload, reached, limit)
 }
 
@@ -59,19 +60,20 @@ mod tests {
         let data: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
         let whole = stored(&data);
         // Sin Adler-32 sale entero; truncado, casi todo lo que había.
-        assert_eq!(salvage(&whole, usize::MAX), data);
-        let cut = salvage(&whole[..whole.len() - 1000], usize::MAX);
+        assert_eq!(salvage(&whole, usize::MAX), (data.clone(), true));
+        let (cut, complete) = salvage(&whole[..whole.len() - 1000], usize::MAX);
+        assert!(!complete);
         assert!(cut.len() > data.len() - 1700 && data.starts_with(&cut));
     }
 
     #[test]
     fn nothing_from_a_bad_header() {
-        assert!(salvage(b"no es zlib", usize::MAX).is_empty());
+        assert!(salvage(b"no es zlib", usize::MAX).0.is_empty());
     }
 
     #[test]
     fn stops_at_the_limit() {
         let whole = stored(&[7u8; 50_000]);
-        assert!(salvage(&whole, 100).len() > 100);
+        assert!(salvage(&whole, 100).0.len() > 100);
     }
 }

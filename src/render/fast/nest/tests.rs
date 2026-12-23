@@ -204,6 +204,7 @@ impl<'a> Slow<'a> {
                 let color = match self.top_op(&tiling, at).expect("fondo").clone() {
                     Paint::Rgb(c) => c.map(f64::from),
                     Paint::Tiling(child) => self.mean(child),
+                    Paint::Mark => unreachable!("sin marcas"),
                 };
                 for (total, value) in sum.iter_mut().zip(color) {
                     *total += value;
@@ -232,6 +233,7 @@ impl<'a> Slow<'a> {
         match self.top_op(&tiling, local).expect("fondo").clone() {
             Paint::Rgb(c) => c.map(f64::from),
             Paint::Tiling(child) => self.sample(child, local, area),
+            Paint::Mark => unreachable!("sin marcas"),
         }
     }
 }

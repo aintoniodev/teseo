@@ -728,6 +728,7 @@ fn paint_color(scene: &Scene, paint: crate::scene::PaintId) -> [f32; 3] {
             c[2].clamp(0.0, 1.0),
         ],
         Paint::Tiling(_) => [0.0, 0.0, 0.0],
+        Paint::Mark => crate::content::marks::GRAY,
     }
 }
 
