@@ -636,63 +636,71 @@ mod tests {
         assert!((cut - expected).abs() < expected * 0.2, "{cut} {expected}");
     }
 
+    /// Banda de filas 16 a 39 del lienzo de prueba.
+    const HAIR_BAND: Region = Region {
+        x0: 0,
+        y0: 16,
+        x1: SIDE as i32,
+        y1: 40,
+    };
+
+    /// Los bits del lote de `HAIR_BAND` tras `draw` y sus píxeles apuntados.
+    fn lot_bits(draw: impl FnOnce(&mut Worker)) -> (Vec<u32>, Vec<usize>) {
+        let mut worker = Worker::default();
+        worker.reset_region(SIDE, 16, 24);
+        worker.ensure_batch_color([0.0; 3]);
+        draw(&mut worker);
+        let cov = worker.batch_cov.iter().map(|c| c.to_bits()).collect();
+        (cov, worker.batch_touched)
+    }
+
+    /// Pinta un anillo finísimo por las dos vías, que deben coincidir bit a
+    /// bit. Dice si cayó en la de dentro y si dejó tinta.
+    fn both_ways(m: &Matrix, square: RectF) -> (bool, bool) {
+        let rings = Rings::new(m, 0.004, Corner::Miter);
+        let widths = rings.hair.expect("finísimo");
+        let (x0, y0) = (f64::from(square.x0), f64::from(square.y0));
+        let (x1, y1) = (f64::from(square.x1), f64::from(square.y1));
+        let p = quad(&rings.m4, x0, y0, x1, y1);
+        let sides = lot_bits(|w| {
+            for i in 0..4 {
+                w.add_hairline(p[i], p[(i + 1) % 4], widths[i % 2]);
+            }
+        });
+        let drawn = lot_bits(|w| draw_ring(w, &rings, &square));
+        assert_eq!(drawn, sides, "{m:?} {square:?}");
+        (hairline::well_inside(&p, &HAIR_BAND), !sides.1.is_empty())
+    }
+
     /// La vía de los anillos que caen enteros en la banda deja, bit a bit, lo
-    /// que sus cuatro lados pintados uno a uno; también los que asoman fuera y
-    /// los que tocan justo el margen de dos subceldas.
+    /// que sus cuatro lados pintados uno a uno; también los que asoman fuera.
     #[test]
     fn a_hair_ring_is_its_four_sides_bit_for_bit() {
-        let band = Region {
-            x0: 0,
-            y0: 16,
-            x1: SIDE as i32,
-            y1: 40,
-        };
-        let bits = |draw: &dyn Fn(&mut Worker)| {
-            let mut worker = Worker::default();
-            worker.reset_region(SIDE, 16, 24);
-            worker.ensure_batch_color([0.0; 3]);
-            draw(&mut worker);
-            let cov: Vec<u32> = worker.batch_cov.iter().map(|c| c.to_bits()).collect();
-            (cov, worker.batch_touched.clone())
-        };
-        // Pinta por las dos vías y dice si el anillo cayó en la de dentro.
-        let same = |m: &Matrix, square: RectF| {
-            let rings = Rings::new(m, 0.004, Corner::Miter);
-            let widths = rings.hair.expect("finísimo");
-            let (x0, y0) = (f64::from(square.x0), f64::from(square.y0));
-            let (x1, y1) = (f64::from(square.x1), f64::from(square.y1));
-            let p = quad(&rings.m4, x0, y0, x1, y1);
-            let sides = bits(&|w| {
-                for i in 0..4 {
-                    w.add_hairline(p[i], p[(i + 1) % 4], widths[i % 2]);
-                }
-            });
-            let drawn = bits(&|w| draw_ring(w, &rings, &square));
-            assert_eq!(drawn, sides, "{m:?} {square:?}");
-            (hairline::well_inside(&p, &band), !sides.1.is_empty())
-        };
         // Anillos con tinta fuera y dentro de la vía sin recorte.
         let mut seen = [0usize; 2];
-        let mut outside = 0;
+        let mut blank = 0;
         for m in matrices() {
             for step in 0..400 {
                 let t = step as f32;
                 let (x, y) = (t * 0.173 - 6.0, t * 0.119 - 4.0);
                 let side = 0.6 + (step % 7) as f32 * 1.9;
-                let square = rect(x, y, x + side, y + side * 0.7);
-                let (inside, inked) = same(&m, square);
+                let (inside, inked) = both_ways(&m, rect(x, y, x + side, y + side * 0.7));
                 seen[usize::from(inside)] += usize::from(inked);
-                outside += usize::from(!inked);
+                blank += usize::from(!inked);
             }
         }
         assert!(seen[0] > 100 && seen[1] > 100, "{seen:?}");
-        // Y bastantes fuera de la banda, que no llegan a recorrerse.
-        assert!(outside > 100, "{outside}");
-        // Las esquinas a dos subceldas justas de los cuatro bordes entran; a
-        // una más hacia fuera por cualquiera de ellos, ya no.
-        let exact = [0.5, 16.5, 63.5, 39.5];
+        // Y bastantes sin tinta en la banda.
+        assert!(blank > 100, "{blank}");
+    }
+
+    /// Las esquinas a dos subceldas justas de los cuatro bordes entran en la
+    /// vía sin recorte; a una más hacia fuera por cualquiera de ellos, ya no.
+    #[test]
+    fn a_hair_ring_two_subcells_from_the_edge_is_inside() {
         let identity = Matrix::identity();
-        let edged = |v: [f32; 4]| same(&identity, rect(v[0], v[1], v[2], v[3])).0;
+        let edged = |v: [f32; 4]| both_ways(&identity, rect(v[0], v[1], v[2], v[3])).0;
+        let exact = [0.5, 16.5, 63.5, 39.5];
         assert!(edged(exact));
         for side in 0..4 {
             let mut out = exact;
@@ -701,6 +709,17 @@ mod tests {
             let mut within = exact;
             within[side] -= if side < 2 { -0.25 } else { 0.25 };
             assert!(edged(within), "{within:?}");
+        }
+    }
+
+    /// Un lado justo en el borde de arriba o de la izquierda de la banda pinta
+    /// su primera fila o columna: el anillo no está fuera.
+    #[test]
+    fn a_hair_ring_touching_the_band_edge_still_inks() {
+        let identity = Matrix::identity();
+        for square in [rect(8.0, 10.0, 20.0, 16.0), rect(-5.0, 20.0, 0.0, 30.0)] {
+            let (inside, inked) = both_ways(&identity, square);
+            assert!(!inside && inked, "{square:?}");
         }
     }
 
