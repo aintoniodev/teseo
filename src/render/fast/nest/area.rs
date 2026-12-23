@@ -473,7 +473,8 @@ impl<'a> Coverage<'a> {
         weight: f64,
     ) {
         let shapes = cell.shapes(index);
-        if !self.spend(1 + (shapes.len() / 16) as u32) {
+        // Recortar un trapecio cuesta mucho más que mirar una pieza.
+        if !self.spend(1 + (shapes.len() / 4) as u32) {
             return self.add(cell.mean, weight * part.size());
         }
         let own = part.bounds();

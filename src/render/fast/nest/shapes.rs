@@ -19,6 +19,10 @@ const MAX_STEPS: f64 = 128.0;
 /// Bordes y capas de una celda, como mucho.
 const MAX_EDGES: usize = 4096;
 const MAX_LAYERS: usize = 256;
+/// Trapecios de una celda, como mucho, y de todas las del modelo: cada nivel
+/// guarda los suyos (unos 60 MiB en total como mucho).
+const MAX_TRAPEZOIDS: usize = 1 << 14;
+const MODEL_TRAPEZOIDS: usize = 1 << 19;
 /// Partes en que se divide cada eje donde hay bordes inclinados. Más fina
 /// (32, 64) gasta más en tramos cortos y en casillas que mirar.
 const SPLIT: usize = 16;
@@ -136,6 +140,8 @@ struct Layout {
 pub(super) struct Layouts {
     seen: HashMap<Vec<u64>, Option<Rc<Layout>>>,
     work: usize,
+    /// Trapecios que quedan por repartir.
+    room: usize,
 }
 
 impl Layouts {
@@ -143,6 +149,7 @@ impl Layouts {
         Self {
             seen: HashMap::new(),
             work,
+            room: MODEL_TRAPEZOIDS,
         }
     }
 
@@ -165,6 +172,7 @@ impl Layouts {
                 layout
             }
         }?;
+        self.room = self.room.checked_sub(layout.trapezoids.len())?;
         let painted = |slot: Slot| match slot {
             Slot::Child(layer) => paint[layer as usize],
             other => other,
@@ -372,6 +380,9 @@ fn layout(bbox: Rect, layers: &[Outline], work: &mut usize) -> Option<Layout> {
             _ => {
                 let from = out.trapezoids.len() as u32;
                 out.trapezoids.extend(pieces);
+                if out.trapezoids.len() > MAX_TRAPEZOIDS {
+                    return None;
+                }
                 out.ranges.push((from, out.trapezoids.len() as u32));
                 Slot::Mixed(out.ranges.len() as u32 - 1)
             }
