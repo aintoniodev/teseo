@@ -9,6 +9,7 @@ mod geometry;
 mod markers;
 mod mq;
 mod packets;
+mod phase;
 mod progression;
 mod reader;
 mod tagtree;
@@ -102,6 +103,13 @@ pub(crate) struct Decoded {
     pub components: Vec<Plane>,
 }
 
+/// La cabecera y cuántos componentes hay, sin decodificar.
+pub(crate) fn info(data: &[u8]) -> Result<(Header, usize), Error> {
+    let (header, stream) = boxes::split(data)?;
+    let count = Codestream::parse(stream)?.size.components.len();
+    Ok((header, count))
+}
+
 /// Ancho y alto de la imagen entera.
 pub(crate) fn size(data: &[u8]) -> Result<(u32, u32), Error> {
     let (_, stream) = boxes::split(data)?;
@@ -143,9 +151,15 @@ pub(crate) fn decode(data: &[u8], want: Option<(u32, u32)>) -> Result<Decoded, E
     if !drawn {
         return Err(failure.unwrap_or_else(|| bad("sin datos de imagen")));
     }
+    let area = image_rect(&stream.size);
     for plane in &mut image.components {
         if plane.data.is_empty() {
             plane.data = Samples::gray(plane.depth, plane.width * plane.height);
+        }
+        if reduce > 0 {
+            let full = geometry::component_rect(area, plane.dx, plane.dy);
+            let offset = |origin| phase::offset(origin, reduce);
+            phase::shift(plane, (offset(full.x0), offset(full.y0)));
         }
     }
     Ok(image)

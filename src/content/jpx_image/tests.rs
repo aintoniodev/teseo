@@ -5,7 +5,7 @@ use crate::content::{build_scene, build_scene_for};
 use crate::document::Document;
 use crate::jpx::tests::{BASE, Setup, codestream};
 use crate::pages::PageTree;
-use crate::scene::{ImageData, Scene};
+use crate::scene::{ImageData, ImageSource, Scene};
 use crate::syntax::ObjRef;
 use crate::view::View;
 
@@ -150,19 +150,32 @@ fn sides(drawn: &[u32], side: Option<u32>) -> Vec<u32> {
     scene.unwrap().images.iter().map(|i| i.width).collect()
 }
 
+/// El lado al que se lee la imagen de 64 dibujada a `drawn` píxeles en una
+/// página que no cabe entera.
+fn coarse_side(drawn: f64) -> u32 {
+    let doc = Document::from_bytes(file("", b"", "<< >>", &[levelled()])).unwrap();
+    let object = doc.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap();
+    let stream = object.as_stream().unwrap();
+    let shrink = Shrink {
+        budgeted: false,
+        coarse: true,
+        ..Shrink::new((drawn, drawn), 1.0)
+    };
+    let input = ImageInput::Stream(stream);
+    let image = parse_image_source(&doc, &stream.dict, input, Some(shrink)).unwrap();
+    image.width
+}
+
 #[test]
-fn the_drawn_size_picks_the_resolution() {
-    // Nunca por debajo del doble de lo dibujado.
-    assert_eq!(sides(&[4], Some(100)), [8]);
-    assert_eq!(sides(&[8], Some(100)), [16]);
-    assert_eq!(sides(&[9], Some(100)), [32]);
-    assert_eq!(sides(&[50], Some(100)), [64]);
-    // Sin vista y al ampliar, entera.
+fn only_a_page_that_does_not_fit_reads_a_lower_resolution() {
+    // Si cabe, entera: la banda baja no es el promedio de la imagen.
+    assert_eq!(sides(&[4], Some(100)), [64]);
     assert_eq!(sides(&[4], None), [64]);
-    assert_eq!(sides(&[4], Some(1000)), [64]);
-    // Usada a varios tamaños, manda el mayor, en cualquier orden.
-    assert_eq!(sides(&[4, 16], Some(100)), [32]);
-    assert_eq!(sides(&[16, 4], Some(100)), [32]);
+    // Si no, nunca por debajo del doble de lo dibujado.
+    assert_eq!(coarse_side(4.0), 8);
+    assert_eq!(coarse_side(8.0), 16);
+    assert_eq!(coarse_side(9.0), 32);
+    assert_eq!(coarse_side(50.0), 64);
 }
 
 #[test]
@@ -179,7 +192,7 @@ fn a_page_over_budget_shrinks_jpx_too() {
     assert_eq!(side(Some(Shrink::new((16.0, 16.0), 1.0))), 32 * 32);
     assert_eq!(side(Some(Shrink::new((16.0, 16.0), 0.25))), 8 * 8);
     assert_eq!(side(Some(Shrink::new((16.0, 16.0), 0.375))), 12 * 12);
-    assert_eq!(side(Some(Shrink::unbudgeted((16.0, 16.0)))), 32 * 32);
+    assert_eq!(side(Some(Shrink::unbudgeted((16.0, 16.0)))), 64 * 64);
     assert_eq!(side(None), 64 * 64);
 }
 
@@ -210,4 +223,77 @@ fn a_shrunk_jpx_keeps_its_opacity() {
     assert_eq!(&rgb[..3], [200, 100, 50]);
     let alpha = alpha.unwrap();
     assert_eq!((alpha.width, alpha.data[0]), (8, 128));
+}
+
+/// Un JPX gris de 64 x 64 con columnas alternas de `values`, dibujado muy
+/// pequeño: la imagen que se guarda, en RGB y alfa.
+fn striped(extra: &str, values: [i32; 2], data: impl Fn(Vec<u8>) -> Vec<u8>) -> ImageSource {
+    let setup = Setup {
+        size: (64, 64),
+        levels: 3,
+        components: 1,
+        colour: false,
+        ..BASE
+    };
+    let plane = (0..64 * 64).map(|i| values[i % 2]).collect();
+    let dict =
+        format!("/Type /XObject /Subtype /Image /Width 64 /Height 64 /Filter /JPXDecode {extra}");
+    let image = stream(&dict, &data(codestream(&setup, &[plane])));
+    let doc = Document::from_bytes(file("", b"", "<< >>", &[image])).unwrap();
+    let object = doc.resolve(ObjRef { num: 5, r#gen: 0 }).unwrap();
+    let stream = object.as_stream().unwrap();
+    let shrink = Some(Shrink {
+        coarse: true,
+        ..Shrink::unbudgeted((4.0, 4.0))
+    });
+    let input = ImageInput::Stream(stream);
+    parse_image_source(&doc, &stream.dict, input, shrink).unwrap()
+}
+
+/// Entrada 0 negra, la 200 blanca y las demás rojas.
+fn table() -> Vec<[u8; 3]> {
+    (0..=200)
+        .map(|i| match i {
+            0 => [0; 3],
+            200 => [255; 3],
+            _ => [255, 0, 0],
+        })
+        .collect()
+}
+
+fn only_table_greys(image: &ImageSource) {
+    let (rgb, _) = image.decoded().unwrap();
+    assert!(
+        rgb.chunks_exact(3).all(|p| p == [0; 3] || p == [255; 3]),
+        "{:?}",
+        &rgb[..12]
+    );
+}
+
+#[test]
+fn indices_are_never_averaged() {
+    let hex: String = table()
+        .iter()
+        .flatten()
+        .map(|v| format!("{v:02x}"))
+        .collect();
+    let indexed = format!("/ColorSpace [/Indexed /DeviceRGB 200 <{hex}>]");
+    only_table_greys(&striped(&indexed, [0, 200], |data| data));
+    let mut pclr = vec![0, 201, 3, 7, 7, 7];
+    pclr.extend(table().iter().flatten());
+    let cmap = [0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2];
+    only_table_greys(&striped("", [0, 200], |data| {
+        jp2(&[(b"pclr", &pclr), (b"cmap", &cmap)], &data)
+    }));
+}
+
+#[test]
+fn a_colour_key_uses_the_decoded_samples() {
+    let image = striped("/ColorSpace /DeviceGray /Mask [200 200]", [40, 200], |d| d);
+    // Se decide a resolución entera: media columna pinta y media no.
+    let (rgb, alpha) = image.decoded().expect("muestras");
+    let alpha = alpha.expect("máscara de color");
+    assert_eq!((image.width, alpha.width), (64, 64));
+    assert_eq!((alpha.data[0], alpha.data[1], rgb[0]), (255, 0, 40));
+    assert!(!alpha.replaces_soft_mask);
 }

@@ -7,10 +7,10 @@ use crate::color::{Lab, Space};
 use crate::content::image_budget::{AreaReducer, Shrink, Size};
 use crate::content::image_mask::{self, Weights};
 use crate::content::pixels::{self, Converter};
-use crate::content::resources::{ImageInput, get_optional};
+use crate::content::resources::{ImageInput, as_integer, get_optional};
 use crate::document::Document;
 use crate::error::Error;
-use crate::jpx::{self, ColourSpec, Decoded, Plane, Samples};
+use crate::jpx::{self, ColourSpec, Decoded, Header, Plane, Samples};
 use crate::scene::{ImageAlpha, ImageData, ImageSource};
 use crate::syntax::{Dict, Obj};
 
@@ -102,11 +102,10 @@ impl<'a> Source<'a> {
 }
 
 /// Los canales tras la paleta (`cmap`), antes de `cdef`.
-fn all_channels(image: &Decoded, indexed: bool) -> Vec<Channel> {
+fn all_channels(header: &Header, count: usize, indexed: bool) -> Vec<Channel> {
     // Con `Indexed` en el PDF las muestras son los índices (7.4.9).
-    if !indexed && image.header.palette.is_some() && !image.header.mapping.is_empty() {
-        return image
-            .header
+    if !indexed && header.palette.is_some() && !header.mapping.is_empty() {
+        return header
             .mapping
             .iter()
             .map(|m| Channel {
@@ -115,7 +114,7 @@ fn all_channels(image: &Decoded, indexed: bool) -> Vec<Channel> {
             })
             .collect();
     }
-    (0..image.components.len())
+    (0..count)
         .map(|component| Channel {
             component,
             column: None,
@@ -123,18 +122,13 @@ fn all_channels(image: &Decoded, indexed: bool) -> Vec<Channel> {
         .collect()
 }
 
-/// Canales que da el fichero, con la paleta ya aplicada.
-fn image_channels(image: &Decoded) -> usize {
-    all_channels(image, false).len()
-}
-
 /// Separa color y opacidad según `cdef` y ordena el color (I.5.3.6).
-fn channels(image: &Decoded, indexed: bool, colours: Option<usize>) -> Channels {
-    let all = all_channels(image, indexed);
+fn channels(header: &Header, count: usize, indexed: bool, colours: Option<usize>) -> Channels {
+    let all = all_channels(header, count, indexed);
     let mut colour: Vec<(usize, Channel)> = Vec::new();
     let mut opacity = None;
     for (index, &channel) in all.iter().enumerate() {
-        let definition = image.header.definitions.iter().find(|d| d.channel == index);
+        let definition = header.definitions.iter().find(|d| d.channel == index);
         match definition {
             Some(d) if d.kind == 1 || d.kind == 2 => {
                 opacity.get_or_insert((channel, d.kind == 2));
@@ -147,9 +141,9 @@ fn channels(image: &Decoded, indexed: bool, colours: Option<usize>) -> Channels 
     }
     colour.sort_by_key(|&(order, _)| order);
     let mut colour: Vec<Channel> = colour.into_iter().map(|(_, c)| c).collect();
-    let wanted = colours.unwrap_or_else(|| default_colours(image, colour.len()));
+    let wanted = colours.unwrap_or_else(|| default_colours(header, colour.len()));
     // Sin `cdef`, el canal que sobra es la opacidad.
-    if opacity.is_none() && image.header.definitions.is_empty() && colour.len() == wanted + 1 {
+    if opacity.is_none() && header.definitions.is_empty() && colour.len() == wanted + 1 {
         opacity = colour.pop().map(|c| (c, false));
     }
     colour.truncate(wanted);
@@ -157,8 +151,8 @@ fn channels(image: &Decoded, indexed: bool, colours: Option<usize>) -> Channels 
 }
 
 /// Canales de color cuando el PDF no da espacio.
-fn default_colours(image: &Decoded, available: usize) -> usize {
-    let wanted = match image.header.colour {
+fn default_colours(header: &Header, available: usize) -> usize {
+    let wanted = match header.colour {
         Some(ColourSpec::Enumerated(12)) => 4,
         Some(ColourSpec::Enumerated(17)) => 1,
         Some(ColourSpec::Enumerated(16 | 18) | ColourSpec::Lab(_)) => 3,
@@ -180,13 +174,76 @@ struct Picture {
     declared: bool,
 }
 
-/// El tamaño mínimo que hay que reconstruir de una imagen de `full` píxeles:
-/// el doble de lo dibujado, o menos solo si la página no cabe.
+/// El tamaño mínimo que hay que reconstruir de una imagen de `full` píxeles;
+/// `None` es entera. La banda baja no es el promedio por áreas de la imagen, así
+/// que solo se usa cuando entera no cabe: el doble de lo dibujado, o menos.
 fn wanted(shrink: Option<Shrink>, full: Size) -> Option<Size> {
-    shrink.map(|shrink| {
+    shrink.filter(|shrink| shrink.coarse).map(|shrink| {
         let factor = shrink.factor.min(1.0);
         Shrink { factor, ..shrink }.least(full)
     })
+}
+
+/// El `/ColorSpace` del PDF, si sirve para este fichero: uno que pida más
+/// canales de los que trae no vale.
+fn declared_space(
+    doc: &Document,
+    dict: &Dict,
+    header: &Header,
+    count: usize,
+) -> Result<Option<Space>, Error> {
+    let Some(raw) = get_optional(doc, dict, b"ColorSpace")? else {
+        return Ok(None);
+    };
+    let space = Space::parse(doc, &raw)?;
+    let available = all_channels(header, count, false).len();
+    Ok((space.components() <= available).then_some(space))
+}
+
+/// Los rangos de una `/Mask` por color, si es la que manda.
+fn key_ranges(doc: &Document, dict: &Dict) -> Result<Option<Vec<i64>>, Error> {
+    if get_optional(doc, dict, b"SMask")?.is_some_and(|soft| soft.as_name() != Some(b"None")) {
+        return Ok(None);
+    }
+    let Some(Obj::Array(items)) = get_optional(doc, dict, b"Mask")? else {
+        return Ok(None);
+    };
+    items
+        .iter()
+        .map(|v| as_integer(&doc.deref(v)?, "Image /Mask"))
+        .collect::<Result<_, Error>>()
+        .map(Some)
+}
+
+/// Con índices (`Indexed` o paleta del fichero) o con clave de color, las
+/// muestras no se pueden promediar: hay que reconstruirlas todas.
+fn must_be_whole(doc: &Document, dict: &Dict, data: &[u8]) -> Result<bool, Error> {
+    let (header, count) = jpx::info(data)?;
+    Ok(header.palette.is_some()
+        || matches!(
+            declared_space(doc, dict, &header, count)?,
+            Some(Space::Indexed(_))
+        )
+        || key_ranges(doc, dict)?.is_some())
+}
+
+/// Lo que se le pide al decodificador: `want`, o la imagen entera si no se
+/// puede promediar. Una que no quepa entera no se sabe dibujar.
+fn request(
+    doc: &Document,
+    dict: &Dict,
+    data: &[u8],
+    want: Option<Size>,
+) -> Result<Option<Size>, Error> {
+    if !must_be_whole(doc, dict, data)? {
+        return Ok(want);
+    }
+    if jpx::output_size(data, None)? != jpx::size(data)? {
+        return Err(Error::Unsupported(
+            "JPX con índices demasiado grande".into(),
+        ));
+    }
+    Ok(None)
 }
 
 /// El tamaño al que se reconstruirá, según su fichero y lo que se dibuje.
@@ -197,7 +254,25 @@ pub(crate) fn stored_size(
     shrink: Option<Shrink>,
 ) -> Result<Size, Error> {
     let (data, _) = pixels::coded_data(doc, dict, input)?;
-    jpx::output_size(&data, wanted(shrink, jpx::size(&data)?))
+    let want = request(doc, dict, &data, wanted(shrink, jpx::size(&data)?))?;
+    jpx::output_size(&data, want)
+}
+
+/// Si el fichero trae el canal de opacidad que `/SMaskInData` pide usar.
+pub(crate) fn own_opacity(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+) -> Result<bool, Error> {
+    if mask_in_data(doc, dict)? <= 0 {
+        return Ok(false);
+    }
+    let (data, _) = pixels::coded_data(doc, dict, input)?;
+    let (header, count) = jpx::info(&data)?;
+    let declared = declared_space(doc, dict, &header, count)?;
+    let indexed = matches!(declared, Some(Space::Indexed(_)));
+    let colours = declared.as_ref().map(Space::components);
+    Ok(channels(&header, count, indexed, colours).opacity.is_some())
 }
 
 /// `/SMaskInData`: 0 si la opacidad del fichero no se usa.
@@ -210,15 +285,11 @@ pub(crate) fn mask_in_data(doc: &Document, dict: &Dict) -> Result<i64, Error> {
 
 fn load(doc: &Document, dict: &Dict, data: &[u8], want: Option<Size>) -> Result<Picture, Error> {
     let image = jpx::decode(data, want)?;
-    let declared = match get_optional(doc, dict, b"ColorSpace")? {
-        Some(raw) => Some(Space::parse(doc, &raw)?),
-        None => None,
-    };
-    // Un espacio que pide más canales de los que trae el fichero no sirve:
-    // vale el color del propio JPX.
-    let declared = declared.filter(|s| s.components() <= image_channels(&image));
+    let count = image.components.len();
+    let declared = declared_space(doc, dict, &image.header, count)?;
     let indexed = matches!(declared, Some(Space::Indexed(_)));
-    let channels = channels(&image, indexed, declared.as_ref().map(Space::components));
+    let colours = declared.as_ref().map(Space::components);
+    let channels = channels(&image.header, count, indexed, colours);
     let has_space = declared.is_some();
     let space = match declared {
         Some(space) => space,
@@ -333,13 +404,21 @@ fn matte_samples(doc: &Document, dict: &Dict, space: &Space, bits: u8) -> Result
         .collect())
 }
 
+/// Lo que sale de convertir: el color, la opacidad del fichero y el alfa de la
+/// clave de color.
+struct Samples8 {
+    rgb: Vec<u8>,
+    alpha: Option<Vec<u8>>,
+    keyed: Option<Vec<u8>>,
+}
+
 /// Las muestras en RGB y, con `/SMaskInData`, la opacidad del fichero.
 fn convert(
     doc: &Document,
     dict: &Dict,
     picture: &Picture,
-    mask_in_data: i64,
-) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
+    (mask_in_data, key): (i64, Option<&[i64]>),
+) -> Result<Samples8, Error> {
     let image = &picture.image;
     let sources: Vec<Source<'_>> = picture
         .channels
@@ -379,6 +458,12 @@ fn convert(
     let pixels = image.width * image.height;
     let mut rgb = Vec::with_capacity(pixels * 3);
     let mut alpha = opacity.as_ref().map(|_| Vec::with_capacity(pixels));
+    // La opacidad del fichero manda sobre la clave.
+    let key = key.filter(|_| opacity.is_none());
+    if key.is_some_and(|key| key.len() != components * 2) {
+        return Err(Error::Invalid("Image /Mask de color no válida".into()));
+    }
+    let mut keyed = key.map(|_| Vec::with_capacity(pixels));
     let mut row = vec![0u16; image.width * components];
     let mut plane = vec![0u16; image.width];
     let matte = matte_samples(doc, dict, &picture.space, bits)?;
@@ -397,9 +482,24 @@ fn convert(
                 unblend(&mut row, &plane, &matte, u16::MAX >> (16 - bits));
             }
         }
+        if let (Some(key), Some(keyed)) = (key, keyed.as_mut()) {
+            keyed.extend(
+                row.chunks_exact(components)
+                    .map(|pixel| keyed_alpha(pixel, key)),
+            );
+        }
         converter.row(&row, &mut rgb)?;
     }
-    Ok((rgb, alpha))
+    Ok(Samples8 { rgb, alpha, keyed })
+}
+
+/// Un píxel cuyas muestras caen todas en su rango no pinta.
+fn keyed_alpha(pixel: &[u16], key: &[i64]) -> u8 {
+    let inside = pixel
+        .iter()
+        .zip(key.as_chunks::<2>().0)
+        .all(|(&v, &[low, high])| (low..=high).contains(&i64::from(v)));
+    if inside { 0 } else { 255 }
 }
 
 /// El plano de `size` promediado por áreas hasta `target`.
@@ -421,23 +521,32 @@ fn reduced(
 fn finished(
     doc: &Document,
     (dict, input): (&Dict, &ImageInput<'_>),
-    (rgb, own): (Vec<u8>, Option<Vec<u8>>),
+    samples: Samples8,
     (size, interpolate): (Size, bool),
     shrink: Option<Shrink>,
 ) -> Result<ImageSource, Error> {
     let target = shrink.and_then(|shrink| shrink.target(size));
     let (width, height) = target.unwrap_or(size);
     let mut weights = None;
+    let Samples8 {
+        rgb,
+        alpha: opacity,
+        keyed,
+    } = samples;
+    // La opacidad del fichero sustituye a la máscara del estado; la clave, no.
+    let own = opacity
+        .map(|data| (data, true))
+        .or_else(|| keyed.map(|data| (data, false)));
     let alpha = match own {
-        Some(data) => {
+        Some((data, replaces_soft_mask)) => {
             if target.is_some() {
                 weights = Some(Weights::of(size, &data)?);
             }
             Some(ImageAlpha {
                 width,
                 height,
-                interpolate,
-                replaces_soft_mask: true,
+                interpolate: interpolate && replaces_soft_mask,
+                replaces_soft_mask,
                 data: match target {
                     Some(target) => reduced(&data, (size, target), 1, None),
                     None => Arc::from(data),
@@ -478,8 +587,10 @@ pub(crate) fn image(
 ) -> Result<ImageSource, Error> {
     let mask_in_data = mask_in_data(doc, dict)?;
     let (data, _) = pixels::coded_data(doc, dict, input)?;
-    let picture = load(doc, dict, &data, wanted(shrink, jpx::size(&data)?))?;
-    let samples = convert(doc, dict, &picture, mask_in_data)?;
+    let want = request(doc, dict, &data, wanted(shrink, jpx::size(&data)?))?;
+    let picture = load(doc, dict, &data, want)?;
+    let key = key_ranges(doc, dict)?;
+    let samples = convert(doc, dict, &picture, (mask_in_data, key.as_deref()))?;
     let size = (picture.image.width as u32, picture.image.height as u32);
     drop(picture);
     finished(doc, (dict, input), samples, (size, interpolate), shrink)
@@ -494,8 +605,8 @@ pub(crate) fn mask(
     target: Option<Size>,
 ) -> Result<(Size, Arc<[u8]>), Error> {
     let (data, _) = pixels::coded_data(doc, dict, input)?;
-    let picture = load(doc, dict, &data, target)?;
-    let (rgb, _) = convert(doc, dict, &picture, 0)?;
+    let picture = load(doc, dict, &data, request(doc, dict, &data, target)?)?;
+    let rgb = convert(doc, dict, &picture, (0, None))?.rgb;
     let size = (picture.image.width as u32, picture.image.height as u32);
     let gray: Vec<u8> = rgb.iter().step_by(3).copied().collect();
     Ok(match target.filter(|&target| target != size) {

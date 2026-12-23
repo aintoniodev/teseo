@@ -3,7 +3,7 @@
 //! que se dibuja cualquiera de ellas.
 
 use super::{Group, PendingImage};
-use crate::content::image_budget::{self, BUDGET, Shrink, Size};
+use crate::content::image_budget::{self, BUDGET, CEILING, Shrink, Size};
 use crate::content::jpx_image;
 use crate::content::resources::{ImageInput, get_optional, image_header, image_size, lazy_rgb};
 use crate::content::stencil;
@@ -11,6 +11,15 @@ use crate::document::Document;
 use crate::error::Error;
 use crate::syntax::{Obj, ObjRef, Stream};
 use std::collections::{HashMap, HashSet};
+
+/// Cuánto reducir una página.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Plan {
+    /// `None` si todo cabe entero.
+    pub factor: Option<f64>,
+    /// Las imágenes enteras pasan del tope.
+    pub coarse: bool,
+}
 
 /// El objeto de una máscara y si es `/SMask`.
 pub(super) type MaskRef = (ObjRef, bool);
@@ -22,24 +31,33 @@ struct Plane {
 }
 
 /// Apunta en cada grupo su máscara y el tamaño al que leerla, junta los que la
-/// comparten y dice cuánto reducir; `None` si todo cabe entero.
-pub(super) fn plan(doc: &Document, groups: &mut [Group]) -> Result<Option<f64>, Error> {
-    let mut planes_of = Vec::with_capacity(groups.len());
+/// comparten y dice cuánto reducir.
+pub(super) fn plan(doc: &Document, groups: &mut [Group]) -> Result<Plan, Error> {
+    let (full, least) = totals(doc, groups)?;
+    groups.sort_by_key(|group| group.mask.map(|(r, soft)| (r.num, r.r#gen, soft)));
+    Ok(Plan {
+        factor: (full > BUDGET).then(|| image_budget::factor(least)),
+        coarse: full > CEILING,
+    })
+}
+
+/// Los bytes de las imágenes enteras y lo mínimo que pueden ocupar. Antes
+/// apunta las máscaras compartidas: se cuentan al mayor tamaño de sus usos.
+pub(super) fn totals(doc: &Document, groups: &mut [Group]) -> Result<(usize, usize), Error> {
     let mut shared: HashMap<MaskRef, (f64, f64)> = HashMap::new();
     for group in groups.iter_mut() {
-        let planes = planes(doc, &group.pending, group.drawn)?;
-        group.mask = planes.iter().find_map(|plane| plane.mask);
+        group.mask = mask_of(doc, &group.pending)?;
         if let Some(mask) = group.mask {
             let most = shared.entry(mask).or_default();
             *most = (most.0.max(group.drawn.0), most.1.max(group.drawn.1));
         }
-        planes_of.push(planes);
     }
     let (mut full, mut least) = (0usize, 0usize);
     let mut counted = HashSet::new();
-    for (group, planes) in groups.iter_mut().zip(planes_of) {
+    for group in groups.iter_mut() {
         group.shared = group.mask.and_then(|mask| shared.get(&mask).copied());
-        for plane in planes {
+        let drawn = (group.drawn, group.shared.unwrap_or(group.drawn));
+        for plane in planes(doc, &group.pending, drawn)? {
             if plane.mask.is_some_and(|mask| !counted.insert(mask)) {
                 continue;
             }
@@ -51,13 +69,31 @@ pub(super) fn plan(doc: &Document, groups: &mut [Group]) -> Result<Option<f64>, 
             least = least.saturating_add(at_least);
         }
     }
-    groups.sort_by_key(|group| group.mask.map(|(r, soft)| (r.num, r.r#gen, soft)));
-    Ok((full > BUDGET).then(|| image_budget::factor(least)))
+    Ok((full, least))
+}
+
+/// El objeto de la máscara propia de la imagen, si es un flujo.
+fn mask_of(doc: &Document, pending: &PendingImage) -> Result<Option<MaskRef>, Error> {
+    let (dict, _) = pending.input.parts();
+    if pending.stencil.is_some() {
+        return Ok(None);
+    }
+    for key in [&b"SMask"[..], b"Mask"] {
+        if let Some(mask) = get_optional(doc, dict, key)? {
+            let stream = mask.as_stream();
+            return Ok(stream.map(|stream| (stream.id, key == b"SMask")));
+        }
+    }
+    Ok(None)
 }
 
 /// Los planos que la imagen dejará en memoria. Lo que no se pueda saber aquí se
 /// cuenta al leerla.
-fn planes(doc: &Document, pending: &PendingImage, drawn: (f64, f64)) -> Result<Vec<Plane>, Error> {
+fn planes(
+    doc: &Document,
+    pending: &PendingImage,
+    (drawn, mask_drawn): ((f64, f64), (f64, f64)),
+) -> Result<Vec<Plane>, Error> {
     let (dict, input) = pending.input.parts();
     let plane = |size, bytes, mask| Plane { size, bytes, mask };
     if pending.stencil.is_some() {
@@ -78,7 +114,7 @@ fn planes(doc: &Document, pending: &PendingImage, drawn: (f64, f64)) -> Result<V
         false => size,
     };
     let mut planes = Vec::with_capacity(2);
-    if jpx && jpx_image::mask_in_data(doc, dict)? != 0 {
+    if jpx && jpx_image::own_opacity(doc, dict, &input).unwrap_or(false) {
         planes.extend([plane(size, 3, None), plane(size, 1, None)]);
         return Ok(planes);
     }
@@ -90,7 +126,7 @@ fn planes(doc: &Document, pending: &PendingImage, drawn: (f64, f64)) -> Result<V
             Some(Obj::Array(_)) => planes.push(plane(size, 1, None)),
             Some(mask) => {
                 if let Some(stream) = mask.as_stream()
-                    && let Ok(size) = mask_size(doc, stream, sizing)
+                    && let Ok(size) = mask_size(doc, stream, Some(Shrink::unbudgeted(mask_drawn)))
                 {
                     planes.push(plane(size, 1, Some((stream.id, key == b"SMask"))));
                 }
