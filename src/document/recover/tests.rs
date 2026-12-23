@@ -179,3 +179,12 @@ fn table_numbered_from_one() {
     assert_eq!(data_of(&doc, 4), SQUARE.as_bytes());
     assert!(!doc.lenient);
 }
+
+#[test]
+fn huge_generation_in_a_used_entry_rebuilds_the_index() {
+    let body = stream("/Length 16", SQUARE, "endstream");
+    let bytes = classic(&[CATALOG, PAGES, PAGE, &body], 65535, 0);
+    let text = String::from_utf8(bytes).unwrap();
+    let text = text.replacen("00000 n", "65536 n", 1);
+    assert_eq!(painted(text.into_bytes()), 1);
+}

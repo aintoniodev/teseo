@@ -1270,7 +1270,8 @@ fn cycles_and_depth_limits() {
         "<< /ExtGState << /GS 5 0 R >> >>",
         &[gs, &mask_form],
     );
-    assert!(matches!(e, Err(Error::Invalid(s)) if s.contains("ciclo")));
+    // El `gs` circular se salta y el relleno se pinta.
+    assert!(e.is_ok());
 
     // Cadena de 300 formularios permitida; 301 error.
     fn chain_scene(n: usize) -> Result<Scene, Error> {
