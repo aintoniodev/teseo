@@ -83,6 +83,11 @@ impl Table {
         Ok(Self { lines, count })
     }
 
+    /// Bytes que ocupan sus líneas.
+    pub(super) fn weight(&self) -> usize {
+        self.lines.len() * std::mem::size_of::<Line>()
+    }
+
     fn line(&self, bits: &mut Bits<'_>) -> Result<Line, Error> {
         let (mut code, mut first, mut index) = (0u64, 0u64, 0u64);
         for len in 1..self.count.len() {

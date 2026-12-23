@@ -18,11 +18,10 @@ impl Budget {
     }
 
     pub(super) fn spend(&mut self, units: u64) -> Result<(), Error> {
-        self.0 = self
-            .0
-            .checked_sub(units)
-            .ok_or_else(|| bad("demasiado trabajo"))?;
-        Ok(())
+        let left = self.0.checked_sub(units);
+        // Pasado el tope no queda nada para los que vengan detrás.
+        self.0 = left.unwrap_or(0);
+        left.map(|_| ()).ok_or_else(|| bad("demasiado trabajo"))
     }
 }
 

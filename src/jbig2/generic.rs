@@ -8,7 +8,7 @@ use crate::filters::ccitt;
 
 /// Posiciones de los píxeles adaptativos; las que la plantilla no usa no se
 /// miran.
-pub(super) type Adaptive = [(i8, i8); 4];
+pub(super) type Adaptive = [(i16, i16); 4];
 
 pub(super) struct Params<'a> {
     pub width: u64,

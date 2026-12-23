@@ -34,6 +34,9 @@ pub fn decode(data: &[u8], globals: &[u8], limit: usize) -> Result<Vec<u8>, Erro
         .iter()
         .chain(&segments::parse(data))
     {
+        if page.full() {
+            break;
+        }
         match page.apply(segment) {
             Ok(true) => break,
             Ok(false) => {}

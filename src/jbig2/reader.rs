@@ -41,9 +41,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Un píxel adaptativo: dos desplazamientos con signo.
-    pub(super) fn point(&mut self) -> Result<(i8, i8), Error> {
+    pub(super) fn point(&mut self) -> Result<(i16, i16), Error> {
         let b = self.bytes(2)?;
-        Ok((b[0] as i8, b[1] as i8))
+        Ok((i16::from(b[0] as i8), i16::from(b[1] as i8)))
     }
 
     pub(super) fn rest(&self) -> &'a [u8] {

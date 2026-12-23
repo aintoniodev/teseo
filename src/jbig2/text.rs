@@ -25,7 +25,7 @@ pub(super) struct Params {
     pub ds_offset: i64,
     pub refine: bool,
     pub refine_template: u8,
-    pub refine_adaptive: [(i8, i8); 2],
+    pub refine_adaptive: [(i16, i16); 2],
 }
 
 /// Los contextos de enteros de una región de texto aritmética.
@@ -37,8 +37,8 @@ pub(super) struct Integers {
     ri: Integer,
     rdw: Integer,
     rdh: Integer,
-    rdx: Integer,
-    rdy: Integer,
+    pub(super) rdx: Integer,
+    pub(super) rdy: Integer,
     id: Vec<Context>,
     id_length: u32,
 }

@@ -18,6 +18,8 @@ use crate::error::Error;
 
 /// Bytes de mapas intermedios, símbolos y patrones guardados como mucho.
 const MAX_HELD: usize = 1 << 29;
+/// Lo que pesa cada objeto guardado además de sus datos.
+const OVERHEAD: usize = 64;
 
 /// Lo que un segmento deja para los que lo nombran.
 enum Stored {
@@ -76,12 +78,15 @@ impl Page {
 
     /// Aplica un segmento; `true` si la página se acabó.
     pub(super) fn apply(&mut self, segment: &Segment<'_>) -> Result<bool, Error> {
+        // Un número repetido que falle no puede dejar en pie al anterior.
+        self.stored.remove(&segment.number);
+        self.check_referred(segment)?;
         match segment.kind {
             0 => self.symbols(segment)?,
             4 | 6 | 7 => self.text(segment)?,
             16 => {
                 let patterns = halftone::patterns(segment.data, &mut self.budget)?;
-                self.hold(patterns.iter().map(|p| p.data.len()).sum())?;
+                self.hold(patterns.iter().map(|p| p.data.len() + OVERHEAD).sum())?;
                 self.stored
                     .insert(segment.number, Stored::Patterns(Rc::new(patterns)));
             }
@@ -93,6 +98,7 @@ impl Page {
             50 => self.end_stripe(segment.data)?,
             53 => {
                 let table = Table::parse(segment.data)?;
+                self.hold(table.weight() + OVERHEAD)?;
                 self.stored
                     .insert(segment.number, Stored::Table(Rc::new(table)));
             }
@@ -100,6 +106,21 @@ impl Page {
             _ => {}
         }
         Ok(false)
+    }
+
+    /// Lo que un segmento nombra tiene que estar: con un diccionario de menos,
+    /// los símbolos de los demás cambiarían de número y saldría otro texto.
+    fn check_referred(&self, segment: &Segment<'_>) -> Result<(), Error> {
+        let needs = matches!(segment.kind, 0 | 4 | 6 | 7 | 20 | 22 | 23 | 40 | 42 | 43);
+        if needs && !segment.referred.iter().all(|n| self.stored.contains_key(n)) {
+            return Err(bad("falta un segmento referido"));
+        }
+        Ok(())
+    }
+
+    /// Si ya no cabe nada más, no merece la pena seguir decodificando.
+    pub(super) fn full(&self) -> bool {
+        self.held > MAX_HELD
     }
 
     fn start(&mut self, data: &[u8]) -> Result<(), Error> {
@@ -169,7 +190,7 @@ impl Page {
     /// Compone una región inmediata o la guarda si es intermedia.
     fn place(&mut self, segment: &Segment<'_>, info: Info, region: Bitmap) -> Result<(), Error> {
         if matches!(segment.kind, 4 | 20 | 36 | 40) {
-            self.hold(region.data.len())?;
+            self.hold(region.data.len() + OVERHEAD)?;
             self.stored
                 .insert(segment.number, Stored::Region(Rc::new(region)));
             return Ok(());
@@ -235,7 +256,11 @@ impl Page {
             statistics,
             &mut self.budget,
         )?;
-        let pixels: usize = dictionary.symbols.iter().map(|s| s.data.len() + 64).sum();
+        let pixels: usize = dictionary
+            .symbols
+            .iter()
+            .map(|s| s.data.len() + OVERHEAD)
+            .sum();
         let kept = dictionary.statistics.as_ref();
         let statistics = kept.map_or(0, |s| s.generic.len() + s.refine.len());
         self.hold(pixels + statistics)?;
@@ -344,6 +369,12 @@ impl Page {
                 _ => None,
             })
             .collect();
+        // Cada diccionario se puede nombrar muchas veces: se suma antes de
+        // reunirlos.
+        let count: usize = dictionaries.iter().map(|d| d.len()).sum();
+        if count > halftone::MAX_PATTERNS {
+            return Err(bad("demasiados patrones"));
+        }
         let patterns: Vec<&Bitmap> = dictionaries.iter().flat_map(|d| d.iter()).collect();
         let region = halftone::region(
             reader.rest(),

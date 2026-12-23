@@ -8,7 +8,7 @@ use super::reader::Reader;
 use crate::error::Error;
 
 /// Patrones de un diccionario como mucho.
-const MAX_PATTERNS: u64 = 1 << 16;
+pub(super) const MAX_PATTERNS: usize = 1 << 16;
 /// Celdas de una rejilla como mucho.
 const MAX_CELLS: u64 = 1 << 26;
 
@@ -18,19 +18,19 @@ pub(super) fn patterns(data: &[u8], budget: &mut Budget) -> Result<Vec<Bitmap>, 
     let flags = reader.u8()?;
     let (width, height) = (u64::from(reader.u8()?), u64::from(reader.u8()?));
     let count = u64::from(reader.u32()?) + 1;
-    if width == 0 || height == 0 || count > MAX_PATTERNS {
+    if width == 0 || height == 0 || count > MAX_PATTERNS as u64 {
         return Err(bad("diccionario de patrones no válido"));
     }
+    // Cada patrón es un objeto, por pequeño que sea.
+    budget.spend(64 * count)?;
     let strip_width = count * width;
     let strip = if flags & 1 != 0 {
         generic::mmr(reader.rest(), strip_width, height, budget)?.0
     } else {
         let template = (flags >> 1) & 3;
         let mut adaptive = generic::nominal(template);
-        adaptive[0] = (-(width.min(127) as i8), 0);
-        if width > 127 {
-            return Err(bad("patrón demasiado ancho"));
-        }
+        // El ancho viene en un byte: cabe de sobra.
+        adaptive[0] = (-(width as i16), 0);
         let params = generic::Params {
             width: strip_width,
             height,
@@ -132,13 +132,13 @@ pub(super) fn region(
         skip.as_ref(),
         budget,
     )?;
-    let area = (first.width * first.height) as u64;
     for row in 0..grid.rows {
         for column in 0..grid.columns {
             let value = values[(row * grid.columns + column) as usize] as usize;
             let pattern = patterns[value.min(patterns.len() - 1)];
             let (x, y) = grid.at(column, row);
-            budget.spend(area + 8)?;
+            // Se cobra el que se pinta: pueden no medir todos lo mismo.
+            budget.spend((pattern.width * pattern.height) as u64 + 8)?;
             out.combine(pattern, x, y, op);
         }
     }

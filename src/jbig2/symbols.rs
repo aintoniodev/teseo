@@ -40,7 +40,7 @@ struct Params {
     template: u8,
     refine_template: u8,
     adaptive: generic::Adaptive,
-    refine_adaptive: [(i8, i8); 2],
+    refine_adaptive: [(i16, i16); 2],
     exported: u32,
     new: u32,
 }
@@ -136,12 +136,9 @@ struct Decoder<'d> {
     width: Integer,
     instances: Integer,
     export: Integer,
-    rdx: Integer,
-    rdy: Integer,
     text: Integers,
     /// Los heredados seguidos de los nuevos.
     symbols: Vec<Rc<Bitmap>>,
-    inherited: usize,
     pixels: u64,
 }
 
@@ -178,7 +175,6 @@ pub(super) fn decode(
         .then(|| Tables::select(flags, custom))
         .transpose()?;
     let mut decoder = Decoder {
-        inherited: inherited.len(),
         symbols: inherited,
         id_length,
         statistics,
@@ -189,8 +185,6 @@ pub(super) fn decode(
         width: Integer::default(),
         instances: Integer::default(),
         export: Integer::default(),
-        rdx: Integer::default(),
-        rdy: Integer::default(),
         text: Integers::new(id_length),
         pixels: 0,
         params,
@@ -200,17 +194,13 @@ pub(super) fn decode(
 }
 
 impl Decoder<'_> {
-    /// Las clases de altura (6.5.5). Un flujo que se estropea a medias deja
-    /// los símbolos ya leídos.
+    /// Las clases de altura (6.5.5). Un diccionario a medias no vale: sus
+    /// símbolos, y los de los que vengan detrás, cambiarían de número.
     fn run(&mut self, total: usize, budget: &mut Budget) -> Result<(), Error> {
         let mut height = 0i64;
         while self.symbols.len() < total {
-            let before = self.symbols.len();
-            match self.height_class(&mut height, total, budget) {
-                Ok(()) => budget.spend(16)?,
-                Err(error) if before == self.inherited => return Err(error),
-                Err(_) => break,
-            }
+            self.height_class(&mut height, total, budget)?;
+            budget.spend(16)?;
         }
         Ok(())
     }
@@ -329,8 +319,8 @@ impl Decoder<'_> {
             ),
             None => (
                 symbol_id(&mut self.mq, self.text.id_mut(), self.id_length),
-                required(self.rdx.decode(&mut self.mq))?,
-                required(self.rdy.decode(&mut self.mq))?,
+                required(self.text.rdx.decode(&mut self.mq))?,
+                required(self.text.rdy.decode(&mut self.mq))?,
             ),
         };
         let reference = Rc::clone(
@@ -394,16 +384,14 @@ impl Decoder<'_> {
         let (mut index, mut on, mut runs) = (0usize, false, 0usize);
         while index < total {
             let run = match &self.tables {
-                Some(tables) => tables.export.value(&mut self.bits),
-                None => required(self.export.decode(&mut self.mq)),
+                Some(tables) => tables.export.value(&mut self.bits)?,
+                None => required(self.export.decode(&mut self.mq))?,
             };
             runs += 1;
-            let run = run.ok().and_then(|r| usize::try_from(r).ok());
-            let Some(run) = run.filter(|&r| r <= total - index && runs <= 2 * total + 2) else {
-                // Sin marcas legibles se entregan los nuevos.
-                out = self.symbols.split_off(self.inherited);
-                break;
-            };
+            let run = usize::try_from(run)
+                .ok()
+                .filter(|&r| r <= total - index && runs <= 2 * total + 2)
+                .ok_or_else(|| bad("marcas de exportación no válidas"))?;
             if on {
                 out.extend_from_slice(&self.symbols[index..index + run]);
             }
@@ -411,7 +399,9 @@ impl Decoder<'_> {
             on = !on;
             budget.spend(run as u64 + 1)?;
         }
-        out.truncate(self.params.exported as usize);
+        if out.len() != self.params.exported as usize {
+            return Err(bad("el diccionario no exporta lo que declara"));
+        }
         Ok(Dictionary {
             symbols: out,
             statistics: self.params.retain.then_some(self.statistics),

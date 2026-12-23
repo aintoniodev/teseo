@@ -15,7 +15,7 @@ pub(super) struct Params {
     pub typical: bool,
     /// Los dos adaptativos de la plantilla 0: en el mapa nuevo y en el de
     /// referencia.
-    pub adaptive: [(i8, i8); 2],
+    pub adaptive: [(i16, i16); 2],
     /// Desplazamiento de la referencia respecto al mapa nuevo.
     pub dx: i64,
     pub dy: i64,

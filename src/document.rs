@@ -1623,10 +1623,13 @@ impl Document {
                 return Err(Error::Invalid("/JBIG2Globals anidados".into()));
             }
             let cap = Cap::strict(MAX_JBIG2_GLOBALS);
-            let bytes = self.stream_data_vec_inner(&globals, cap, stack, depth + 1)?;
-            filter
-                .parms
-                .insert(&b"JBIG2Globals"[..], Obj::Str(bytes.into()));
+            // Sin ellos aún se dibuja lo que la página traiga por sí misma; lo
+            // que los necesite lo rechaza el filtro.
+            if let Ok(bytes) = self.stream_data_vec_inner(&globals, cap, stack, depth + 1) {
+                filter
+                    .parms
+                    .insert(&b"JBIG2Globals"[..], Obj::Str(bytes.into()));
+            }
         }
         Ok(())
     }
