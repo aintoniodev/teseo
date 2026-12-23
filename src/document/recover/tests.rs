@@ -1,0 +1,171 @@
+use crate::content::build_scene;
+use crate::document::Document;
+use crate::pages::PageTree;
+use crate::syntax::{Obj, ObjRef};
+
+const CATALOG: &str = "<< /Type /Catalog /Pages 2 0 R >>";
+const PAGES: &str = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+const PAGE: &str = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>";
+
+/// Los objetos seguidos, sin xref, y dónde empieza cada uno.
+fn bodies(objects: &[&str]) -> (String, Vec<usize>) {
+    let mut out = "%PDF-1.7\n".to_string();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out += &format!("{} 0 obj\n{body}\nendobj\n", i + 1);
+    }
+    (out, offsets)
+}
+
+fn classic(objects: &[&str], free_generation: u32, shift: usize) -> Vec<u8> {
+    let (mut out, offsets) = bodies(objects);
+    let xref = out.len();
+    out += &format!("xref\n0 {}\n", objects.len() + 1);
+    out += &format!("0000000000 {free_generation} f \n");
+    for offset in offsets {
+        out += &format!("{:010} 00000 n \n", offset + shift);
+    }
+    out += &format!("trailer\n<< /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+    out.into_bytes()
+}
+
+fn stream(length: &str, data: &str, end: &str) -> String {
+    format!("<< {length} >>\nstream\n{data}\n{end}")
+}
+
+fn open(bytes: Vec<u8>) -> Document {
+    Document::from_bytes(bytes).expect("el documento se abre")
+}
+
+fn data_of(doc: &Document, num: u32) -> Vec<u8> {
+    let Obj::Stream(s) = doc.resolve(ObjRef { num, r#gen: 0 }).unwrap() else {
+        panic!("el objeto {num} no es un flujo");
+    };
+    doc.stream_data_vec(&s).unwrap()
+}
+
+/// Operaciones que pinta la primera página.
+fn painted(bytes: Vec<u8>) -> usize {
+    let doc = open(bytes);
+    let tree = PageTree::open(&doc).unwrap();
+    assert_eq!(tree.len(), 1);
+    let page = tree.page(&doc, 1).unwrap();
+    let scene = build_scene(&doc, &page).unwrap();
+    scene.nodes.iter().map(|node| node.ops.len()).sum()
+}
+
+fn one_page(content: &str) -> Vec<u8> {
+    let body = stream(&format!("/Length {}", content.len()), content, "endstream");
+    classic(&[CATALOG, PAGES, PAGE, &body], 65535, 0)
+}
+
+const SQUARE: &str = "10 10 50 50 re f";
+
+#[test]
+fn huge_free_generation_is_not_an_error() {
+    let body = stream("/Length 16", SQUARE, "endstream");
+    let doc = open(classic(&[CATALOG, PAGES, PAGE, &body], 65536, 0));
+    assert!(!doc.lenient);
+}
+
+#[test]
+fn missing_or_wrong_startxref_rebuilds_the_index() {
+    let body = stream("/Length 16", SQUARE, "endstream");
+    let (mut text, _) = bodies(&[CATALOG, PAGES, PAGE, &body]);
+    text += "trailer << /Root 1 0 R >>\n";
+    assert_eq!(painted(text.clone().into_bytes()), 1);
+    text += "startxref\n999999\n%%EOF";
+    assert_eq!(painted(text.into_bytes()), 1);
+}
+
+#[test]
+fn shifted_offsets_are_repaired_when_an_object_is_read() {
+    let body = stream("/Length 16", SQUARE, "endstream");
+    assert_eq!(
+        painted(classic(&[CATALOG, PAGES, PAGE, &body], 65535, 3)),
+        1
+    );
+}
+
+#[test]
+fn catalog_is_found_without_trailer_and_last_definition_wins() {
+    let (mut text, _) = bodies(&[CATALOG, PAGES, PAGE, "(vieja)"]);
+    text += "4 0 obj\n(nueva)\nendobj\n";
+    let doc = open(text.into_bytes());
+    let obj = doc.resolve(ObjRef { num: 4, r#gen: 0 }).unwrap();
+    assert_eq!(obj.as_str(), Some(&b"nueva"[..]));
+}
+
+#[test]
+fn headers_inside_stream_data_are_ignored() {
+    let body = stream("/Length 30", "1 0 obj (otro) endobj ........", "endstream");
+    let (text, _) = bodies(&[CATALOG, PAGES, PAGE, &body]);
+    assert!(PageTree::open(&open(text.into_bytes())).is_ok());
+}
+
+#[test]
+fn packed_objects_are_recovered() {
+    let packed = format!("1 0 2 {} {CATALOG}\n{PAGES}", CATALOG.len() + 1);
+    let first = packed.find("<<").unwrap();
+    let text = format!(
+        "%PDF-1.7\n9 0 obj\n<< /Type /ObjStm /N 2 /First {first} /Length {} >>\nstream\n{packed}\nendstream\nendobj\n",
+        packed.len()
+    );
+    let doc = open(text.into_bytes());
+    assert!(PageTree::open(&doc).is_ok());
+}
+
+#[test]
+fn bad_length_reads_up_to_endstream() {
+    for length in ["/Length 0", "/Length 9999", "/Nada 1", "/Length 77 0 R"] {
+        let body = stream(length, SQUARE, "endstream");
+        let doc = open(classic(&[CATALOG, PAGES, PAGE, &body], 65535, 0));
+        assert_eq!(data_of(&doc, 4), SQUARE.as_bytes(), "{length}");
+    }
+}
+
+#[test]
+fn stream_without_endstream_ends_at_endobj() {
+    let body = stream("/Length 4", SQUARE, "");
+    let doc = open(classic(&[CATALOG, PAGES, PAGE, &body], 65535, 0));
+    assert!(data_of(&doc, 4).starts_with(SQUARE.as_bytes()));
+}
+
+#[test]
+fn number_glued_to_endobj() {
+    let (mut text, _) = bodies(&[CATALOG, PAGES, PAGE]);
+    text += "4 0 obj\n59endobj\n";
+    let doc = open(text.into_bytes());
+    let obj = doc.resolve(ObjRef { num: 4, r#gen: 0 }).unwrap();
+    assert_eq!(obj.as_i64(), Some(59));
+}
+
+#[test]
+fn bad_operators_do_nothing_and_the_page_goes_on() {
+    for bad in [
+        "/F1 Tf",
+        "SCN",
+        "1 2 cm",
+        "/No Do",
+        "] >> )",
+        "BDC EMC",
+        "[(a) x 3] TJ",
+        "<zz>",
+    ] {
+        assert_eq!(painted(one_page(&format!("{bad}\n{SQUARE}"))), 1, "{bad}");
+    }
+}
+
+#[test]
+fn missing_count_and_media_box() {
+    let body = stream("/Length 16", SQUARE, "endstream");
+    let pages = "<< /Type /Pages /Kids [3 0 R] >>";
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 0 0] /Contents 4 0 R >>";
+    let bytes = classic(&[CATALOG, pages, page, &body], 65535, 0);
+    let doc = open(bytes);
+    let tree = PageTree::open(&doc).unwrap();
+    assert_eq!(tree.len(), 1);
+    let media = tree.page(&doc, 1).unwrap().media_box;
+    assert_eq!((media.width(), media.height()), (612.0, 792.0));
+}

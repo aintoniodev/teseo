@@ -205,11 +205,20 @@ fn decode_one(filter: &Filter, input: &[u8], cap: Cap) -> Result<Vec<u8>, Error>
 fn flate(input: &[u8], parms: &Dict, cap: Cap) -> Result<Vec<u8>, Error> {
     let predictor = predictor::Predictor::parse(parms)?;
     let limit = predictor.map_or(cap.bytes, |p| p.encoded_limit(cap.bytes));
-    let data = if input.len() >= PARALLEL_INFLATE_THRESHOLD {
-        crate::flate::inflate_parallel_limited(input, None, limit)?
+    let inflated = if input.len() >= PARALLEL_INFLATE_THRESHOLD {
+        crate::flate::inflate_parallel_limited(input, None, limit)
     } else {
-        crate::flate::inflate_limited(input, None, limit)?
+        crate::flate::inflate_limited(input, None, limit)
     };
+    // Un flujo dañado vale hasta donde se entienda.
+    let data = inflated.or_else(|error| {
+        let part = crate::flate::salvage(input, limit);
+        if part.is_empty() {
+            Err(error)
+        } else {
+            Ok(part)
+        }
+    })?;
     unpredict(data, predictor, cap)
 }
 

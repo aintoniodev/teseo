@@ -159,21 +159,12 @@ pub fn parse_array<'a, const B: bool>(
                 skip_dict(lex)?;
                 arena.push(ArrayItem::Other);
             }
-            TokenKind::DictEnd => {
-                return Err(Error::Syntax {
-                    offset: tok.offset,
-                    what: "cierre de diccionario inesperado",
-                });
-            }
+            TokenKind::DictEnd => {}
             TokenKind::Keyword(word) => match word {
                 b"true" | b"false" => arena.push(ArrayItem::Bool),
                 b"null" => arena.push(ArrayItem::Null),
-                _ => {
-                    return Err(Error::Syntax {
-                        offset: tok.offset,
-                        what: "operador dentro de array",
-                    });
-                }
+                // Basura dentro del array: se salta.
+                _ => {}
             },
         }
     }

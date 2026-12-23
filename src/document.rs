@@ -1,5 +1,7 @@
 //! Documento PDF: tabla de referencias cruzadas, flujos de objetos y caché.
 
+mod recover;
+
 use crate::content::image_mask::MaskCache;
 use crate::crypt::Decryption;
 use crate::error::Error;
@@ -11,7 +13,7 @@ use crate::sys::Advice;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 const MAX_OBJSTM_CACHE: usize = 256 * 1024 * 1024;
 const MAX_RESOLVE_DEPTH: usize = 256;
@@ -535,6 +537,13 @@ pub struct Document {
     pub(crate) image_masks: MaskCache,
     /// Fuentes sustituidas vivas, para acotar su memoria.
     pub(crate) substitutes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Índice reconstruido: la generación de una referencia no se exige.
+    lenient: bool,
+    /// El mismo fichero con el índice reconstruido, cuando un objeto no
+    /// cuadra con su xref.
+    repair: OnceLock<Option<Box<Document>>>,
+    /// Bytes que quedan para buscar finales de flujo sin `/Length`.
+    search_budget: AtomicU64,
 }
 
 struct Section {
@@ -641,7 +650,7 @@ fn parse_classic(mut lex: Lexer<'_>) -> Result<Section, Error> {
                         _ => return Err(syntax(lex.pos(), "offset xref no válido")),
                     };
                     let generation = match lex.next()? {
-                        Token::Int(n) if (0..=i64::from(u16::MAX)).contains(&n) => n as u16,
+                        Token::Int(n) if n >= 0 => n,
                         _ => return Err(syntax(lex.pos(), "generación xref no válida")),
                     };
                     let flag = match lex.next()? {
@@ -652,7 +661,13 @@ fn parse_classic(mut lex: Lexer<'_>) -> Result<Section, Error> {
                     let _num = u32::try_from(num64)
                         .map_err(|_| syntax(lex.pos(), "número de objeto xref fuera de rango"))?;
                     match flag.as_ref() {
-                        b"n" => entries.push(XrefEntry::in_use(offset, generation)),
+                        // La de una entrada libre no se usa: algunos
+                        // escriben 65536.
+                        b"n" => {
+                            let generation = u16::try_from(generation)
+                                .map_err(|_| syntax(lex.pos(), "generación xref no válida"))?;
+                            entries.push(XrefEntry::in_use(offset, generation));
+                        }
                         b"f" => entries.push(XrefEntry::FREE),
                         _ => return Err(syntax(lex.pos(), "tipo de entrada xref no válido")),
                     }
@@ -671,32 +686,17 @@ fn parse_classic(mut lex: Lexer<'_>) -> Result<Section, Error> {
     }
 }
 
-fn stream_eol(data: &[u8], pos: usize) -> Result<usize, Error> {
+/// Dónde empiezan los datos tras la palabra `stream`. Se toleran blancos antes
+/// del fin de línea, y que falte.
+fn stream_eol(data: &[u8], mut pos: usize) -> usize {
+    let keyword_end = pos;
+    while matches!(data.get(pos), Some(b' ' | b'\t')) {
+        pos += 1;
+    }
     match data.get(pos) {
-        Some(b'\r') => {
-            if data.get(pos + 1) == Some(&b'\n') {
-                Ok(pos + 2)
-            } else {
-                Ok(pos + 1)
-            }
-        }
-        Some(b'\n') => Ok(pos + 1),
-        _ => Err(syntax(pos, "falta fin de línea tras stream")),
-    }
-}
-
-fn validate_stream_tail(data: &[u8], end: usize) -> Result<(), Error> {
-    if end > data.len() {
-        return Err(syntax(end, "flujo fuera del archivo"));
-    }
-    let mut lex = Lexer::new(data, end);
-    match lex.next()? {
-        Token::Keyword(word) if word.as_ref() == b"endstream" => {}
-        _ => return Err(syntax(end, "falta endstream")),
-    }
-    match lex.next()? {
-        Token::Keyword(word) if word.as_ref() == b"endobj" => Ok(()),
-        _ => Err(syntax(lex.pos(), "falta endobj")),
+        Some(b'\r') if data.get(pos + 1) == Some(&b'\n') => pos + 2,
+        Some(b'\r' | b'\n') => pos + 1,
+        _ => keyword_end,
     }
 }
 
@@ -909,7 +909,7 @@ fn parse_xref_stream(data: &[u8], mut lex: Lexer<'_>, first_num: i64) -> Result<
         Token::Keyword(word) if word.as_ref() == b"stream" => {}
         _ => return Err(syntax(lex.pos(), "falta stream en xref en flujo")),
     }
-    let data_start = stream_eol(data, lex.pos())?;
+    let data_start = stream_eol(data, lex.pos());
     let length = match dict.get(b"Length") {
         Some(Obj::Int(n)) if *n >= 0 => *n as u64,
         Some(Obj::Ref(_)) => {
@@ -921,7 +921,9 @@ fn parse_xref_stream(data: &[u8], mut lex: Lexer<'_>, first_num: i64) -> Result<
     let data_end = data_start
         .checked_add(length)
         .ok_or_else(|| syntax(data_start, "longitud xref en flujo desbordada"))?;
-    validate_stream_tail(data, data_end)?;
+    if data_end > data.len() || !recover::ends_stream(data, data_end) {
+        return Err(syntax(data_end, "falta endstream"));
+    }
 
     let reject_ref = |o: &Obj| match o {
         Obj::Ref(_) => Err(Error::Invalid(
@@ -1017,6 +1019,28 @@ fn parse_xref_stream(data: &[u8], mut lex: Lexer<'_>, first_num: i64) -> Result<
     })
 }
 
+/// Las entradas legibles de la cabecera de un flujo de objetos.
+fn object_stream_pairs(data: &[u8], first: usize, count: u64) -> Vec<(u32, usize)> {
+    let mut pairs = Vec::new();
+    let mut lex = Lexer::new(&data[..first], 0);
+    while (pairs.len() as u64) < count {
+        let Ok(Token::Int(num)) = lex.next() else {
+            break;
+        };
+        let Ok(Token::Int(offset)) = lex.next() else {
+            break;
+        };
+        let (Ok(num), Ok(offset)) = (u32::try_from(num), usize::try_from(offset)) else {
+            break;
+        };
+        if first.checked_add(offset).is_none_or(|end| end > data.len()) {
+            break;
+        }
+        pairs.push((num, offset));
+    }
+    pairs
+}
+
 fn merge_missing(dst: &mut Dict, src: &Dict) {
     for (key, value) in src.iter() {
         if dst.get(key).is_none() {
@@ -1054,7 +1078,53 @@ impl Document {
         Self::from_parts(Source::from(bytes))
     }
 
+    /// Con la xref del fichero; si no vale, reconstruyéndola.
     fn from_parts(source: Source) -> Result<Self, Error> {
+        match Self::from_xref(source.clone()) {
+            Ok(doc) if doc.root_is_readable() => Ok(doc),
+            Ok(doc) => Ok(recover::recover(&source).unwrap_or(doc)),
+            Err(error @ Error::Unsupported(_)) => Err(error),
+            Err(error) => recover::recover(&source).map_err(|second| match second {
+                Error::Unsupported(_) => second,
+                _ => error,
+            }),
+        }
+    }
+
+    fn root_is_readable(&self) -> bool {
+        let root = self.trailer.get(b"Root").map(|root| self.deref(root));
+        matches!(root, Some(Ok(Obj::Dict(_))))
+    }
+
+    fn new(source: Source, xref: XrefTable, trailer: Dict) -> Self {
+        let search_bytes = (source.len() as u64).saturating_mul(4) + (1 << 20);
+        Self {
+            source,
+            xref,
+            trailer,
+            objstm_cache: Mutex::new(ObjStreamCache {
+                map: HashMap::new(),
+                total: 0,
+                tick: 0,
+            }),
+            incremental: false,
+            crypt: None,
+            image_masks: MaskCache::default(),
+            substitutes: Default::default(),
+            lenient: false,
+            repair: OnceLock::new(),
+            search_budget: AtomicU64::new(search_bytes),
+        }
+    }
+
+    /// Marca el documento como reconstruido: ya no se repara otra vez.
+    fn rebuilt(&mut self) {
+        self.lenient = true;
+        self.incremental = true;
+        self.repair = OnceLock::from(None);
+    }
+
+    fn from_xref(source: Source) -> Result<Self, Error> {
         let data: &[u8] = &source;
         let startxref = find_startxref(data)?;
         let mut sections: Vec<Section> = Vec::new();
@@ -1092,20 +1162,8 @@ impl Document {
         let incremental = sections.len() > 1;
         let xref = build_xref(sections);
         source.release(0..source.len());
-        let mut doc = Self {
-            source,
-            xref,
-            trailer,
-            objstm_cache: Mutex::new(ObjStreamCache {
-                map: HashMap::new(),
-                total: 0,
-                tick: 0,
-            }),
-            incremental,
-            crypt: None,
-            image_masks: MaskCache::default(),
-            substitutes: Default::default(),
-        };
+        let mut doc = Self::new(source, xref, trailer);
+        doc.incremental = incremental;
         // Se resuelve con `crypt` aún vacío: `/Encrypt` no va cifrado.
         doc.crypt = Decryption::open(&doc.trailer, doc.source.len(), &mut |obj| doc.deref(obj))?;
         Ok(doc)
@@ -1234,7 +1292,10 @@ impl Document {
                     0 | 3 => return Ok(Obj::Null),
                     1 => {
                         if current.r#gen != entry.generation() {
-                            return Ok(Obj::Null);
+                            if !self.lenient {
+                                return Ok(Obj::Null);
+                            }
+                            current.r#gen = entry.generation();
                         }
                         stack.push(current);
                         let obj = self.read_in_use(current, entry.offset(), stack, depth)?;
@@ -1265,7 +1326,21 @@ impl Document {
             }
         })();
         stack.truncate(base);
-        result
+        match result {
+            Err(error @ (Error::Syntax { .. } | Error::Invalid(_) | Error::Missing(_))) => {
+                match self.repaired() {
+                    Some(fixed) => fixed.resolve_ref(reference, stack, depth),
+                    None => Err(error),
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn repaired(&self) -> Option<&Document> {
+        self.repair
+            .get_or_init(|| recover::recover(&self.source).ok().map(Box::new))
+            .as_deref()
     }
 
     fn resolve_value(
@@ -1321,17 +1396,8 @@ impl Document {
                     Obj::Dict(d) => d,
                     _ => return Err(syntax(start, "stream sin diccionario")),
                 };
-                let data_start = stream_eol(data, lex.pos())?;
-                let length = match self.resolve_value(&dict, b"Length", stack, depth)? {
-                    Some(Obj::Int(n)) if n >= 0 => n as u64,
-                    Some(_) | None => return Err(Error::Missing("Length")),
-                };
-                let length =
-                    usize::try_from(length).map_err(|_| Error::Invalid("Length".into()))?;
-                let data_end = data_start
-                    .checked_add(length)
-                    .ok_or_else(|| syntax(data_start, "longitud de flujo desbordada"))?;
-                validate_stream_tail(data, data_end)?;
+                let data_start = stream_eol(data, lex.pos());
+                let data_end = self.stream_end(&dict, data_start, stack, depth)?;
                 let dict = match &self.crypt {
                     Some(crypt) => crypt.dict(reference, &dict)?,
                     None => (*dict).clone(),
@@ -1342,8 +1408,41 @@ impl Document {
                     range: data_start as u64..data_end as u64,
                 })))
             }
-            _ => Err(syntax(lex.pos(), "falta endobj")),
+            // Sin `endobj`: el objeto ya se leyó entero.
+            _ => match &self.crypt {
+                Some(crypt) => crypt.object(reference, obj),
+                None => Ok(obj),
+            },
         }
+    }
+
+    /// Fin de los datos: el que diga `/Length` si cae en `endstream`; si no,
+    /// donde esté el primero.
+    fn stream_end(
+        &self,
+        dict: &Dict,
+        data_start: usize,
+        stack: &mut Vec<ObjRef>,
+        depth: usize,
+    ) -> Result<usize, Error> {
+        let data: &[u8] = &self.source;
+        let declared = match self.resolve_value(dict, b"Length", stack, depth) {
+            Ok(Some(Obj::Int(n))) => usize::try_from(n).ok(),
+            _ => None,
+        };
+        let end = declared
+            .and_then(|length| data_start.checked_add(length))
+            .filter(|&end| end <= data.len() && recover::ends_stream(data, end));
+        if let Some(end) = end {
+            return Ok(end);
+        }
+        let budget = self.search_budget.load(Ordering::Relaxed);
+        let limit = usize::try_from(budget).unwrap_or(usize::MAX);
+        let end = recover::search_stream_end(data, data_start.min(data.len()), limit);
+        let spent = end.map_or(budget, |end| end.saturating_sub(data_start) as u64);
+        self.search_budget
+            .store(budget.saturating_sub(spent), Ordering::Relaxed);
+        end.ok_or_else(|| syntax(data_start, "falta endstream"))
     }
 
     fn read_compressed(
@@ -1375,7 +1474,8 @@ impl Document {
             cached
                 .first
                 .checked_add(entries[idx + 1].1)
-                .ok_or_else(|| syntax(0, "offset de object stream desbordado"))?
+                .filter(|&next| next >= start)
+                .unwrap_or(cached.data.len())
         } else {
             cached.data.len()
         };
@@ -1422,32 +1522,7 @@ impl Document {
         if first > data.len() {
             return Err(syntax(first, "/First fuera del object stream"));
         }
-        let mut pairs = Vec::new();
-        let mut lex = Lexer::new(&data[..first], 0);
-        let mut i: u64 = 0;
-        let mut prev_offset: Option<usize> = None;
-        while i < count {
-            let num = match lex.next()? {
-                Token::Int(n) if n >= 0 && n <= i64::from(u32::MAX) => n as u32,
-                _ => return Err(syntax(lex.pos(), "número en cabecera de object stream")),
-            };
-            let offset = match lex.next()? {
-                Token::Int(n) if n >= 0 => usize::try_from(n)
-                    .map_err(|_| syntax(lex.pos(), "offset de object stream no válido"))?,
-                _ => return Err(syntax(lex.pos(), "offset en cabecera de object stream")),
-            };
-            if first.checked_add(offset).is_none_or(|end| end > data.len()) {
-                return Err(syntax(lex.pos(), "offset de object stream fuera del flujo"));
-            }
-            if let Some(previous) = prev_offset
-                && offset < previous
-            {
-                return Err(syntax(lex.pos(), "offsets de object stream desordenados"));
-            }
-            prev_offset = Some(offset);
-            pairs.push((num, offset));
-            i += 1;
-        }
+        let pairs = object_stream_pairs(&data, first, count);
         let size = data.len().saturating_add(pairs.len().saturating_mul(16));
         Ok(Arc::new(CachedObjStream {
             data,

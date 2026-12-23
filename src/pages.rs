@@ -1,5 +1,6 @@
 //! Árbol de páginas y herencia de atributos de página.
 
+mod count;
 mod crop;
 mod index;
 mod table;
@@ -131,11 +132,12 @@ fn parse_rotate(doc: &Document, value: &Obj) -> Result<Rotate, Error> {
     }
 }
 
+/// Unos `/Resources` que no son un diccionario no dan ningún recurso.
 fn parse_resources(doc: &Document, value: &Obj) -> Result<Arc<Dict>, Error> {
     let obj = doc.deref(value)?;
     match obj {
         Obj::Dict(d) => Ok(d),
-        _ => Err(Error::Invalid("Resources no es diccionario".into())),
+        _ => Ok(Arc::new(Dict::new())),
     }
 }
 
@@ -264,12 +266,7 @@ impl PageTree {
         let root_dict = root_obj
             .as_dict()
             .ok_or_else(|| Error::Invalid("nodo raíz de páginas no es diccionario".into()))?;
-        let count_obj = root_dict.get(b"Count").ok_or(Error::Missing("Count"))?;
-        let count_val = doc.deref(count_obj)?;
-        let count = count_val
-            .as_i64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| Error::Invalid("Count no válido".into()))?;
+        let count = count::of(doc, root_dict)?;
         Ok(Self {
             root,
             count,
@@ -360,10 +357,11 @@ impl NodeAttrs {
     /// Aplica los atributos heredables de `dict` y dice si define alguno.
     fn apply(&mut self, doc: &Document, dict: &Dict) -> Result<bool, Error> {
         let mut own = NodeAttrs::default();
-        if let Some(v) = dict.get(b"MediaBox")
-            && !matches!(doc.deref(v)?, Obj::Null)
-        {
-            own.media = Some(parse_rect(doc, v)?);
+        // Una caja mal formada o sin área no tapa la heredada.
+        if let Some(v) = dict.get(b"MediaBox") {
+            own.media = parse_rect(doc, v)
+                .ok()
+                .filter(|r| r.width() > 0.0 && r.height() > 0.0);
         }
         if let Some(v) = dict.get(b"CropBox") {
             own.crop = parse_crop_box(doc, v);
@@ -371,7 +369,7 @@ impl NodeAttrs {
         if let Some(v) = dict.get(b"Rotate")
             && !matches!(doc.deref(v)?, Obj::Null)
         {
-            own.rotate = Some(parse_rotate(doc, v)?);
+            own.rotate = parse_rotate(doc, v).ok();
         }
         if let Some(v) = dict.get(b"Resources")
             && !matches!(doc.deref(v)?, Obj::Null)
@@ -425,7 +423,9 @@ fn choose_kid(doc: &Document, kids: &[Obj], remaining: &mut u32) -> Result<(ObjR
 
 /// Completa la página de `dict` con lo que hereda, ya aplicado lo suyo.
 fn leaf_page(doc: &Document, dict: &Dict, inherited: NodeAttrs) -> Result<PageInfo, Error> {
-    let media_box = inherited.media.ok_or(Error::Missing("MediaBox"))?;
+    // Sin MediaBox, carta, como los demás lectores.
+    let letter = Rect::new(0.0, 0.0, 612.0, 792.0);
+    let media_box = inherited.media.unwrap_or(letter);
     let rotate = inherited.rotate.unwrap_or(Rotate::Deg0);
     let resources = inherited.resources.unwrap_or_else(|| Arc::new(Dict::new()));
     let user_unit = parse_user_unit(doc, dict)?;
@@ -465,12 +465,7 @@ fn kid_count_normal(doc: &Document, kid_obj: &Obj) -> Result<u32, Error> {
     if let Some(kids) = kid_dict.get(b"Kids")
         && !matches!(doc.deref(kids)?, Obj::Null)
     {
-        let count_obj = kid_dict.get(b"Count").ok_or(Error::Missing("Count"))?;
-        let count_val = doc.deref(count_obj)?;
-        count_val
-            .as_i64()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| Error::Invalid("Count no válido".into()))
+        count::of(doc, kid_dict)
     } else {
         Ok(1)
     }

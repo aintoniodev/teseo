@@ -128,23 +128,21 @@ fn parse_own_resources(doc: &Document, dict: &Dict, owner: ObjRef) -> Result<For
         Obj::Ref(r) => {
             let resolved = doc.resolve(*r)?;
             match resolved {
-                Obj::Null => Ok(FormResources::Inherit),
                 Obj::Dict(d) => Ok(FormResources::Own {
                     scope: ResourceScopeId::Indirect(*r),
                     dict: d,
                 }),
-                _ => Err(Error::Invalid("Resources no es diccionario".into())),
+                _ => Ok(FormResources::Inherit),
             }
         }
         _ => {
             let resolved = doc.deref(raw)?;
             match resolved {
-                Obj::Null => Ok(FormResources::Inherit),
                 Obj::Dict(d) => Ok(FormResources::Own {
                     scope: ResourceScopeId::Owner(owner),
                     dict: d,
                 }),
-                _ => Err(Error::Invalid("Resources no es diccionario".into())),
+                _ => Ok(FormResources::Inherit),
             }
         }
     }

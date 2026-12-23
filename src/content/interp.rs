@@ -433,34 +433,34 @@ impl<'d> Builder<'d> {
     ) -> Result<Vec<Op>, Error> {
         let mut exec = Exec::nested(scope, initial, depth);
         let mut lex = Lexer::new(chunks);
-        while let Some(tok) = lex.next_common()? {
+        loop {
+            let tok = match lex.next_common() {
+                Ok(Some(tok)) => tok,
+                Ok(None) => break,
+                Err(e) => {
+                    self.forgive_token(&mut lex, e)?;
+                    continue;
+                }
+            };
             match tok.kind {
                 TokenKind::Number(v) => exec.operands.push(Operand::Number(v)),
                 TokenKind::Name(n) => exec.operands.push(Operand::Name(n)),
                 TokenKind::Literal(s) => exec.operands.push(Operand::Str(s, StringKind::Literal)),
                 TokenKind::Hex(s) => exec.operands.push(Operand::Str(s, StringKind::Hex)),
-                TokenKind::ArrayStart => {
-                    let (start, len) = parse_array(&mut lex, &mut exec.arena, tok.offset)?;
-                    exec.operands.push(Operand::Array {
+                TokenKind::ArrayStart => match parse_array(&mut lex, &mut exec.arena, tok.offset) {
+                    Ok((start, len)) => exec.operands.push(Operand::Array {
                         start: start as u32,
                         len: len as u32,
-                    });
-                }
-                TokenKind::DictStart => {
-                    skip_dict(&mut lex)?;
-                    exec.operands.push(Operand::Dict);
-                }
-                TokenKind::ArrayEnd => {
-                    return Err(Error::Syntax {
-                        offset: tok.offset,
-                        what: "cierre de array inesperado",
-                    });
-                }
-                TokenKind::DictEnd => {
-                    return Err(Error::Syntax {
-                        offset: tok.offset,
-                        what: "cierre de diccionario inesperado",
-                    });
+                    }),
+                    Err(e) => self.forgive_token(&mut lex, e)?,
+                },
+                TokenKind::DictStart => match skip_dict(&mut lex) {
+                    Ok(()) => exec.operands.push(Operand::Dict),
+                    Err(e) => self.forgive_token(&mut lex, e)?,
+                },
+                // Cierres sueltos.
+                TokenKind::ArrayEnd | TokenKind::DictEnd => {
+                    self.forgive(stray_close(tok.offset))?;
                 }
                 TokenKind::Keyword(word) => match word {
                     b"true" | b"false" => exec.operands.push(Operand::Bool),
@@ -468,10 +468,13 @@ impl<'d> Builder<'d> {
                     _ => {
                         // `Do` no pasa por `handle_operator`: su marco se
                         // repetiría en cada nivel de formularios anidados.
-                        if word == b"Do" {
-                            self.draw_xobject(&mut exec)?;
+                        let done = if word == b"Do" {
+                            self.draw_xobject(&mut exec)
                         } else {
-                            self.operator::<false, false>(&mut exec, &mut lex, word, tok.offset)?;
+                            self.operator::<false, false>(&mut exec, &mut lex, word, tok.offset)
+                        };
+                        if let Err(e) = done {
+                            self.forgive_operator(&mut exec, &mut lex, word, e)?;
                         }
                         exec.operands.reset();
                         exec.arena.clear();
@@ -567,7 +570,12 @@ impl<'d> Builder<'d> {
                     if lex.boundary_bad() {
                         return Ok(true);
                     }
-                    return Err(e);
+                    // Un trozo especulativo no perdona: se rehace en serie.
+                    if SPEC {
+                        return Err(e);
+                    }
+                    self.forgive_token(lex, e)?;
+                    continue;
                 }
             };
             match tok.kind {
@@ -584,7 +592,10 @@ impl<'d> Builder<'d> {
                         if lex.boundary_bad() {
                             return Ok(true);
                         }
-                        return Err(e);
+                        if SPEC {
+                            return Err(e);
+                        }
+                        self.forgive_token(lex, e)?;
                     }
                 },
                 TokenKind::DictStart => match skip_dict(lex) {
@@ -593,26 +604,28 @@ impl<'d> Builder<'d> {
                         if lex.boundary_bad() {
                             return Ok(true);
                         }
-                        return Err(e);
+                        if SPEC {
+                            return Err(e);
+                        }
+                        self.forgive_token(lex, e)?;
                     }
                 },
-                TokenKind::ArrayEnd => {
-                    return Err(Error::Syntax {
-                        offset: tok.offset,
-                        what: "cierre de array inesperado",
-                    });
-                }
-                TokenKind::DictEnd => {
-                    return Err(Error::Syntax {
-                        offset: tok.offset,
-                        what: "cierre de diccionario inesperado",
-                    });
+                TokenKind::ArrayEnd | TokenKind::DictEnd => {
+                    if SPEC {
+                        return Err(stray_close(tok.offset));
+                    }
+                    self.forgive(stray_close(tok.offset))?;
                 }
                 TokenKind::Keyword(word) => match word {
                     b"true" | b"false" => exec.operands.push(Operand::Bool),
                     b"null" => exec.operands.push(Operand::Null),
                     _ => {
-                        self.operator::<SPEC, B>(exec, lex, word, tok.offset)?;
+                        if let Err(e) = self.operator::<SPEC, B>(exec, lex, word, tok.offset) {
+                            if SPEC {
+                                return Err(e);
+                            }
+                            self.forgive_operator(exec, lex, word, e)?;
+                        }
                         exec.operands.reset();
                         exec.arena.clear();
                         if SPEC && exec.spec.as_ref().is_some_and(|s| s.renounced) {
@@ -623,6 +636,25 @@ impl<'d> Builder<'d> {
             }
         }
         Ok(lex.boundary_bad())
+    }
+
+    /// Un operador que falla por el fichero no hace nada.
+    fn forgive_operator<const B: bool>(
+        &mut self,
+        exec: &mut Exec<'_>,
+        lex: &mut Lexer<'_, B>,
+        word: &[u8],
+        error: Error,
+    ) -> Result<(), Error> {
+        self.forgive(error)?;
+        match word {
+            // Su `EMC` no debe cerrar la secuencia de fuera.
+            b"BMC" | b"BDC" => exec.marks.begin(false),
+            // Sin final de imagen, el resto son sus datos.
+            b"BI" => lex.advance(lex.rest().len()),
+            _ => {}
+        }
+        Ok(())
     }
 
     #[inline]
@@ -690,7 +722,8 @@ impl<'d> Builder<'d> {
             }
             b"w" => {
                 exec.operands.require(1, "w")?;
-                exec.state.line_width = exec.operands.number(0, "w")?;
+                // Un ancho negativo se toma sin signo, como los demás lectores.
+                exec.state.line_width = exec.operands.number(0, "w")?.abs();
                 if SPEC {
                     Self::spec(exec).flags &= !INH_LINE_WIDTH;
                 }
@@ -2419,6 +2452,13 @@ impl<'d> Builder<'d> {
         builder.points.clear();
         exec.path.builder = builder;
         Ok(())
+    }
+}
+
+fn stray_close(offset: u64) -> Error {
+    Error::Syntax {
+        offset,
+        what: "cierre de array o diccionario inesperado",
     }
 }
 

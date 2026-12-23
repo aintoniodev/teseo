@@ -221,6 +221,8 @@ pub struct Builder<'d> {
     prefetched_shadings: HashMap<ObjRef, crate::shading::Shading>,
     /// Texto pintado glifo a glifo: trazados, recorte y topes.
     pub(crate) text: crate::content::embedded_text::OutlineText,
+    /// Fallos del fichero ya perdonados.
+    pub(crate) skipped: u32,
 }
 
 impl<'d> Builder<'d> {
@@ -262,6 +264,7 @@ impl<'d> Builder<'d> {
             prefetched_streams: HashMap::new(),
             prefetched_headers: HashMap::new(),
             live_content: 0,
+            skipped: 0,
             prefetched_shadings: HashMap::new(),
             text: Default::default(),
         }

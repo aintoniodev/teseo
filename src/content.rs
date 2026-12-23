@@ -8,6 +8,7 @@ pub(crate) mod image_mask;
 mod images;
 mod inline;
 mod interp;
+mod lenient;
 mod lexer;
 mod operands;
 pub(crate) mod optional;
