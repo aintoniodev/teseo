@@ -23,6 +23,9 @@ const MIN_INSTRUCTIONS: usize = 2000;
 pub(super) const MAX_TAIL: usize = 2000;
 /// Con más celdas la tabla de colores ocupa demasiado.
 const MAX_CELLS: usize = 1 << 22;
+/// Muestras que puede pedir un píxel cuando hay muchas celdas en él: medido,
+/// unas 100. Con menos celdas que muestras sale más barata la tabla.
+const SAMPLES: usize = 100;
 /// Celdas recientes en las que se busca la de un punto.
 const LOOKBACK: usize = 8;
 
@@ -180,7 +183,7 @@ impl Straight {
     }
 
     /// Calcula todas las celdas si la página, de `pixels` píxeles, puede llegar
-    /// a verlas casi todas.
+    /// a pedir tantas muestras como celdas hay.
     pub(crate) fn precompute(&self, pixels: usize, threads: usize) {
         let span = |input: usize| {
             let (lo, hi) = self.domain[input];
@@ -188,7 +191,7 @@ impl Straight {
         };
         let ((low_a, width), (low_b, height)) = (span(0), span(1));
         let cells = width.saturating_mul(height);
-        if cells > MAX_CELLS.min(pixels.saturating_mul(2)) {
+        if cells > MAX_CELLS.min(pixels.saturating_mul(SAMPLES)) {
             return;
         }
         self.table.get_or_init(|| {
