@@ -289,30 +289,20 @@ impl<'a> Instance<'a> {
         let nx = cell.xs.len() - 1;
         let (ix0, ix1) = (cell.axis_x.index(min.0), cell.axis_x.index(max.0));
         let (iy0, iy1) = (cell.axis_y.index(min.1), cell.axis_y.index(max.1));
-        let slot = cell.slots[iy0 * nx + ix0];
-        if matches!(slot, Slot::Mixed(_)) {
-            return None;
-        }
-        for iy in iy0..=iy1 {
-            for ix in ix0..=ix1 {
-                if cell.slots[iy * nx + ix] != slot {
-                    return None;
+        let (slot, room) = if cell.ranges.is_empty() {
+            let slot = cell.slots[iy0 * nx + ix0];
+            for iy in iy0..=iy1 {
+                for ix in ix0..=ix1 {
+                    if cell.slots[iy * nx + ix] != slot {
+                        return None;
+                    }
                 }
             }
-        }
-        let mut room = (
-            [cell.xs[ix0], cell.ys[iy0]],
-            [cell.xs[ix1 + 1], cell.ys[iy1 + 1]],
-        );
-        // Con figuras la cuadrícula es fina: un tramo llega hasta donde llega
-        // la pieza de casillas iguales, no solo su casilla.
-        if !cell.ranges.is_empty() {
-            let piece = cell.owner[iy0 * nx + ix0];
-            if piece == cell.owner[iy1 * nx + ix1] {
-                let [x0, y0, x1, y1] = cell.pieces[piece as usize].rect;
-                room = ([x0, y0], [x1, y1]);
-            }
-        }
+            let corner = [cell.xs[ix0], cell.ys[iy0]];
+            (slot, (corner, [cell.xs[ix1 + 1], cell.ys[iy1 + 1]]))
+        } else {
+            cell.slot_over((ix0, ix1), (iy0, iy1), [min.0, min.1, max.0, max.1])?
+        };
         Some(Found {
             slot,
             off,

@@ -332,7 +332,6 @@ fn difference(scene: &Scene, tiling: TilingId, slow: &Slow, to_device: Matrix) -
     let inv = to_device.invert().expect("invertible");
     let area = inv.determinant().abs();
     let mut all = Vec::new();
-    let mut exact: Vec<f64> = Vec::new();
     for y in 0..SIZE {
         for x in 0..SIZE {
             let mut sum = [0.0; 3];
@@ -347,23 +346,9 @@ fn difference(scene: &Scene, tiling: TilingId, slow: &Slow, to_device: Matrix) -
             }
             let want = sum.map(|v| v / f64::from(SAMPLES * SAMPLES) * 255.0);
             let got = instance.pixel(x, y);
-            {
-                use super::area::{Coverage, Polygon};
-                let c = inv.apply(Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5));
-                let poly = Polygon::parallelogram((c.x, c.y), [inv.a, inv.b, inv.c, inv.d]);
-                let mut work = u32::MAX;
-                let e = Coverage::mean(&model.cells, root, area, &poly, &mut work);
-                exact.extend((0..3).map(|k| (e[k] * 255.0 - want[k]).abs()));
-            }
             all.extend((0..3).map(|k| (f64::from(got[k]) - want[k]).abs()));
         }
     }
-    exact.sort_by(f64::total_cmp);
-    println!(
-        "  area: media {:.3} p99 {:.2}",
-        exact.iter().sum::<f64>() / exact.len() as f64,
-        exact[exact.len() * 99 / 100]
-    );
     all.sort_by(f64::total_cmp);
     let mean = all.iter().sum::<f64>() / all.len() as f64;
     (mean, all[all.len() * 99 / 100])

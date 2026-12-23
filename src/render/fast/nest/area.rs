@@ -433,12 +433,12 @@ impl<'a> Coverage<'a> {
         part: &Polygon,
         weight: f64,
     ) {
-        let size = 0.5 * part.twice_area().abs();
         let index = match slot {
-            Slot::Solid(color) => return self.add(color, weight * size),
+            Slot::Solid(color) => return self.add(color, weight * part.size()),
             Slot::Child(index) => index,
             Slot::Mixed(mixed) => return self.mixed(cell, area, (mixed, off), part, weight),
         };
+        let size = part.size();
         let child = &cell.children[index as usize];
         // Un nivel más añade como mucho cuatro vértices: si no caben, el trozo
         // pesa su color medio.
@@ -475,7 +475,20 @@ impl<'a> Coverage<'a> {
             return self.add(cell.mean, weight * part.size());
         }
         let own = part.bounds();
+        let local = [
+            own[0] - off.0,
+            own[1] - off.1,
+            own[2] - off.0,
+            own[3] - off.1,
+        ];
         for shape in shapes {
+            if shape.misses(local) {
+                continue;
+            }
+            // Si cae entera en un trapecio, no toca ningún otro.
+            if shape.holds(local) {
+                return self.piece(cell, area, (shape.slot, off), part, weight);
+            }
             let inside = part.within(own, shape, off);
             if inside.len >= 3 {
                 self.piece(cell, area, (shape.slot, off), &inside, weight);

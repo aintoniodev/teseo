@@ -6,7 +6,7 @@
 //! la celda en franjas horizontales en cada vértice y en cada cruce de bordes:
 //! dentro de una franja los bordes no se cruzan y el área es exacta.
 
-use super::model::Slot;
+use super::model::{Cell, Slot};
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{FillRule, MatrixId, PathId, Scene, Segment};
 use std::collections::HashMap;
@@ -49,6 +49,62 @@ pub(super) struct Trapezoid {
     pub left: Option<[f64; 2]>,
     pub right: Option<[f64; 2]>,
     pub slot: Slot,
+}
+
+impl Cell {
+    /// El contenido único de la caja `[x0, y0, x1, y1]`, que toca las casillas
+    /// `ix0..=ix1` × `iy0..=iy1` de una celda con figuras, y hasta dónde llega.
+    /// En una casilla mixta vale si la caja cabe en un solo trapecio.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn slot_over(
+        &self,
+        (ix0, ix1): (usize, usize),
+        (iy0, iy1): (usize, usize),
+        [x0, y0, x1, y1]: [f64; 4],
+    ) -> Option<(Slot, ([f64; 2], [f64; 2]))> {
+        let nx = self.xs.len() - 1;
+        let mut found = None;
+        let mut mixed = false;
+        for iy in iy0..=iy1 {
+            for ix in ix0..=ix1 {
+                let slot = match self.slots[iy * nx + ix] {
+                    Slot::Mixed(k) => {
+                        mixed = true;
+                        let part = [
+                            x0.max(self.xs[ix]),
+                            y0.max(self.ys[iy]),
+                            x1.min(self.xs[ix + 1]),
+                            y1.min(self.ys[iy + 1]),
+                        ];
+                        let (from, to) = self.ranges[k as usize];
+                        self.trapezoids[from as usize..to as usize]
+                            .iter()
+                            .find(|t| t.holds(part))?
+                            .slot
+                    }
+                    slot => slot,
+                };
+                if *found.get_or_insert(slot) != slot {
+                    return None;
+                }
+            }
+        }
+        // Junto a un borde inclinado el tramo no se alarga. Sin él, llega
+        // hasta donde la pieza de casillas iguales.
+        let room = if mixed {
+            ([x0, y0], [x1, y1])
+        } else {
+            let piece = self.owner[iy0 * nx + ix0];
+            if piece == self.owner[iy1 * nx + ix1] {
+                let [a, b, c, d] = self.pieces[piece as usize].rect;
+                ([a, b], [c, d])
+            } else {
+                let low = [self.xs[ix0], self.ys[iy0]];
+                (low, [self.xs[ix1 + 1], self.ys[iy1 + 1]])
+            }
+        };
+        Some((found?, room))
+    }
 }
 
 /// Una capa: sus contornos ya en coordenadas de la celda.
@@ -319,6 +375,38 @@ fn layout(bbox: Rect, layers: &[Outline], work: &mut usize) -> Option<Layout> {
 }
 
 impl Trapezoid {
+    /// Si la caja `[x0, y0, x1, y1]` cae entera dentro.
+    #[inline(always)]
+    pub fn holds(&self, [x0, y0, x1, y1]: [f64; 4]) -> bool {
+        let [a, b, c, d] = self.rect;
+        let at = |[at, slope]: [f64; 2], y: f64| at + slope * y;
+        x0 >= a
+            && y0 >= b
+            && x1 <= c
+            && y1 <= d
+            && self.left.is_none_or(|l| x0 >= at(l, y0) && x0 >= at(l, y1))
+            && self
+                .right
+                .is_none_or(|r| x1 <= at(r, y0) && x1 <= at(r, y1))
+    }
+
+    /// Si la caja seguro que no lo toca.
+    #[inline(always)]
+    pub fn misses(&self, [x0, y0, x1, y1]: [f64; 4]) -> bool {
+        let [a, b, c, d] = self.rect;
+        let at = |[at, slope]: [f64; 2], y: f64| at + slope * y;
+        x1 <= a
+            || y1 <= b
+            || x0 >= c
+            || y0 >= d
+            || self
+                .left
+                .is_some_and(|l| x1 <= at(l, y0.max(b)) && x1 <= at(l, y1.min(d)))
+            || self
+                .right
+                .is_some_and(|r| x0 >= at(r, y0.max(b)) && x0 >= at(r, y1.min(d)))
+    }
+
     fn covers(&self, whole: [f64; 4], eps: f64) -> bool {
         self.left.is_none()
             && self.right.is_none()
