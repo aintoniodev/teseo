@@ -103,7 +103,7 @@ fn a_mask_that_is_not_a_stencil_is_ignored() {
 fn shaded_stroke_only_shades_around_the_path() {
     let pattern = b"<< /Type /Pattern /PatternType 2 /Shading << /ShadingType 2 \
                     /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function << /FunctionType 2 \
-                    /Domain [0 1] /N 1 >> >> >>"
+                    /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"
         .to_vec();
     let resources = "<< /Pattern << /P 5 0 R >> >>";
     let content = b"/Pattern CS /P SCN 10 10 m 20 10 l S";

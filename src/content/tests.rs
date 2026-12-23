@@ -932,6 +932,163 @@ fn shading_pattern_clips_with_path_and_paints_text() {
     )
     .unwrap();
     assert!(matches!(text.nodes[0].ops[..], [Op::Shade { .. }]));
+}
+
+#[test]
+fn pattern_background_is_painted_before_the_shading() {
+    let resources = "<< /Pattern << /P 5 0 R >> >>";
+    let pattern = "<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>";
+    let shading = "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Background [0 0 0] /Function 7 0 R >>";
+    let func = stream_body(
+        "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]",
+        "{ pop pop 1 0 0 }",
+    );
+    let s = scene(
+        "/Pattern cs /P scn 0 0 1 1 re f",
+        resources,
+        &[pattern, shading, &func],
+    )
+    .unwrap();
+    assert!(matches!(
+        s.nodes[0].ops[..],
+        [Op::Fill { .. }, Op::Shade { .. }]
+    ));
+}
+
+#[test]
+fn images_rgb_gray_and_flate_range() {
+    let resources = "<< /XObject << /Im1 5 0 R /Im2 6 0 R /Im3 7 0 R >> >>";
+    let rgb = "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 12 >>\nstream\nabcdefghijkl\nendstream";
+    let gray = "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 2 >>\nstream\nab\nendstream";
+    let compressed = [0x78u8, 0x01, 0x02, 0x03, 0x04];
+    let flate_dict = format!(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/FlateDecode] /Decode [0 1 0 1 0 1] /Interpolate true /Length {}",
+        compressed.len()
+    );
+    let mut flate_body = format!("<< {flate_dict} >>\nstream\n").into_bytes();
+    flate_body.extend_from_slice(&compressed);
+    flate_body.extend_from_slice(b"\nendstream");
+    let contents = [Blob::from("q 2 0 0 2 10 20 cm /Im1 Do Q /Im2 Do /Im3 Do")];
+    let doc_objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources {resources} /Contents 4 0 R >>"
+        )
+        .into_bytes(),
+        {
+            let mut b = format!("<< /Length {} >>\nstream\n", contents[0].len()).into_bytes();
+            b.extend_from_slice(&contents[0]);
+            b.extend_from_slice(b"\nendstream");
+            b
+        },
+        rgb.as_bytes().to_vec(),
+        gray.as_bytes().to_vec(),
+        flate_body,
+    ];
+    let doc = Document::from_bytes(classic(&doc_objects)).unwrap();
+    let tree = PageTree::open(&doc).unwrap();
+    let page = tree.page(&doc, 1).unwrap();
+    let s = build_scene(&doc, &page).unwrap();
+    assert_eq!(s.images.len(), 3);
+    let Op::Image { image, to_node, .. } = s.nodes[0].ops[0] else {
+        panic!()
+    };
+    let to_node = op_matrix(&s, to_node);
+    assert!((to_node.a - 2.0).abs() < 1e-9);
+    assert!((to_node.e - 10.0).abs() < 1e-9);
+    let img = &s.images[image.index()];
+    assert_eq!((img.width, img.height), (2, 2));
+    assert!(matches!(img.data, ImageData::Rgb(_)));
+    let Op::Image { image: gray_id, .. } = s.nodes[0].ops[1] else {
+        panic!()
+    };
+    let gray_img = &s.images[gray_id.index()];
+    match &gray_img.data {
+        ImageData::Rgb(bytes) => assert_eq!(&bytes[..], b"aaabbb"),
+        _ => panic!(),
+    }
+    let Op::Image {
+        image: flate_id, ..
+    } = s.nodes[0].ops[2]
+    else {
+        panic!()
+    };
+    let flate_img = &s.images[flate_id.index()];
+    assert!(flate_img.interpolate);
+    match &flate_img.data {
+        ImageData::Flate { source, range } => {
+            assert_eq!(&source[range.clone()], &compressed);
+        }
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn unsupported_operators_and_operands() {
+    assert!(matches!(
+        scene("BI ID", "<< >>", &[]),
+        Err(Error::Invalid(s)) if s.contains("EI")
+    ));
+    // Fuera de BX/EX un operador desconocido se salta con sus operandos.
+    let s = scene("/Name foobar 0 0 1 1 re f", "<< >>", &[]).unwrap();
+    assert_eq!(s.nodes[0].ops.len(), 1);
+    // BX/EX ignora operadores desconocidos.
+    let s = scene("BX /X 1 2 cannot 3 /Y Do2 EX 0 0 1 1 re f", "<< >>", &[]).unwrap();
+    assert_eq!(s.nodes[0].ops.len(), 1);
+    // Operandos de más se ignoran por delante; de menos es Invalid.
+    let s = scene("9 8 0 0 1 1 re f", "<< >>", &[]).unwrap();
+    assert_eq!(s.nodes[0].ops.len(), 1);
+    assert!(matches!(
+        scene("0 0 1 re f", "<< >>", &[]),
+        Err(Error::Invalid(_))
+    ));
+    assert!(
+        scene("1 2 3 foobar", "<< >>", &[]).unwrap().nodes[0]
+            .ops
+            .is_empty()
+    );
+    // Marcadores y compatibilidad no pintan.
+    let s = scene(
+        "/Tag BMC /Tag << /A 1 >> BDC /P << >> DP /P MP EMC EMC 0 0 1 1 re f",
+        "<< >>",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(s.nodes[0].ops.len(), 1);
+}
+
+#[test]
+fn extgstate_fields_and_blend_array() {
+    let resources = "<< /ExtGState << /G0 5 0 R >> /Font << /F1 6 0 R >> >>";
+    let gs = "<< /Type /ExtGState /LW 3 /LC 1 /LJ 2 /ML 4 /D [[5 2] 1] /ca 0.4 /CA 0.6 /BM [/Unknown /Screen] /Font [6 0 R 12] >>";
+    let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let s = scene(
+        "/G0 gs 0 0 5 5 m 5 5 l S BT 1 0 0 1 10 20 Tm (A) Tj ET",
+        resources,
+        &[gs, font],
+    )
+    .unwrap();
+    let Op::Stroke { style, state, .. } = s.nodes[0].ops[0] else {
+        panic!()
+    };
+    let Op::Glyphs { run, .. } = &s.nodes[0].ops[1] else {
+        panic!()
+    };
+    let to_node = op_run(&s, *run).to_node;
+    assert!((to_node.a - 12.0).abs() < 1e-9);
+    assert!((to_node.d - 12.0).abs() < 1e-9);
+    let st = &s.strokes[style.index()];
+    assert_eq!(st.width, 3.0);
+    assert_eq!(st.cap, LineCap::Round);
+    assert_eq!(st.join, LineJoin::Bevel);
+    assert_eq!(st.miter_limit, 4.0);
+    assert_eq!(&*st.dash, [5.0, 2.0]);
+    assert_eq!(st.dash_phase, 1.0);
+    let sc = &s.states[state.index()];
+    assert_eq!(sc.fill_alpha, 0.4);
+    assert_eq!(sc.stroke_alpha, 0.6);
+    assert_eq!(sc.blend, Blend::Screen);
     assert!(
         scene(
             "/G0 gs",
