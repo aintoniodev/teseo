@@ -1173,23 +1173,21 @@ impl Document {
         let startxref = find_startxref(data)?;
         let mut sections: Vec<Section> = Vec::new();
         let mut trailer = Dict::new();
-        let mut visited: Vec<u64> = Vec::new();
+        let mut visited: HashSet<u64> = HashSet::new();
         let mut next_offset = Some(startxref);
         while let Some(offset) = next_offset {
-            if visited.contains(&offset) {
+            if !visited.insert(offset) {
                 return Err(Error::Invalid("ciclo en /Prev".into()));
             }
-            visited.push(offset);
             let section = parse_section(data, offset)?;
             merge_missing(&mut trailer, &section.trailer);
             let mut prev = section.prev;
             let xref_stm = section.xref_stm;
             sections.push(section);
             if let Some(xref_stream_offset) = xref_stm {
-                if visited.contains(&xref_stream_offset) {
+                if !visited.insert(xref_stream_offset) {
                     return Err(Error::Invalid("ciclo en /XRefStm".into()));
                 }
-                visited.push(xref_stream_offset);
                 let hybrid = parse_section(data, xref_stream_offset)?;
                 merge_missing(&mut trailer, &hybrid.trailer);
                 let hybrid_prev = hybrid.prev;
