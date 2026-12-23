@@ -18,6 +18,7 @@ pub(crate) mod handoff;
 pub mod image;
 pub mod jbig2;
 pub mod jpeg;
+mod jpx;
 pub mod pages;
 pub(crate) mod pauses;
 pub mod pool;

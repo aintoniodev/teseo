@@ -10,6 +10,7 @@ pub(crate) mod image_mask;
 mod images;
 mod inline;
 mod interp;
+mod jpx_image;
 mod lexer;
 pub(crate) mod meshes;
 mod operands;

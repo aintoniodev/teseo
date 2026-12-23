@@ -21,6 +21,11 @@ const CACHE_LIMIT: usize = 1 << 16;
 
 /// Indica si el último filtro de la imagen es DCTDecode.
 pub fn is_dct(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+    last_filter_is(doc, dict, b"DCTDecode")
+}
+
+/// Indica si el último filtro de la imagen es `name`.
+pub(crate) fn last_filter_is(doc: &Document, dict: &Dict, name: &[u8]) -> Result<bool, Error> {
     let Some(filter) = get_optional(doc, dict, b"Filter")? else {
         return Ok(false);
     };
@@ -31,7 +36,9 @@ pub fn is_dct(doc: &Document, dict: &Dict) -> Result<bool, Error> {
         },
         _ => filter,
     };
-    Ok(matches!(last.as_name(), Some(b"DCTDecode" | b"DCT")))
+    Ok(last
+        .as_name()
+        .is_some_and(|n| filters::full_name(n) == name))
 }
 
 /// Lee una imagen de `width` x `height` a RGB; con `target`, reducida a ese
@@ -239,7 +246,7 @@ fn jpeg_rows(
     (components, (width, height)): (usize, (usize, usize)),
     row: &mut dyn FnMut(&[u16]) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let (data, transform) = jpeg_data(doc, dict, input)?;
+    let (data, transform) = coded_data(doc, dict, input)?;
     let decoder = Decoder::new(&data)?;
     if decoder.width() != width || decoder.height() != height {
         return Err(Error::Invalid(
@@ -262,8 +269,9 @@ fn jpeg_rows(
     failure.map_or(Ok(()), Err)
 }
 
-/// Aplica los filtros anteriores a DCT y devuelve el JPEG y `/ColorTransform`.
-fn jpeg_data<'a>(
+/// Aplica los filtros anteriores al de imagen (DCT o JPX) y devuelve sus datos
+/// y `/ColorTransform`.
+pub(crate) fn coded_data<'a>(
     doc: &'a Document,
     dict: &Dict,
     input: &'a ImageInput<'_>,
@@ -292,7 +300,7 @@ fn jpeg_data<'a>(
     Ok((data, transform))
 }
 
-/// Quita a `raw` los filtros `prefix`, los de delante de DCT.
+/// Quita a `raw` los filtros `prefix`, los de delante del de imagen.
 fn apply_prefix<'a>(
     doc: &Document,
     dict: &Dict,
@@ -315,7 +323,7 @@ fn apply_prefix<'a>(
 }
 
 /// De muestras enteras a RGB pasando por `/Decode` y el espacio de color.
-struct Converter<'s> {
+pub(crate) struct Converter<'s> {
     space: &'s Space,
     decode: Vec<(f64, f64)>,
     max: f64,
@@ -327,7 +335,12 @@ struct Converter<'s> {
 }
 
 impl<'s> Converter<'s> {
-    fn new(doc: &Document, dict: &Dict, space: &'s Space, bits: u32) -> Result<Self, Error> {
+    pub(crate) fn new(
+        doc: &Document,
+        dict: &Dict,
+        space: &'s Space,
+        bits: u32,
+    ) -> Result<Self, Error> {
         let count = space.components();
         if count == 0 || count > MAX_COMPONENTS {
             return Err(Error::Invalid("componentes de imagen no válidas".into()));
@@ -360,7 +373,7 @@ impl<'s> Converter<'s> {
         })
     }
 
-    fn row(&mut self, samples: &[u16], out: &mut Vec<u8>) -> Result<(), Error> {
+    pub(crate) fn row(&mut self, samples: &[u16], out: &mut Vec<u8>) -> Result<(), Error> {
         if self.direct {
             match self.decode.len() {
                 1 => out.extend(samples.iter().flat_map(|&v| [v as u8; 3])),
