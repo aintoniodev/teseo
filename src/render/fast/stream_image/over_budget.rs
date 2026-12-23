@@ -24,14 +24,26 @@ impl Plan {
     }
 }
 
+/// Una imagen Flate sin predictor. Las que lo llevan son las que no caben
+/// enteras, y se deshacen repartidas al dibujar.
+pub(super) fn plain(image: &ImageSource) -> bool {
+    matches!(
+        image.data,
+        ImageData::Flate {
+            predictor: None,
+            ..
+        }
+    )
+}
+
 /// El plan si hay más de una imagen Flate y decodificadas pasan de `limit`
 /// bytes.
 pub(super) fn crowded(scene: &Scene, view: &View, limit: u64) -> Result<Option<Plan>, Error> {
-    let lazy = |index: usize| matches!(scene.images[index].data, ImageData::Flate { .. });
+    let lazy = |index: usize| plain(&scene.images[index]);
     let mut total = 0u64;
     let mut count = 0usize;
     for image in &scene.images {
-        if matches!(image.data, ImageData::Flate { .. }) {
+        if plain(image) {
             total = total.saturating_add(expected_bytes(image.width, image.height)?);
             count += 1;
         }
@@ -55,7 +67,12 @@ pub(super) fn crowded(scene: &Scene, view: &View, limit: u64) -> Result<Option<P
 
 /// La imagen Flate `image` decodificada, entera o reducida según `shrink`.
 pub(super) fn load(image: &ImageSource, shrink: Shrink) -> Result<ImageSource, Error> {
-    let ImageData::Flate { source, range } = &image.data else {
+    let ImageData::Flate {
+        source,
+        range,
+        predictor: None,
+    } = &image.data
+    else {
         return Ok(image.clone());
     };
     let size = (image.width, image.height);

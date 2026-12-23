@@ -3,12 +3,14 @@
 use crate::error::Error;
 use crate::syntax::Dict;
 
+pub(crate) mod parallel;
+
 const MAX_COLORS: i64 = 32;
 /// Bytes de una fila como mucho.
 const MAX_ROW: usize = 1 << 26;
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Predictor {
+pub struct Predictor {
     png: bool,
     colors: usize,
     bits: usize,
@@ -17,7 +19,7 @@ pub(super) struct Predictor {
 
 impl Predictor {
     /// `None` si no hay predictor.
-    pub(super) fn parse(parms: &Dict) -> Result<Option<Self>, Error> {
+    pub(crate) fn parse(parms: &Dict) -> Result<Option<Self>, Error> {
         let kind = super::integer(parms, b"Predictor", 1)?;
         let png = match kind {
             1 => return Ok(None),

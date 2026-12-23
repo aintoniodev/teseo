@@ -11,7 +11,7 @@
 
 mod font;
 mod search;
-mod tounicode;
+pub(crate) mod tounicode;
 pub mod unicode;
 mod walk;
 

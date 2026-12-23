@@ -22,6 +22,8 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # Las opciones de prueba no se usan en ningún otro paso.
+      - run: cargo clippy --lib --features pauses,slow-wake -- -D warnings
       # También si clippy falla: así cada subida enseña todo lo que hay que arreglar.
       - if: ${{ !cancelled() }}
         run: cargo test

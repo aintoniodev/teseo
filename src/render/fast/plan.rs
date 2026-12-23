@@ -787,8 +787,16 @@ fn layout_bands(plan: &mut Plan) {
 }
 
 /// Con sombreados costosos hay núcleos lentos: bandas bajas reparten mejor.
-fn band_for(batches: &[Option<BatchFunction>], band_height: usize) -> usize {
-    if batches.iter().flatten().any(BatchFunction::is_costly) {
+/// Pero la rejilla de los demás sombreados de tipo 1 se sondea por banda y su
+/// dibujo cambiaría con el alto: si hay alguno, las bandas se quedan.
+fn band_for(scene: &Scene, batches: &[Option<BatchFunction>], band_height: usize) -> usize {
+    let cheap_probe = scene.shadings.iter().zip(batches).any(|(shade, batch)| {
+        matches!(
+            shade.kind,
+            crate::shading::ShadingKind::FunctionBased { .. }
+        ) && !batch.as_ref().is_some_and(BatchFunction::is_costly)
+    });
+    if !cheap_probe && batches.iter().flatten().any(BatchFunction::is_costly) {
         band_height.min(COSTLY_BAND_HEIGHT)
     } else {
         band_height
@@ -849,7 +857,7 @@ pub(super) fn prepare_with(
         })
         .collect();
     precompute_tables(scene, view, &batches);
-    let band_height = band_for(&batches, band_height);
+    let band_height = band_for(scene, &batches, band_height);
     let base_ops: usize = scene.nodes.iter().map(|n| n.ops.len()).sum();
     let reserved = base_ops.min(OP_BUDGET as usize);
     let mut expander = Expander {

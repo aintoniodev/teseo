@@ -10,6 +10,8 @@ mod point_shape;
 mod pyramid;
 mod render;
 #[cfg(test)]
+mod seam_tests;
+#[cfg(test)]
 mod tests;
 mod texture;
 mod types;

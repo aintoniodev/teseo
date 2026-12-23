@@ -248,25 +248,11 @@ fn malformed_annotations_are_skipped() {
     }
 }
 
-/// Apariencias que Teseo no sabe dibujar; las dos primeras pintan algo antes
-/// de fallar.
+/// Apariencias que Teseo no sabe dibujar.
 fn unsupported_appearances() -> Vec<(&'static str, Vec<u8>)> {
-    let with_font = |font: &str, text: &str| {
-        let entries = format!("/BBox [0 0 10 10] /Resources << /Font << /F {font} >> >>");
-        form(
-            &entries,
-            &format!("1 0 0 rg 0 0 10 10 re f BT /F 8 Tf {text} Tj ET"),
-        )
-    };
-    let dingbats = "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>";
-    let cid = "<< /Type /Font /Subtype /Type0 /BaseFont /Mincho /Encoding /Identity-H \
-               /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Mincho \
-               /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 0 >> >>] >>";
     let group = "/BBox [0 0 10 10] /Group << /S /Otro >>";
     let jpx = "/BBox [0 0 10 10] /Resources << /XObject << /I 6 0 R >> >>";
     vec![
-        ("código sin figura", with_font(dingbats, "(A)")),
-        ("CIDFont sin incrustar", with_font(cid, "<0001>")),
         ("grupo desconocido", form(group, "1 0 0 rg 0 0 10 10 re f")),
         (
             "imagen JPX",
@@ -343,7 +329,6 @@ fn form_check_marks_are_drawn() {
         assert!(area(thin) < area(heavy), "{thin:#x}");
     }
     assert_eq!(ink(0x6c).1, BLACK);
-    assert_eq!(area(b'A'), 0);
 }
 
 #[test]

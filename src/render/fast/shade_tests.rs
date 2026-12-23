@@ -75,6 +75,20 @@ fn four_cycles_per_pixel_average_out() {
     check(b"{ pop 1440 mul cos 0.4 mul 0.5 add }");
 }
 
+/// Rayas a un tercio de píxel sobre un degradado: unas sondas a tercios caen
+/// siempre en el mismo punto de la raya y la creen lisa.
+#[test]
+fn stripes_at_a_third_of_a_pixel_stay() {
+    check(b"{ pop dup 10 div dup floor sub 2 mul 1 sub abs 0.5 mul exch 3 mul dup floor sub dup 0.4 gt exch 0.6 lt and { 0.5 add } if }");
+}
+
+/// Una zona rayada pequeña dentro de un degradado: el resto de la página no
+/// dice nada de ella.
+#[test]
+fn a_small_striped_zone_in_a_gradient_stays() {
+    check(b"{ pop dup dup 55 gt exch 105 lt and { dup floor sub dup 0.3 gt exch 0.4 lt and { 0 } { 1 } ifelse } { dup 10 div dup floor sub 2 mul 1 sub abs 0.8 mul exch pop } ifelse }");
+}
+
 /// Una función que cifra las coordenadas enteras, dibujada a una escala en la
 /// que ni las cuentas ni las celdas casan con los píxeles: cada píxel es la
 /// celda de su centro en toda la página, sea cual sea el reparto en franjas.
@@ -131,4 +145,41 @@ fn ciphered_cells_take_the_pixel_center_in_every_band() {
             }
         }
     }
+}
+
+#[test]
+fn a_costly_loop_keeps_the_bands_of_a_probed_shading() {
+    use super::plan;
+    let loop_program = format!(
+        "{{ pop {}dup dup }}",
+        "dup 0.5 lt {0.01 add} if ".repeat(80)
+    );
+    let height = |programs: &[&str]| {
+        let mut scene = Scene::new();
+        for program in programs {
+            let domain = [[0.0, 1.0], [0.0, 1.0]];
+            let function = Function::from_type4(program.as_bytes(), &domain, &[[0.0, 1.0]; 3]);
+            scene.add_shading(Shading {
+                kind: ShadingKind::FunctionBased {
+                    domain: [0.0, 1.0, 0.0, 1.0],
+                    matrix: Matrix::identity(),
+                    function: std::sync::Arc::new(function.expect("programa válido")),
+                },
+                background: None,
+                bbox: None,
+            });
+        }
+        let view = View {
+            width: WIDTH,
+            height: HEIGHT,
+            page_to_pixel: Matrix::identity(),
+        };
+        let plan = plan::prepare(&scene, &view, plan::BAND_HEIGHT).expect("plan");
+        plan.band_height
+    };
+    assert!(height(&[&loop_program]) < plan::BAND_HEIGHT);
+    assert_eq!(
+        height(&[&loop_program, "{ pop dup dup }"]),
+        plan::BAND_HEIGHT
+    );
 }

@@ -104,7 +104,12 @@ fn device_area(op_to_device: &Matrix, view: &View) -> Option<Area> {
 
 /// La imagen reducida a `area`; `None` si no es un flujo Flate.
 fn reduce(image: &ImageSource, map: &AxisMap, area: &Area) -> Result<Option<ImageSource>, Error> {
-    let ImageData::Flate { source, range } = &image.data else {
+    let ImageData::Flate {
+        source,
+        range,
+        predictor,
+    } = &image.data
+    else {
         return Ok(None);
     };
     let reducer = run_reduction(
@@ -120,6 +125,7 @@ fn reduce(image: &ImageSource, map: &AxisMap, area: &Area) -> Result<Option<Imag
         map.pixel_area,
         source,
         range.clone(),
+        *predictor,
         expected_bytes(image.width, image.height)?,
     )?;
     let (rgb, alpha) = reducer.finish(Front::Placed).into_placed()?;
@@ -134,6 +140,7 @@ fn reduce(image: &ImageSource, map: &AxisMap, area: &Area) -> Result<Option<Imag
                 interpolate: false,
                 replaces_soft_mask: false,
                 data: Arc::from(alpha),
+                levels: Default::default(),
             },
         }
     };

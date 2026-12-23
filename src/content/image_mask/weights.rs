@@ -4,6 +4,7 @@
 
 use super::{keyed_rows, stencil_rows};
 use crate::content::image_budget::{MOST_SOURCE_PIXELS, Size};
+use crate::content::jpx_image;
 use crate::content::pixels;
 use crate::content::resources::{ImageInput, as_integer, get_optional, image_size, required};
 use crate::document::Document;
@@ -40,6 +41,15 @@ impl Weights {
             data: Arc::new(vec![0; (pixels as usize).div_ceil(2)]),
             filled: 0,
         })
+    }
+
+    /// Los de un plano de alfa ya entero.
+    pub(crate) fn of((width, height): Size, alpha: &[u8]) -> Result<Self, Error> {
+        let mut weights = Self::new((width, height))?;
+        for row in alpha.chunks(width.max(1) as usize) {
+            weights.push(row);
+        }
+        Ok(weights)
     }
 
     fn push(&mut self, row: &[u8]) {
@@ -98,6 +108,14 @@ impl LastWeights {
     }
 }
 
+/// Para las pruebas: cuántas veces se calculan.
+fn count(_doc: &Document) {
+    #[cfg(test)]
+    _doc.image_masks
+        .1
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Los pesos de la máscara propia de `dict`, con el mismo orden de preferencia
 /// que `parse`.
 pub(crate) fn weights(
@@ -111,11 +129,20 @@ pub(crate) fn weights(
         && let Some(stream) = soft.as_stream()
     {
         let dict = &stream.dict;
-        let size = image_size(doc, dict)?;
+        let input = ImageInput::Stream(stream);
+        if jpx_image::is_jpx(doc, dict)? {
+            let weights = last.get((stream, true), || {
+                count(doc);
+                let ((width, height), alpha) = jpx_image::mask(doc, dict, &input, None)?;
+                Weights::of((width, height), &alpha)
+            })?;
+            return Ok(Some(weights));
+        }
         let bits = required(doc, dict, b"BitsPerComponent", "SMask /BitsPerComponent")?;
         let bits = as_integer(&bits, "BitsPerComponent")?;
-        let input = ImageInput::Stream(stream);
+        let size = image_size(doc, dict)?;
         let weights = last.get((stream, true), || {
+            count(doc);
             let mut weights = Weights::new(size)?;
             pixels::plane_rows(doc, dict, &input, (size, bits, true), 1, &mut |line| {
                 weights.push(line)
@@ -139,6 +166,7 @@ pub(crate) fn weights(
                 return Ok(None);
             };
             let weights = last.get((stream, false), || {
+                count(doc);
                 let mut weights = Weights::new(image_size(doc, &stream.dict)?)?;
                 stencil_rows(doc, stream, &mut |line| weights.push(line))?;
                 Ok(weights)

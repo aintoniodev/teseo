@@ -3,7 +3,7 @@
 //! hilos la hayan construido.
 
 use crate::content::image_budget::Shrink;
-use crate::content::image_mask::LastWeights;
+use crate::content::jpx_image;
 use crate::content::resources::{
     ImageInput, get_optional, image_header, parse_image_source, parse_interpolate,
 };
@@ -67,6 +67,13 @@ pub(crate) fn placeholder(
     let optional = eager.is_some();
     if let Some(spent) = eager {
         let ((width, height), _) = image_header(doc, &stream.dict)?;
+        // Una JPX mide lo que diga su fichero, no su diccionario.
+        let (width, height) = if jpx_image::is_jpx(doc, &stream.dict)? {
+            let input = ImageInput::Stream(&stream);
+            jpx_image::stored_size(doc, &stream.dict, &input, None)?
+        } else {
+            (width, height)
+        };
         let bytes = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(3);
@@ -96,11 +103,14 @@ fn pending(
     input: Input,
     optional: bool,
 ) -> Result<ImageSource, Error> {
-    let (dict, _) = input.parts();
+    let (dict, coded) = input.parts();
     let ((width, height), _) = image_header(doc, dict)?;
     let interpolate = parse_interpolate(doc, dict)?;
-    let soft =
-        get_optional(doc, dict, b"SMask")?.is_some_and(|soft| soft.as_name() != Some(b"None"));
+    // La opacidad que trae el propio JPX sustituye a la máscara del estado.
+    let own_alpha =
+        jpx_image::is_jpx(doc, dict)? && jpx_image::own_opacity(doc, dict, &coded).unwrap_or(false);
+    let soft = own_alpha
+        || get_optional(doc, dict, b"SMask")?.is_some_and(|soft| soft.as_name() != Some(b"None"));
     let opaque = !soft && get_optional(doc, dict, b"Mask")?.is_none();
     Ok(ImageSource {
         width,
@@ -170,34 +180,44 @@ pub(crate) fn resolve(doc: &Document, scene: &mut Scene, view: Option<&View>) ->
     if !scene.images.iter().any(pending) {
         return Ok(());
     }
+    // Las plantillas a máscara se reducen por la escala de la página, no por lo
+    // que cae en la vista: así todos los azulejos las leen igual.
+    let scaled = view.map(|view| scaled_sizes(scene, view));
     let drawn = view.map(|view| sizes(scene, view));
     let mut groups = group(scene, drawn.as_deref());
     let viewed = drawn.is_some();
-    // Los pesos de máscara solo viven mientras se lee la página.
-    let weights = LastWeights::default();
-    let factor = match drawn {
+    let plan = match drawn {
         Some(_) => budget::plan(doc, &mut groups)?,
-        None => None,
+        None => budget::Plan::default(),
     };
     let groups: Vec<(Group, Option<Shrink>)> = groups
         .into_iter()
         .map(|group| {
-            let shrink = factor
-                .map(|factor| Shrink {
+            let shrink = viewed.then(|| match plan.factor {
+                Some(factor) => Shrink {
                     shared: group.shared,
+                    coarse: plan.coarse,
                     ..Shrink::new(group.drawn, factor)
-                })
-                .or_else(|| budget::bilevel(doc, &group).filter(|_| viewed));
+                },
+                None => budget::bilevel(doc, &group).unwrap_or_else(|| Shrink {
+                    shared: group.shared,
+                    coarse: plan.coarse,
+                    ..Shrink::unbudgeted(group.drawn)
+                }),
+            });
             (group, shrink)
         })
         .collect();
     // Las plantillas van antes: sus máscaras no esperan a nadie.
-    for (group, shrink) in &groups {
+    for (group, _) in &groups {
         if group.pending.stencil.is_some() {
-            stencils::masks(doc, scene, group, *shrink)?;
+            let shrink = scaled
+                .as_deref()
+                .map(|scaled| stencils::shrink(scaled, &group.ids, plan.factor));
+            stencils::masks(doc, scene, group, shrink)?;
         }
     }
-    let images = reading::read(doc, &groups, &weights, factor.is_some())?;
+    let images = reading::read(doc, &groups, plan.factor.is_some())?;
     for ((group, _), image) in groups.into_iter().zip(images) {
         let Some(image) = image else {
             continue;
@@ -265,6 +285,7 @@ fn unseen() -> ImageSource {
                 interpolate: false,
                 replaces_soft_mask: false,
                 data: Arc::from([0u8]),
+                levels: Default::default(),
             },
         },
     }

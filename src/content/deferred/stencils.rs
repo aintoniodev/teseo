@@ -171,6 +171,19 @@ fn rewrite(scene: &mut Scene, traced: &HashMap<usize, Option<PathId>>) {
     }
 }
 
+/// A cuánto leer la máscara de una plantilla que se dibuja en `ids`: al doble
+/// de su mayor tamaño, quepa o no la página. Sin reducirla, un píxel que cubre
+/// miles de celdas solo puede muestrear unas pocas.
+pub(super) fn shrink(scaled: &[(f64, f64)], ids: &[usize], factor: Option<f64>) -> Shrink {
+    let largest = ids
+        .iter()
+        .filter_map(|&id| scaled.get(id))
+        .fold((0.0f64, 0.0f64), |most, &(w, h)| {
+            (most.0.max(w), most.1.max(h))
+        });
+    Shrink::new(largest, factor.map_or(1.0, |factor| factor.min(1.0)))
+}
+
 /// La cobertura de una plantilla que no cabe en rectángulos, entera o reducida
 /// por áreas, puesta con su color en cada hueco del grupo.
 pub(super) fn masks(
@@ -239,5 +252,6 @@ fn coverage(
         interpolate: false,
         replaces_soft_mask: false,
         data: reducer.finish(),
+        levels: Default::default(),
     })
 }

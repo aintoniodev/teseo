@@ -1,9 +1,13 @@
+use super::{Group, Input, PendingImage};
 pub(crate) use crate::content::images::tests::{file, stream};
 use crate::content::{ParallelOptions, build_scene, build_scene_for, build_scene_with_options_for};
 use crate::document::Document;
+use crate::jpx::tests::{BASE, Setup, codestream};
 use crate::pages::PageTree;
 use crate::scene::{ImageData, Scene};
+use crate::syntax::ObjRef;
 use crate::view::View;
+use std::sync::Arc;
 
 /// Flate con bloques sin comprimir: basta para probar lo que lee.
 pub(crate) fn zlib(data: &[u8]) -> Vec<u8> {
@@ -181,6 +185,7 @@ fn many_lazy_photos_keep_their_pixels() {
             data: ImageData::Flate {
                 source: source.clone(),
                 range: 0..data.len(),
+                predictor: None,
             },
         });
         scene.nodes[0].ops.push(crate::scene::Op::Image {
@@ -513,3 +518,66 @@ fn tiles_of_a_scale_choose_the_same_stencils() {
     };
     assert_eq!(kept(0.0), kept(900.0));
 }
+
+/// Un JPX gris liso de 64 x 64 con tres niveles, de `components` componentes.
+fn jpx(components: usize, extra: &str) -> Vec<u8> {
+    let setup = Setup {
+        size: (64, 64),
+        levels: 3,
+        components,
+        colour: false,
+        ..BASE
+    };
+    let data = codestream(&setup, &vec![vec![90; 64 * 64]; components]);
+    let dict =
+        format!("/Type /XObject /Subtype /Image /Width 64 /Height 64 /Filter /JPXDecode {extra}");
+    stream(&dict, &data)
+}
+
+/// El hueco pendiente de la imagen del objeto `num`.
+fn waiting(doc: &Document, num: u32) -> Arc<PendingImage> {
+    let object = doc.resolve(ObjRef { num, r#gen: 0 }).unwrap();
+    let shared = Arc::new(object.as_stream().unwrap().clone());
+    let image = super::pending(doc, None, Input::Stream(shared), false).unwrap();
+    match image.data {
+        ImageData::Pending(pending) => pending,
+        _ => panic!("no quedó pendiente"),
+    }
+}
+
+#[test]
+fn a_shared_jpx_mask_is_charged_at_its_largest_use() {
+    let gray = || {
+        image(
+            2,
+            2,
+            "/BitsPerComponent 8 /ColorSpace /DeviceGray /SMask 7 0 R",
+            &[9; 4],
+        )
+    };
+    let mask = jpx(1, "/ColorSpace /DeviceGray");
+    let doc = pdf("", 3, &[gray(), gray(), mask]);
+    let mut groups: Vec<Group> = [(5, 4.0), (6, 32.0)]
+        .map(|(num, side)| Group {
+            pending: waiting(&doc, num),
+            ids: Vec::new(),
+            drawn: (side, side),
+            mask: None,
+            shared: None,
+        })
+        .into();
+    let (full, _) = super::budget::totals(&doc, &mut groups).unwrap();
+    // Dos grises de 2 x 2 en RGB y la máscara entera, que pide el segundo.
+    assert_eq!(full, 2 * 2 * 2 * 3 + 64 * 64);
+}
+
+#[test]
+fn the_state_mask_stays_without_an_opacity_channel() {
+    let asks = "/ColorSpace /DeviceRGB /SMaskInData 1";
+    let doc = pdf("", 2, &[jpx(3, asks), jpx(4, asks)]);
+    assert!(!waiting(&doc, 5).soft);
+    assert!(waiting(&doc, 6).soft);
+}
+
+/// Plantillas y máscaras compartidas vistas de lejos.
+mod distant;

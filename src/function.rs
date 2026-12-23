@@ -10,12 +10,14 @@
 //! `Program::analyze`. `atan` de `0 0` devuelve 0.
 
 pub mod batch;
+mod bounds;
 mod canon;
 mod extended;
 mod program;
 mod rounds;
 
 pub use batch::BatchFunction;
+pub(crate) use bounds::Axis;
 
 use crate::document::Document;
 use crate::error::Error;

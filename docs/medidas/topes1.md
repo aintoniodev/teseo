@@ -57,12 +57,19 @@ dibuja cada una, y el resultado no depende del orden ni de los hilos.
   página, en el orden de su número de objeto y contando una vez las repetidas.
   Las que no caben son la media de área de sus píxeles, pintada con el color de
   relleno. Se decide solo con la escala: ni el recorte ni el azulejo cuentan.
-- Una imagen de 1 bit en gris, sin máscara, de 2^22 píxeles o más y dibujada a
-  menos de la mitad de sus píxeles se lee reducida aunque quepa, contando bits
-  por palabra (`src/content/bits.rs`). La misma cuenta sirve para las máscaras
-  de plantilla.
-- Pasado el presupuesto, las imágenes de 1 Mpx o menos se leen entre hilos
-  (`deferred/reading.rs`); la primera de cada máscara compartida va sola.
+- Las plantillas que van a máscara se leen al doble de su mayor tamaño a la
+  escala de la página, quepa o no: antes, bajo presupuesto, se leían enteras.
+  Si aun así un píxel cubre demasiadas celdas (la misma plantilla a tamaños muy
+  distintos), se integra un nivel ya promediado de la máscara.
+- Una imagen de 1 bit en gris, sin máscara, de 2^22 píxeles o más se lee
+  reducida aunque quepa si al doble de lo dibujado queda como mucho la mitad de
+  sus píxeles (se dibuja a unos 0,35 por lado o menos), contando bits por
+  palabra (`src/content/bits.rs`). La misma cuenta sirve para las máscaras de
+  plantilla.
+- Las imágenes que comparten máscara forman un tramo con sus pesos
+  (`deferred/reading.rs`). Pasado el presupuesto se leen entre hilos las de
+  1 Mpx o menos, y varios tramos a la vez mientras sus máscaras sumen 2^24
+  píxeles o menos.
 - Solo si el doble de lo dibujado pide más de 512 MiB se reduce por debajo:
   eso ya son decenas de capas a página completa.
 - El color se promedia pesado por el alfa.
