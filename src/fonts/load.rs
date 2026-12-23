@@ -154,7 +154,8 @@ pub(super) fn load_encoding(doc: &Document, dict: &Dict) -> Result<Encoding, Err
                 encoding.differences = differences(doc, &list)?;
             }
         }
-        _ => return Err(invalid("Encoding no es nombre ni diccionario")),
+        // Un `/Encoding` de otro tipo está dañado: vale la de la fuente.
+        _ => encoding.present = false,
     }
     Ok(encoding)
 }
