@@ -9,7 +9,9 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
+use super::iterate::Kernel;
 use super::trap::{self, Trap, TrapPlan};
 use crate::function::canon::canonicalize;
 use crate::function::{Function, FunctionKind, Instr, Op, Program, Value};
@@ -203,6 +205,8 @@ pub(crate) struct LoopBody {
     pub mandelbrot: bool,
     /// El cuerpo es ese mismo paso precedido de una trampa (ver `trap`).
     pub trap: Option<Trap>,
+    /// El paso listo para el núcleo general de iteración (ver `iterate`).
+    pub kernel: Option<Arc<Kernel>>,
 }
 
 /// Parámetros semánticos de una función completa reconocida como el
@@ -250,6 +254,9 @@ pub(crate) struct Compiled {
     pub mandelbrot: Option<MandelbrotPlan>,
 }
 
+/// Vueltas desde las que un bucle usa el núcleo general de iteración.
+const KERNEL_LAPS: u32 = 32;
+
 /// Vueltas desde las que un bucle de escape se muestrea una vez por píxel:
 /// con menos es barato y sus bordes duros saldrían con dientes.
 const ESCAPE_LAPS: u32 = 64;
@@ -261,9 +268,28 @@ impl Compiled {
     pub(crate) fn is_escape_iteration(&self) -> bool {
         self.ops.iter().any(|op| match op {
             OuterOp::Trapped { plan, .. } => plan.laps() >= ESCAPE_LAPS,
-            OuterOp::Loop { body, .. } => body.mandelbrot && body.count >= ESCAPE_LAPS,
+            OuterOp::Loop { body, .. } => {
+                body.count >= ESCAPE_LAPS && (body.mandelbrot || body.iterates_a_condition())
+            }
             OuterOp::Node { .. } => false,
         })
+    }
+
+    /// Itera un paso cualquiera muchas veces: cada punto cuesta miles de
+    /// operaciones.
+    pub(crate) fn is_costly(&self) -> bool {
+        self.ops.iter().any(|op| match op {
+            OuterOp::Loop { body, .. } => {
+                body.count >= ESCAPE_LAPS && !body.mandelbrot && body.iterates_a_condition()
+            }
+            _ => false,
+        })
+    }
+}
+
+impl LoopBody {
+    fn iterates_a_condition(&self) -> bool {
+        self.kernel.as_ref().is_some_and(|k| k.has_condition())
     }
 }
 
@@ -523,7 +549,8 @@ fn compile_type4(
                 && template.output_types == template.input_types
                 && template.input_types.len() == out.outer_stack.len()
             {
-                let body = make_loop_body(count as u32, template, options);
+                let zero_unseen = interner.exact_zero;
+                let body = make_loop_body(count as u32, template, options, zero_unseen);
                 let body_len = body.input_types.len();
                 let input_vars = out.outer_stack.clone();
                 if input_vars.len() != body_len {
@@ -1191,7 +1218,29 @@ fn trap_body(template: &Template, options: Options) -> Option<Trap> {
         .flatten()
 }
 
-fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopBody {
+/// El paso para el núcleo general de iteración, si el bucle no es ya el de
+/// Mandelbrot y da vueltas suficientes. `template` va sin fundir.
+fn general_kernel(
+    template: &Template,
+    count: u32,
+    mandelbrot: bool,
+    options: Options,
+    zero_unseen: bool,
+) -> Option<Arc<Kernel>> {
+    let general = options.cycles && options.fixed_point && !mandelbrot && count >= KERNEL_LAPS;
+    let t = template;
+    general
+        .then(|| Kernel::build(&t.input_types, &t.outputs, &t.nodes, zero_unseen))
+        .flatten()
+        .map(Arc::new)
+}
+
+fn make_loop_body(
+    count: u32,
+    mut template: Template,
+    options: Options,
+    zero_unseen: bool,
+) -> LoopBody {
     let mandelbrot = options.fixed_point
         && if let Some(f) = template.fixed.as_ref() {
             match_template_mandelbrot(&template, f)
@@ -1199,6 +1248,7 @@ fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopB
             false
         };
     let trap = trap_body(&template, options);
+    let kernel = general_kernel(&template, count, mandelbrot, options, zero_unseen);
     if options.fuse {
         fuse_template(&mut template);
     }
@@ -1299,6 +1349,7 @@ fn make_loop_body(count: u32, mut template: Template, options: Options) -> LoopB
         cycle,
         mandelbrot,
         trap,
+        kernel,
     }
 }
 

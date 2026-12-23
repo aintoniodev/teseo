@@ -45,7 +45,7 @@ struct Frame {
 }
 
 /// Tablas y parámetros vigentes en un punto del fichero.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Tables {
     quant: [Option<[u16; 64]>; 4],
     dc: [Option<Huffman>; 4],

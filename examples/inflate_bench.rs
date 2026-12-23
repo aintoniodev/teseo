@@ -28,7 +28,7 @@ fn flate_range(scene: &teseo::Scene) -> (teseo::source::Source, std::ops::Range<
         for op in &node.ops {
             if let Op::Image { image, .. } = op {
                 let image = &scene.images[image.index()];
-                if let ImageData::Flate { source, range } = &image.data {
+                if let ImageData::Flate { source, range, .. } = &image.data {
                     return (source.clone(), range.clone());
                 }
             }

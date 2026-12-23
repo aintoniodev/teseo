@@ -113,3 +113,37 @@ fn a_header_larger_than_its_data_is_rejected() {
         assert!(decode(&data).is_err());
     }
 }
+
+/// Como `decode`, recorriendo los barridos una vez por cada `rows` filas de MCU.
+fn decode_in_bands(data: &[u8], rows: usize) -> Vec<u8> {
+    let mut decoder = Decoder::new(data).unwrap();
+    let row = decoder.width() * decoder.components();
+    let mut out = vec![0; row * decoder.height()];
+    let transform = decoder.uses_transform(None);
+    let (pos, tables) = (decoder.pos, decoder.tables.clone());
+    let mut emitted = Vec::new();
+    for first in (0..decoder.frame.mcus_high).step_by(rows) {
+        (decoder.pos, decoder.tables) = (pos, tables.clone());
+        decoder
+            .decode_band((first, rows), transform, &mut |y, line| {
+                emitted.push(y);
+                out[y * row..][..row].copy_from_slice(line);
+            })
+            .unwrap();
+    }
+    assert!(emitted.iter().copied().eq(0..decoder.height()), "filas");
+    out
+}
+
+#[test]
+fn bands_match_the_whole_image() {
+    for (name, _, progressive) in PAIRS {
+        let whole = decode(progressive).unwrap();
+        for rows in [1, 2, 3, 5] {
+            assert!(
+                decode_in_bands(progressive, rows) == whole,
+                "{name} en bandas de {rows}"
+            );
+        }
+    }
+}

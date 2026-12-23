@@ -5,14 +5,24 @@
 //! camino general por bandas, y el color de cada píxel cubierto sale de
 //! `eval.rs`, que sigue el modelo de la referencia de la arena.
 
+mod area;
 mod eval;
 mod leaf;
-mod line;
 mod model;
 mod paint;
+mod pieces;
+mod raster;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_bounds;
+#[cfg(test)]
 mod tests_footprint;
+#[cfg(test)]
+mod tests_hostile;
+#[cfg(test)]
+mod tests_raster;
+#[cfg(test)]
+mod tests_texture;
 
 pub use model::Model;

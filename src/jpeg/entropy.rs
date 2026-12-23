@@ -12,6 +12,7 @@ pub(super) const ZIGZAG: [u8; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+#[derive(Clone)]
 pub(super) struct Huffman {
     /// Por cada prefijo de `FAST_BITS` bits: longitud (byte alto) y símbolo.
     fast: Box<[u16; 1 << FAST_BITS]>,

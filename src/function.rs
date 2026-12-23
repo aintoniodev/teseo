@@ -10,21 +10,26 @@
 //! `Program::analyze`. `atan` de `0 0` devuelve 0.
 
 pub mod batch;
+mod bounds;
 mod canon;
 mod extended;
 mod program;
 mod rounds;
 
 pub use batch::BatchFunction;
+pub(crate) use bounds::Axis;
 
 use crate::document::Document;
 use crate::error::Error;
+use crate::filters::Cap;
 use crate::syntax::{Dict, Obj};
 use std::cell::RefCell;
 use std::sync::Arc;
 
 /// Capacidad fija de la pila de evaluación.
 const STACK_CAP: usize = 256;
+/// Bytes del programa de una función de tipo 4 como mucho.
+const MAX_SOURCE_BYTES: usize = 64 << 20;
 
 /// Valor de la pila PostScript. Entero, real y booleano son tipos distintos.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -199,7 +204,7 @@ impl Function {
                 let stream = resolved
                     .as_stream()
                     .ok_or_else(|| Error::Invalid("función tipo 4 sin flujo".into()))?;
-                let data = doc.stream_data(stream)?;
+                let data = doc.stream_data_capped(stream, Cap::strict(MAX_SOURCE_BYTES))?;
                 let dom: Vec<[f64; 2]> = domain.iter().map(|&(a, b)| [a, b]).collect();
                 let ran: Vec<[f64; 2]> = range.iter().map(|&(a, b)| [a, b]).collect();
                 Function::from_type4(&data, &dom, &ran)

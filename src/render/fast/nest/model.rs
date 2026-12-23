@@ -7,7 +7,9 @@
 //! fuera. Si algo no encaja (curvas, rotaciones, transparencia, huecos) se
 //! devuelve `None` y la página sigue por el camino general.
 
-use super::leaf::{Table, TableKey};
+use super::leaf::{MAX_TABLES, Table, TableKey};
+use super::pieces::{Piece, pieces};
+use super::raster::{Rasters, TEXTURED_CELLS};
 use crate::geom::{Matrix, Point, Rect};
 use crate::scene::{
     Blend, FillRule, LineJoin, MatrixId, NodeId, Op, Paint, PathId, Scene, Segment, StateId,
@@ -121,6 +123,12 @@ pub(super) struct Cell {
     pub axis_x: Axis,
     pub axis_y: Axis,
     pub slots: Vec<Slot>,
+    /// La misma cuadrícula en rectángulos lo más grandes posible.
+    pub pieces: Vec<Piece>,
+    /// Por casilla, la pieza que la cubre.
+    pub owner: Vec<u32>,
+    /// Texturas ya pedidas de la celda.
+    pub rasters: Rasters,
     pub children: Vec<Child>,
     /// Color medio exacto de la celda.
     pub mean: [f32; 3],
@@ -193,6 +201,21 @@ impl Model {
         Arc::clone(entry)
     }
 
+    /// La tabla de `key`. Las `MAX_TABLES` primeras claves se comparten; las
+    /// demás van en tablas de quien las pide. Dan los mismos valores, así que
+    /// el dibujo no depende de qué hilo llegó antes.
+    pub(super) fn table(&self, key: TableKey, make: impl FnOnce() -> Table) -> Arc<Table> {
+        let mut shared = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(table) = shared.get(&key) {
+            return Arc::clone(table);
+        }
+        let table = Arc::new(make());
+        if shared.len() < MAX_TABLES {
+            shared.insert(key, Arc::clone(&table));
+        }
+        table
+    }
+
     /// Compila los mosaicos de la escena que son anidados y que sabemos
     /// evaluar. Los demás se quedan fuera y siguen por el camino general.
     pub fn build(scene: &Scene) -> Model {
@@ -200,6 +223,7 @@ impl Model {
             scene,
             cells: Vec::new(),
             done: HashMap::new(),
+            heights: Vec::new(),
             failed: HashSet::new(),
         };
         let mut roots = HashMap::new();
@@ -210,6 +234,7 @@ impl Model {
                 roots.insert(index, cell);
             }
         }
+        enable_textures(&mut builder.cells);
         Model {
             cells: builder.cells,
             roots,
@@ -228,10 +253,40 @@ impl Model {
     }
 }
 
+/// Da textura a las `TEXTURED_CELLS` celdas más cercanas a las que no son hijas
+/// de ninguna, por niveles. No sirve partir de los mosaicos raíz: lo es
+/// cualquiera con hijos.
+fn enable_textures(cells: &mut [Cell]) {
+    let mut has_parent = vec![false; cells.len()];
+    for child in cells.iter().flat_map(|cell| &cell.children) {
+        has_parent[child.cell as usize] = true;
+    }
+    // Un mosaico sin hijos ni madre no es anidado: no gasta puesto.
+    let mut queue: Vec<usize> = (0..cells.len())
+        .filter(|&i| !has_parent[i] && !cells[i].children.is_empty())
+        .collect();
+    let mut queued: Vec<bool> = has_parent.iter().map(|&has| !has).collect();
+    let mut next = 0;
+    while next < queue.len().min(TEXTURED_CELLS) {
+        let cell = &mut cells[queue[next]];
+        cell.rasters.enabled = true;
+        next += 1;
+        for child in &cell.children {
+            let index = child.cell as usize;
+            if !std::mem::replace(&mut queued[index], true) {
+                queue.push(index);
+            }
+        }
+    }
+}
+
 struct Builder<'a> {
     scene: &'a Scene,
     cells: Vec<Cell>,
     done: HashMap<usize, u32>,
+    /// Niveles de cada celda contando el suyo: el recorte baja recursivo, y un
+    /// hijo ya compilado no pasa por el límite de `depth`.
+    heights: Vec<usize>,
     failed: HashSet<usize>,
 }
 
@@ -260,9 +315,15 @@ impl Builder<'_> {
             return None;
         }
         let (layers, children) = self.parse_layers(tiling.cell, &bbox, depth)?;
+        let below = children.iter().map(|c| self.heights[c.cell as usize]);
+        let height = 1 + below.max().unwrap_or(0);
+        if height > MAX_DEPTH {
+            return None;
+        }
         let cell = self.finish_cell(bbox, &layers, children)?;
         let index = self.cells.len() as u32;
         self.cells.push(cell);
+        self.heights.push(height);
         self.done.insert(id.index(), index);
         Some(index)
     }
@@ -375,6 +436,7 @@ impl Builder<'_> {
         let area = bbox.width() * bbox.height();
         let step_x = bbox.width();
         let step_y = bbox.height();
+        let (pieces, owner) = pieces(&xs, &ys, &slots);
         Some(Cell {
             bbox,
             step_x,
@@ -383,6 +445,9 @@ impl Builder<'_> {
             inv_step_y: 1.0 / step_y,
             axis_x: Axis::new(&xs),
             axis_y: Axis::new(&ys),
+            pieces,
+            owner,
+            rasters: Rasters::default(),
             xs,
             ys,
             slots,

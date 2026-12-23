@@ -32,7 +32,7 @@ fn image_stream(path: &Path) -> Vec<u8> {
     for node in &scene.nodes {
         for op in &node.ops {
             if let Op::Image { image, .. } = op
-                && let ImageData::Flate { source, range } = &scene.images[image.index()].data
+                && let ImageData::Flate { source, range, .. } = &scene.images[image.index()].data
             {
                 return source[range.clone()].to_vec();
             }

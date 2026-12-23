@@ -5,11 +5,30 @@
 use crate::function::Function;
 
 use super::compile::{Compiled, CycleInfo, IrOp, LoopBody, Operand, OuterOp, Ty};
+use super::iterate;
 use super::kernels::{self, ArrBool, ArrF64, ArrI32, BLOCK, Dst, Src};
 use super::trap::{self, TrapPlan};
 
 /// Puntos que se procesan de una vez en el programa exterior.
 const CHUNK: usize = 512;
+/// Con un bucle caro, más: los pocos puntos que dan todas las vueltas se
+/// juntan y llenan los carriles en vez de correr casi solos en cada trozo.
+const COSTLY_CHUNK: usize = 4096;
+/// Memoria de las variables exteriores de un trozo, por hilo.
+const CHUNK_BYTES: usize = 8 << 20;
+
+/// Puntos por trozo para que `variables × puntos × 8` quepa en `CHUNK_BYTES`,
+/// en bloques enteros. Cero si no cabe ni un bloque: el programa se evalúa
+/// punto a punto.
+pub(super) fn chunk_len(compiled: &Compiled) -> usize {
+    let wanted = if compiled.is_costly() {
+        COSTLY_CHUNK
+    } else {
+        CHUNK
+    };
+    let fits = CHUNK_BYTES / (compiled.vars.len().max(1) * 8);
+    wanted.min(fits / BLOCK * BLOCK)
+}
 
 /// Máscara vacía compartida.
 static NO_FLAGS: ArrBool = [false; BLOCK];
@@ -241,8 +260,15 @@ pub(crate) fn eval_compiled(
     let n = out.len();
     debug_assert!(flat.len() >= n * inputs);
     let mut scratch = vec![0.0f64; function.outputs()];
-    for chunk_start in (0..n).step_by(CHUNK) {
-        let m = (n - chunk_start).min(CHUNK);
+    let chunk = chunk_len(compiled);
+    if chunk == 0 {
+        for (input, slot) in flat.chunks_exact(inputs).zip(out) {
+            *slot = scalar_point(function, input, &mut scratch);
+        }
+        return;
+    }
+    for chunk_start in (0..n).step_by(chunk) {
+        let m = (n - chunk_start).min(chunk);
         let nb = m.div_ceil(BLOCK);
         eval_chunk(
             compiled,
@@ -1305,10 +1331,65 @@ fn run_loop(
     {
         return;
     }
+    if let Some(kernel) = &body.kernel {
+        let mut points = ChunkPoints {
+            inputs,
+            outputs,
+            fallback,
+            next: 0,
+            count: m,
+        };
+        iterate::run(kernel, body.count, &mut points);
+        return;
+    }
     let mut run = LoopRun::new(body, inputs, outputs, fallback, m);
     run.start();
     while run.active_count > 0 {
         run.step();
+    }
+}
+
+/// Los puntos de un trozo, para el núcleo general de iteración.
+struct ChunkPoints<'a, 'b> {
+    inputs: &'a [&'b ChunkBuf],
+    outputs: &'a mut [ChunkBuf],
+    fallback: &'a mut [ArrBool],
+    next: usize,
+    count: usize,
+}
+
+impl iterate::Points for ChunkPoints<'_, '_> {
+    fn next_point(&mut self) -> Option<usize> {
+        while self.next < self.count {
+            let k = self.next;
+            self.next += 1;
+            if !self.fallback[k / BLOCK][k % BLOCK] {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    fn load(&self, point: usize, slot: usize) -> f64 {
+        let (b, l) = (point / BLOCK, point % BLOCK);
+        match self.inputs[slot] {
+            ChunkBuf::I32(a) => f64::from(a[b][l]),
+            ChunkBuf::F64(a) => a[b][l],
+            ChunkBuf::Bool(a) => f64::from_bits(u64::from(a[b][l]).wrapping_neg()),
+        }
+    }
+
+    fn store(&mut self, point: usize, slot: usize, value: f64) {
+        let (b, l) = (point / BLOCK, point % BLOCK);
+        match &mut self.outputs[slot] {
+            ChunkBuf::I32(a) => a[b][l] = value as i32,
+            ChunkBuf::F64(a) => a[b][l] = value,
+            ChunkBuf::Bool(a) => a[b][l] = value.to_bits() != 0,
+        }
+    }
+
+    fn fail(&mut self, point: usize) {
+        self.fallback[point / BLOCK][point % BLOCK] = true;
     }
 }
 

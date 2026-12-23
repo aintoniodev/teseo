@@ -167,14 +167,104 @@ fn a_colour_space_starts_black() {
 }
 
 #[test]
-fn a_chunk_that_never_arrives_stops_the_reading() {
+fn a_chunk_that_never_arrives_gives_the_page_up() {
     let text = content();
     let canvas = Canvas::new(40, 40);
-    let mut run = Run::new(&canvas, view().page_to_pixel);
-    run.max_pending = 1000;
-    run.stall = std::time::Duration::from_millis(20);
+    let run = Run::new(&canvas, view().page_to_pixel);
     run.chunk(100_000, text.as_bytes());
-    assert!(run.failed());
+    assert!(run.finish().is_none());
+}
+
+/// Sin margen por delante del turno solo se entrega el trozo más viejo: con
+/// las entregas partidas en varios trozos y varios hilos, ninguno puede
+/// quedarse esperando a otro que no llega.
+#[test]
+fn with_no_room_ahead_the_reading_still_ends() {
+    // El número de hilos va por entorno: con dos no se llegaba a bloquear.
+    let exe = std::env::current_exe().expect("ruta de la prueba");
+    for threads in ["2", "4", "10"] {
+        let output = std::process::Command::new(&exe)
+            .args(["--exact", "render::fast::dots::tests::no_room_ahead_probe"])
+            .args(["--ignored", "--nocapture"])
+            .env("TESEO_THREADS", threads)
+            .output()
+            .expect("lanzar la sonda");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "con {threads} hilos: {text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+#[ignore = "la lanza `with_no_room_ahead_the_reading_still_ends`"]
+fn no_room_ahead_probe() {
+    let text = format!("{}{}", content(), grid(0.0, 0.0, 40).repeat(300));
+    let raw = zlib_stored(text.as_bytes());
+    let canvas = Canvas::new(40, 40);
+    let mut run = Run::new(&canvas, view().page_to_pixel);
+    run.max_ahead = 0;
+    assert!(read_all(&run, &[&raw]));
+    let tight = run.finish().expect("sin renuncias");
+    let whole = render(&[&raw], &view()).unwrap();
+    assert_eq!(tight, whole.rgb);
+}
+
+/// Contenidos que antes se dibujaban o no según por dónde cayeran los cortes:
+/// muchos operadores por trozo, y tramos de más de un megabyte sin ningún `S`.
+fn dense_contents() -> [String; 4] {
+    let dots = "10 10 m 10 10 l S\n".repeat(220);
+    let start = format!("1 J 4 w {dots}");
+    [
+        format!("{start}{}", "0 0 0 RG 10 10 m 10 10 l S\n".repeat(320_000)),
+        format!("{start}{}20 20 m 20 20 l S\n", "q Q ".repeat(1_500_000)),
+        format!(
+            "{start}{}20 20 m 20 20 l S\n",
+            "1 0 0 RG q 5 w Q\n".repeat(200_000)
+        ),
+        format!("{start}20{}20 m 20 20 l S\n", " ".repeat(3 << 20)),
+    ]
+}
+
+#[test]
+fn dense_content_does_not_depend_on_the_thread_count() {
+    let exe = std::env::current_exe().expect("ruta de la prueba");
+    for threads in ["1", "2", "3", "4", "10", "24"] {
+        let output = std::process::Command::new(&exe)
+            .args(["--exact", "render::fast::dots::tests::dense_probe"])
+            .args(["--ignored", "--nocapture"])
+            .env("TESEO_THREADS", threads)
+            .output()
+            .expect("lanzar la sonda");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "con {threads} hilos: {text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+#[ignore = "la lanza `dense_content_does_not_depend_on_the_thread_count`"]
+fn dense_probe() {
+    for (n, text) in dense_contents().iter().enumerate() {
+        let raw = zlib_stored(text.as_bytes());
+        let image = render(&[&raw], &view()).unwrap_or_else(|| panic!("renuncia en {n}"));
+        assert_eq!(pixel(&image.rgb, 10, 40 - 10), [0; 3], "{n}");
+        // En el primero no hay segundo punto; en el tercero el color es rojo.
+        let second = [[255; 3], [0; 3], [255, 0, 0], [0; 3]][n];
+        assert_eq!(pixel(&image.rgb, 20, 40 - 20), second, "{n}");
+        // Entero de una vez, o en trozos de un tamaño cualquiera.
+        let size = 300_007 + n;
+        assert_eq!(
+            draw_chunked(text, size, false).as_ref(),
+            Some(&image.rgb),
+            "{n}"
+        );
+    }
 }
 
 #[test]

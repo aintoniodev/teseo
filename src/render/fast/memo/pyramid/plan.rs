@@ -103,6 +103,8 @@ pub(crate) struct Plan {
     pub leaves: Vec<LeafModelDef>,
     pub masks: Vec<MaskDef>,
     pub template_count: usize,
+    /// Por cada operación de `template`, si se suma con las anteriores.
+    pub joins: Vec<bool>,
     pub root_before: Vec<RootOp>,
     pub root_after: Vec<RootOp>,
 }
@@ -706,7 +708,9 @@ pub(crate) fn compile_parts(
     let root_inv = root_matrix.invert()?;
     let device_to_root = view.page_to_pixel.invert()?;
     let template_count = chain.len() - 1;
+    let joins = super::lod::disjoint::joins(&base_bbox, &template);
     Some(Plan {
+        joins,
         top_inv,
         root_inv,
         device_to_root,
