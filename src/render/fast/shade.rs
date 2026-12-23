@@ -11,6 +11,9 @@ use crate::geom::Point;
 use crate::scene::{Blend, ShadingId, StateId};
 use crate::shading::{Ramp, ShadingKind};
 
+/// Sombreados de una escena con tabla de color como mucho.
+const MAX_RAMPS: usize = 512;
+
 /// Puntos que se evalúan de una vez (al menos una fila).
 const BATCH_POINTS: usize = 4096;
 
@@ -333,9 +336,17 @@ impl BandWorker<'_> {
         let shade = &self.scene.shadings[index];
         let batch = self.plan.batches[index].as_ref();
         let ramp = match batch {
-            Some(batch) if paint.to_domain.is_none() && grid > 2 => self.plan.ramps[index]
-                .get_or_init(|| Ramp::new(shade, batch))
-                .as_ref(),
+            // Con cientos de sombreados, casi todos diminutos, una tabla por
+            // cada uno costaría más que las muestras.
+            Some(batch)
+                if paint.to_domain.is_none()
+                    && grid > 2
+                    && self.scene.shadings.len() <= MAX_RAMPS =>
+            {
+                self.plan.ramps[index]
+                    .get_or_init(|| Ramp::new(shade, batch))
+                    .as_ref()
+            }
             _ => None,
         };
         self.collect_shade_points(paint, rows, grid, ramp);

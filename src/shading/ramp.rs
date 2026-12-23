@@ -9,11 +9,14 @@ use super::{Shading, ShadingKind};
 use crate::function::BatchFunction;
 use crate::geom::Point;
 
+/// Tramos de la tabla, y los de la fina para las funciones con muchos tramos
+/// que no se pueden interpolar (muestreadas con más muestras que tramos).
 const STEPS: usize = 1024;
+const FINE_STEPS: usize = 8192;
 /// Medio nivel de 8 bits.
 const TOLERANCE: f32 = 0.5 / 255.0;
-/// Tramos que un píxel puede abarcar para resolverse con un color.
-const SPAN: usize = 8;
+/// Parte del dominio que un píxel puede abarcar para resolverse con un color.
+const SPAN: f64 = 1.0 / 128.0;
 
 pub(crate) struct Ramp {
     low: f64,
@@ -32,13 +35,22 @@ impl Ramp {
             ShadingKind::FunctionBased { .. } | ShadingKind::LatticeMesh { .. } => return None,
         };
         let (low, high) = (domain[0].min(domain[1]), domain[0].max(domain[1]));
-        let scale = STEPS as f64 / (high - low);
-        if !(scale.is_finite() && scale > 0.0) {
+        if high <= low || !(high - low).is_finite() {
             return None;
         }
+        let ramp = Self::sample(batch, low, high, STEPS);
+        let rough = ramp.smooth.iter().filter(|&&smooth| !smooth).count();
+        Some(if rough > STEPS / 8 {
+            Self::sample(batch, low, high, FINE_STEPS)
+        } else {
+            ramp
+        })
+    }
+
+    fn sample(batch: &BatchFunction, low: f64, high: f64, steps: usize) -> Self {
         // Los pares son los nodos y los impares, los puntos medios.
-        let ts: Vec<f64> = (0..=2 * STEPS)
-            .map(|i| low + (high - low) * (i as f64 / (2 * STEPS) as f64))
+        let ts: Vec<f64> = (0..=2 * steps)
+            .map(|i| low + (high - low) * (i as f64 / (2 * steps) as f64))
             .collect();
         let mut colors = vec![None; ts.len()];
         batch.eval_flat(&ts, &mut colors);
@@ -47,7 +59,7 @@ impl Ramp {
             .step_by(2)
             .map(|c| c.unwrap_or_default())
             .collect();
-        let smooth = (0..STEPS)
+        let smooth = (0..steps)
             .map(|i| match colors[2 * i..2 * i + 3] {
                 [Some(a), Some(m), Some(b)] => {
                     (0..3).all(|k| ((a[k] + b[k]) * 0.5 - m[k]).abs() <= TOLERANCE)
@@ -55,22 +67,22 @@ impl Ramp {
                 _ => false,
             })
             .collect();
-        Some(Self {
+        Self {
             low,
-            scale,
+            scale: steps as f64 / (high - low),
             nodes,
             smooth,
-        })
+        }
     }
 
     /// El color interpolado en `t`, o `None` donde hay que evaluar la función.
     #[inline]
     fn at(&self, t: f64) -> Option<[f32; 3]> {
         let x = (t - self.low) * self.scale;
-        if !(0.0..=STEPS as f64).contains(&x) {
+        if !(0.0..=self.smooth.len() as f64).contains(&x) {
             return None;
         }
-        let i = (x as usize).min(STEPS - 1);
+        let i = (x as usize).min(self.smooth.len() - 1);
         if !self.smooth[i] {
             return None;
         }
@@ -97,12 +109,11 @@ impl Ramp {
         if (corners - center).abs() * self.scale > 0.5 {
             return None;
         }
-        let index = |v: f64| (((v - self.low) * self.scale) as usize).min(STEPS - 1);
-        let (first, last) = (
-            index(low).saturating_sub(1),
-            (index(high) + 1).min(STEPS - 1),
-        );
-        if last - first > SPAN || !self.smooth[first..=last].iter().all(|&s| s) {
+        let end = self.smooth.len() - 1;
+        let index = |v: f64| (((v - self.low) * self.scale) as usize).min(end);
+        let (first, last) = (index(low).saturating_sub(1), (index(high) + 1).min(end));
+        let span = (self.smooth.len() as f64 * SPAN) as usize;
+        if last - first > span || !self.smooth[first..=last].iter().all(|&s| s) {
             return None;
         }
         let (from, to) = (self.nodes[first], self.nodes[last + 1]);
