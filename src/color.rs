@@ -1,12 +1,16 @@
 //! Espacios de color del ISO 32000 §8.6 y su conversión a sRGB.
 //!
 //! Gris y RGB de dispositivo pasan tal cual; CMYK, sin perfil, como lo pintan
-//! los lectores maduros (ver [`cmyk`]). `CalGray`, `CalRGB` e `ICCBased` se tratan como el espacio de
-//! dispositivo con sus mismas componentes (o su `/Alternate`). `Lab` pasa a XYZ
+//! los lectores maduros (ver [`cmyk`]). `ICCBased` se trata como el espacio de
+//! dispositivo con sus mismas componentes (o su `/Alternate`). `CalGray` y
+//! `CalRGB` aplican su gamma y su matriz (ver [`calibrated`]). `Lab` pasa a XYZ
 //! con su punto blanco, se adapta a D65 con la matriz de Bradford y se codifica
 //! con la curva de sRGB.
 
+mod calibrated;
 pub(crate) mod cmyk;
+
+use calibrated::Calibrated;
 
 use crate::document::Document;
 use crate::error::Error;
@@ -26,6 +30,8 @@ pub enum Space {
     Rgb,
     Cmyk,
     Lab(Lab),
+    /// `CalGray` o `CalRGB` con punto blanco.
+    Calibrated(Calibrated),
     Indexed(Box<Indexed>),
     /// `Separation` o `DeviceN`.
     Tint(Box<Tint>),
@@ -79,7 +85,7 @@ impl Space {
                 TintKind::Alternate { space, .. } => space.uses_cmyk(),
                 TintKind::Nothing | TintKind::All => false,
             },
-            Space::Gray | Space::Rgb | Space::Lab(_) => false,
+            Space::Gray | Space::Rgb | Space::Lab(_) | Space::Calibrated(_) => false,
         }
     }
 
@@ -102,6 +108,7 @@ impl Space {
             Space::Gray | Space::Indexed(_) => 1,
             Space::Rgb | Space::Lab(_) => 3,
             Space::Cmyk => 4,
+            Space::Calibrated(space) => space.components(),
             Space::Tint(tint) => tint.components,
         }
     }
@@ -154,6 +161,7 @@ impl Space {
             Space::Rgb => Some([unit(0), unit(1), unit(2)]),
             Space::Cmyk => Some(cmyk::to_rgb([unit(0), unit(1), unit(2), unit(3)])),
             Space::Lab(lab) => Some(lab_to_rgb(lab.white, [at(0), at(1), at(2)])),
+            Space::Calibrated(space) => Some(space.to_rgb([at(0), at(1), at(2)])),
             Space::Indexed(indexed) => indexed.lookup(at(0).round() as usize)?,
             Space::Tint(tint) => tint.to_rgb(components)?,
         })
@@ -244,6 +252,11 @@ fn lab_to_rgb(white: [f64; 3], [l, a, b]: [f64; 3]) -> [f32; 3] {
         white[1] * inverse(fy),
         white[2] * inverse(fy - b / 200.0),
     ];
+    xyz_to_srgb(white, xyz)
+}
+
+/// XYZ relativo a `white`, adaptado a D65 y codificado en sRGB.
+fn xyz_to_srgb(white: [f64; 3], xyz: [f64; 3]) -> [f32; 3] {
     let source = multiply(&BRADFORD, white);
     let target = multiply(&BRADFORD, D65);
     let mut cone = multiply(&BRADFORD, xyz);
@@ -296,6 +309,8 @@ fn parse_array(doc: &Document, items: &[Obj], depth: usize) -> Result<Space, Err
     };
     match name {
         b"ICCBased" => parse_icc(doc, item(1)?, depth),
+        b"CalGray" => calibrated::parse_gray(doc, items.get(1)),
+        b"CalRGB" => calibrated::parse_rgb(doc, items.get(1)),
         b"Lab" => parse_lab(doc, item(1)?),
         b"Indexed" | b"I" => parse_indexed(doc, item(1)?, item(2)?, item(3)?, depth),
         b"Separation" => parse_separation(doc, item(1)?, item(2)?, item(3)?, depth),
