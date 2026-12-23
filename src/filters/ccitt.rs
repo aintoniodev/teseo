@@ -304,6 +304,48 @@ fn row_header(bits: &mut Bits<'_>, params: &Params) -> Option<bool> {
     (!rtc && !bits.done()).then_some(two_dimensions)
 }
 
+/// Un bloque T.6 de `rows` filas de `columns` píxeles, con el negro a 1, para
+/// JBIG2: devuelve las filas empaquetadas y los bytes gastados, contando el fin
+/// de bloque si lo lleva. Las filas que no se puedan leer quedan en blanco.
+pub(crate) fn decode_mmr(
+    input: &[u8],
+    columns: usize,
+    rows: usize,
+) -> Result<(Vec<u8>, usize), Error> {
+    if columns == 0 || columns > MAX_COLUMNS {
+        return Err(Error::Invalid("JBIG2Decode: anchura MMR no válida".into()));
+    }
+    let params = Params {
+        k: -1,
+        columns,
+        rows,
+        black_is_1: true,
+        byte_align: false,
+        end_of_line: false,
+        end_of_block: true,
+    };
+    let mut bits = Bits {
+        data: input,
+        pos: 0,
+    };
+    let total = rows.saturating_mul(columns.div_ceil(8));
+    let mut out = Vec::new();
+    let (mut reference, mut current) = (Vec::new(), Vec::new());
+    for _ in 0..rows {
+        current.clear();
+        if row_2d(&mut bits, columns, &reference, &mut current).is_err() {
+            break;
+        }
+        pack(&current, &params, &mut out);
+        std::mem::swap(&mut reference, &mut current);
+    }
+    if bits.peek(24) == 0x00_1001 {
+        bits.pos += 24;
+    }
+    out.resize(total, 0);
+    Ok((out, bits.pos.div_ceil(8).min(input.len())))
+}
+
 /// Decodifica hasta `rows` filas, el fin de bloque o el fin de los datos, sin
 /// pasar de una fila más allá de `limit` bytes. Con `/Rows` conocido, las filas
 /// que falten quedan en blanco.

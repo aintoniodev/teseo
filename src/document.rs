@@ -1025,6 +1025,9 @@ fn merge_missing(dst: &mut Dict, src: &Dict) {
     }
 }
 
+/// Bytes de `/JBIG2Globals` como mucho.
+const MAX_JBIG2_GLOBALS: usize = 1 << 26;
+
 fn decode_filters<F>(dict: &Dict, raw: &[u8], cap: Cap, deref: F) -> Result<Vec<u8>, Error>
 where
     F: FnMut(&Obj) -> Result<Obj, Error>,
@@ -1584,9 +1587,9 @@ impl Document {
     ) -> Result<Vec<u8>, Error> {
         let raw = self.raw_stream_inner(stream, stack, depth)?;
         let raw_len = raw.len();
-        let mut decoded = decode_filters(&stream.dict, raw, cap, |obj| {
-            self.deref_obj(obj, stack, depth + 1)
-        })?;
+        let mut chain = filters::parse(&stream.dict, |obj| self.deref_obj(obj, stack, depth + 1))?;
+        self.load_jbig2_globals(&mut chain, stack, depth)?;
+        let mut decoded = filters::decode(&chain, raw, cap)?;
         if raw_len >= filters::PARALLEL_INFLATE_THRESHOLD
             && decoded.capacity() > decoded.len().saturating_add(1 << 20)
         {
@@ -1601,6 +1604,31 @@ impl Document {
             let _ = self.source.advise(Advice::DontNeed, start..end);
         }
         Ok(decoded)
+    }
+
+    /// Cambia el flujo `/JBIG2Globals` de la cadena por sus bytes, que es como
+    /// el filtro los espera.
+    fn load_jbig2_globals(
+        &self,
+        chain: &mut [filters::Filter],
+        stack: &mut Vec<ObjRef>,
+        depth: usize,
+    ) -> Result<(), Error> {
+        for filter in chain.iter_mut().filter(|f| f.name == b"JBIG2Decode") {
+            let Some(Obj::Stream(globals)) = filter.parms.get(b"JBIG2Globals").cloned() else {
+                continue;
+            };
+            // Los globales no pueden tener a su vez globales sin fin.
+            if depth > 2 {
+                return Err(Error::Invalid("/JBIG2Globals anidados".into()));
+            }
+            let cap = Cap::strict(MAX_JBIG2_GLOBALS);
+            let bytes = self.stream_data_vec_inner(&globals, cap, stack, depth + 1)?;
+            filter
+                .parms
+                .insert(&b"JBIG2Globals"[..], Obj::Str(bytes.into()));
+        }
+        Ok(())
     }
 
     fn stream_data_inner(
@@ -2052,14 +2080,38 @@ mod tests {
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
             b"<< /Type /Page /MediaBox [0 0 10 10] >>".to_vec(),
-            b"<< /Length 4 /Filter /JBIG2Decode >>\nstream\nhola\nendstream".to_vec(),
+            b"<< /Length 4 /Filter /JPXDecode >>\nstream\nhola\nendstream".to_vec(),
         ];
         let doc = Document::from_bytes(build_classic(&objects, "")).unwrap();
         let s = doc.resolve(ObjRef { num: 4, r#gen: 0 }).unwrap();
         assert!(matches!(
             doc.stream_data(s.as_stream().unwrap()),
-            Err(Error::Unsupported(ref m)) if m.contains("JBIG2Decode")
+            Err(Error::Unsupported(ref m)) if m.contains("JPXDecode")
         ));
+    }
+
+    /// Una fila de 8 píxeles negros cuya página está en `/JBIG2Globals`.
+    #[test]
+    fn jbig2_globals_come_from_their_stream() {
+        let page: &[u8] = &[
+            0, 0, 0, 1, 48, 0, 1, 0, 0, 0, 19, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4,
+            0, 0,
+        ];
+        let mut globals = b"<< /Length 30 >>\nstream\n".to_vec();
+        globals.extend_from_slice(page);
+        globals.extend_from_slice(b"\nendstream");
+        let objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /MediaBox [0 0 10 10] >>".to_vec(),
+            b"<< /Length 0 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 5 0 R >> >>\n\
+              stream\n\nendstream"
+                .to_vec(),
+            globals,
+        ];
+        let doc = Document::from_bytes(build_classic(&objects, "")).unwrap();
+        let s = doc.resolve(ObjRef { num: 4, r#gen: 0 }).unwrap();
+        assert_eq!(&*doc.stream_data(s.as_stream().unwrap()).unwrap(), [0x00]);
     }
 
     #[test]
