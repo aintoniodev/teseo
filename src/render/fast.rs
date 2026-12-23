@@ -44,6 +44,7 @@ mod shade_smooth;
 #[cfg(test)]
 mod shade_tests;
 mod stream;
+pub(crate) use stream::Measured;
 mod tables;
 mod tiling;
 mod tiny;

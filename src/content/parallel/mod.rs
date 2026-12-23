@@ -15,7 +15,7 @@ pub(crate) mod render;
 mod stream;
 
 pub(crate) use direct::{
-    DirectEnd, DirectSource, RunBoxes, Tail, stream_direct, stream_direct_serial,
+    DirectEnd, DirectSource, Measure, Tail, stream_direct, stream_direct_serial,
 };
 pub(crate) use render::{STREAM_BLOCK, stream_accepted};
 pub use render::{StreamPhases, last_stream_phases};
@@ -142,8 +142,8 @@ pub(crate) struct OutputChunk {
     pub ops: Vec<Op>,
     pub path_override: Option<(PathId, PathData)>,
     pub bases: TableBases,
-    /// Caja de cada serie de `scene`, si ya se calculó; vacío si no.
-    pub run_boxes: Vec<Option<crate::geom::Rect>>,
+    /// El bloque ya preparado para dibujar, si se hizo al interpretarlo.
+    pub measured: Option<crate::render::fast::Measured>,
 }
 
 fn run_tasks<T: Send>(threads: usize, len: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -1111,7 +1111,7 @@ fn redo_chunk(
         glyph: bases.glyph + scene.glyphs.len(),
     };
     session.outputs.push(OutputChunk {
-        run_boxes: Vec::new(),
+        measured: None,
         kind: ChunkKind::Redo,
         scene,
         ops,
@@ -1157,7 +1157,7 @@ fn phase_two(
                 session.accept_spec(*chunk, &predicted)
         {
             session.outputs.push(OutputChunk {
-                run_boxes: Vec::new(),
+                measured: None,
                 kind: ChunkKind::Spec,
                 scene,
                 ops,

@@ -8,10 +8,10 @@
 //! ser idéntico byte a byte al del lector general, con 1, 4 y 10 hilos.
 
 use super::{
-    GlyphBBoxes, SIMPLE_BAND_HEIGHT, StreamBands, StreamTuning, assemble_bands, draw_prepared,
-    prepare_chunk, render_streaming_tuned,
+    BandLayout, GlyphBBoxes, Measurer, SIMPLE_BAND_HEIGHT, StreamBands, StreamTuning,
+    assemble_bands, draw_prepared, prepare_chunk, render_streaming_tuned,
 };
-use crate::content::parallel::last_stream_phases;
+use crate::content::parallel::{Measure, last_stream_phases};
 use crate::document::Document;
 use crate::image::Image;
 use crate::pages::{PageInfo, PageTree};
@@ -538,18 +538,15 @@ fn reference_image(doc: &Document, page: &PageInfo, view: &View) -> Result<Optio
     let glyph_bbox = GlyphBBoxes::all_winansi(true).unwrap();
     let count = (view.height as usize).div_ceil(SIMPLE_BAND_HEIGHT);
     let pool = crate::content::parallel::render::new_scene_pool();
-    let Some(prepared) = prepare_chunk(
-        scene,
-        ops,
-        None,
-        &glyph_bbox,
+    let measurer = Measurer {
         view,
-        count,
-        SIMPLE_BAND_HEIGHT,
-        &pool,
-        None,
-        &[],
-    ) else {
+        glyph_bbox: &glyph_bbox,
+        layout: BandLayout {
+            height: SIMPLE_BAND_HEIGHT,
+            count,
+        },
+    };
+    let Some(prepared) = prepare_chunk(scene, ops, None, measurer, &pool, None, None) else {
         return Ok(None);
     };
     let mut bands = StreamBands::new(view, 0, count, 1, SIMPLE_BAND_HEIGHT);
@@ -685,6 +682,7 @@ fn check_case(
         general: usize::from(general.is_some()),
         ..Tally::default()
     };
+    let mut drawn = false;
     for threads in THREADS {
         let tuning = StreamTuning {
             threads,
@@ -697,6 +695,9 @@ fn check_case(
         let label =
             format!("semilla {seed}, {threads} hilos, bloques de {block}, directo {direct}");
         check_streamed(&label, got.as_ref(), &expected);
+        // Lo que se dibuja con un hilo se dibuja con cualquier número.
+        assert!(got.is_some() || !drawn, "{label}: no se dibuja en flujo");
+        drawn |= threads == 1 && got.is_some();
         if threads == 1 && direct && got.is_some() {
             tally.direct += 1;
         }
@@ -1297,4 +1298,68 @@ fn fine_dashes_keep_their_tone_in_the_subpixel_and_stream_paths() {
     let options = crate::render::Options::default();
     let whole = crate::render::fast::render(&scene, &view, &options).unwrap();
     assert_eq!(pixel_at(&whole, 100.0, 75.0), expected);
+}
+
+/// Más de 16 384 rectángulos sin pintar: lo ya leído del trazado sale de la
+/// sesión en una rejilla aparte, que el pintado del final tiene que recibir.
+#[test]
+fn an_overflowing_grid_across_blocks_paints_the_same_with_any_thread_count() {
+    for paint in ["S", "B"] {
+        let mut content = String::from("0.5 w 0 0 0.6 RG 0.7 0.2 0.1 rg\n");
+        for i in 0..20_000u32 {
+            let (x, y) = (f64::from(i % 100) * 2.0, f64::from(i / 100) * 0.7);
+            content.push_str(&format!("{x} {y} 1.2 0.4 re\n"));
+        }
+        content.push_str(&format!("{paint}\n0 1 0 rg 90 60 20 30 re f\n"));
+        let draw = |threads: usize| {
+            let mut rng = Rng::new(1);
+            let pdf = page_pdf(content.as_bytes(), &[], &mut rng, false);
+            let doc = Document::from_bytes(pdf).unwrap();
+            let page = PageTree::open(&doc).unwrap().page(&doc, 1).unwrap();
+            let view = View::new(&page, SIDE);
+            let raws = raw_contents(&doc, &page);
+            let tuning = StreamTuning {
+                threads,
+                direct: true,
+                block: 4096,
+                min_ops: 0,
+                early_min_ops: 0,
+                ..StreamTuning::default()
+            };
+            render_streaming_tuned(&doc, &page, &raws, &view, tuning).0
+        };
+        let one = draw(1);
+        // Con `B`, el relleno no sabe usar la rejilla y la página sale del
+        // flujo, con un hilo y con diez.
+        assert_eq!(one.is_some(), paint == "S", "{paint}");
+        assert!(one == draw(10), "{paint}: 10 hilos difieren de 1");
+    }
+}
+
+/// Un bloque cuyo reparto por bandas no cabe en el tope no se mide al
+/// interpretar: queda para la entrega.
+#[test]
+fn a_block_with_too_many_band_entries_is_left_to_the_delivery() {
+    let glyph_bbox = GlyphBBoxes::all_winansi(true).unwrap();
+    for (rects, fits) in [(5_000, true), (12_000, false)] {
+        let content = "0 0 200 150 re f\n".repeat(rects);
+        let mut rng = Rng::new(1);
+        let pdf = page_pdf(content.as_bytes(), &[], &mut rng, false);
+        let doc = Document::from_bytes(pdf).unwrap();
+        let page = PageTree::open(&doc).unwrap().page(&doc, 1).unwrap();
+        // 3000 px de alto son 188 bandas, y cada rectángulo las toca todas.
+        let view = View::new(&page, 4000);
+        let mut scene = crate::content::build_scene(&doc, &page).unwrap();
+        let ops = std::mem::take(&mut scene.nodes[0].ops);
+        let measurer = Measurer {
+            view: &view,
+            glyph_bbox: &glyph_bbox,
+            layout: BandLayout {
+                height: SIMPLE_BAND_HEIGHT,
+                count: (view.height as usize).div_ceil(SIMPLE_BAND_HEIGHT),
+            },
+        };
+        let measured = measurer.measure(&scene, &ops, None);
+        assert_eq!(measured.is_some(), fits, "{rects} rectángulos");
+    }
 }
