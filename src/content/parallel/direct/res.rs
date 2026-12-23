@@ -10,6 +10,7 @@ use crate::geom::Matrix;
 use crate::pages::PageInfo;
 use crate::render::fast::font_glyphs::{CodeTable, FontStore};
 use crate::scene::GlyphId;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// Fuente ya leída: su identificador en esta tabla y sus anchuras.
@@ -24,6 +25,8 @@ pub(super) struct FontEntry {
 struct Tables<'d> {
     builder: Builder<'d>,
     fonts: Vec<(Vec<u8>, Arc<FontEntry>)>,
+    /// Posición en `fonts` de cada nombre: una página puede tener miles.
+    names: HashMap<Vec<u8>, usize>,
 }
 
 pub(super) struct Resources<'d> {
@@ -43,6 +46,7 @@ impl<'d> Resources<'d> {
             tables: Mutex::new(Tables {
                 builder,
                 fonts: Vec::new(),
+                names: HashMap::new(),
             }),
             glyphs,
             ctm_hint: Mutex::new(Matrix::identity()),
@@ -60,8 +64,8 @@ impl<'d> Resources<'d> {
     /// Fuente del recurso `name` (ya decodificado).
     pub(super) fn font(&self, name: &[u8]) -> Result<Arc<FontEntry>, Fail> {
         let mut tables = self.tables.lock().unwrap();
-        if let Some((_, entry)) = tables.fonts.iter().find(|(n, _)| n.as_slice() == name) {
-            return Ok(entry.clone());
+        if let Some(&at) = tables.names.get(name) {
+            return Ok(tables.fonts[at].1.clone());
         }
         let builder_id = tables
             .builder
@@ -83,6 +87,8 @@ impl<'d> Resources<'d> {
             standard_encoding,
             codes,
         });
+        let at = tables.fonts.len();
+        tables.names.insert(name.to_vec(), at);
         tables.fonts.push((name.to_vec(), entry.clone()));
         Ok(entry)
     }
