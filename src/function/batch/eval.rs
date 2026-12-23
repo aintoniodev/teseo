@@ -5,6 +5,7 @@
 use crate::function::Function;
 
 use super::compile::{Compiled, CycleInfo, IrOp, LoopBody, Operand, OuterOp, Ty};
+use super::iterate;
 use super::kernels::{self, ArrBool, ArrF64, ArrI32, BLOCK, Dst, Src};
 use super::trap::{self, TrapPlan};
 
@@ -1305,10 +1306,65 @@ fn run_loop(
     {
         return;
     }
+    if let Some(kernel) = &body.kernel {
+        let mut points = ChunkPoints {
+            inputs,
+            outputs,
+            fallback,
+            next: 0,
+            count: m,
+        };
+        iterate::run(kernel, body.count, &mut points);
+        return;
+    }
     let mut run = LoopRun::new(body, inputs, outputs, fallback, m);
     run.start();
     while run.active_count > 0 {
         run.step();
+    }
+}
+
+/// Los puntos de un trozo, para el núcleo general de iteración.
+struct ChunkPoints<'a, 'b> {
+    inputs: &'a [&'b ChunkBuf],
+    outputs: &'a mut [ChunkBuf],
+    fallback: &'a mut [ArrBool],
+    next: usize,
+    count: usize,
+}
+
+impl iterate::Points for ChunkPoints<'_, '_> {
+    fn next_point(&mut self) -> Option<usize> {
+        while self.next < self.count {
+            let k = self.next;
+            self.next += 1;
+            if !self.fallback[k / BLOCK][k % BLOCK] {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    fn load(&self, point: usize, slot: usize) -> f64 {
+        let (b, l) = (point / BLOCK, point % BLOCK);
+        match self.inputs[slot] {
+            ChunkBuf::I32(a) => f64::from(a[b][l]),
+            ChunkBuf::F64(a) => a[b][l],
+            ChunkBuf::Bool(a) => f64::from_bits(u64::from(a[b][l]).wrapping_neg()),
+        }
+    }
+
+    fn store(&mut self, point: usize, slot: usize, value: f64) {
+        let (b, l) = (point / BLOCK, point % BLOCK);
+        match &mut self.outputs[slot] {
+            ChunkBuf::I32(a) => a[b][l] = value as i32,
+            ChunkBuf::F64(a) => a[b][l] = value,
+            ChunkBuf::Bool(a) => a[b][l] = value.to_bits() != 0,
+        }
+    }
+
+    fn fail(&mut self, point: usize) {
+        self.fallback[point / BLOCK][point % BLOCK] = true;
     }
 }
 
