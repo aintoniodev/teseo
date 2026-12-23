@@ -24,8 +24,10 @@ use super::stream::{
     Pipeline, PipelineLimits, SinkFn, Wait, inflate_blocks, produce_blocks, take_next,
 };
 use crate::document::Document;
+use crate::geom::Rect;
 use crate::pages::PageInfo;
 use crate::render::fast::font_glyphs::FontStore;
+use crate::scene::Scene;
 use deliver::Delivery;
 pub(crate) use deliver::Tail;
 use exec::{BlockOut, Fail, run_block};
@@ -50,6 +52,12 @@ pub(crate) enum DirectEnd {
 struct Tried {
     result: Result<BlockOut, Fail>,
     block: Vec<u8>,
+    run_boxes: Vec<Option<Rect>>,
+}
+
+/// Quien sabe cuánto ocupa cada serie de glifos de una escena.
+pub(crate) trait RunBoxes: Sync {
+    fn run_boxes(&self, scene: &Scene) -> Vec<Option<Rect>>;
 }
 
 fn take_scene(pool: &ScenePool) -> crate::scene::Scene {
@@ -68,6 +76,8 @@ pub(crate) struct DirectSource<'a> {
     pub(crate) block: usize,
     /// Bytes entregados a partir de los que se puede dejar un final.
     pub(crate) tail_after: usize,
+    /// Mide las series en el hilo que interpreta cada bloque.
+    pub(crate) run_boxes: &'a dyn RunBoxes,
 }
 
 /// Recorre el contenido con `interpreters` hilos de intérprete y entrega los
@@ -87,9 +97,18 @@ pub(crate) fn stream_direct(
     let work = |index: usize, block: Vec<u8>| {
         let start = Instant::now();
         let result = run_block(&res, &block, take_scene(pool), None, &mut None);
+        let run_boxes = match &result {
+            Ok(out) => source.run_boxes.run_boxes(&out.scene),
+            Err(_) => Vec::new(),
+        };
         add_phase(Phase::Interpret, start);
         count_block();
-        pipeline.put_result(index, Tried { result, block });
+        let tried = Tried {
+            result,
+            block,
+            run_boxes,
+        };
+        pipeline.put_result(index, tried);
     };
     let work = &work;
     thread::scope(|scope| {
@@ -106,7 +125,8 @@ pub(crate) fn stream_direct(
         loop {
             match take_next(pipeline, expected) {
                 Wait::Result(tried) => {
-                    let end = delivery.block(&tried.block, Some(tried.result));
+                    let guessed = Some((tried.result, tried.run_boxes));
+                    let end = delivery.block(&tried.block, guessed);
                     pipeline.recycle(tried.block);
                     if end != DirectEnd::Completed {
                         pipeline.fail();
