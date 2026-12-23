@@ -8,7 +8,7 @@
 //! La idea de la textura de celda con un número entero de téxeles es la de
 //! Galgo y PDFinitivo (MIT).
 
-use super::area::{MAX_VERTICES, Polygon, TEXTURE_WORK};
+use super::area::{FIGURE_TEXTURE_WORK, MAX_VERTICES, Polygon, TEXTURE_WORK};
 use super::model::{Cell, Slot};
 use super::pieces::Piece;
 use super::shapes::Trapezoid;
@@ -180,7 +180,11 @@ pub(super) struct Raster {
 impl Raster {
     fn new(cells: &[Cell], cell: &Cell, area: f64) -> Option<Self> {
         let mut texels = vec![[0.0f32; 4]; SIDE * HEIGHT];
-        let mut work = TEXTURE_WORK;
+        let mut work = if cell.ranges.is_empty() {
+            TEXTURE_WORK
+        } else {
+            FIGURE_TEXTURE_WORK
+        };
         for piece in &cell.pieces {
             paint(cells, cell, area, piece, &mut work, &mut texels);
             if work == 0 {

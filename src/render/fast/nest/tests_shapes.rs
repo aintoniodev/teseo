@@ -321,8 +321,10 @@ fn mean_of_a_cell_with_shapes_is_its_area() {
 
 /// Media y percentil 99 de la diferencia por canal, en niveles de 255.
 fn difference(scene: &Scene, tiling: TilingId, slow: &Slow, to_device: Matrix) -> (f64, f64) {
-    const SIZE: i32 = 80;
-    const SAMPLES: i32 = 12;
+    const SIZE: i32 = 48;
+    // Con 12, el muestreo solo ya daba 1,3 de media y 6 de p99 en la vista a
+    // 0,8, donde con 48 quedan 0,4 y 1,7.
+    const SAMPLES: i32 = 32;
     let mut scene = scene.clone();
     scene.tilings[tiling.index()].to_node = to_device;
     let model = Model::build_at(&scene, &Matrix::identity());
@@ -362,9 +364,8 @@ fn shapes_match_the_slow_model_at_every_size() {
         Matrix::new(2.9, 1.3, -1.3, 2.9, 40.0, -17.0),
         Matrix::new(0.9, 0.2, 0.5, 0.7, -11.0, 5.0),
     ];
-    // Con dos niveles se suma lo que el modelo aproxima con cualquier celda:
-    // un hijo visto a medias pesa su media (con solo cajas, hasta 1,2 y 6,5).
-    for (levels, mean_limit, p99_limit) in [(1, 1.1, 8.0), (2, 2.6, 13.0)] {
+    // Medido: con un nivel, hasta 0,4 y 2,0; con dos, hasta 0,7 y 3,4.
+    for (levels, mean_limit, p99_limit) in [(1, 0.6, 3.0), (2, 1.0, 5.0)] {
         let (scene, tiling, slow) = case(levels);
         for view in views {
             let (mean, p99) = difference(&scene, tiling, &slow, view);

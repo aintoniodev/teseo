@@ -24,13 +24,18 @@ const MAX_SKEW: f64 = 144.0;
 /// desplazados que parten cada trozo en cuatro dan `4^niveles` trozos. El
 /// recorrido es siempre el mismo, así que el color no depende de los hilos.
 pub(super) const PIXEL_WORK: u32 = 4096;
-/// El de un píxel de una celda con figuras, que la parten en muchos más trozos.
-pub(super) const FIGURE_WORK: u32 = 4 * PIXEL_WORK;
+/// El de un píxel de una celda con figuras, que la parten en muchos más trozos:
+/// con tres niveles la mediana ya pide 15.000 unidades, y con 16.384 el p99 del
+/// error era 14 niveles de 255; con 32.768 es 3.
+pub(super) const FIGURE_WORK: u32 = 8 * PIXEL_WORK;
 /// Lo mismo para una textura entera, sumados sus téxeles. Agotado, la celda se
 /// queda sin textura: no se guarda un téxel a medias. Construir texturas va
 /// aparte de `PIXEL_WORK`: cada una se intenta una vez, pero un modelo hostil
 /// puede pedir cientos, y eso son segundos.
 pub(super) const TEXTURE_WORK: u32 = 1 << 19;
+/// La de una celda con figuras: se han medido 915.000 unidades, y sin textura
+/// cada píxel tiene que recortar todos sus niveles.
+pub(super) const FIGURE_TEXTURE_WORK: u32 = 4 * TEXTURE_WORK;
 /// Una textura recorre como mucho 1024 filas.
 const RASTER_WORK: u32 = 16;
 /// Celdas de distancia al origen a partir de las cuales las coordenadas ya no
