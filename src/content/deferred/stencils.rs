@@ -1,12 +1,12 @@
 //! Las plantillas (`ImageMask`) de color liso, resueltas con la escena
-//! completa. Las que juntas caben en `MAX_RECTS` se vuelven trazados; las demás,
+//! completa. Las que juntas caben en `PAGE_RECTS` se vuelven trazados; las demás,
 //! una cobertura de 8 bits al doble de lo dibujado o más, como cualquier imagen
 //! con máscara. El reparto sigue el número de objeto, no el orden de pintado, y
 //! las repeticiones de una plantilla cuentan una vez.
 
 use super::{Group, PendingImage};
 use crate::content::image_budget::{AreaReducer, Shrink, Size};
-use crate::content::stencil::{self, MAX_RECTS};
+use crate::content::stencil::{self, MAX_RECTS, PAGE_RECTS};
 use crate::document::Document;
 use crate::error::Error;
 use crate::scene::{FillRule, ImageAlpha, ImageData, ImageSource, Op, Paint, PathId, Scene};
@@ -55,11 +55,11 @@ pub(super) fn vectorize(doc: &Document, scene: &mut Scene, budgeted: bool) -> Re
             entry.1.push(id);
         }
     }
-    let mut left = MAX_RECTS;
+    let mut left = PAGE_RECTS;
     // Las que dejan de ser imagen; `None` las que no pintan nada.
     let mut traced: HashMap<usize, Option<PathId>> = HashMap::new();
     for (pending, ids) in stencils.into_values() {
-        let allowed = if budgeted { left } else { MAX_RECTS };
+        let allowed = if budgeted { left.min(MAX_RECTS) } else { MAX_RECTS };
         let path = match trace(doc, &pending, allowed) {
             Ok(Some((path, rects))) => {
                 left = left.saturating_sub(rects);

@@ -11,9 +11,11 @@ use crate::syntax::{Dict, Obj, Stream};
 
 /// Píxeles de una plantilla como mucho.
 const MAX_PIXELS: u64 = 1 << 28;
-/// Rectángulos como mucho, de una plantilla o de todas las de color liso de
-/// la página: acota la escena.
+/// Rectángulos de una plantilla como mucho: acota la escena.
 pub(crate) const MAX_RECTS: usize = 1 << 21;
+/// Rectángulos que suman las de color liso de la página; las que no quepan se
+/// pintan como máscara.
+pub(crate) const PAGE_RECTS: usize = 3 << 20;
 
 pub(crate) fn is_mask(doc: &Document, dict: &Dict) -> Result<bool, Error> {
     Ok(get_optional(doc, dict, b"ImageMask")?.is_some_and(|v| v.as_bool() == Some(true)))
