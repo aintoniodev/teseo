@@ -423,6 +423,11 @@ impl CffFont {
         (gid != 0).then_some(usize::from(gid))
     }
 
+    /// Si es una CFF con claves de CID.
+    pub fn is_cid(&self) -> bool {
+        self.cid_to_gid.is_some()
+    }
+
     /// Glifo de un CID. Sin claves de CID, el CID es el índice del glifo.
     pub fn gid_for_cid(&self, cid: u32) -> Option<usize> {
         match &self.cid_to_gid {

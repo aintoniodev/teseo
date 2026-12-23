@@ -5,18 +5,26 @@
 use super::load::parse_program;
 use super::{Program, truetype};
 use crate::scene::PathData;
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Bytes máximos de un fichero de fuente del sistema.
 const MAX_FILE: u64 = 128 << 20;
 /// Carpetas donde se buscan, con sus subcarpetas.
-const ROOTS: [&str; 3] = [
-    "/System/Library/Fonts",
-    "/usr/share/fonts",
-    "/usr/local/share/fonts",
-];
+const ROOTS: &[&str] = if cfg!(test) {
+    // Las pruebas no pueden depender de las fuentes instaladas.
+    &[]
+} else {
+    &[
+        "/System/Library/Fonts",
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+    ]
+};
+/// Caracteres sin glifo que se recuerdan.
+const MAX_UNKNOWN: usize = 1 << 16;
 /// Cuánto se baja por las subcarpetas.
 const DEPTH: usize = 3;
 /// Ficheros que se miran como mucho al buscar.
@@ -39,6 +47,8 @@ const GENERAL: [&str; 9] = [
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pictures {
     Wingdings,
+    Wingdings2,
+    Wingdings3,
     Webdings,
 }
 
@@ -118,20 +128,33 @@ fn general(index: usize) -> Option<&'static Face> {
 
 /// Contorno (en em) y avance de un carácter en alguna fuente del sistema.
 pub fn glyph(unicode: u32) -> Option<(PathData, f64)> {
-    (0..GENERAL.len()).find_map(|i| {
+    // Un carácter que no está en ninguna no se vuelve a buscar.
+    static UNKNOWN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+    if unicode == 0 || UNKNOWN.lock().is_ok_and(|u| u.contains(&unicode)) {
+        return None;
+    }
+    let found = (0..GENERAL.len()).find_map(|i| {
         let face = general(i)?;
         face.drawn(face.glyph(unicode)?)
-    })
+    });
+    if found.is_none()
+        && let Ok(mut unknown) = UNKNOWN.lock()
+        && unknown.len() < MAX_UNKNOWN
+    {
+        unknown.insert(unicode);
+    }
+    found
 }
 
 /// Lo mismo para un código de una fuente de dibujos.
 pub fn picture(font: Pictures, code: u8) -> Option<(PathData, f64)> {
-    static WINGDINGS: OnceLock<Option<Face>> = OnceLock::new();
-    static WEBDINGS: OnceLock<Option<Face>> = OnceLock::new();
-    let (cell, name) = match font {
-        Pictures::Wingdings => (&WINGDINGS, "Wingdings.ttf"),
-        Pictures::Webdings => (&WEBDINGS, "Webdings.ttf"),
+    static FACES: [OnceLock<Option<Face>>; 4] = [const { OnceLock::new() }; 4];
+    let (at, name) = match font {
+        Pictures::Wingdings => (0, "Wingdings.ttf"),
+        Pictures::Wingdings2 => (1, "Wingdings 2.ttf"),
+        Pictures::Wingdings3 => (2, "Wingdings 3.ttf"),
+        Pictures::Webdings => (3, "Webdings.ttf"),
     };
-    let face = cell.get_or_init(|| Face::read(name)).as_ref()?;
+    let face = FACES[at].get_or_init(|| Face::read(name)).as_ref()?;
     face.drawn(face.symbol_glyph(code)?)
 }

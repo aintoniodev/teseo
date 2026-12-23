@@ -149,6 +149,10 @@ impl CMap {
         self.predefined.is_some()
     }
 
+    pub fn has_japan1_cids(&self) -> bool {
+        self.predefined.is_some_and(Predefined::is_japanese)
+    }
+
     pub fn predefined_unicode(&self, code: &[u8]) -> Option<u32> {
         self.predefined?.unicode(code)
     }
@@ -216,10 +220,7 @@ impl CMap {
         // Un código fuera de todo espacio consume lo que el más corto, o lo que
         // diga el CMap predefinido.
         let shortest = self.spaces.iter().map(|s| s.len).min().unwrap_or(1);
-        let len = own.unwrap_or_else(|| {
-            let first = bytes.first().copied().unwrap_or(0);
-            self.predefined.map_or(shortest, |p| p.len(first))
-        });
+        let len = own.unwrap_or_else(|| self.predefined.map_or(shortest, |p| p.len(bytes)));
         let len = len.min(bytes.len());
         let code = code_value(&bytes[..len]);
         let listed = self.singles.get(&(len, code)).copied();

@@ -30,7 +30,7 @@ mod tests;
 use crate::document::Document;
 use crate::error::Error;
 use crate::pages::PageInfo;
-use crate::scene::Scene;
+use crate::scene::{Op, Scene};
 use builder::Builder;
 pub use compare::same_scene;
 
@@ -38,7 +38,20 @@ pub use compare::same_scene;
 /// anotaciones.
 pub fn build_scene(doc: &Document, page: &PageInfo) -> Result<Scene, Error> {
     let scene = Builder::new(doc).build_page_scene(page)?;
-    annotations::append(doc, page, scene)
+    complete(doc, page, scene)
+}
+
+/// Añade las anotaciones. Una página en blanco porque se saltó todo su texto es
+/// un error: se vuelve a interpretar, en serie, solo para saber si fue así.
+fn complete(doc: &Document, page: &PageInfo, scene: Scene) -> Result<Scene, Error> {
+    let scene = annotations::append(doc, page, scene)?;
+    let mut ops = scene.nodes.iter().flat_map(|node| &node.ops);
+    if ops.all(|op| matches!(op, Op::Child { .. })) && Builder::new(doc).loses_text(page)? {
+        return Err(Error::Unsupported(
+            "texto sin letra con que dibujarlo".into(),
+        ));
+    }
+    Ok(scene)
 }
 
 /// Construye la escena forzando el camino paralelo con la configuración dada,
@@ -49,7 +62,7 @@ pub fn build_scene_with_options(
     options: ParallelOptions,
 ) -> Result<Scene, Error> {
     let scene = Builder::new(doc).build_page_scene_with_options(page, options)?;
-    annotations::append(doc, page, scene)
+    complete(doc, page, scene)
 }
 
 /// Igual que `build_scene_with_options`, devolviendo además el recuento de
@@ -60,7 +73,7 @@ pub fn build_scene_with_options_stats(
     options: ParallelOptions,
 ) -> Result<(Scene, ParallelStats), Error> {
     let (scene, stats) = Builder::new(doc).build_page_scene_with_options_stats(page, options)?;
-    Ok((annotations::append(doc, page, scene)?, stats))
+    Ok((complete(doc, page, scene)?, stats))
 }
 
 /// Intenta dibujar la página en flujo directamente a píxeles, sin escena.

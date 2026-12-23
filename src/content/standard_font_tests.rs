@@ -135,12 +135,61 @@ fn symbol_fonts_never_borrow_a_latin_glyph() {
     let plane = dingbats.show(b"(").glyph.unwrap();
     assert!(dingbats.outline(plane).is_ok());
     assert_eq!(dingbats.show(b"(").width, 0.791);
-    for font in [
-        "<< /Subtype /TrueType /BaseFont /Wingdings >>",
-        "<< /Subtype /TrueType /BaseFont /Raro /FontDescriptor << /Flags 4 >> >>",
+    // Sin fuentes del sistema, las de dibujos quedan en hueco: nunca en latín.
+    for rest in [
+        "/BaseFont /Wingdings",
+        "/BaseFont /Wingdings#202",
+        "/BaseFont /Marlett",
+        "/BaseFont /Raro /FontDescriptor << /Flags 4 >>",
+        "/BaseFont /CMSY10 /FontDescriptor << /Flags 4 >>",
+        "/BaseFont /Otrodings /Encoding /WinAnsiEncoding",
     ] {
-        assert!(parse(font).is_ok(), "{font}");
+        let font = substitute(&format!("/Subtype /TrueType {rest}"));
+        for code in *b"Aa3" {
+            assert!(points(&font, code).is_empty(), "{rest} {code}");
+        }
     }
+}
+
+/// Puntos del contorno de un código; vacío si no se pinta.
+fn points(font: &PdfFont, code: u8) -> Vec<crate::geom::Point> {
+    let path = font
+        .show(&[code])
+        .glyph
+        .map(|g| font.outline(g).unwrap().unwrap());
+    path.map_or_else(Vec::new, |p| p.points.clone())
+}
+
+#[test]
+fn itc_dingbats_use_the_dingbats_table() {
+    let reference = named("ZapfDingbats");
+    for base in [
+        "ITCZapfDingbats",
+        "ZapfDingbatsITC-Medium",
+        "ABCDEF+ZapfDingbatsStd",
+    ] {
+        let font = substitute(&format!(
+            "/Subtype /Type1 /BaseFont /{base} /FontDescriptor << /Flags 4 >>"
+        ));
+        assert!(!points(&font, b'3').is_empty(), "{base}");
+        assert_eq!(points(&font, b'3'), points(&reference, b'3'), "{base}");
+    }
+}
+
+#[test]
+fn serif_substitutes_resolve_names_only_the_sans_one_has() {
+    let font = substitute(
+        "/Subtype /Type1 /BaseFont /Times-Roman \
+         /Encoding << /Differences [65 /aogonek /uni0105 /a] >>",
+    );
+    // Mismo contorno, salvo un estirado de milésimas por la anchura declarada.
+    let same = |a: u8, b: u8| {
+        let (a, b) = (points(&font, a), points(&font, b));
+        a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| (p.x - q.x).abs() < 0.002)
+    };
+    assert!(!points(&font, b'A').is_empty());
+    assert!(same(b'A', b'B'));
+    assert!(!same(b'A', b'C'));
 }
 
 #[test]

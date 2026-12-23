@@ -14,6 +14,7 @@ use crate::error::Error;
 use crate::geom::{Matrix, Point, Rect};
 use crate::pages::PageTree;
 use crate::scene::{Op, Scene};
+use crate::syntax::{Obj, ObjRef};
 
 fn be16(out: &mut Vec<u8>, v: i32) {
     out.extend_from_slice(&(v as u16).to_be_bytes());
@@ -613,6 +614,13 @@ fn stream(dict: &str, data: &[u8]) -> Vec<u8> {
 
 /// Página con la fuente `F` en el objeto 5; los extra empiezan en el 6.
 fn page(content: &str, font: &str, extra: &[Vec<u8>]) -> Result<Scene, Error> {
+    let doc = page_document(content, font, extra)?;
+    let tree = PageTree::open(&doc)?;
+    let page = tree.page(&doc, 1)?;
+    build_scene(&doc, &page)
+}
+
+fn page_document(content: &str, font: &str, extra: &[Vec<u8>]) -> Result<Document, Error> {
     let mut objects = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -640,10 +648,7 @@ fn page(content: &str, font: &str, extra: &[Vec<u8>]) -> Result<Scene, Error> {
         )
         .into_bytes(),
     );
-    let doc = Document::from_bytes(out)?;
-    let tree = PageTree::open(&doc)?;
-    let page = tree.page(&doc, 1)?;
-    build_scene(&doc, &page)
+    Document::from_bytes(out)
 }
 
 /// Cajas en la página de lo relleno en el nodo raíz.
@@ -775,10 +780,132 @@ fn a_cid_font_without_program_is_drawn_by_character() {
     let unicode = font("UniJIS-UCS2-H", "");
     let scene = page(text, &unicode, &[descendant("Japan1")]).unwrap();
     assert_eq!(fills(&scene).len(), 2);
-    // Sin forma de saber qué dice, se avanza sin pintar.
+    // Sin forma de saber qué dice, una página sin más es un error; con algo
+    // más que dibujar, se salta el texto.
     let blind = font("Identity-H", "");
-    let scene = page(text, &blind, &[descendant("Identity")]).unwrap();
-    assert!(fills(&scene).is_empty());
+    let lost = page(text, &blind, &[descendant("Identity")]);
+    assert!(matches!(lost, Err(Error::Unsupported(_))));
+    let with_box = format!("5 5 5 5 re f {text}");
+    let scene = page(&with_box, &blind, &[descendant("Identity")]).unwrap();
+    assert_eq!(fills(&scene).len(), 1);
+    // Un espacio no es texto perdido.
+    let space = page(
+        "BT /F 10 Tf <0020> Tj ET",
+        &identity,
+        &[descendant("Identity")],
+    );
+    assert!(fills(&space.unwrap()).is_empty());
+}
+
+/// Contornos rellenos de la página.
+fn outlines(scene: &Scene) -> Vec<Vec<Point>> {
+    let ops = scene.nodes[0].ops.iter();
+    ops.filter_map(|op| match op {
+        Op::Fill { path, .. } => Some(scene.paths.get(*path)?.points.to_vec()),
+        _ => None,
+    })
+    .collect()
+}
+
+#[test]
+fn a_code_with_several_letters_draws_them_all() {
+    let drawn = |text: &str| {
+        let cmap = format!("1 beginbfchar <0001> <{text}> endbfchar");
+        let descendant = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Arial >>".to_vec();
+        let font = "<< /Type /Font /Subtype /Type0 /BaseFont /Arial /Encoding /Identity-H \
+                    /ToUnicode 7 0 R /DescendantFonts [6 0 R] >>";
+        let extra = [descendant, stream("", cmap.as_bytes())];
+        let scene = page("BT /F 10 Tf 10 50 Td <0001> Tj ET", font, &extra).unwrap();
+        outlines(&scene).remove(0)
+    };
+    // `fi` tiene ligadura en la fuente incluida; `ff`, no.
+    assert_eq!(drawn("00660069"), drawn("FB01"));
+    let (one, two) = (drawn("0066"), drawn("00660066"));
+    assert_eq!(two.len(), 2 * one.len());
+    let right = |points: &[Point]| points.iter().fold(0.0f64, |m, p| m.max(p.x));
+    // Las dos caben en la anchura del código, un em.
+    assert!(right(&two) > right(&two[..one.len()]) && right(&two) <= 1.01);
+}
+
+#[test]
+fn an_embedded_cid_font_chooses_by_cid_with_a_predefined_cmap() {
+    let map = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    let program = truetype(&[(3, 1, format4(0x23, 1))]);
+    let drawn = |encoding: &str, gid_map: &str, code: &str| {
+        let font = format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /T /Encoding /{encoding} \
+             /ToUnicode 10 0 R /DescendantFonts [6 0 R] >>"
+        );
+        let extra = [
+            format!(
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /T \
+                 /FontDescriptor 7 0 R {gid_map} >>"
+            )
+            .into_bytes(),
+            b"<< /Type /FontDescriptor /FontName /T /Flags 4 /FontFile2 8 0 R >>".to_vec(),
+            stream("", &program),
+            stream("", &map),
+            // Miente: dice `%`, que la fuente no tiene.
+            stream("", b"1 beginbfchar <23> <0025> endbfchar"),
+        ];
+        let content = format!("BT /F 100 Tf 10 10 Td <{code}> Tj ET");
+        outlines(&page(&content, &font, &extra).unwrap())
+    };
+    // `#` es el CID 4 en 90msp: con `CIDToGIDMap` manda el mapa (glifo 2).
+    let by_map = drawn("90msp-RKSJ-H", "/CIDToGIDMap 9 0 R", "23");
+    assert_eq!(by_map, drawn("Identity-H", "/CIDToGIDMap 9 0 R", "0004"));
+    // Sin él, la `cmap` con el carácter del CMap, antes que el `ToUnicode`.
+    let by_cmap = drawn("90msp-RKSJ-H", "", "23");
+    assert_eq!(by_cmap, drawn("Identity-H", "", "0001"));
+    assert_ne!(by_map, by_cmap);
+}
+
+#[test]
+fn a_cid_cff_without_cmap_is_drawn_by_japan1_cid() {
+    let font = |encoding: &str| {
+        format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /F /Encoding /{encoding} \
+             /DescendantFonts [6 0 R] >>"
+        )
+    };
+    let extra = [
+        b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /F /FontDescriptor 7 0 R >>".to_vec(),
+        b"<< /Type /FontDescriptor /FontName /F /Flags 4 /FontFile3 8 0 R >>".to_vec(),
+        stream("", &cid_cff(0)),
+    ];
+    // `&` es el CID 7 en 90msp, el único glifo con trazo de la fuente.
+    let scene = page(
+        "BT /F 100 Tf 10 10 Td <26> Tj ET",
+        &font("90msp-RKSJ-H"),
+        &extra,
+    )
+    .unwrap();
+    let identity = page(
+        "BT /F 100 Tf 10 10 Td <0007> Tj ET",
+        &font("Identity-H"),
+        &extra,
+    );
+    assert_eq!(outlines(&scene), outlines(&identity.unwrap()));
+    assert_eq!(outlines(&scene).len(), 1);
+    // Sin CID calculable ni `cmap`, no se adivina.
+    let chinese = page("BT /F 100 Tf <0026> Tj ET", &font("UniGB-UCS2-H"), &extra);
+    assert!(matches!(chinese, Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn a_symbolic_truetype_shows_notdef_except_for_the_space() {
+    let font = "<< /Type /Font /Subtype /TrueType /BaseFont /T /FontDescriptor 6 0 R >>";
+    let extra = [
+        b"<< /Type /FontDescriptor /FontName /T /Flags 4 /FontFile2 7 0 R >>".to_vec(),
+        stream("", &truetype(&[(3, 0, format6(0xf041, &[2]))])),
+    ];
+    let doc = page_document("", font, &extra).unwrap();
+    let reference = Obj::Ref(ObjRef { num: 5, r#gen: 0 });
+    let font = crate::content::resources::parse_font(&doc, &reference).unwrap();
+    let font = font.embedded.unwrap();
+    assert_eq!(font.show(b"A").glyph, Some(2));
+    assert_eq!(font.show(b"z").glyph, Some(0));
+    assert_eq!(font.show(b" ").glyph, None);
 }
 
 #[test]

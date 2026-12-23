@@ -138,13 +138,19 @@ impl Composite {
             return self.gid(program, cid);
         };
         let predefined = self.cmap.predefined_unicode(bytes);
-        let unicode = characters.get(code, cid, predefined)?;
-        match program {
-            Program::Fallback(fallback) => fallback.glyph(unicode, width),
-            Program::TrueType(f) => f.cmaps.unicode.as_ref()?.get(&unicode).map(|&g| g.into()),
-            Program::Cff(_, cmaps) => cmaps.unicode.as_ref()?.get(&unicode).map(|&g| g.into()),
-            _ => None,
+        if let Program::Fallback(fallback) = program {
+            return fallback.glyph(characters.text(code, cid, predefined)?, width);
         }
+        if characters.by_cid && cid != u32::MAX {
+            return self.gid(program, cid);
+        }
+        let unicode = characters.embedded(code, predefined)?;
+        let cmaps = match program {
+            Program::TrueType(f) => &f.cmaps,
+            Program::Cff(_, cmaps) => cmaps,
+            _ => return None,
+        };
+        cmaps.unicode.as_ref()?.get(&unicode).map(|&g| g.into())
     }
 
     fn vertical_metrics(&self, cid: u32, width: f64) -> Vertical {
@@ -258,6 +264,23 @@ impl PdfFont {
                 }
             },
         }
+    }
+
+    /// Si lo pedido es texto que no se va a ver por no haber con qué dibujarlo.
+    pub fn lost(&self, glyph: Option<u32>) -> bool {
+        let Kind::Outline(font) = &self.kind else {
+            return false;
+        };
+        let visible = match (&font.program, glyph) {
+            (Program::Fallback(f), Some(gid)) => f.is_visible(gid as usize),
+            (Program::Substitute(f), Some(code)) => f.is_missing(code as usize),
+            // Un código de una CIDFont del que no se sabe el carácter.
+            (_, None) => {
+                return matches!(&font.mapping, Mapping::Composite(c) if c.characters.is_some());
+            }
+            _ => false,
+        };
+        visible && glyph.is_some_and(|g| matches!(self.outline(g), Ok(Some(p)) if p.is_empty()))
     }
 
     /// Contorno de un glifo, de la caché o recién interpretado. `None` si el

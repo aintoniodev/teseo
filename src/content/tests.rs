@@ -450,8 +450,11 @@ fn unsupported_text_and_fonts() {
     let embedded = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 6 0 R >>";
     let desc = "<< /Type /FontDescriptor /FontName /Helvetica /FontFile3 7 0 R >>";
     let file = "<< /Length 1 >>\nstream\nx\nendstream";
-    // Un programa dañado se sustituye.
-    assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[embedded, desc, file]).is_ok());
+    // Un programa dañado se sustituye: sale lo mismo que sin él.
+    let damaged = scene("BT /F1 10 Tf (A) Tj ET", resources, &[embedded, desc, file]).unwrap();
+    let plain = scene("BT /F1 10 Tf (A) Tj ET", resources, &[font]).unwrap();
+    assert!(matches!(damaged.nodes[0].ops[..], [Op::Glyphs { .. }]));
+    assert!(crate::content::same_scene(&damaged, &plain));
     let expert =
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacExpertEncoding >>";
     assert!(scene("BT /F1 10 Tf (A) Tj ET", resources, &[expert]).is_err());

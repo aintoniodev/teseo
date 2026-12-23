@@ -1000,6 +1000,15 @@ impl<'d> Builder<'d> {
         Ok(self.scene)
     }
 
+    /// Si al interpretar la página se salta texto.
+    pub(crate) fn loses_text(mut self, page: &PageInfo) -> Result<bool, Error> {
+        self.ensure_scope(ResourceScopeId::Page, page.resources.clone());
+        let chunks = self.load_content_chunks(page)?;
+        let initial = Box::new(GraphicsState::default());
+        self.execute_content(&chunks, ResourceScopeId::Page, initial, 0)?;
+        Ok(self.text.lost())
+    }
+
     fn prefetch_patterns(&mut self, page: &PageInfo) {
         if let Some((streams, headers)) =
             crate::content::prefetch::prefetch_pattern_streams(self.doc, &page.resources)

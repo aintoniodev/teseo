@@ -59,8 +59,19 @@ fn glyph_for_unicode(font: &TrueTypeFont, unicode: u32) -> Option<u16> {
     font.cmaps.unicode.as_ref()?.get(&unicode).copied()
 }
 
+/// Unicode de un nombre de glifo: de la lista o, si no está, el que le da la
+/// fuente incluida, que trae los nombres que el recorte con remates no lleva.
+fn unicode_of(name: &str) -> Option<u32> {
+    name_to_unicode(name).or_else(|| {
+        let sans = liberation().ok()?;
+        let gid = sans.post_names.get(name.as_bytes())?;
+        let cmap = sans.cmaps.unicode.iter().flatten();
+        cmap.filter(|&(_, g)| g == gid).map(|(&u, _)| u).min()
+    })
+}
+
 fn glyph_for_name(font: &TrueTypeFont, name: &str) -> Option<u16> {
-    let by_unicode = name_to_unicode(name).and_then(|u| glyph_for_unicode(font, u));
+    let by_unicode = unicode_of(name).and_then(|u| glyph_for_unicode(font, u));
     by_unicode.or_else(|| font.post_names.get(name.as_bytes()).copied())
 }
 
@@ -119,6 +130,8 @@ enum Family {
     Courier,
     /// Simbólica y desconocida: su codificación base no se sabe.
     Symbolic,
+    /// De dibujos y desconocida: ninguna codificación de texto le vale.
+    Marks,
     Symbol,
     Dingbats,
     /// Wingdings y Webdings: solo están en el sistema.
@@ -150,6 +163,41 @@ fn latin_widths(family: &str, bold: bool, italic: bool) -> Option<&'static [u16;
     }
 }
 
+/// La clase de fuente que falta, por su nombre y sus marcas.
+fn family(name: &str, stem: &str, flags: i64) -> Family {
+    let bare = stem.replace(' ', "");
+    // Las variantes de ITC y de otros son la misma fuente.
+    if name.replace(' ', "").contains("zapfdingbats") {
+        return Family::Dingbats;
+    }
+    // Por el nombre exacto: Wingdings 2 y 3 tienen otros signos.
+    match bare.trim_end_matches("regular").trim_end_matches("mt") {
+        "symbol" => Family::Symbol,
+        "wingdings" => Family::Pictures(Pictures::Wingdings),
+        "wingdings2" => Family::Pictures(Pictures::Wingdings2),
+        "wingdings3" => Family::Pictures(Pictures::Wingdings3),
+        "webdings" => Family::Pictures(Pictures::Webdings),
+        f if f.starts_with("courier") => Family::Courier,
+        f => {
+            let known = ["helvetica", "arial", "times"];
+            let known = known.iter().any(|k| f.starts_with(k));
+            // De una fuente de símbolos desconocida no se adivinan los glifos.
+            if ["dings", "dingbat", "marlett"]
+                .iter()
+                .any(|k| f.contains(k))
+            {
+                Family::Marks
+            } else if !known && flags & SYMBOLIC != 0 {
+                Family::Symbolic
+            } else if !known && flags & FIXED_PITCH != 0 {
+                Family::Courier
+            } else {
+                Family::Text
+            }
+        }
+    }
+}
+
 /// Qué dicen `BaseFont` y `FontDescriptor` sobre la fuente que falta.
 fn face(doc: &Document, dict: &Dict) -> Result<Face, Error> {
     let base = get_optional(doc, dict, b"BaseFont")?;
@@ -168,27 +216,7 @@ fn face(doc: &Document, dict: &Dict) -> Result<Face, Error> {
     };
     let flags = number(b"Flags")? as i64;
     let stem = name.split([',', '-']).next().unwrap_or_default();
-    let family = match stem {
-        "symbol" | "symbolmt" => Family::Symbol,
-        "zapfdingbats" => Family::Dingbats,
-        f if f.starts_with("wingdings") => Family::Pictures(Pictures::Wingdings),
-        f if f.starts_with("webdings") => Family::Pictures(Pictures::Webdings),
-        f if f.starts_with("courier") => Family::Courier,
-        f => {
-            let known = ["helvetica", "arial", "times"];
-            let known = known.iter().any(|k| f.starts_with(k));
-            // De una fuente de símbolos desconocida no se adivinan los glifos.
-            let pictures = f.contains("dings") || f.contains("dingbat");
-            let symbolic = pictures || (!known && flags & SYMBOLIC != 0);
-            if symbolic {
-                Family::Symbolic
-            } else if !known && flags & FIXED_PITCH != 0 {
-                Family::Courier
-            } else {
-                Family::Text
-            }
-        }
-    };
+    let family = family(&name, stem, flags);
     let bold = ["bold", "black", "heavy"].iter().any(|w| name.contains(w));
     let italic = name.contains("italic") || name.contains("oblique");
     let bold = bold || number(b"FontWeight")? >= 600.0;
@@ -199,7 +227,7 @@ fn face(doc: &Document, dict: &Dict) -> Result<Face, Error> {
         italic,
         // Times y las desconocidas que dicen tener remates.
         serif: match family {
-            Family::Text | Family::Symbolic => {
+            Family::Text | Family::Symbolic | Family::Marks => {
                 stem.starts_with("times")
                     || (flags & SERIF != 0
                         && !stem.starts_with("helvetica")
@@ -261,13 +289,13 @@ fn wanted(font: &TrueTypeFont, family: Family, encoding: &Encoding, code: u8) ->
             Wanted::Dingbat,
         ),
         (Family::Pictures(_), _) => Wanted::Missing(0),
-        (_, Some(name)) => found(glyph_for_name(font, name), name_to_unicode(name)),
+        (_, Some(name)) => found(glyph_for_name(font, name), unicode_of(name)),
         (Family::Symbol, None) => {
             let unicode = symbol_unicode(code);
             let gid = unicode.and_then(|u| glyph_for_unicode(font, u));
             found(gid, unicode)
         }
-        (Family::Symbolic, None) => Wanted::Missing(0),
+        (Family::Symbolic | Family::Marks, None) => Wanted::Missing(0),
         (_, None) => Wanted::Nothing,
     }
 }
@@ -325,7 +353,16 @@ impl Substitute {
                 fallback::fit(glyph, Some(width), false, false)
             });
         }
+        if unicode == 0 {
+            return PathData::default();
+        }
         fallback::character(unicode, Some(width), self.bold, self.italic)
+    }
+
+    /// Si el código pide algo que la fuente incluida no tiene.
+    pub fn is_missing(&self, code: usize) -> bool {
+        let cell = self.cells.get(code);
+        cell.is_some_and(|c| matches!(c.wanted, Wanted::Missing(_)))
     }
 
     pub fn outline(&self, code: usize) -> Result<PathData, Error> {
@@ -423,12 +460,12 @@ pub fn load(doc: &Document, dict: &Dict) -> Result<Arc<PdfFont>, Error> {
     let mut encoding = load_encoding(doc, dict)?;
     if matches!(
         face.family,
-        Family::Symbol | Family::Dingbats | Family::Pictures(_)
+        Family::Symbol | Family::Dingbats | Family::Pictures(_) | Family::Marks
     ) {
         // Su codificación es la suya; una de texto no les dice nada.
         encoding.base = None;
-    } else if encoding.base.is_none() && (face.family != Family::Symbolic || !encoding.present) {
-        // Sin `/Encoding`, lo que hacen los lectores: la estándar.
+    } else if encoding.base.is_none() && face.family != Family::Symbolic {
+        // Una simbólica desconocida no dice qué es cada código: mejor el hueco.
         encoding.base = Some(BaseEncoding::Standard);
     }
     let widths = Declared::load(doc, dict)?;
@@ -476,6 +513,20 @@ pub fn load(doc: &Document, dict: &Dict) -> Result<Arc<PdfFont>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_fonts_are_told_apart_by_their_exact_name() {
+        let pictures = |name: &str| match family(name, name.split('-').next().unwrap(), 4) {
+            Family::Pictures(font) => Some(font),
+            _ => None,
+        };
+        assert_eq!(pictures("wingdings"), Some(Pictures::Wingdings));
+        assert_eq!(pictures("wingdings-regular"), Some(Pictures::Wingdings));
+        assert_eq!(pictures("wingdings 2"), Some(Pictures::Wingdings2));
+        assert_eq!(pictures("wingdings3"), Some(Pictures::Wingdings3));
+        assert_eq!(pictures("webdings"), Some(Pictures::Webdings));
+        assert_eq!(pictures("wingdingsneo"), None);
+    }
 
     #[test]
     fn every_standard_and_symbol_code_has_a_glyph_or_is_left_out() {

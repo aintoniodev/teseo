@@ -231,7 +231,8 @@ impl Selector {
                 let no_cmap = font.cmaps.unicode.is_none()
                     && font.cmaps.symbol.is_none()
                     && font.cmaps.mac.is_none();
-                let by_code = self.symbolic || !self.encoding.present;
+                // El espacio no: un subconjunto sin él pintaría cajas.
+                let by_code = (self.symbolic || !self.encoding.present) && code != 32;
                 found
                     .or_else(|| no_cmap.then_some(usize::from(code)))
                     .or_else(|| by_code.then_some(0))
@@ -289,9 +290,11 @@ fn load_simple(
     let mut table = Box::new([(None, 0.0); 256]);
     for (code, slot) in (0..=255u8).zip(table.iter_mut()) {
         // El glifo 0 es `.notdef`: en CFF no se pinta.
-        let gid = selector
-            .gid(&program, code)
-            .filter(|&g| g != 0 || matches!(program, Program::Type1(_) | Program::TrueType(_)));
+        let gid = selector.gid(&program, code).filter(|&g| {
+            g != 0
+                || matches!(program, Program::Type1(_))
+                || (matches!(program, Program::TrueType(_)) && code != 32)
+        });
         let width = match (&widths, gid) {
             (Some(w), _) => width_of(w, code).unwrap_or(missing) / 1000.0,
             (None, Some(g)) => program.advance(g)?,
@@ -349,16 +352,22 @@ fn load_cid_program(
         if !cmap.is_predefined() {
             return Ok((program, None));
         }
-        // Sin la tabla de CID, el glifo se elige por la `cmap` del programa.
-        let unicode = match &program {
-            Program::TrueType(f) => f.cmaps.unicode.is_some(),
-            Program::Cff(_, cmaps) => cmaps.unicode.is_some(),
-            _ => false,
+        // El glifo se elige por CID donde el programa dice cómo y el CID se
+        // calcula; si no, por la `cmap` del programa.
+        let (by_cid, unicode) = match &program {
+            Program::TrueType(f) => (cid.get(b"CIDToGIDMap").is_some(), f.cmaps.unicode.is_some()),
+            Program::Cff(f, cmaps) => (
+                f.is_cid() || cid.get(b"CIDToGIDMap").is_some(),
+                cmaps.unicode.is_some(),
+            ),
+            _ => (false, false),
         };
-        if !unicode {
+        if !unicode && !(by_cid && cmap.has_japan1_cids()) {
             return Err(Error::Unsupported("CMap predefinido sin cmap".into()));
         }
-        return Ok((program, Some(Box::new(characters(doc, dict, cid)?))));
+        let mut characters = characters(doc, dict, cid)?;
+        characters.by_cid = by_cid;
+        return Ok((program, Some(Box::new(characters))));
     }
     let characters = characters(doc, dict, cid)?;
     // Con el programa dañado y sin forma de saber qué dice, no hay qué dibujar.
