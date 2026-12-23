@@ -16,6 +16,8 @@ use crate::error::Error;
 use crate::scene::{ImageAlpha, ImageData};
 use crate::syntax::{Dict, Obj, ObjRef, Stream};
 
+pub(crate) mod matte;
+
 /// Máscaras ya decodificadas de un documento, mientras alguna imagen las use:
 /// muchas imágenes pequeñas pueden compartir una máscara enorme. El plano va
 /// aparte, en débil; el booleano distingue `/SMask` de `/Mask`.
@@ -96,10 +98,6 @@ pub(crate) fn parse(
 /// Una imagen `DeviceGray` cuyo valor, tras `/Decode`, es el alfa.
 fn soft_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
     let dict = &stream.dict;
-    // Deshacer el color de fondo pide las muestras antes de convertirlas.
-    if get_optional(doc, dict, b"Matte")?.is_some() {
-        return Err(Error::Unsupported("Image /SMask con /Matte".into()));
-    }
     let space = required(doc, dict, b"ColorSpace", "SMask /ColorSpace")?;
     if space.as_name() != Some(b"DeviceGray") {
         return Err(Error::Unsupported(
@@ -174,7 +172,9 @@ fn color_key(
 /// no pintan.
 fn explicit_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
     let dict = &stream.dict;
-    if !stencil::is_mask(doc, dict)? {
+    // Hay productores que olvidan `/ImageMask`: una imagen de 1 bit en gris
+    // o sin espacio de color es una plantilla igual.
+    if !stencil::is_mask(doc, dict)? && !is_one_bit(doc, dict)? {
         return Err(Error::Invalid("Image /Mask sin /ImageMask".into()));
     }
     let (width, height) = stencil::size(doc, dict)?;
@@ -197,6 +197,15 @@ fn explicit_mask(doc: &Document, stream: &Stream) -> Result<ImageAlpha, Error> {
         replaces_soft_mask: false,
         data: Arc::from(data),
     })
+}
+
+fn is_one_bit(doc: &Document, dict: &Dict) -> Result<bool, Error> {
+    let bits = get_optional(doc, dict, b"BitsPerComponent")?.and_then(|v| v.as_i64());
+    let gray = match get_optional(doc, dict, b"ColorSpace")? {
+        None => true,
+        Some(space) => space.as_name() == Some(b"DeviceGray"),
+    };
+    Ok(bits == Some(1) && gray)
 }
 
 #[cfg(test)]

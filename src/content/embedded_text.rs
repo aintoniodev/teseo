@@ -2,14 +2,14 @@
 //! (también Type 3) y los modos de render distintos de relleno.
 
 use crate::content::builder::Builder;
-use crate::content::interp::{Exec, ResolvedPaint};
+use crate::content::interp::Exec;
 use crate::content::resources::{FontDef, FormDef};
 use crate::content::text;
 use crate::error::Error;
 use crate::font;
 use crate::fonts::{Kind, PdfFont, Shown, Type3Font};
 use crate::geom::Matrix;
-use crate::scene::{Blend, FillRule, GlyphId, Op, Paint, PathBuilder, PathData, PathId, State};
+use crate::scene::{Blend, FillRule, GlyphId, Op, PathBuilder, PathData, PathId, State};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -190,55 +190,20 @@ impl Builder<'_> {
         id
     }
 
-    fn glyph_paint(&mut self, exec: &Exec<'_>, fill: bool) -> Result<Paint, Error> {
-        let color = if fill {
-            exec.state.fill_color
-        } else {
-            exec.state.stroke_color
-        };
-        match self.resolve_paint(color, exec.depth)? {
-            ResolvedPaint::Paint(paint) => Ok(paint),
-            ResolvedPaint::Shading { .. } => {
-                Err(Error::Unsupported("patrón de sombreado con texto".into()))
-            }
-        }
-    }
-
     fn fill_glyph(
         &mut self,
         exec: &mut Exec<'_>,
         path: PathId,
         to_node: Matrix,
     ) -> Result<(), Error> {
-        let paint = self.glyph_paint(exec, true)?;
-        let paint = self.intern_paint(paint);
-        let state = self.intern_state(exec.state.scene_state());
-        let to_node = self.intern_matrix(to_node);
-        exec.ops.push(Op::Fill {
-            path,
-            to_node,
-            rule: FillRule::NonZero,
-            paint,
-            state,
-        });
-        Ok(())
+        let paint = self.resolve_paint(exec.state.fill_color, exec.depth)?;
+        self.push_fill(exec, path, to_node, FillRule::NonZero, paint)
     }
 
     fn stroke_glyph(&mut self, exec: &mut Exec<'_>, path: PathData) -> Result<(), Error> {
-        let paint = self.glyph_paint(exec, false)?;
-        let paint = self.intern_paint(paint);
-        let style = self.intern_stroke(exec.state.stroke_style());
-        let state = self.intern_state(exec.state.scene_state());
-        let to_node = self.intern_matrix(exec.state.ctm);
+        let paint = self.resolve_paint(exec.state.stroke_color, exec.depth)?;
         let path = self.scene.add_path_slice(&path.verbs, &path.points);
-        exec.ops.push(Op::Stroke {
-            path,
-            to_node,
-            style,
-            paint,
-            state,
-        });
-        Ok(())
+        self.push_stroke(exec, path, exec.state.ctm, paint)
     }
 
     /// Un glifo Type 3 es un formulario sin caja cuya matriz es `FontMatrix`.

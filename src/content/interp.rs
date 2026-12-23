@@ -20,6 +20,7 @@ use crate::scene::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod fill_stroke;
 mod shading_pattern;
 
 pub(crate) struct PathState {
@@ -53,8 +54,8 @@ impl PathState {
             self.builder.points.clear();
             self.current = None;
             self.subpath_start = None;
-            self.pending_nonzero = false;
-            self.pending_evenodd = false;
+            // `W` puede venir antes del trazado: la marca espera al operador
+            // de pintura, que es quien deja el estado limpio.
         }
     }
 }
@@ -1548,9 +1549,7 @@ impl<'d> Builder<'d> {
     }
 
     fn apply_extgstate(&mut self, exec: &mut Exec<'_>, def: &ExtGStateDef) -> Result<(), Error> {
-        if def.ais_true {
-            return Err(Error::Unsupported("AIS".into()));
-        }
+        self.scene.alpha_is_shape |= def.ais_true;
         if let Some(v) = def.line_width {
             exec.state.line_width = v;
         }
@@ -1895,13 +1894,15 @@ impl<'d> Builder<'d> {
                 }
             }
         } else {
-            let paint = match self.resolve_paint(exec.state.fill_color, exec.depth)? {
-                ResolvedPaint::Paint(p) => p,
-                ResolvedPaint::Shading(_) => {
-                    return Err(Error::Unsupported("patrón de sombreado con texto".into()));
+            match self.resolve_paint(exec.state.fill_color, exec.depth)? {
+                ResolvedPaint::Paint(paint) => self.intern_paint(paint),
+                shading @ ResolvedPaint::Shading(_) => {
+                    self.push_shaded_run(exec, &glyphs, to_node, shading)?;
+                    glyphs.clear();
+                    exec.run_glyphs = glyphs;
+                    return Ok(());
                 }
-            };
-            self.intern_paint(paint)
+            }
         };
         let state = if SPEC {
             let state_value = exec.state.scene_state();
@@ -1930,7 +1931,11 @@ impl<'d> Builder<'d> {
         if exec.marks.hidden() {
             return Ok(());
         }
-        let shading = self.get_shading(exec.scope, name.as_ref())?;
+        let shading = match self.get_shading(exec.scope, name.as_ref()) {
+            // Un sombreado roto no pinta nada; el resto de la página, sí.
+            Err(Error::Invalid(_) | Error::Missing(_)) => return Ok(()),
+            found => found?,
+        };
         let state = self.intern_state(exec.state.scene_state());
         let to_node = self.intern_matrix(exec.state.ctm);
         exec.ops.push(Op::Shade {
@@ -2054,8 +2059,7 @@ impl<'d> Builder<'d> {
             b"Image" => {
                 let reference = reference
                     .ok_or_else(|| Error::Invalid("Image sin referencia indirecta".into()))?;
-                let image = self.get_image_id(reference)?;
-                self.paint_image(exec, image);
+                self.image_xobject(exec, reference)?;
             }
             // Los XObject PostScript y los de subtipo desconocido no se
             // pintan (ISO 32000-1, 8.10.1): la página sigue.
@@ -2262,17 +2266,14 @@ impl<'d> Builder<'d> {
                             }
                         }
                     }
-                    if exec.state.fill_alpha != 1.0
-                        || exec.state.stroke_alpha != 1.0
-                        || exec.state.blend != Blend::Normal
-                        || exec.state.soft_mask.is_some()
-                    {
-                        return Err(Error::Unsupported(
-                            "B/b con transparencia: ISO 32000 11.7.4.4 forma un grupo knockout"
-                                .into(),
-                        ));
-                    }
-                    if SPEC {
+                    if fill_stroke::needs_group(&exec.state) {
+                        if SPEC {
+                            Self::spec(exec).renounced = true;
+                            return Ok(());
+                        }
+                        let path_id = path_id.expect("ruta con contenido");
+                        self.push_knockout_pair(exec, path_id, path.path_ctm, rule)?;
+                    } else if SPEC {
                         let fill_paint = match self.spec_paint(exec, true)? {
                             Some(p) => p,
                             None => return Ok(()),

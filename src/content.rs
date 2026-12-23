@@ -97,3 +97,6 @@ pub fn render_page_streaming(
 const MIN_STREAMING_BYTES: usize = 32 << 20;
 /// Bytes comprimidos a partir de los que se prueba el flujo de recortes.
 const MIN_SHRINK_STREAM_BYTES: usize = 4 << 20;
+
+#[cfg(test)]
+mod real_color_tests;

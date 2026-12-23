@@ -287,10 +287,16 @@ fn parse_icc(doc: &Document, raw: &Obj, depth: usize) -> Result<Space, Error> {
         None => None,
     };
     if let Some(alternate) = dict.get(b"Alternate") {
-        let space = parse_nested(doc, alternate, depth + 1)?;
-        let fits = n.is_none_or(|n| n == space.components() as i64);
-        if fits && !matches!(space, Space::Indexed(_) | Space::Tint(_)) {
-            return Ok(space);
+        match parse_nested(doc, alternate, depth + 1) {
+            Ok(space)
+                if n.is_none_or(|n| n == space.components() as i64)
+                    && !matches!(space, Space::Indexed(_) | Space::Tint(_)) =>
+            {
+                return Ok(space);
+            }
+            // Un `/Alternate` roto no estorba si `/N` basta.
+            Err(e) if !matches!(n, Some(1 | 3 | 4)) => return Err(e),
+            _ => {}
         }
     }
     match n {

@@ -9,7 +9,7 @@ use crate::content::resources::{ImageInput, ResourceScopeId, parse_image_source}
 use crate::content::stencil;
 use crate::error::Error;
 use crate::scene::{FillRule, ImageData, ImageId, Op};
-use crate::syntax::{Dict, Stream};
+use crate::syntax::{Dict, ObjRef, Stream};
 
 impl Builder<'_> {
     /// Cualquier operador, incluido `BI`, que además consume del flujo.
@@ -24,6 +24,22 @@ impl Builder<'_> {
             return self.inline_image::<SPEC, B>(exec, lex);
         }
         self.handle_operator::<SPEC>(exec, word, offset)
+    }
+
+    /// Un XObject imagen. Si está roto (sin medidas, JPEG que no lo es) se
+    /// omite y la página sigue; los topes de tamaño siguen siendo un error.
+    pub(crate) fn image_xobject(
+        &mut self,
+        exec: &mut Exec<'_>,
+        reference: ObjRef,
+    ) -> Result<(), Error> {
+        match self.get_image_id(reference) {
+            Ok(image) => self.paint_image(exec, image),
+            Err(Error::Missing(_)) => {}
+            Err(Error::Invalid(why)) if !why.contains("demasiado") => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
     pub(crate) fn is_stencil(&self, stream: &Stream) -> Result<bool, Error> {

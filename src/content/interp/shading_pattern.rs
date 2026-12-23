@@ -10,9 +10,10 @@ use crate::content::builder::{Builder, PatternInfo};
 use crate::content::resources::ExtGStateDef;
 use crate::content::state::PatternDefId;
 use crate::error::Error;
-use crate::geom::Matrix;
+use crate::font;
+use crate::geom::{Matrix, Point};
 use crate::scene::{
-    Blend, FillRule, Node, Op, Paint, PathId, ShadingId, SoftMask, State, StrokeId,
+    Blend, FillRule, Node, Op, Paint, PathId, RunGlyph, ShadingId, SoftMask, State, StrokeId,
 };
 
 /// Qué parte del trazado se pinta.
@@ -23,7 +24,28 @@ enum Target {
 }
 
 impl Builder<'_> {
-    pub(super) fn push_fill(
+    /// Una serie de glifos con patrón de sombreado: sus contornos juntos son
+    /// el trazado que se rellena.
+    pub(super) fn push_shaded_run(
+        &mut self,
+        exec: &mut Exec<'_>,
+        glyphs: &[RunGlyph],
+        to_node: Matrix,
+        resolved: ResolvedPaint,
+    ) -> Result<(), Error> {
+        let mut verbs = Vec::new();
+        let mut points = Vec::new();
+        for glyph in glyphs {
+            let outline = font::outline(glyph.glyph)?;
+            verbs.extend_from_slice(&outline.verbs);
+            let at = |p: &Point| Point::new(p.x + f64::from(glyph.x), p.y);
+            points.extend(outline.points.iter().map(at));
+        }
+        let path = self.scene.add_path_slice(&verbs, &points);
+        self.push_fill(exec, path, to_node, FillRule::NonZero, resolved)
+    }
+
+    pub(crate) fn push_fill(
         &mut self,
         exec: &mut Exec<'_>,
         path: PathId,
@@ -51,7 +73,7 @@ impl Builder<'_> {
         }
     }
 
-    pub(super) fn push_stroke(
+    pub(crate) fn push_stroke(
         &mut self,
         exec: &mut Exec<'_>,
         path: PathId,
@@ -121,9 +143,7 @@ impl Builder<'_> {
         let Some(ext) = ext else {
             return Ok(state);
         };
-        if ext.ais_true {
-            return Err(Error::Unsupported("AIS".into()));
-        }
+        self.scene.alpha_is_shape |= ext.ais_true;
         state.fill_alpha = ext.fill_alpha.unwrap_or(state.fill_alpha);
         state.blend = ext.blend.unwrap_or(state.blend);
         if let Some(action) = &ext.soft_mask {

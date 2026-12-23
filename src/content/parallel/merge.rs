@@ -294,6 +294,7 @@ pub(crate) fn merge_outputs(
     let mut images = Vec::with_capacity(counts.image);
     let mut tilings = Vec::with_capacity(counts.tiling);
     let mut child_nodes = Vec::with_capacity(counts.node.saturating_sub(1));
+    let mut alpha_is_shape = false;
     for chunk in &mut parts.chunks {
         states.extend(std::mem::take(&mut chunk.scene.states));
         clips.extend(std::mem::take(&mut chunk.scene.clips));
@@ -307,6 +308,7 @@ pub(crate) fn merge_outputs(
         images.extend(std::mem::take(&mut chunk.scene.images));
         tilings.extend(std::mem::take(&mut chunk.scene.tilings));
         child_nodes.extend(std::mem::take(&mut chunk.scene.nodes).into_iter().skip(1));
+        alpha_is_shape |= chunk.scene.alpha_is_shape;
     }
     let mut nodes = Vec::with_capacity(child_nodes.len() + 1);
     nodes.push(Node {
@@ -329,6 +331,7 @@ pub(crate) fn merge_outputs(
         tilings,
         runs,
         glyphs,
+        alpha_is_shape,
     }
 }
 
@@ -374,6 +377,7 @@ impl IncrementalMerge {
     pub(crate) fn append(&mut self, mut chunk: OutputChunk) -> crate::scene::Scene {
         remap_chunk(&mut chunk);
         self.append_paths(&mut chunk);
+        self.scene.alpha_is_shape |= chunk.scene.alpha_is_shape;
         append_growing(&mut self.scene.glyphs, &mut chunk.scene.glyphs);
         append_growing(&mut self.scene.runs, &mut chunk.scene.runs);
         append_growing(&mut self.scene.nodes[0].ops, &mut chunk.ops);

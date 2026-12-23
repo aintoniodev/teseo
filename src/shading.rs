@@ -18,6 +18,7 @@
 //! mayor `s` válida con radio no negativo; si no hay ninguna raíz válida,
 //! devuelve `None` (el llamador usará el fondo).
 
+use crate::color::Space;
 use crate::document::Document;
 use crate::error::Error;
 use crate::function::{BatchFunction, Function};
@@ -26,6 +27,7 @@ use crate::syntax::{Dict, Obj};
 use std::sync::Arc;
 
 mod axial;
+mod color;
 mod compact;
 mod freeform;
 mod span_code;
@@ -103,15 +105,15 @@ impl Shading {
         if !matches!(shading_type, 1..=7) {
             return Err(Error::Unsupported(format!("ShadingType {shading_type}")));
         }
-        let cs = parse_color_space(doc, dict)?;
-        let background = parse_background(doc, dict, cs)?;
+        let space = color::parse_space(doc, dict)?;
+        let background = color::parse_background(doc, dict, &space)?;
         let bbox = parse_bbox(doc, dict)?;
         let kind = match shading_type {
             1 => {
                 let domain = parse_domain4(doc, dict)?;
                 let matrix = parse_matrix(doc, dict)?;
                 let f_obj = required(doc, dict, b"Function", "Function")?;
-                let function = parse_shading_function(doc, &f_obj, 2, cs)?;
+                let function = color::parse_function(doc, &f_obj, 2, &space)?;
                 ShadingKind::FunctionBased {
                     domain,
                     matrix,
@@ -122,7 +124,7 @@ impl Shading {
                 let domain = parse_domain2(doc, dict)?;
                 let coords = parse_coords(doc, dict)?;
                 let f_obj = required(doc, dict, b"Function", "Function")?;
-                let function = parse_shading_function(doc, &f_obj, 1, cs)?;
+                let function = color::parse_function(doc, &f_obj, 1, &space)?;
                 let extend = parse_extend(doc, dict)?;
                 ShadingKind::Radial {
                     coords,
@@ -131,48 +133,12 @@ impl Shading {
                     extend,
                 }
             }
-            5 => {
-                if dict.get(b"Function").is_some() {
-                    return Err(Error::Unsupported("ShadingType 5 con /Function".into()));
-                }
-                let stream = resolved
-                    .as_stream()
-                    .ok_or_else(|| Error::Invalid("sombreado tipo 5 sin flujo".into()))?;
-                let bits_coord = field_int(doc, dict, b"BitsPerCoordinate", "BitsPerCoordinate")?;
-                if !(1..=32).contains(&bits_coord) {
-                    return Err(Error::Invalid("BitsPerCoordinate fuera de 1 a 32".into()));
-                }
-                let bits_comp = field_int(doc, dict, b"BitsPerComponent", "BitsPerComponent")?;
-                if !(1..=16).contains(&bits_comp) {
-                    return Err(Error::Invalid("BitsPerComponent fuera de 1 a 16".into()));
-                }
-                let vpr = field_int(doc, dict, b"VerticesPerRow", "VerticesPerRow")?;
-                if vpr <= 0 || vpr > u32::MAX as i64 {
-                    return Err(Error::Invalid("VerticesPerRow no válido".into()));
-                }
-                let decode = parse_decode(doc, dict, cs.components())?;
-                let params = MeshParams {
-                    bits_per_coordinate: bits_coord as u32,
-                    bits_per_component: bits_comp as u32,
-                    components: cs.components(),
-                    decode,
-                    vertices_per_row: vpr as u32,
-                };
-                let mesh = match decode_flate_stream(doc, stream, &params)? {
-                    Some(mesh) => mesh,
-                    None => {
-                        let data = doc.stream_data_vec(stream)?;
-                        LatticeMesh::decode(&data, &params)?
-                    }
-                };
-                ShadingKind::LatticeMesh {
-                    columns: mesh.columns,
-                    rows: mesh.rows,
-                    vertices: mesh.vertices,
-                }
+            5 if needs_tessellation(dict, &space) => {
+                freeform::parse_lattice(doc, &resolved, dict, &space)?
             }
-            2 => axial::parse(doc, dict, cs)?,
-            4 | 6 | 7 => freeform::parse(doc, &resolved, dict, shading_type, cs)?,
+            5 => lattice_shading(doc, &resolved, dict, &space)?,
+            2 => axial::parse(doc, dict, &space)?,
+            4 | 6 | 7 => freeform::parse(doc, &resolved, dict, shading_type, &space)?,
             _ => unreachable!(),
         };
         Ok(Shading {
@@ -301,6 +267,50 @@ impl Shading {
 // ---------------------------------------------------------------------------
 // Tipo 5: malla de vértices
 // ---------------------------------------------------------------------------
+
+/// Si la retícula no cabe en la ruta de colores RGB o gris sin función.
+fn needs_tessellation(dict: &Dict, space: &Space) -> bool {
+    dict.get(b"Function").is_some() || !matches!(space, Space::Rgb | Space::Gray)
+}
+
+fn lattice_shading(
+    doc: &Document,
+    resolved: &Obj,
+    dict: &Dict,
+    space: &Space,
+) -> Result<ShadingKind, Error> {
+    let stream = resolved
+        .as_stream()
+        .ok_or_else(|| Error::Invalid("sombreado tipo 5 sin flujo".into()))?;
+    let bits_coord = field_int(doc, dict, b"BitsPerCoordinate", "BitsPerCoordinate")?;
+    if !(1..=32).contains(&bits_coord) {
+        return Err(Error::Invalid("BitsPerCoordinate fuera de 1 a 32".into()));
+    }
+    let bits_comp = field_int(doc, dict, b"BitsPerComponent", "BitsPerComponent")?;
+    if !(1..=16).contains(&bits_comp) {
+        return Err(Error::Invalid("BitsPerComponent fuera de 1 a 16".into()));
+    }
+    let vpr = field_int(doc, dict, b"VerticesPerRow", "VerticesPerRow")?;
+    if vpr <= 0 || vpr > u32::MAX as i64 {
+        return Err(Error::Invalid("VerticesPerRow no válido".into()));
+    }
+    let params = MeshParams {
+        bits_per_coordinate: bits_coord as u32,
+        bits_per_component: bits_comp as u32,
+        components: space.components(),
+        decode: parse_decode(doc, dict, space.components())?,
+        vertices_per_row: vpr as u32,
+    };
+    let mesh = match decode_flate_stream(doc, stream, &params)? {
+        Some(mesh) => mesh,
+        None => LatticeMesh::decode(&doc.stream_data_vec(stream)?, &params)?,
+    };
+    Ok(ShadingKind::LatticeMesh {
+        columns: mesh.columns,
+        rows: mesh.rows,
+        vertices: mesh.vertices,
+    })
+}
 
 /// Parámetros de decodificación de una malla de tipo 5.
 #[derive(Debug, Clone)]
@@ -638,21 +648,6 @@ fn radial_parameter(
 // Lectura del diccionario de sombreado
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ColorSpace {
-    Rgb,
-    Gray,
-}
-
-impl ColorSpace {
-    fn components(self) -> usize {
-        match self {
-            ColorSpace::Rgb => 3,
-            ColorSpace::Gray => 1,
-        }
-    }
-}
-
 fn required(doc: &Document, dict: &Dict, key: &[u8], what: &'static str) -> Result<Obj, Error> {
     let v = dict.get(key).ok_or(Error::Missing(what))?;
     let obj = doc.deref(v)?;
@@ -696,61 +691,6 @@ fn parse_numbers(doc: &Document, obj: &Obj, what: &'static str) -> Result<Vec<f6
         out.push(number(&v, what)?);
     }
     Ok(out)
-}
-
-fn parse_color_space(doc: &Document, dict: &Dict) -> Result<ColorSpace, Error> {
-    let obj = required(doc, dict, b"ColorSpace", "ColorSpace")?;
-    let name = match &obj {
-        Obj::Array(arr) => {
-            let first = arr
-                .first()
-                .ok_or_else(|| Error::Invalid("ColorSpace vacío".into()))?;
-            let f = doc.deref(first)?;
-            f.as_name()
-                .ok_or_else(|| Error::Invalid("ColorSpace no válido".into()))?
-                .to_vec()
-        }
-        _ => obj
-            .as_name()
-            .ok_or_else(|| Error::Invalid("ColorSpace no válido".into()))?
-            .to_vec(),
-    };
-    match name.as_slice() {
-        b"DeviceRGB" => Ok(ColorSpace::Rgb),
-        b"DeviceGray" => Ok(ColorSpace::Gray),
-        other => Err(Error::Unsupported(format!(
-            "ColorSpace /{}",
-            String::from_utf8_lossy(other)
-        ))),
-    }
-}
-
-fn parse_background(
-    doc: &Document,
-    dict: &Dict,
-    cs: ColorSpace,
-) -> Result<Option<[f32; 3]>, Error> {
-    let Some(obj) = optional(doc, dict, b"Background")? else {
-        return Ok(None);
-    };
-    let vals = parse_numbers(doc, &obj, "Background")?;
-    match cs {
-        ColorSpace::Gray => {
-            if vals.len() != 1 {
-                return Err(Error::Invalid("Background gris debe tener un valor".into()));
-            }
-            let g = vals[0] as f32;
-            Ok(Some([g, g, g]))
-        }
-        ColorSpace::Rgb => {
-            if vals.len() != 3 {
-                return Err(Error::Invalid(
-                    "Background RGB debe tener tres valores".into(),
-                ));
-            }
-            Ok(Some([vals[0] as f32, vals[1] as f32, vals[2] as f32]))
-        }
-    }
 }
 
 fn parse_bbox(doc: &Document, dict: &Dict) -> Result<Option<Rect>, Error> {
@@ -858,48 +798,6 @@ fn field_int(doc: &Document, dict: &Dict, key: &[u8], what: &'static str) -> Res
     let obj = required(doc, dict, key, what)?;
     obj.as_i64()
         .ok_or_else(|| Error::Invalid(format!("{what} no es entero")))
-}
-
-fn parse_shading_function(
-    doc: &Document,
-    obj: &Obj,
-    inputs: usize,
-    cs: ColorSpace,
-) -> Result<Arc<Function>, Error> {
-    let resolved = doc.deref(obj)?;
-    let func = match &resolved {
-        Obj::Array(arr) => {
-            let mut funcs = Vec::with_capacity(arr.len());
-            for item in arr.iter() {
-                let f = Function::parse(doc, item)?;
-                if f.outputs() != 1 {
-                    return Err(Error::Invalid(
-                        "cada función del array debe tener una salida".into(),
-                    ));
-                }
-                funcs.push(f);
-            }
-            Function::array(funcs)?
-        }
-        _ => Function::parse(doc, obj)?,
-    };
-    if func.inputs() != inputs {
-        return Err(Error::Invalid(
-            "número de entradas de la función no coincide".into(),
-        ));
-    }
-    let needed = cs.components();
-    if func.outputs() != needed {
-        return Err(Error::Invalid(
-            "número de salidas no coincide con el espacio de color".into(),
-        ));
-    }
-    let func = if cs == ColorSpace::Gray {
-        func.gray_to_rgb()?
-    } else {
-        func
-    };
-    Ok(Arc::new(func))
 }
 
 #[cfg(test)]

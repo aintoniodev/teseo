@@ -728,19 +728,13 @@ impl Session {
             let spec = &*chunk.spec;
             let local_builder = std::mem::replace(&mut chunk.path.builder, PathBuilder::new());
             let (local_verbs, local_points) = (local_builder.verbs, local_builder.points);
-            let starts_fresh = !prior_open && !local_verbs.is_empty();
-            let new_pending_nz = if starts_fresh {
-                spec.pending_nz_override.unwrap_or(false)
-            } else {
-                spec.pending_nz_override
-                    .unwrap_or(self.path.pending_nonzero)
-            };
-            let new_pending_eo = if starts_fresh {
-                spec.pending_eo_override.unwrap_or(false)
-            } else {
-                spec.pending_eo_override
-                    .unwrap_or(self.path.pending_evenodd)
-            };
+            // Una marca `W` pendiente sigue hasta el operador de pintura.
+            let new_pending_nz = spec
+                .pending_nz_override
+                .unwrap_or(self.path.pending_nonzero);
+            let new_pending_eo = spec
+                .pending_eo_override
+                .unwrap_or(self.path.pending_evenodd);
             if local_verbs.is_empty() {
                 if spec.leading_virtual_close && prior_open {
                     self.path.builder.close();

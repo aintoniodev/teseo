@@ -6,11 +6,10 @@
 //! Si el flujo está cortado o una bandera no tiene sentido, se pinta lo leído
 //! hasta ahí; si no queda nada entero, es un error.
 
-use super::tessellate::{self, Patch, Strips, Vertex};
-use super::{
-    BitReader, ColorSpace, ShadingKind, decode_value, field_int, optional, parse_decode,
-    parse_shading_function,
-};
+use super::color::parse_function;
+use super::tessellate::{self, COLORS, Patch, Strips, Vertex};
+use super::{BitReader, ShadingKind, decode_value, field_int, optional, parse_decode};
+use crate::color::Space;
 use crate::document::Document;
 use crate::error::Error;
 use crate::function::Function;
@@ -70,8 +69,8 @@ impl Records<'_> {
         ((p.x as f32).is_finite() && (p.y as f32).is_finite()).then_some(p)
     }
 
-    fn color(&mut self) -> Option<[f64; 3]> {
-        let mut out = [0.0; 3];
+    fn color(&mut self) -> Option<[f64; COLORS]> {
+        let mut out = [0.0; COLORS];
         for (i, slot) in out.iter_mut().enumerate().take(self.components) {
             let raw = self.bits.read(self.bits_component).ok()?;
             *slot = decode_value(raw, self.bits_component, self.decode[2 + i]);
@@ -137,14 +136,14 @@ impl Records<'_> {
 #[derive(Clone, Copy)]
 struct StreamPatch {
     points: [Point; 16],
-    colors: [[f64; 3]; 4],
+    colors: [[f64; COLORS]; 4],
 }
 
 impl Default for StreamPatch {
     fn default() -> Self {
         StreamPatch {
             points: [Point::new(0.0, 0.0); 16],
-            colors: [[0.0; 3]; 4],
+            colors: [[0.0; COLORS]; 4],
         }
     }
 }
@@ -174,18 +173,19 @@ pub(super) fn parse(
     resolved: &Obj,
     dict: &Dict,
     shading_type: i64,
-    cs: ColorSpace,
+    space: &Space,
 ) -> Result<ShadingKind, Error> {
     let stream = resolved
         .as_stream()
         .ok_or_else(|| Error::Invalid("sombreado de malla sin flujo".into()))?;
     let function = match optional(doc, dict, b"Function")? {
-        Some(obj) => Some(parse_shading_function(doc, &obj, 1, cs)?),
+        Some(obj) => Some(parse_function(doc, &obj, 1, space)?),
         None => None,
     };
     let data = doc.stream_data_vec(stream)?;
-    let records = open_records(doc, dict, &data, cs, function.is_some())?;
-    let strips = Strips::new(cs == ColorSpace::Gray, function, &records.decode);
+    let components = components_of(space, function.is_some())?;
+    let records = open_records(doc, dict, &data, components)?;
+    let strips = Strips::new(space, function, &records.decode);
     let strips = if shading_type == 4 {
         read_triangles(records, strips)?
     } else {
@@ -195,29 +195,105 @@ pub(super) fn parse(
     strips.into_mesh()
 }
 
+/// Componentes de color de cada vértice: con función, solo su parámetro.
+fn components_of(space: &Space, has_function: bool) -> Result<usize, Error> {
+    let components = if has_function { 1 } else { space.components() };
+    if components > COLORS {
+        return Err(Error::Unsupported(
+            "malla sin función con más de cuatro componentes".into(),
+        ));
+    }
+    Ok(components)
+}
+
+fn bits(doc: &Document, dict: &Dict, what: &'static str, max: i64) -> Result<u32, Error> {
+    let value = field_int(doc, dict, what.as_bytes(), what)?;
+    if !(1..=max).contains(&value) {
+        return Err(Error::Invalid(format!("{what} fuera de 1 a {max}")));
+    }
+    Ok(value as u32)
+}
+
 fn open_records<'a>(
     doc: &Document,
     dict: &Dict,
     data: &'a [u8],
-    cs: ColorSpace,
-    has_function: bool,
+    components: usize,
 ) -> Result<Records<'a>, Error> {
-    let bits = |key: &[u8], what: &'static str, max: i64| -> Result<u32, Error> {
-        let value = field_int(doc, dict, key, what)?;
-        if !(1..=max).contains(&value) {
-            return Err(Error::Invalid(format!("{what} fuera de 1 a {max}")));
-        }
-        Ok(value as u32)
-    };
-    let components = if has_function { 1 } else { cs.components() };
     Ok(Records {
         bits: BitReader::new(data),
-        bits_flag: bits(b"BitsPerFlag", "BitsPerFlag", 8)?,
-        bits_coordinate: bits(b"BitsPerCoordinate", "BitsPerCoordinate", 32)?,
-        bits_component: bits(b"BitsPerComponent", "BitsPerComponent", 16)?,
+        bits_flag: bits(doc, dict, "BitsPerFlag", 8)?,
+        bits_coordinate: bits(doc, dict, "BitsPerCoordinate", 32)?,
+        bits_component: bits(doc, dict, "BitsPerComponent", 16)?,
         components,
         decode: parse_decode(doc, dict, components)?,
     })
+}
+
+/// Retícula de tipo 5 con función o en un espacio que hay que convertir: se
+/// parte en triángulos, que se colorean en su espacio y se pasan a RGB.
+pub(super) fn parse_lattice(
+    doc: &Document,
+    resolved: &Obj,
+    dict: &Dict,
+    space: &Space,
+) -> Result<ShadingKind, Error> {
+    let stream = resolved
+        .as_stream()
+        .ok_or_else(|| Error::Invalid("sombreado tipo 5 sin flujo".into()))?;
+    let function = match optional(doc, dict, b"Function")? {
+        Some(obj) => Some(parse_function(doc, &obj, 1, space)?),
+        None => None,
+    };
+    let columns = field_int(doc, dict, b"VerticesPerRow", "VerticesPerRow")?;
+    let columns = usize::try_from(columns)
+        .ok()
+        .filter(|&c| c >= 2)
+        .ok_or_else(|| Error::Invalid("VerticesPerRow no válido".into()))?;
+    let data = doc.stream_data_vec(stream)?;
+    let components = components_of(space, function.is_some())?;
+    let mut records = Records {
+        bits: BitReader::new(&data),
+        bits_flag: 0,
+        bits_coordinate: bits(doc, dict, "BitsPerCoordinate", 32)?,
+        bits_component: bits(doc, dict, "BitsPerComponent", 16)?,
+        components,
+        decode: parse_decode(doc, dict, components)?,
+    };
+    let strips = Strips::new(space, function, &records.decode);
+    let triangles = lattice_triangles(&mut records, columns)?;
+    let mut strips = strips;
+    strips.triangles(&triangles)?;
+    strips.into_mesh()
+}
+
+/// Dos triángulos por casilla (ISO 32000, 8.7.4.5.6).
+fn lattice_triangles(records: &mut Records<'_>, columns: usize) -> Result<Vec<[Vertex; 3]>, Error> {
+    let mut read = || {
+        let point = records.point()?;
+        let color = records.color()?;
+        records.align();
+        Some(Vertex { point, color })
+    };
+    let mut previous: Vec<Vertex> = Vec::new();
+    let mut triangles = Vec::new();
+    loop {
+        let mut row = Vec::new();
+        while row.len() < columns {
+            match read() {
+                Some(vertex) if row.len() < 2 * MAX_TRIANGLES => row.push(vertex),
+                _ => return Ok(triangles),
+            }
+        }
+        for (above, below) in previous.windows(2).zip(row.windows(2)) {
+            if triangles.len() >= MAX_TRIANGLES {
+                return Err(Error::Unsupported("malla con demasiados triángulos".into()));
+            }
+            triangles.push([above[0], above[1], below[0]]);
+            triangles.push([above[1], below[1], below[0]]);
+        }
+        previous = row;
+    }
 }
 
 fn read_triangles(

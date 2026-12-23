@@ -32,6 +32,23 @@ pub fn is_dct(doc: &Document, dict: &Dict) -> Result<bool, Error> {
     Ok(matches!(last.as_name(), Some(b"DCTDecode" | b"DCT")))
 }
 
+/// Las medidas que dice la cabecera del JPEG, si la imagen es uno legible.
+pub(crate) fn jpeg_size(
+    doc: &Document,
+    dict: &Dict,
+    input: &ImageInput<'_>,
+) -> Result<Option<(u32, u32)>, Error> {
+    if !is_dct(doc, dict)? {
+        return Ok(None);
+    }
+    let (data, _) = jpeg_data(doc, dict, input)?;
+    let Ok(decoder) = Decoder::new(&data) else {
+        return Ok(None);
+    };
+    let size = (decoder.width(), decoder.height());
+    Ok(u32::try_from(size.0).ok().zip(u32::try_from(size.1).ok()))
+}
+
 /// Lee una imagen de `width` x `height` a RGB.
 pub(crate) fn decode_image(
     doc: &Document,

@@ -4,6 +4,7 @@
 //! página: la tolerancia geométrica es una fracción del tamaño de la malla.
 
 use super::{MeshVertex, ShadingKind, byte_color};
+use crate::color::Space;
 use crate::error::Error;
 use crate::function::Function;
 use crate::geom::Point;
@@ -16,18 +17,23 @@ const MAX_DIVISIONS: usize = 64;
 /// Triángulos que puede producir una malla.
 const TRIANGLE_BUDGET: usize = 1 << 20;
 
+/// Componentes de color que admite un vértice sin función.
+pub(super) const COLORS: usize = 4;
+/// Divisiones mínimas cuando el paso a RGB no es lineal.
+const CONVERTED_DIVISIONS: usize = 8;
+
 /// Vértice antes de dividir. Con función, `color[0]` es el parámetro `t`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Vertex {
     pub point: Point,
-    pub color: [f64; 3],
+    pub color: [f64; COLORS],
 }
 
 /// Parche tensor: rejilla de control `[i][j]` y colores en `[u][v]`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Patch {
     pub grid: [[Point; 4]; 4],
-    pub corners: [[[f64; 3]; 2]; 2],
+    pub corners: [[[f64; COLORS]; 2]; 2],
 }
 
 /// Acumula tiras de triángulos en una retícula de dos columnas.
@@ -37,18 +43,22 @@ pub(super) struct Patch {
 /// salto tienen área cero: no pintan nada.
 pub(super) struct Strips<F> {
     vertices: Vec<MeshVertex>,
-    gray: bool,
+    space: Space,
     function: Option<F>,
     /// Anchura del intervalo de `t` en `Decode`.
     parameter_span: f64,
 }
 
 impl Strips<Arc<Function>> {
-    pub(super) fn new(gray: bool, function: Option<Arc<Function>>, decode: &[(f64, f64)]) -> Self {
+    pub(super) fn new(
+        space: &Space,
+        function: Option<Arc<Function>>,
+        decode: &[(f64, f64)],
+    ) -> Self {
         let parameter_span = decode.get(2).map_or(1.0, |&(lo, hi)| (hi - lo).abs());
         Strips {
             vertices: Vec::new(),
-            gray,
+            space: space.clone(),
             function,
             parameter_span,
         }
@@ -61,8 +71,7 @@ impl Strips<Arc<Function>> {
                 function.eval(&[v.color[0]], &mut out)?;
                 out
             }
-            None if self.gray => [v.color[0]; 3],
-            None => v.color,
+            None => self.direct(v.color)?,
         };
         Ok(MeshVertex {
             x: v.point.x as f32,
@@ -71,8 +80,23 @@ impl Strips<Arc<Function>> {
         })
     }
 
+    /// Color RGB de unas componentes del espacio de la malla.
+    fn direct(&self, color: [f64; COLORS]) -> Result<[f64; 3], Error> {
+        let n = self.space.components().min(COLORS);
+        let rgb = self.space.to_rgb(&color[..n])?;
+        Ok(rgb.map_or([1.0; 3], |rgb| rgb.map(f64::from)))
+    }
+
+    /// Divisiones que pide el paso a RGB: con gris, RGB o función, ninguna.
+    fn space_divisions(&self) -> usize {
+        match (&self.function, &self.space) {
+            (None, Space::Gray | Space::Rgb) | (Some(_), _) => 1,
+            _ => CONVERTED_DIVISIONS,
+        }
+    }
+
     /// Divisiones para que la función se siga de cerca entre los colores dados.
-    fn function_divisions(&self, colors: &[[f64; 3]]) -> usize {
+    fn function_divisions(&self, colors: &[[f64; COLORS]]) -> usize {
         if self.function.is_none() || self.parameter_span <= 0.0 {
             return 1;
         }
@@ -94,7 +118,10 @@ impl Strips<Arc<Function>> {
         let limit = budget_divisions(triangles.len(), 1);
         for triangle in triangles {
             let colors = triangle.map(|v| v.color);
-            let divisions = self.function_divisions(&colors).min(limit);
+            let divisions = self
+                .function_divisions(&colors)
+                .max(self.space_divisions())
+                .min(limit);
             self.triangle(*triangle, divisions)?;
         }
         Ok(())
@@ -131,7 +158,7 @@ impl Strips<Arc<Function>> {
     /// compartidos coinciden y no quedan rendijas.
     pub(super) fn patches(&mut self, patches: &[Patch]) -> Result<(), Error> {
         let tolerance = extent(patches) / FLATNESS;
-        let mut n = 1;
+        let mut n = self.space_divisions();
         for patch in patches {
             let colors = [
                 patch.corners[0][0],
@@ -234,7 +261,7 @@ impl Patch {
     /// Con función lo decide `function_divisions`, que es más exigente.
     fn color_divisions(&self) -> usize {
         let [[c00, c01], [c10, c11]] = self.corners;
-        let twist = (0..3)
+        let twist = (0..COLORS)
             .map(|k| (c00[k] - c01[k] - c10[k] + c11[k]).abs())
             .fold(0.0, f64::max);
         divisions((twist.min(2.0) * 127.5).sqrt())

@@ -731,7 +731,10 @@ fn masked_data(
         None => pixels::decode_image(doc, dict, input, size, bits)?,
     };
     match data {
-        ImageData::Rgb(rgb) => Ok(ImageData::Masked { rgb, alpha }),
+        ImageData::Rgb(mut rgb) => {
+            image_mask::matte::undo(doc, dict, size, &mut rgb, &alpha)?;
+            Ok(ImageData::Masked { rgb, alpha })
+        }
         _ => Err(Error::Unsupported("Image con máscara sin muestras".into())),
     }
 }
@@ -752,7 +755,9 @@ pub(crate) fn parse_image_source(
     if crate::content::stencil::is_mask(doc, dict)? {
         return Err(Error::Unsupported("Image /ImageMask".into()));
     }
-    let (width, height) = image_size(doc, dict)?;
+    let declared = image_size(doc, dict)?;
+    // Si el JPEG mide otra cosa, mandan sus medidas: son las de sus muestras.
+    let (width, height) = pixels::jpeg_size(doc, dict, &input)?.unwrap_or(declared);
     let bits = match get_optional(doc, dict, b"BitsPerComponent")? {
         None => return Err(Error::Unsupported("Image sin BitsPerComponent".into())),
         Some(v) => as_integer(&v, "BitsPerComponent")?,
