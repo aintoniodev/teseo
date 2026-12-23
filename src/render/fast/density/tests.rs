@@ -438,3 +438,22 @@ fn strips_beside_the_needles_are_computed_by_tiles() {
         );
     }
 }
+
+#[test]
+fn a_crowded_row_of_even_odd_needles_is_drawn() {
+    // Miles de agujas dentro de una sola fila: el camino general no la parte
+    // en franjas por cada extremo y, con par-impar, no aparta ninguna aguja.
+    let triangles: Vec<[Point; 3]> = (0..6000)
+        .map(|i| {
+            let y = 100.0 + 0.6 * (f64::from(i) * 0.618_034).fract();
+            [
+                Point::new(20.0, y),
+                Point::new(380.0, y + 0.3),
+                Point::new(20.0, y + 0.05),
+            ]
+        })
+        .collect();
+    let scene = scene(&triangles, FillRule::EvenOdd, false);
+    let image = crate::render::render(&scene, &view(), &Default::default()).unwrap();
+    assert!(image.rgb.iter().any(|&v| v < 250));
+}
