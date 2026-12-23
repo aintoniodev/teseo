@@ -11,8 +11,6 @@ use super::tagtree::Bits;
 const SOP: u8 = 2;
 const EPH: u8 = 4;
 
-/// Paquetes visitados como mucho, contando los que se saltan.
-const MAX_VISITS: u64 = 1 << 24;
 /// Segmentos y planos a cero como mucho.
 const MAX_SEGMENTS: usize = 1 << 12;
 const MAX_ZERO_PLANES: u32 = 80;
@@ -24,16 +22,23 @@ struct Stream<'a> {
     flags: u8,
 }
 
-/// Lo que un paquete añade a un bloque: bloque, segmento y bytes.
-type Chunk = (usize, usize, usize);
+/// Lo que un paquete añade a un segmento de un bloque.
+struct Chunk {
+    block: usize,
+    segment: usize,
+    bytes: usize,
+    passes: u32,
+}
 
 /// Lee todos los paquetes de la tesela. Para en el primero que no se entienda
-/// y lo leído queda en los bloques.
+/// y lo leído queda en los bloques. `visits` son los paquetes y recintos que
+/// aún se pueden recorrer en toda la imagen.
 pub(crate) fn read(
     size: &Size,
     (tile, area): (&mut Tile, Rect),
     params: &TileParams,
     data: &TileData,
+    visits: &mut u64,
 ) {
     let mut stream = Stream {
         body: &data.body,
@@ -51,19 +56,26 @@ pub(crate) fn read(
                 .collect()
         })
         .collect();
-    let mut visits = 0;
     for volume in progression::volumes(&params.changes, params.coding.order, params.coding.layers) {
+        // Cada cambio de progresión filtra y ordena todos los recintos.
+        let Some(left) = visits.checked_sub(all.len() as u64) else {
+            return;
+        };
+        *visits = left;
         let list = progression::ordered(&all, &volume);
+        if list.is_empty() {
+            continue;
+        }
         let layers = volume.layers.min(params.coding.layers);
         let walked = walk(&list, &volume, layers, &mut |p, layer| {
-            visits += 1;
+            *visits = visits.checked_sub(1)?;
             let done = &mut next[p.component][p.resolution][p.index];
             if layer == *done {
                 *done += 1;
                 let style = params.components[p.component].style.modes;
                 packet(&mut stream, tile, (p, layer, style))?;
             }
-            (visits < MAX_VISITS).then_some(())
+            Some(())
         });
         if walked.is_none() {
             return;
@@ -100,28 +112,42 @@ fn walk(
     Some(())
 }
 
-/// Un paquete: `None` si los datos se acaban o no se entienden.
+/// Un paquete: `None` si los datos se acaban o no se entienden. Las pasadas
+/// anunciadas que se queden sin ningún byte no cuentan.
 fn packet(
     stream: &mut Stream<'_>,
     tile: &mut Tile,
     (p, layer, style): (&Precinct, u16, u8),
+) -> Option<()> {
+    let mut chunks = Vec::new();
+    let mut taken = 0;
+    let whole = contents(stream, tile, (p, layer, style), (&mut chunks, &mut taken));
+    if whole.is_none() {
+        for chunk in &chunks[taken..] {
+            let segment = &mut tile.blocks[chunk.block].segments[chunk.segment];
+            segment.passes -= chunk.passes;
+        }
+    }
+    whole
+}
+
+/// Cabecera y datos del paquete; `taken` cuenta los trozos que han recibido
+/// algún byte o no pedían ninguno.
+fn contents(
+    stream: &mut Stream<'_>,
+    tile: &mut Tile,
+    (p, layer, style): (&Precinct, u16, u8),
+    (chunks, taken): (&mut Vec<Chunk>, &mut usize),
 ) -> Option<()> {
     if stream.flags & SOP != 0 && stream.body.starts_with(&[0xFF, 0x91]) {
         stream.body = stream.body.get(6..)?;
     }
     let source = stream.packed.unwrap_or(stream.body);
     let mut bits = Bits::new(source);
-    let mut chunks = Vec::new();
     if bits.bit()? == 1 {
         let resolution = &mut tile.components[p.component].resolutions[p.resolution];
         for group in &mut resolution.precincts[p.index] {
-            header(
-                &mut bits,
-                group,
-                &mut tile.blocks,
-                (layer, style),
-                &mut chunks,
-            )?;
+            header(&mut bits, group, &mut tile.blocks, (layer, style), chunks)?;
         }
     }
     let mut used = bits.finish();
@@ -133,15 +159,18 @@ fn packet(
         Some(packed) => *packed = rest,
         None => stream.body = rest,
     }
-    for (block, segment, length) in chunks {
-        let take = length.min(stream.body.len());
+    for chunk in chunks.iter() {
+        let take = chunk.bytes.min(stream.body.len());
         let (data, rest) = stream.body.split_at(take);
-        tile.blocks[block].segments[segment]
+        tile.blocks[chunk.block].segments[chunk.segment]
             .data
             .extend_from_slice(data);
         stream.body = rest;
+        if take > 0 || chunk.bytes == 0 {
+            *taken += 1;
+        }
         // Cortado a media: lo que hay ya está guardado.
-        if take < length {
+        if take < chunk.bytes {
             return None;
         }
     }
@@ -251,7 +280,12 @@ fn lengths(
         segment.passes += added;
         block.passes = block.passes.saturating_add(added);
         passes -= added;
-        chunks.push((index, number, length));
+        chunks.push(Chunk {
+            block: index,
+            segment: number,
+            bytes: length,
+            passes: added,
+        });
     }
     Some(())
 }

@@ -14,6 +14,9 @@ const MAX_CHANNELS: usize = 64;
 pub(crate) enum ColourSpec {
     /// `EnumCS`: 12 CMYK, 16 sRGB, 17 gris, 18 sYCC.
     Enumerated(u32),
+    /// `EnumCS` 14, CIELab, con sus parámetros `RL OL RA OA RB OB IL` si los
+    /// trae (ISO/IEC 15444-2, M.11.7.4.1).
+    Lab(Option<[u32; 7]>),
     /// Un perfil ICC, con los canales de su espacio de datos.
     Icc(u8),
 }
@@ -107,7 +110,10 @@ fn header_box(header: &mut Header, kind: &[u8; 4], body: &[u8]) -> Result<(), Er
             let method = reader.u8()?;
             reader.take(2)?;
             header.colour = Some(if method == 1 {
-                ColourSpec::Enumerated(reader.u32()?)
+                match reader.u32()? {
+                    14 => ColourSpec::Lab(lab_parameters(&mut reader)),
+                    other => ColourSpec::Enumerated(other),
+                }
             } else {
                 // El espacio de datos está en el byte 16 del perfil.
                 ColourSpec::Icc(match reader.rest().get(16..20) {
@@ -142,6 +148,14 @@ fn header_box(header: &mut Header, kind: &[u8; 4], body: &[u8]) -> Result<(), Er
         _ => {}
     }
     Ok(())
+}
+
+fn lab_parameters(reader: &mut Reader<'_>) -> Option<[u32; 7]> {
+    let mut values = [0; 7];
+    for value in &mut values {
+        *value = reader.u32().ok()?;
+    }
+    Some(values)
 }
 
 fn palette(reader: &mut Reader<'_>) -> Result<Palette, Error> {

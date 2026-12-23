@@ -1,16 +1,36 @@
 //! Decodificación de una tesela: bloques en paralelo, cuantización (anexo E),
 //! ondículas, transformada de color (anexo G) y desplazamiento de nivel.
 
+use std::sync::{Mutex, PoisonError};
+
 use super::block::{self, BandKind, BlockInput};
 use super::dwt;
-use super::geometry::{CodeBlock, ComponentParams, Tile, TileComponent, TileParams};
+use super::geometry::{
+    CodeBlock, ComponentParams, Rect, Resolution, Tile, TileComponent, TileParams,
+};
 use super::markers::Size;
 use crate::pool;
+
+/// Muestras de todos los componentes a partir de las cuales se reconstruyen
+/// de uno en uno, para no tenerlos todos a la vez.
+const TOGETHER: usize = 1 << 24;
+/// Bloques que se decodifican antes de colocarlos y soltarlos.
+const BATCH: usize = 256;
 
 /// Coeficientes de una tesela: enteros con la ondícula 5/3, reales con 9/7.
 pub(crate) enum Values {
     Int(Vec<i32>),
     Float(Vec<f32>),
+}
+
+impl Values {
+    fn zeros(reversible: bool, count: usize) -> Self {
+        if reversible {
+            Self::Int(vec![0; count])
+        } else {
+            Self::Float(vec![0.0; count])
+        }
+    }
 }
 
 /// Un componente reconstruido; `origin` es su esquina en la resolución
@@ -26,38 +46,10 @@ fn kept(component: &TileComponent, reduce: u32) -> usize {
     (component.resolutions.len() - 1).saturating_sub(reduce as usize)
 }
 
-/// Decodifica los bloques que hacen falta, sin pasar de `work` muestras por
-/// pasada, que va restando.
-fn decode_blocks(
-    size: &Size,
-    tile: &Tile,
-    params: &TileParams,
-    (reduce, work): (u32, &mut u64),
-) -> Vec<Values> {
-    let jobs: Vec<usize> = (0..tile.blocks.len())
-        .filter(|&i| {
-            let block = &tile.blocks[i];
-            let (c, r, _) = block.home;
-            if block.passes == 0 || r > kept(&tile.components[c], reduce) {
-                return false;
-            }
-            let cost = block.rect.area() as u64 * u64::from(block.passes.min(200));
-            let fits = cost <= *work;
-            *work = work.saturating_sub(cost);
-            fits
-        })
-        .collect();
-    let decoded = pool::parallel_map(jobs.len(), |j| {
-        let block = &tile.blocks[jobs[j]];
-        let c = block.home.0;
-        coefficients(tile, &params.components[c], block, size.components[c].depth)
-    });
-    let mut out: Vec<Values> = Vec::new();
-    out.resize_with(tile.blocks.len(), || Values::Int(Vec::new()));
-    for (index, values) in jobs.into_iter().zip(decoded) {
-        out[index] = values;
-    }
-    out
+/// Segmentos que hay que decodificar: hasta el último que trae datos.
+fn used_segments(block: &CodeBlock) -> usize {
+    let last = block.segments.iter().rposition(|s| !s.data.is_empty());
+    last.map_or(0, |i| i + 1)
 }
 
 /// Los coeficientes de un bloque, ya sin cuantizar.
@@ -73,7 +65,7 @@ fn coefficients(tile: &Tile, coded: &ComponentParams, block: &CodeBlock, depth: 
         band: band.kind,
         style: coded.style.modes,
         planes: (magnitude + roi).saturating_sub(block.zero_planes),
-        segments: &block.segments,
+        segments: &block.segments[..used_segments(block)],
     });
     if roi > 0 {
         // Desplazamiento máximo (anexo H): lo que llega a `2^s` es la región.
@@ -100,82 +92,19 @@ fn coefficients(tile: &Tile, coded: &ComponentParams, block: &CodeBlock, depth: 
     Values::Float(values.into_iter().map(|v| v as f32 * half).collect())
 }
 
-/// Los bloques decodificados del tipo de muestra `T`.
-pub(crate) trait Coefficient: dwt::Sample {
-    fn slice(values: &Values) -> &[Self];
-    fn wrap(values: Vec<Self>) -> Values;
-}
-
-impl Coefficient for i32 {
-    fn slice(values: &Values) -> &[i32] {
-        match values {
-            Values::Int(v) => v,
-            Values::Float(_) => &[],
+/// Copia la resolución anterior a las posiciones pares de la siguiente.
+fn interleave<T: Copy>(next: &mut [T], rect: Rect, current: &[T], low: Rect) {
+    let width = rect.width();
+    for (y, row) in current.chunks_exact(low.width().max(1)).enumerate() {
+        let v = 2 * (low.y0 as usize + y) - rect.y0 as usize;
+        for (x, &value) in row.iter().enumerate() {
+            next[v * width + 2 * (low.x0 as usize + x) - rect.x0 as usize] = value;
         }
     }
-
-    fn wrap(values: Vec<i32>) -> Values {
-        Values::Int(values)
-    }
-}
-
-impl Coefficient for f32 {
-    fn slice(values: &Values) -> &[f32] {
-        match values {
-            Values::Float(v) => v,
-            Values::Int(_) => &[],
-        }
-    }
-
-    fn wrap(values: Vec<f32>) -> Values {
-        Values::Float(values)
-    }
-}
-
-/// Deshace las ondículas del componente `c` hasta la resolución `keep`.
-fn synthesize<T: Coefficient>(tile: &Tile, c: usize, keep: usize, blocks: &[Values]) -> Vec<T> {
-    let component = &tile.components[c];
-    let mut current: Vec<T> = Vec::new();
-    for (r, resolution) in component.resolutions.iter().enumerate().take(keep + 1) {
-        let rect = resolution.rect;
-        let (width, height) = (rect.width(), rect.height());
-        let mut next = vec![T::default(); width * height];
-        if r > 0 {
-            let low = component.resolutions[r - 1].rect;
-            for (y, row) in current.chunks_exact(low.width().max(1)).enumerate() {
-                let v = 2 * (low.y0 as usize + y) - rect.y0 as usize;
-                for (x, &value) in row.iter().enumerate() {
-                    next[v * width + 2 * (low.x0 as usize + x) - rect.x0 as usize] = value;
-                }
-            }
-        }
-        let groups = resolution.precincts.iter().flat_map(|p| p.iter());
-        for group in groups {
-            for index in group.first..group.first + group.count {
-                place(
-                    &mut next,
-                    resolution,
-                    &tile.blocks[index],
-                    T::slice(&blocks[index]),
-                );
-            }
-        }
-        if r > 0 {
-            let origin = (rect.x0 as usize, rect.y0 as usize);
-            dwt::inverse(&mut next, (width, height), origin);
-        }
-        current = next;
-    }
-    current
 }
 
 /// Copia un bloque a su sitio entrelazado (F.3.3).
-fn place<T: Copy>(
-    out: &mut [T],
-    resolution: &super::geometry::Resolution,
-    block: &CodeBlock,
-    values: &[T],
-) {
+fn place<T: Copy>(out: &mut [T], resolution: &Resolution, block: &CodeBlock, values: &[T]) {
     let (_, r, b) = block.home;
     let kind = resolution.bands[b].kind;
     let (step, odd_x, odd_y) = if r == 0 {
@@ -196,22 +125,127 @@ fn place<T: Copy>(
     }
 }
 
-/// Reconstruye todos los componentes de la tesela.
-pub(crate) fn decode(
-    size: &Size,
-    tile: &Tile,
-    params: &TileParams,
-    (reduce, work): (u32, &mut u64),
-) -> Vec<Reconstructed> {
-    let blocks = decode_blocks(size, tile, params, (reduce, work));
-    let mut out = pool::parallel_map(tile.components.len(), |c| {
-        let component = &tile.components[c];
-        let keep = kept(component, reduce);
-        let values = if params.components[c].style.reversible {
-            i32::wrap(synthesize::<i32>(tile, c, keep, &blocks))
-        } else {
-            f32::wrap(synthesize::<f32>(tile, c, keep, &blocks))
-        };
+/// Lo que hace falta para reconstruir las teselas de una imagen.
+struct Job<'a> {
+    size: &'a Size,
+    tile: &'a Tile,
+    params: &'a TileParams,
+    reduce: u32,
+}
+
+impl Job<'_> {
+    /// La resolución `r` del componente `c`, con la anterior ya entrelazada.
+    fn level(&self, c: usize, r: usize, current: &Values) -> Values {
+        let resolutions = &self.tile.components[c].resolutions;
+        let rect = resolutions[r].rect;
+        let mut next = Values::zeros(self.params.components[c].style.reversible, rect.area());
+        if r > 0 {
+            let low = resolutions[r - 1].rect;
+            match (&mut next, current) {
+                (Values::Int(n), Values::Int(old)) => interleave(n, rect, old, low),
+                (Values::Float(n), Values::Float(old)) => interleave(n, rect, old, low),
+                _ => {}
+            }
+        }
+        next
+    }
+
+    /// Los bloques de la resolución `r` de `components` que caben en el
+    /// trabajo que queda.
+    fn blocks(&self, components: &[usize], r: usize, work: &mut u64) -> Vec<(usize, usize)> {
+        let mut jobs = Vec::new();
+        for (slot, &c) in components.iter().enumerate() {
+            let Some(resolution) = self.tile.components[c].resolutions.get(r) else {
+                continue;
+            };
+            if r > kept(&self.tile.components[c], self.reduce) {
+                continue;
+            }
+            for group in resolution.precincts.iter().flatten() {
+                for index in group.first..group.first + group.count {
+                    let block = &self.tile.blocks[index];
+                    let passes: u32 = block.segments[..used_segments(block)]
+                        .iter()
+                        .map(|s| s.passes)
+                        .sum();
+                    let cost = block.rect.area() as u64 * u64::from(passes.min(200));
+                    if cost > 0 && cost <= *work {
+                        *work -= cost;
+                        jobs.push((slot, index));
+                    }
+                }
+            }
+        }
+        jobs
+    }
+
+    /// Decodifica en paralelo y coloca los bloques `jobs` de la resolución `r`.
+    fn fill(&self, components: &[usize], r: usize, jobs: &[(usize, usize)], out: &mut [Values]) {
+        for batch in jobs.chunks(BATCH) {
+            let decoded = pool::parallel_map(batch.len(), |j| {
+                let block = &self.tile.blocks[batch[j].1];
+                let c = block.home.0;
+                let depth = self.size.components[c].depth;
+                coefficients(self.tile, &self.params.components[c], block, depth)
+            });
+            for (&(slot, index), values) in batch.iter().zip(decoded) {
+                let resolution = &self.tile.components[components[slot]].resolutions[r];
+                let block = &self.tile.blocks[index];
+                match (&mut out[slot], &values) {
+                    (Values::Int(o), Values::Int(v)) => place(o, resolution, block, v),
+                    (Values::Float(o), Values::Float(v)) => place(o, resolution, block, v),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Reconstruye `components` a la vez, nivel a nivel.
+    fn synthesize(&self, components: &[usize], work: &mut u64) -> Vec<Reconstructed> {
+        let parts = &self.tile.components;
+        let keep: Vec<usize> = components
+            .iter()
+            .map(|&c| kept(&parts[c], self.reduce))
+            .collect();
+        let mut current: Vec<Values> = components.iter().map(|_| Values::Int(Vec::new())).collect();
+        for r in 0..=keep.iter().copied().max().unwrap_or(0) {
+            for (slot, &c) in components.iter().enumerate() {
+                if r <= keep[slot] {
+                    current[slot] = self.level(c, r, &current[slot]);
+                }
+            }
+            let jobs = self.blocks(components, r, work);
+            self.fill(components, r, &jobs, &mut current);
+            if r == 0 {
+                continue;
+            }
+            let locked: Vec<Mutex<&mut Values>> = current.iter_mut().map(Mutex::new).collect();
+            pool::parallel_map(components.len(), |slot| {
+                if r > keep[slot] {
+                    return;
+                }
+                let rect = parts[components[slot]].resolutions[r].rect;
+                let (size, origin) = (
+                    (rect.width(), rect.height()),
+                    (rect.x0 as usize, rect.y0 as usize),
+                );
+                let mut values = locked[slot].lock().unwrap_or_else(PoisonError::into_inner);
+                match &mut **values {
+                    Values::Int(v) => dwt::inverse(v, size, origin),
+                    Values::Float(v) => dwt::inverse(v, size, origin),
+                }
+            });
+        }
+        components
+            .iter()
+            .zip(current)
+            .zip(keep)
+            .map(|((&c, values), keep)| self.finish(c, keep, values))
+            .collect()
+    }
+
+    fn finish(&self, c: usize, keep: usize, values: Values) -> Reconstructed {
+        let component = &self.tile.components[c];
         let rect = component.resolutions[keep].rect;
         let full = Reconstructed {
             origin: (rect.x0 as usize, rect.y0 as usize),
@@ -219,17 +253,51 @@ pub(crate) fn decode(
             values,
         };
         // Una tesela con menos niveles que la reducción: se submuestrea.
-        let extra = reduce.saturating_sub(component.resolutions.len() as u32 - 1);
+        let extra = self
+            .reduce
+            .saturating_sub(component.resolutions.len() as u32 - 1);
         if extra == 0 {
             full
         } else {
-            subsample(&full, component, reduce, extra)
+            subsample(&full, component, self.reduce, extra)
         }
-    });
-    if params.coding.transform {
-        color_transform(&mut out);
     }
-    out
+}
+
+/// Reconstruye la tesela y entrega cada componente a `sink` en cuanto está.
+pub(crate) fn decode(
+    size: &Size,
+    tile: &Tile,
+    params: &TileParams,
+    (reduce, work): (u32, &mut u64),
+    sink: &mut dyn FnMut(usize, &Reconstructed),
+) {
+    let job = Job {
+        size,
+        tile,
+        params,
+        reduce,
+    };
+    let count = tile.components.len();
+    let total: usize = tile.components.iter().map(|c| c.rect.area()).sum();
+    let groups: Vec<Vec<usize>> = if total <= TOGETHER {
+        vec![(0..count).collect()]
+    } else if params.coding.transform && count >= 3 {
+        let rest = (3..count).map(|c| vec![c]);
+        std::iter::once(vec![0, 1, 2]).chain(rest).collect()
+    } else {
+        (0..count).map(|c| vec![c]).collect()
+    };
+    for group in groups {
+        let mut parts = job.synthesize(&group, work);
+        if params.coding.transform && group.first() == Some(&0) {
+            color_transform(&mut parts);
+        }
+        // Se sueltan según se pegan.
+        for (c, part) in group.into_iter().zip(parts) {
+            sink(c, &part);
+        }
+    }
 }
 
 fn subsample(

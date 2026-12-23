@@ -3,13 +3,13 @@
 
 use std::sync::Arc;
 
-use crate::color::Space;
+use crate::color::{Lab, Space};
 use crate::content::image_mask;
 use crate::content::pixels::{self, Converter};
 use crate::content::resources::{ImageInput, get_optional};
 use crate::document::Document;
 use crate::error::Error;
-use crate::jpx::{self, ColourSpec, Decoded, Plane};
+use crate::jpx::{self, ColourSpec, Decoded, Plane, Samples};
 use crate::scene::{ImageAlpha, ImageData, ImageSource};
 use crate::syntax::{Dict, Obj};
 
@@ -72,12 +72,15 @@ impl<'a> Source<'a> {
                 .min(len - 1)
         };
         let row = at(image.origin.1 + y, plane.dy, plane.origin.1, plane.height);
-        let line = &plane.data[row * plane.width..][..plane.width];
+        let start = row * plane.width;
         let max = (1u64 << bits) - 1;
         let from = (1u64 << self.depth.min(38)) - 1;
         for (x, slot) in out.iter_mut().step_by(stride).enumerate() {
-            let mut value =
-                u64::from(line[at(image.origin.0 + x, plane.dx, plane.origin.0, plane.width)]);
+            let column = at(image.origin.0 + x, plane.dx, plane.origin.0, plane.width);
+            let mut value = match &plane.data {
+                Samples::Byte(v) => u64::from(v[start + column]),
+                Samples::Word(v) => u64::from(v[start + column]),
+            };
             if let Some((values, column, columns)) = self.palette {
                 let entries = values.len() / columns;
                 let index = (value as usize).min(entries - 1);
@@ -157,7 +160,7 @@ fn default_colours(image: &Decoded, available: usize) -> usize {
     let wanted = match image.header.colour {
         Some(ColourSpec::Enumerated(12)) => 4,
         Some(ColourSpec::Enumerated(17)) => 1,
-        Some(ColourSpec::Enumerated(16 | 18)) => 3,
+        Some(ColourSpec::Enumerated(16 | 18) | ColourSpec::Lab(_)) => 3,
         Some(ColourSpec::Icc(components)) => usize::from(components),
         _ => match available {
             0..=2 => 1,
@@ -191,6 +194,7 @@ fn load(doc: &Document, dict: &Dict, input: &ImageInput<'_>) -> Result<Picture, 
     let has_space = declared.is_some();
     let space = match declared {
         Some(space) => space,
+        None if matches!(image.header.colour, Some(ColourSpec::Lab(_))) => lab_space(&image).0,
         None => match channels.colour.len() {
             3 => Space::Rgb,
             4 => Space::Cmyk,
@@ -208,6 +212,45 @@ fn load(doc: &Document, dict: &Dict, input: &ImageInput<'_>) -> Result<Picture, 
         space,
         declared: has_space,
     })
+}
+
+/// El espacio CIELab del fichero y el `/Decode` de sus muestras, con los
+/// valores por omisión de la norma si la caja no los trae (M.11.7.4.1).
+fn lab_space(image: &Decoded) -> (Space, Dict) {
+    let depth = |c: usize| image.components.get(c).map_or(8, |p| p.depth.clamp(3, 16));
+    let given = match image.header.colour {
+        Some(ColourSpec::Lab(values)) => values,
+        _ => None,
+    };
+    let [rl, ol, ra, oa, rb, ob, light] = given.unwrap_or([
+        100,
+        0,
+        170,
+        1 << (depth(1) - 1),
+        200,
+        (1 << (depth(2) - 2)) + (1 << (depth(2) - 3)),
+        0x0044_3530,
+    ]);
+    let range = |c: usize, length: u32, offset: u32| {
+        let max = f64::from((1u32 << depth(c)) - 1);
+        let low = -f64::from(offset) * f64::from(length) / max;
+        [low, low + f64::from(length)]
+    };
+    let ([l0, l1], [a0, a1], [b0, b1]) = (range(0, rl, ol), range(1, ra, oa), range(2, rb, ob));
+    // D65 o, para todo lo demás, D50.
+    let white = if light == 0x0044_3635 {
+        [0.9505, 1.0, 1.089]
+    } else {
+        [0.9642, 1.0, 0.8249]
+    };
+    let decode = [l0, l1, a0, a1, b0, b1].map(Obj::Real);
+    let mut dict = Dict::default();
+    dict.insert(b"Decode".to_vec(), Obj::Array(decode.to_vec().into()));
+    let space = Space::Lab(Lab {
+        white,
+        range: [a0, a1, b0, b1],
+    });
+    (space, dict)
 }
 
 /// sYCC a RGB sobre muestras de `bits` bits (IEC 61966-2-1, anexo G).
@@ -301,7 +344,17 @@ fn convert(
         });
     // Sin `/ColorSpace` en el PDF, `/Decode` no cuenta.
     let empty = Dict::default();
-    let decode_dict = if picture.declared { dict } else { &empty };
+    let lab = matches!(picture.space, Space::Lab(_)) && !picture.declared;
+    let lab_dict = if lab {
+        lab_space(image).1
+    } else {
+        Dict::default()
+    };
+    let decode_dict = match (picture.declared, lab) {
+        (true, _) => dict,
+        (false, true) => &lab_dict,
+        (false, false) => &empty,
+    };
     let mut converter = Converter::new(doc, decode_dict, &picture.space, u32::from(bits))?;
     let ycc = !picture.declared
         && components == 3
@@ -354,6 +407,7 @@ pub(crate) fn image(
     let picture = load(doc, dict, input)?;
     let (rgb, own) = convert(doc, dict, &picture, mask_in_data)?;
     let (width, height) = (picture.image.width as u32, picture.image.height as u32);
+    drop(picture);
     let alpha = match own {
         Some(data) => Some(ImageAlpha {
             width,

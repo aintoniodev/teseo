@@ -411,7 +411,7 @@ fn lossless_streams_round_trip() {
         let got = decode(&codestream(setup, &image)).unwrap();
         assert_eq!((got.width, got.height), setup.size);
         for (plane, want) in got.components.iter().zip(&image) {
-            let got: Vec<i32> = plane.data.iter().map(|&v| i32::from(v)).collect();
+            let got: Vec<i32> = plane.data.words().into_iter().map(i32::from).collect();
             let wrong: Vec<(usize, usize)> = (0..want.len())
                 .filter(|&i| got[i] != want[i])
                 .map(|i| (i % setup.size.0, i / setup.size.0))
@@ -499,5 +499,5 @@ fn huge_images_drop_a_level() {
     let flat = vec![vec![128; 4096 * 2049]];
     let got = decode(&codestream(&setup, &flat)).unwrap();
     assert_eq!((got.width, got.height), (2048, 1025));
-    assert!(got.components[0].data.iter().all(|&v| v == 128));
+    assert!(got.components[0].data.words().iter().all(|&v| v == 128));
 }

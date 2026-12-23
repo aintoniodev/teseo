@@ -184,7 +184,21 @@ pub(crate) struct Tile {
     precincts: usize,
 }
 
-pub(crate) fn build(size: &Size, index: usize, params: &TileParams) -> Result<Tile, Error> {
+/// Resta `count` de lo que queda por montar en toda la imagen.
+fn charge(left: &mut usize, count: usize) -> Result<(), Error> {
+    *left = left
+        .checked_sub(count)
+        .ok_or_else(|| bad("demasiados recintos y bloques"))?;
+    Ok(())
+}
+
+/// Monta la tesela `index`; lo que gasta de `left` cuenta aunque falle.
+pub(crate) fn build(
+    size: &Size,
+    index: usize,
+    params: &TileParams,
+    left: &mut usize,
+) -> Result<Tile, Error> {
     let area = tile_rect(size, index);
     let mut tile = Tile {
         components: Vec::with_capacity(size.components.len()),
@@ -196,7 +210,7 @@ pub(crate) fn build(size: &Size, index: usize, params: &TileParams) -> Result<Ti
         let levels = u32::from(coded.style.levels);
         let mut resolutions = Vec::with_capacity(levels as usize + 1);
         for r in 0..=levels {
-            resolutions.push(tile.resolution(rect, coded, (c, r))?);
+            resolutions.push(tile.resolution(rect, coded, (c, r), left)?);
         }
         tile.components.push(TileComponent { rect, resolutions });
     }
@@ -252,6 +266,7 @@ impl Tile {
         component: Rect,
         coded: &ComponentParams,
         (c, r): (usize, u32),
+        left: &mut usize,
     ) -> Result<Resolution, Error> {
         let style = &coded.style;
         let levels = u32::from(style.levels);
@@ -280,6 +295,7 @@ impl Tile {
         if self.precincts > MAX_PRECINCTS {
             return Err(bad("demasiados recintos"));
         }
+        charge(left, total.saturating_add(1))?;
         // En las sub-bandas, el recinto mide la mitad (B.6).
         let shrink = u32::from(r > 0);
         let cell = (
@@ -297,7 +313,7 @@ impl Tile {
             let groups = bands
                 .iter()
                 .enumerate()
-                .map(|(b, band)| self.group(band.rect, (at, cell, block), (c, r as usize, b)))
+                .map(|(b, band)| self.group(band.rect, (at, cell, block), (c, r as usize, b), left))
                 .collect::<Result<_, _>>()?;
             precincts.push(groups);
         }
@@ -315,6 +331,7 @@ impl Tile {
         band: Rect,
         (at, cell, block): ((u32, u32), (u32, u32), (u32, u32)),
         home: (usize, usize, usize),
+        left: &mut usize,
     ) -> Result<Group, Error> {
         let clip = |i: u32, exponent: u32, low: u32, high: u32| {
             let edge = |i: u32| (u64::from(i) << exponent).clamp(u64::from(low), u64::from(high));
@@ -339,6 +356,7 @@ impl Tile {
         if count > MAX_BLOCKS - first {
             return Err(bad("demasiados bloques"));
         }
+        charge(left, count)?;
         for j in 0..count {
             let (i, k) = (bx0 + (j % across) as u32, by0 + (j / across) as u32);
             let (left, right) = clip(i, block.0, x0, x1);
