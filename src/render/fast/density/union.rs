@@ -197,18 +197,50 @@ fn mark_triangle(bits: &mut [u64], stride: usize, top: usize, t: &Slanted) {
         if from >= to {
             continue;
         }
-        let lines = bits[(from - top) * stride..(to - top) * stride].chunks_exact_mut(stride);
-        for (k, line) in (from..to).zip(lines) {
-            let x0 = t.a[0] + (k as f32 - t.a[1]) * t.long;
-            let x1 = anchor[0] + (k as f32 - anchor[1]) * short;
-            // La conversión satura: lo que queda a la izquierda es 0.
-            let left = x0.min(x1).min(limit).ceil() as u32;
-            let right = x0.max(x1).min(limit).ceil() as u32;
-            if left < right {
-                mark(line, left as usize, right as usize);
+        let lines = &mut bits[(from - top) * stride..(to - top) * stride];
+        for (first, run) in (from..).step_by(RUN).zip(lines.chunks_mut(RUN * stride)) {
+            let (left, span) = cuts(t, anchor, short, limit, first as u32);
+            let cut = left.iter().zip(&span);
+            for (line, (&left, &span)) in run.chunks_exact_mut(stride).zip(cut) {
+                let bit = left % 64;
+                if bit + span < 64 {
+                    // Casi siempre: las agujas son estrechas. Un corte vacío
+                    // es una máscara a cero, quizá ya fuera de la línea.
+                    if let Some(word) = line.get_mut((left / 64) as usize) {
+                        *word |= !(u64::MAX << span) << bit;
+                    }
+                } else {
+                    mark(line, left as usize, (left + span) as usize);
+                }
             }
         }
     }
+}
+
+/// Líneas cuyos cortes se calculan de una vez, para que vayan en vectores.
+const RUN: usize = 16;
+
+/// Primera muestra y número de muestras del corte del triángulo con las `RUN`
+/// líneas desde `first`, entre el lado largo y el que parte de `anchor` con
+/// pendiente `short`.
+#[inline]
+fn cuts(
+    t: &Slanted,
+    anchor: [f32; 2],
+    short: f32,
+    limit: f32,
+    first: u32,
+) -> ([u32; RUN], [u32; RUN]) {
+    let (mut left, mut span) = ([0; RUN], [0; RUN]);
+    for (i, (left, span)) in (0..).zip(left.iter_mut().zip(&mut span)) {
+        let k = (first + i) as f32;
+        let x0 = t.a[0] + (k - t.a[1]) * t.long;
+        let x1 = anchor[0] + (k - anchor[1]) * short;
+        // La conversión satura: lo que queda a la izquierda es 0.
+        *left = x0.min(x1).min(limit).ceil() as u32;
+        *span = x0.max(x1).min(limit).ceil() as u32 - *left;
+    }
+    (left, span)
 }
 
 /// Pone a uno los bits `[from, to)`, con `from < to`.
