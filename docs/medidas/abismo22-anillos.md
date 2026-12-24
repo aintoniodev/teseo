@@ -86,3 +86,48 @@ Los ciclos son medianas de siete con la máquina cargada (±0,3 G).
   y el recorrido ya sale sin saltos salvo el de fin de lado.
 - Saltos mal predichos y dependencias entre lados: sin medir.
 - El recto no gana.
+
+## Tercera vuelta: lados solapados y caché de glifos
+
+### Anillos: qué frenaba
+
+Banco suelto con el recorrido y el depósito sobre anillos girados del tamaño de
+los de la arena (ciclos relativos, mismos bits salvo donde se dice):
+
+| Variante | Frente al recorrido de 42504ca2 |
+|---|---|
+| Cuatro lados preparados antes de recorrer | −20 a −35 % |
+| Inversas por rejilla en vez de dividir | −20 a −30 % (no exacto por construcción) |
+| Cociente y paso exactos por `fma` desde la inversa | parecido a las inversas |
+| Preparación en arrays de cuatro, sin más | −12 % |
+| Pasos en bloques de 2 a 8 sin salto por celda | +20 a +80 % |
+| Marca de píxel sin saltos | +25 a +45 % |
+
+Cada lado esperaba a que el bucle del anterior terminase para empezar sus dos
+divisiones por eje y su raíz. Preparados los cuatro antes, se solapan: las
+mismas operaciones en otro orden, sin `unsafe` ni inversas.
+
+### Glifos grandes: por qué no acertaban
+
+`GlyphCache` derivaba `Default`, así que su tope era cero en el `Worker` de
+subpíxel y no guardaba nada. La posición no tiene que ver: la clave es el glifo
+y la parte lineal de la matriz. Con tope, en `outg7` y `outg8` aciertan unos
+11 800 de 12 000 usos, con menos de 20 KB guardados por hilo. En una página con
+muchas matrices distintas puede llegar a los 8 MB por hilo de pintado, el mismo
+tope que ya tenía el camino de bandas.
+
+### Ciclos (LTO, mínimo de 25 salvo la última, contra 42504ca2)
+
+| | 1 hilo, por pasada | 10 hilos (mínimo de 15) |
+|---|---|---|
+| `outg7` | −6,7 %, −7,6 % | −1,6 % |
+| `outg8` | −2,7 %, +0,7 %, −5,7 % (40) | −0,7 % |
+| `outn5` | +0,5 %, +1,2 % | |
+
+Con la máquina a carga 30 a 45, la misma comparación varía varios puntos.
+Solo los anillos, sin la caché: −2,8 % (`outg7`) y −4,8 % (`outg8`).
+
+### Letra diminuta
+
+No se ha cambiado. Son 5 M de motas independientes entre sí; no se encontró
+trabajo repetido que quitar sin cambiar bits, y no se midieron variantes.
