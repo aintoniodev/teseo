@@ -24,7 +24,9 @@ impl Worker {
         self.add_batch_ready(px, py, ((y & 3) * 4 + (x & 3)) as usize, area);
     }
 
-    /// El segmento de `a` a `b`, en subceldas, con `width` de ancho.
+    /// El segmento de `a` a `b`, en subceldas, con `width` de ancho: un lado
+    /// solo, con el que las pruebas comparan la figura entera.
+    #[cfg(test)]
     pub(super) fn add_hairline(&mut self, a: Point, b: Point, width: f64) {
         let Some((start, end)) = clip_to_band(a, b, &self.band.band_region) else {
             return;
