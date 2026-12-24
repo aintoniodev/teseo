@@ -466,7 +466,6 @@ pub(super) struct GlyphEdges {
     pub bbox: Option<Rect>,
 }
 
-#[derive(Default)]
 pub(super) struct GlyphCache {
     map: HashMap<GlyphKey, Arc<GlyphEdges>>,
     order: VecDeque<GlyphKey>,
@@ -478,6 +477,13 @@ pub(super) struct GlyphCache {
 
 /// Tope de memoria por hilo para la caché de glifos.
 const GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Con tope: derivado, sería cero y no guardaría nada.
+impl Default for GlyphCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl GlyphCache {
     pub fn new() -> Self {
@@ -605,5 +611,20 @@ pub(super) fn emit_translated_into(
         let p0 = Point::new(f64::from(edge.x0) + tx, f64::from(edge.y0) + ty);
         let p1 = Point::new(f64::from(edge.x1) + tx, f64::from(edge.y1) + ty);
         flatten::emit_clipped(p0, p1, region, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_glyph_cache_keeps_what_it_builds() {
+        let id = crate::content::text::code_tables(false).glyphs[usize::from(b'g')];
+        let key = GlyphKey::new(GlyphId(id), &Matrix::new(3.0, 1.0, -1.0, 3.0, 0.0, 0.0));
+        let mut cache = GlyphCache::default();
+        let first = cache.get(key).unwrap();
+        assert!(!first.edges.is_empty());
+        assert!(Arc::ptr_eq(&first, &cache.get(key).unwrap()));
     }
 }
